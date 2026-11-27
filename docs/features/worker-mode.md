@@ -59,7 +59,7 @@ Between requests OxPHP resets the state a request owns: superglobals and `php://
 
 ## What Persists
 
-State the worker holds rather than a request survives across requests: variables the handler captures from the outer scope, static properties, open database connections, registered autoloaders, loaded classes and functions, and the ini directives and environment variables set during bootstrap. `$_ENV` is deliberately not reset. See [What Persists](worker-state.md#what-persists). Requests that [overlap](fiber-multiplexing.md) on a worker share all of it at the same time — see [Overlapping Requests and Framework State](overlapping-requests.md) for what that means for a framework.
+State the worker holds rather than a request survives across requests: variables the handler captures from the outer scope, static properties, open database connections, registered autoloaders, loaded classes and functions, and the ini directives and environment variables set during bootstrap. `$_ENV` is deliberately not reset. See [What Persists](worker-state.md#what-persists). Requests that [overlap](fiber-multiplexing.md) on a worker share all of it at the same time — see [Overlapping Requests and Framework State](overlapping-requests.md) for what that means for a framework. A transaction on a connection the worker keeps, such as `$db` above, belongs to that connection rather than to the request that began it; [Giving a transaction its own connection](overlapping-requests.md#giving-a-transaction-its-own-connection) shows how to keep one to a single request.
 
 ## Recycling
 

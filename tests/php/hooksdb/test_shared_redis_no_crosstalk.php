@@ -9,7 +9,8 @@ $t = new TestCase('shared_redis_no_crosstalk', 'hooksdb');
 // The same shared-connection case as test_shared_mysql_no_crosstalk on a second,
 // independently maintained client. It is worth running both because the two fail
 // differently: mysqlnd tracks its own connection state and refuses a command
-// issued mid-exchange, so the wire survives, while phpredis has no such check —
+// issued while a query's result is still to be read, so the wire survives, while
+// phpredis has no such check —
 // a second fiber's command goes onto the wire and the two replies are read by
 // the wrong callers, which is data crossing between requests rather than an
 // error.

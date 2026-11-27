@@ -173,9 +173,21 @@ hooksdb/test_persistent_dtor_follows_last_user
 # drops one of two handles of its own still keeps the transaction for the other.
 hooksdb/test_persistent_dtor_rolls_back_beside_other_requests_handles
 hooksdb/test_persistent_dtor_leaves_transaction_to_holders_other_handle
-# PDO::rollBack() from a request whose wait for a held connection gave up
-# returns false and leaves the holder's transaction alone.
+# PDO::rollBack() from a request whose wait for a held connection gave up is
+# refused with an exception and leaves the holder's transaction alone.
 hooksdb/test_persistent_rollback_refused_on_held_connection
+# Any PDO or mysqli call on a connection the worker keeps for all its requests,
+# once its wait for the request holding it gives up or cannot happen at all, is
+# refused if that request has a transaction open, and sent as before if not. A
+# transaction the caller began itself that way is its own, and goes ahead.
+hooksdb/test_shared_pdo_wait_gives_up_inside_holders_transaction
+hooksdb/test_shared_mysqli_wait_gives_up_inside_holders_transaction
+hooksdb/test_shared_db_wait_gives_up_without_transaction_still_sends
+hooksdb/test_shared_db_wait_gives_up_inside_own_transaction_goes_ahead
+hooksdb/test_shared_db_wait_gives_up_own_transactions_on_two_connections
+# After such a call OxPHP reads the connection's transaction state; a mysqli
+# close() must come back as mysqli answers it rather than with an Error from that.
+hooksdb/test_shared_mysqli_close_after_wait_gives_up
 
 # A destructor that reads from the server while an exception unwinds — PDO
 # rolling back an open transaction, a statement skipping the rest of an

@@ -9,9 +9,9 @@ $t = new TestCase('shared_mysqli_connect_no_crosstalk', 'hooksdb');
 // mysqli::connect() is not a query, and that is the point. Called on a live
 // object it does not open a second connection — it reconnects the link that
 // object already holds, which means it takes the socket out from under whichever
-// fiber is mid-exchange on it. A command sent into someone else's exchange is
-// refused by mysqlnd and the wire survives; a socket replaced under a parked
-// fiber leaves it waiting on a descriptor that is gone.
+// fiber is mid-exchange on it. A command sent while someone else's query result
+// is still to be read is refused by mysqlnd and the wire survives; a socket
+// replaced under a parked fiber leaves it waiting on a descriptor that is gone.
 //
 // It is a separate method from real_connect() — mysqli::connect() has its own
 // entry in the class table — so being covered there says nothing about being

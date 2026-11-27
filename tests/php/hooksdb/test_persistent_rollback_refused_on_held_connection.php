@@ -6,17 +6,19 @@ require_once __DIR__ . '/../test_helper.php';
 
 $t = new TestCase('persistent_rollback_refused_on_held_connection', 'hooksdb');
 
-// PDO::rollBack() reaches the same driver method PDO's destructor does. A request
-// that adopted a pooled connection another request is in the middle of a
-// transaction on gets there only once its wait for the connection has given up —
-// and the transaction it would then roll back is the holder's, not its own.
+// PDO::rollBack() reaches the same driver method PDO's destructor does, and on a
+// pooled connection another request is in the middle of a transaction on, the
+// transaction it would roll back is the holder's, not its own. It waits for the
+// holder first; once that wait has given up, the call is refused before it reaches
+// PDO, with the exception every guarded call on a connection with a transaction
+// open gets, whatever the error mode.
 //
 // The wait is bounded by the startup value of default_socket_timeout, which this
 // profile's image sets to two seconds (tests/fixtures/hooks_db/Dockerfile); an
 // ini_set() here would not move it. The holder stays parked for up to five, so
 // this request gives up while the holder is still between its statements, which
 // is where a ROLLBACK would reach the server rather than be refused by the client
-// for arriving mid-exchange.
+// for arriving while a query's result is still to be read.
 $sharedState['dtor_txn_key'] = 'rollback-held-' . bin2hex(random_bytes(4));
 unset(
     $sharedState['dtor_txn_parked'],
@@ -52,34 +54,47 @@ $t->assertTrue(
     $sharedState['dtor_txn_parked'] ?? false
 );
 
-$error = '';
+$error = null;
 $result = null;
 $waited = 0.0;
 $stillHeld = false;
 $keep = null;
+$built = '';
 try {
-    $opts = [
+    $keep = new PDO($dsn, $user, $pass, [
         PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
         PDO::ATTR_PERSISTENT => $sharedState['dtor_txn_key'],
-    ];
-    $keep = new PDO($dsn, $user, $pass, $opts);
+    ]);
 
     $start = microtime(true);
-    $result = $keep->rollBack();
+    try {
+        $result = $keep->rollBack();
+    } catch (\Throwable $e) {
+        $error = $e;
+    }
     $waited = microtime(true) - $start;
 
     // Read before anything that would wait for the holder, which always finds it
     // done.
     $stillHeld = !($sharedState['dtor_txn_released'] ?? false);
 } catch (\Throwable $e) {
-    $error = str_replace("\n", ' ', $e->getMessage());
+    $built = str_replace("\n", ' ', $e->getMessage());
 }
 $sharedState['dtor_txn_dropped'] = true;
 
-$t->assertSame('the call returned rather than threw: ' . $error, $error, '');
+$t->assertSame('this request built its handle: ' . $built, $built, '');
+$t->assertInstanceOf(
+    'rollBack() was refused with a PDOException (returned ' . var_export($result, true) . ')',
+    $error,
+    PDOException::class
+);
+$t->assertContains(
+    'saying the other fiber has a transaction open',
+    $error?->getMessage() ?? '',
+    'holds this database connection with a transaction open'
+);
 $t->assertTrue('this request gave up waiting for the connection first', $waited >= 1.5);
 $t->assertTrue('while the holder was still inside its transaction', $stillHeld);
-$t->assertFalse('and rollBack() refused the holder\'s transaction', $result);
 
 $body = oxphp_async_await($task)['body'];
 

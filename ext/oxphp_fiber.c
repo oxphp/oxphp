@@ -9493,9 +9493,10 @@ void oxphp_fiber_expire_io(oxphp_request_fiber *fiber) {
  *
  * The key is a `void *` because a connection is named at two levels and both need
  * claiming. The socket ops name a `php_stream`, which is what keeps the bytes on
- * the wire in order. The database clients need one level up: mysqlnd refuses a
- * reentrant command from its own connection state, before any I/O, so no
- * stream-level guard can be reached at all — for those, the hooked client entry
+ * the wire in order. The database clients need one level up: from the moment a
+ * query is sent until its result has been read, mysqlnd refuses another command
+ * from its own connection state before any I/O, so no stream-level guard is
+ * reached there — for those, the hooked client entry
  * points claim whatever names the connection there (the driver's own connection
  * handle where it can be reached, the client object otherwise). Keyed on the
  * stream rather than the descriptor for the same reason a claim is not keyed on
@@ -9797,6 +9798,10 @@ static void oxphp_claim_release_fiber(oxphp_request_fiber *fiber) {
      * of the request is the first moment it is certainly meaningless. */
     oxphp_fiber_forget_io_names(fiber);
     fiber->net_park_off = false;
+    if (fiber->db_own_txns != NULL) efree(fiber->db_own_txns);
+    fiber->db_own_txns = NULL;
+    fiber->db_own_txn_count = 0;
+    fiber->db_own_txn_cap = 0;
 
     if (oxphp_claim_slots == NULL || oxphp_claim_count == 0) return;
 

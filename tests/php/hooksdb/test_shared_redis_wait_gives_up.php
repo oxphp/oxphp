@@ -19,7 +19,8 @@ $t = new TestCase('shared_redis_wait_gives_up', 'hooksdb');
 // phpredis does not track connection state, so handing the command to it would put
 // it on the wire in the middle of the holder's exchange and the two replies would
 // be swapped with nothing raised — the defect itself. PDO and mysqli delegate
-// instead, because mysqlnd refuses such a command before sending anything.
+// instead unless the connection has a transaction open: what mysqlnd does with the
+// command then depends on where the holder is, and none of it crosses replies.
 $task = oxphp_async(function (): array {
     $sock = stream_socket_client('tcp://127.0.0.1:80', $errno, $errstr, 3.0);
     if ($sock === false) {

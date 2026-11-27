@@ -631,6 +631,17 @@ typedef struct _oxphp_request_fiber {
      * of the operation names oxphp_fiber_forget_io_names() clears. */
     zend_object *db_call_conn;
 
+    /* The connection keys on which this fiber has a transaction open that one of
+     * its own calls began after its wait for another fiber holding that connection
+     * gave up, one per connection however many it has. oxphp_db_take() refuses
+     * such calls on a connection with a transaction open, and this is what tells
+     * those transactions from the holders'. The keys are only compared, never
+     * dereferenced; the array is request memory, freed with the claims at the end
+     * of the request. */
+    void **db_own_txns;
+    uint32_t db_own_txn_count;
+    uint32_t db_own_txn_cap;
+
     /* The zend_fcall_info/cache for the handler closure (shared, not owned) */
     zend_fcall_info *fci;
     zend_fcall_info_cache *fcc;
@@ -1171,8 +1182,9 @@ void oxphp_fiber_expire_io(oxphp_request_fiber *fiber);
  * shared connection needs this and what it costs. The key is whatever names the
  * connection at the level being guarded: a `php_stream *` for the socket ops, and
  * for the database entry points — which have to be guarded a level up, because
- * their client refuses a reentrant call before any I/O — the driver's own
- * connection handle where it can be reached, the client object otherwise. Used by
+ * mysqlnd refuses a command while a query's result is still to be read before any
+ * I/O — the driver's own connection handle where it can be reached, the client
+ * object otherwise. Used by
  * the runtime hooks only; inert when nothing ever claims anything, which is every
  * mode with the hooks off. */
 
