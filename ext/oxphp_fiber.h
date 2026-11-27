@@ -631,17 +631,6 @@ typedef struct _oxphp_request_fiber {
      * of the operation names oxphp_fiber_forget_io_names() clears. */
     zend_object *db_call_conn;
 
-    /* The connection keys on which this fiber has a transaction open that one of
-     * its own calls began after its wait for another fiber holding that connection
-     * gave up, one per connection however many it has. oxphp_db_take() refuses
-     * such calls on a connection with a transaction open, and this is what tells
-     * those transactions from the holders'. The keys are only compared, never
-     * dereferenced; the array is request memory, freed with the claims at the end
-     * of the request. */
-    void **db_own_txns;
-    uint32_t db_own_txn_count;
-    uint32_t db_own_txn_cap;
-
     /* The zend_fcall_info/cache for the handler closure (shared, not owned) */
     zend_fcall_info *fci;
     zend_fcall_info_cache *fcc;
@@ -1200,6 +1189,17 @@ bool oxphp_claim_acquire(void *key, oxphp_request_fiber *owner);
 /* Forget `key` entirely, whoever held it. Called when a stream is closed, so that
  * an address handed out again starts unclaimed. */
 void oxphp_claim_forget(void *key);
+
+/* Record which fiber other than the holder has a transaction of its own open on
+ * the connection `key` names: one its call began after its wait for the holder
+ * gave up (see oxphp_db_take()). NULL clears it, as each call of the holder's on
+ * the key does once it has run, because that call ran inside the transaction or
+ * ended it; so does releasing the recorded fiber's claims, and the key's entry
+ * going. A no-op on a key no one holds. */
+void oxphp_claim_set_own_txn(void *key, oxphp_request_fiber *fiber);
+
+/* The fiber recorded for `key`, or NULL. */
+oxphp_request_fiber *oxphp_claim_own_txn(void *key);
 
 /* Whether any key with its low bit set is held by a fiber other than `self`.
  * Pointers the allocator hands out are never odd, so the tag marks keys that are
