@@ -4283,12 +4283,9 @@ static bool oxphp_db_in_transaction(zend_object *conn, void *key, bool is_pdo)
 
 /* Whether the transaction open on the connection `key` names is one this fiber
  * began itself without the claim (see oxphp_db_note_own_txn()). */
-static bool oxphp_db_own_txn(const oxphp_request_fiber *self, const void *key)
+static bool oxphp_db_own_txn(const oxphp_request_fiber *self, void *key)
 {
-    for (uint32_t i = 0; i < self->db_own_txn_count; i++) {
-        if (self->db_own_txns[i] == key) return true;
-    }
-    return false;
+    return oxphp_claim_own_txn(key) == self;
 }
 
 /* Make sure the connection `key` names is this fiber's. False when the call must
@@ -4305,7 +4302,8 @@ static bool oxphp_db_own_txn(const oxphp_request_fiber *self, const void *key)
  * has open, it is committed or rolled back with the holder's work and the caller
  * is never told, so that case is refused here; the rest is left to the client.
  * A transaction this fiber began itself by such a call is its own, and its calls
- * in it go ahead: `db_own_txns` is how it is told from the holder's.
+ * in it go ahead until a call of the holder's on the connection has run: the
+ * record oxphp_claim_set_own_txn() keeps is how it is told from the holder's.
  *
  * `since`: see oxphp_db_await_owner(). `unclaimed`, when not NULL, is set when the
  * call is let go ahead without the claim. */
@@ -4375,9 +4373,9 @@ static bool oxphp_db_take(zend_object *conn, void *key, bool is_pdo, bool fail_u
 /* After a call that went ahead without the claim, whether it left a transaction
  * of this fiber's own open on the connection — begun by it, or one it began
  * earlier and did not end. Not asked when the call threw, so that nothing is
- * raised over its exception (the next call of this fiber that goes ahead asks
- * again), nor after mysqli's close(), which ends it and leaves an object whose
- * connection can no longer be asked anything without an Error. */
+ * raised over its exception (a call of the holder's still drops the record), nor
+ * after mysqli's close(), which ends it and leaves an object whose connection can
+ * no longer be asked anything without an Error. */
 static void oxphp_db_note_own_txn(oxphp_request_fiber *self, zend_object *conn, void *key,
                                   bool is_pdo, const zend_execute_data *execute_data)
 {
@@ -4387,21 +4385,7 @@ static void oxphp_db_note_own_txn(oxphp_request_fiber *self, zend_object *conn, 
                   && (zend_string_equals_literal(name, "close")
                       || zend_string_equals_literal(name, "mysqli_close"));
     bool open = !closed && oxphp_db_in_transaction(conn, key, is_pdo);
-    for (uint32_t i = 0; i < self->db_own_txn_count; i++) {
-        if (self->db_own_txns[i] == key) {
-            if (!open) self->db_own_txns[i] = self->db_own_txns[--self->db_own_txn_count];
-            return;
-        }
-    }
-    if (!open) return;
-    if (self->db_own_txn_count == self->db_own_txn_cap) {
-        /* The capacity is stored only once the array has it: a memory_limit bailout
-         * out of the realloc leaves both as they were. */
-        uint32_t cap = self->db_own_txn_cap == 0 ? 4 : self->db_own_txn_cap * 2;
-        self->db_own_txns = safe_erealloc(self->db_own_txns, cap, sizeof(*self->db_own_txns), 0);
-        self->db_own_txn_cap = cap;
-    }
-    self->db_own_txns[self->db_own_txn_count++] = key;
+    oxphp_claim_set_own_txn(key, open ? self : NULL);
 }
 
 /* Make sure the connection `key` names is this fiber's, then run the original
@@ -4424,7 +4408,11 @@ static bool oxphp_db_guarded_run(zif_handler orig, zend_object *conn, void *key,
     self->db_call_conn = conn;
     orig(INTERNAL_FUNCTION_PARAM_PASSTHRU);
     self->db_call_conn = outer;
+    /* Cleared once the holder's call has run rather than when it begins: a call
+     * without the claim that ends while the holder's is parked on its reply would
+     * record its transaction again, and the holder's call ran inside it. */
     if (unclaimed) oxphp_db_note_own_txn(self, conn, key, is_pdo, execute_data);
+    else oxphp_claim_set_own_txn(key, NULL);
     return true;
 }
 
@@ -5186,7 +5174,8 @@ static bool oxphp_pdo_called_by_rollback(pdo_dbh_t *dbh)
  * whose wait gave up, oxphp_db_take() refuses the call on a connection with the
  * holder's transaction open, and PDO itself refuses it on one without. What a
  * fiber does get here with is a transaction of its own, begun after such a wait
- * (`db_own_txns`), and that one it rolls back.
+ * with no call of the holder's on the connection since (oxphp_claim_set_own_txn()),
+ * and that one it rolls back.
  *
  * The destructor ignores what it gets back and clears the handle's transaction
  * flag either way. For pdo_odbc and pdo_dblib that flag is the only record of

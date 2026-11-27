@@ -9519,6 +9519,7 @@ void oxphp_fiber_expire_io(oxphp_request_fiber *fiber) {
 struct oxphp_claim {
     void *key;                       /* NULL marks a free slot */
     oxphp_request_fiber *owner;
+    oxphp_request_fiber *own_txn;    /* see oxphp_claim_set_own_txn() */
 };
 
 static __thread struct oxphp_claim *oxphp_claim_slots = NULL;
@@ -9535,14 +9536,13 @@ static inline uint32_t oxphp_claim_hash(const void *key) {
 /* Place a key in a table known to have room. Returns true when it took a free
  * slot, false when it overwrote the entry already held for that stream. */
 static bool oxphp_claim_insert(struct oxphp_claim *slots, uint32_t mask,
-                               void *key, oxphp_request_fiber *owner) {
-    uint32_t i = oxphp_claim_hash(key) & mask;
-    while (slots[i].key != NULL && slots[i].key != key) {
+                               const struct oxphp_claim *entry) {
+    uint32_t i = oxphp_claim_hash(entry->key) & mask;
+    while (slots[i].key != NULL && slots[i].key != entry->key) {
         i = (i + 1) & mask;
     }
     bool fresh = slots[i].key == NULL;
-    slots[i].key = key;
-    slots[i].owner = owner;
+    slots[i] = *entry;
     return fresh;
 }
 
@@ -9556,14 +9556,12 @@ static bool oxphp_claim_reserve(void) {
     struct oxphp_claim *slots = malloc((size_t) new_cap * sizeof(*slots));
     if (slots == NULL) return false;
     for (uint32_t i = 0; i < new_cap; i++) {
-        slots[i].key = NULL;
-        slots[i].owner = NULL;
+        slots[i] = (struct oxphp_claim) {0};
     }
 
     for (uint32_t i = 0; i < cap; i++) {
         if (oxphp_claim_slots[i].key != NULL) {
-            oxphp_claim_insert(slots, new_cap - 1, oxphp_claim_slots[i].key,
-                               oxphp_claim_slots[i].owner);
+            oxphp_claim_insert(slots, new_cap - 1, &oxphp_claim_slots[i]);
         }
     }
 
@@ -9594,8 +9592,7 @@ static void oxphp_claim_erase(struct oxphp_claim *slot) {
     uint32_t mask = oxphp_claim_mask;
     uint32_t hole = (uint32_t) (slot - oxphp_claim_slots);
 
-    oxphp_claim_slots[hole].key = NULL;
-    oxphp_claim_slots[hole].owner = NULL;
+    oxphp_claim_slots[hole] = (struct oxphp_claim) {0};
     oxphp_claim_count--;
 
     for (uint32_t i = (hole + 1) & mask; oxphp_claim_slots[i].key != NULL;
@@ -9603,8 +9600,7 @@ static void oxphp_claim_erase(struct oxphp_claim *slot) {
         uint32_t home = oxphp_claim_hash(oxphp_claim_slots[i].key) & mask;
         if (((i - home) & mask) < ((i - hole) & mask)) continue;
         oxphp_claim_slots[hole] = oxphp_claim_slots[i];
-        oxphp_claim_slots[i].key = NULL;
-        oxphp_claim_slots[i].owner = NULL;
+        oxphp_claim_slots[i] = (struct oxphp_claim) {0};
         hole = i;
     }
 }
@@ -9625,10 +9621,21 @@ bool oxphp_claim_acquire(void *key, oxphp_request_fiber *owner) {
     }
 
     if (!oxphp_claim_reserve()) return false;
-    if (oxphp_claim_insert(oxphp_claim_slots, oxphp_claim_mask, key, owner)) {
+    const struct oxphp_claim entry = {.key = key, .owner = owner};
+    if (oxphp_claim_insert(oxphp_claim_slots, oxphp_claim_mask, &entry)) {
         oxphp_claim_count++;
     }
     return true;
+}
+
+oxphp_request_fiber *oxphp_claim_own_txn(void *key) {
+    struct oxphp_claim *slot = oxphp_claim_find(key);
+    return slot != NULL ? slot->own_txn : NULL;
+}
+
+void oxphp_claim_set_own_txn(void *key, oxphp_request_fiber *fiber) {
+    struct oxphp_claim *slot = oxphp_claim_find(key);
+    if (slot != NULL) slot->own_txn = fiber;
 }
 
 void oxphp_claim_forget(void *key) {
@@ -9798,10 +9805,6 @@ static void oxphp_claim_release_fiber(oxphp_request_fiber *fiber) {
      * of the request is the first moment it is certainly meaningless. */
     oxphp_fiber_forget_io_names(fiber);
     fiber->net_park_off = false;
-    if (fiber->db_own_txns != NULL) efree(fiber->db_own_txns);
-    fiber->db_own_txns = NULL;
-    fiber->db_own_txn_count = 0;
-    fiber->db_own_txn_cap = 0;
 
     if (oxphp_claim_slots == NULL || oxphp_claim_count == 0) return;
 
@@ -9814,6 +9817,9 @@ static void oxphp_claim_release_fiber(oxphp_request_fiber *fiber) {
             oxphp_claim_erase(&oxphp_claim_slots[i]);
             continue;
         }
+        /* The struct goes back to the free list and comes out for another
+         * request, which a record left here would take for its own. */
+        if (oxphp_claim_slots[i].own_txn == fiber) oxphp_claim_slots[i].own_txn = NULL;
         i++;
     }
 }

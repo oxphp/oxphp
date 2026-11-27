@@ -18,11 +18,15 @@ declare(strict_types=1);
 // exception. Setting shared_txn_reopen while this request waits has it begin a
 // transaction then and insert 3 in it, and say so in shared_txn_reopened. ?conns=2
 // also holds a second connection of the same client, with no transaction open on
-// it, as shared_txn_conn2.
+// it, as shared_txn_conn2. ?stmt=1 (PDO) prepares START TRANSACTION and INSERT 3
+// before it parks, and setting shared_txn_stmt_begin has it run the two, which
+// begins its transaction with no call on the connection object, and say so in
+// shared_txn_stmt_begun.
 $client = $_GET['client'] ?? 'pdo';
 $txn = ($_GET['txn'] ?? '1') !== '0';
 $sqlBegin = ($_GET['begin'] ?? '') === 'sql';
 $second = ($_GET['conns'] ?? '1') === '2';
+$stmts = ($_GET['stmt'] ?? '0') === '1';
 
 try {
     $host = getenv('DB_MYSQL_HOST') ?: 'hooksdb-mysql';
@@ -66,6 +70,12 @@ try {
     }
     $run('INSERT INTO ox_shared_txn VALUES (1)');
 
+    if ($stmts) {
+        // Emulated, as pdo_mysql prepares by default, so each runs as one query.
+        $stmtBegin = $must($conn->prepare('START TRANSACTION'));
+        $stmtInsert = $must($conn->prepare('INSERT INTO ox_shared_txn VALUES (3)'));
+    }
+
     $sharedState['shared_txn_conn'] = $conn;
     if ($second) {
         $conn2 = $client === 'mysqli'
@@ -92,6 +102,13 @@ try {
             $run('INSERT INTO ox_shared_txn VALUES (3)');
             unset($sharedState['shared_txn_reopen']);
             $sharedState['shared_txn_reopened'] = true;
+        }
+        if ($stmts && !$txn && ($sharedState['shared_txn_stmt_begin'] ?? false)) {
+            $must($stmtBegin->execute());
+            $must($stmtInsert->execute());
+            $txn = true;
+            unset($sharedState['shared_txn_stmt_begin']);
+            $sharedState['shared_txn_stmt_begun'] = true;
         }
         oxphp_usleep(20_000);
     }
