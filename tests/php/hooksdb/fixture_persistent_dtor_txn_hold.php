@@ -11,7 +11,7 @@ declare(strict_types=1);
 // Parked on something other than the database while the transaction is open:
 // between two statements is where a transaction spends most of its life, and it
 // is where a command from outside reaches the server rather than being refused
-// by the client for arriving mid-exchange.
+// by the client for arriving while a query's result is still to be read.
 try {
     $key = $sharedState['dtor_txn_key'] ?? 'dtor-txn-fixed';
     $dsn = 'mysql:host=' . (getenv('DB_MYSQL_HOST') ?: 'hooksdb-mysql')

@@ -14,7 +14,7 @@ $t = new TestCase('shared_mysqli_no_crosstalk', 'hooksdb');
 //
 // What makes this case different from the phpredis ones is where it fails
 // without a guard. mysqlnd tracks its own connection state and refuses a command
-// issued while the connection is mid-exchange, before sending anything, so the
+// issued while a query's result is still to be read, before sending anything, so the
 // second fiber never reaches the socket: no stream-level guard can see it, and
 // the failure is a client error rather than crossed replies.
 $task = oxphp_async(function (): array {

@@ -34,6 +34,17 @@
 #    define OXPHP_HAVE_PDO_HEADERS 1
 #  endif
 #endif
+/* mysqlnd's, so that a mysqli connection can be asked whether a transaction is
+ * open on it. PHP does not install mysqli's own headers; mysqlnd's are installed
+ * wherever mysqlnd is built, and the connection is reached through the converter
+ * mysqli registers with it. Guarded as PDO's are. */
+#if defined(__has_include)
+#  if __has_include("ext/mysqlnd/mysqlnd.h") && __has_include("ext/mysqlnd/mysqlnd_reverse_api.h")
+#    include "ext/mysqlnd/mysqlnd.h"
+#    include "ext/mysqlnd/mysqlnd_reverse_api.h"
+#    define OXPHP_HAVE_MYSQLND_HEADERS 1
+#  endif
+#endif
 #include <inttypes.h>
 #include <langinfo.h>
 #include <limits.h>
@@ -3971,12 +3982,12 @@ static void oxphp_net_capture_tables(void)
  *
  * The socket claim above keeps the bytes on the wire in order, and for a client
  * that simply writes and reads — phpredis, the HTTP stream wrappers — that is the
- * whole problem. mysqlnd is different: it tracks its own connection state, and a
- * command issued while the connection is mid-exchange is refused from that state
- * (`Commands out of sync`, which pdo_mysql rewords as "unbuffered queries are
- * active") *before any I/O happens at all*. No guard on the stream ops can be
- * reached, so the claim has to be taken one level up, where the connection is
- * named by the client's own object.
+ * whole problem. mysqlnd is different: it tracks its own connection state, and
+ * from the moment a query is sent until its result has been read a second command
+ * is refused from that state (`Commands out of sync`, which pdo_mysql rewords as
+ * "unbuffered queries are active") before any I/O. No guard on the stream ops is
+ * reached there, so the claim has to be taken one level up, where the connection
+ * is named by the client's own object.
  *
  * The hooked calls are the ones that can put a command on the wire: they claim
  * the connection for the running fiber, and a fiber that finds it claimed waits,
@@ -3991,15 +4002,12 @@ static void oxphp_net_capture_tables(void)
  * connection.
  *
  * What happens when the holder has not released within the bound below depends on
- * what the client does with a command it should not have sent. For PDO and mysqli
- * the call is handed to the original handler: mysqlnd refuses it from its own
- * connection state before any I/O, so the result is the client's own error —
- * precisely the behaviour without this hook, and a PDOException or
- * mysqli_sql_exception the application already handles, rather than a failure of
- * our own invention. phpredis has no such state, and delegating there is the
- * silent reply-swapping this whole mechanism exists to prevent, so that path
- * raises a RedisException instead — which is the class phpredis itself raises when
- * a connection cannot carry a command. */
+ * what the client does with a command it should not have sent, and is set out at
+ * oxphp_db_take(). A PDO or mysqli call goes to the original handler, as it would
+ * without this hook, unless the connection has a transaction open that is not
+ * the caller's own; then it is refused with the client's own exception class,
+ * PDOException or mysqli_sql_exception. A phpredis call is always refused, with a RedisException —
+ * the class phpredis itself raises when a connection cannot carry a command. */
 
 /* How a wait for claimed keys ended. */
 typedef enum {
@@ -4104,14 +4112,15 @@ static oxphp_stream_claim_result oxphp_db_await_owner(void *key, oxphp_request_f
     case OXPHP_CLAIM_WAIT_UNSUSPENDABLE: {
         static __thread int64_t last_ns = 0;
         if (oxphp_contended_log_ready(&last_ns)) {
-            char msg[400];
+            char msg[512];
             snprintf(msg, sizeof(msg),
-                     "oxphp: database call on connection %p, which another fiber holds, ran "
-                     "anyway because this context cannot be suspended cooperatively (a "
-                     "userland fiber runs here, or switching or parking is blocked here). The "
-                     "client answers for itself, "
-                     "which on a shared connection is the error it raises for a reused "
-                     "connection (logged at most once a second on this thread)", key);
+                     "oxphp: database call on connection %p, which another fiber holds, did "
+                     "not wait for it because this context cannot be suspended cooperatively "
+                     "(a userland fiber runs here, or switching or parking is blocked here). "
+                     "A phpredis call is refused, and so is a PDO or mysqli call on a "
+                     "connection with a transaction open that the caller did not begin; any "
+                     "other is handed to the client without waiting "
+                     "(logged at most once a second on this thread)", key);
             php_log_err(msg);
         }
         return OXPHP_CLAIM_REFUSED;
@@ -4237,21 +4246,71 @@ static void *oxphp_db_conn_key(zend_object *obj, bool is_pdo)
     return obj;
 }
 
+/* Whether the client reports a transaction open on this connection, from its own
+ * state and without I/O: PDO's is what PDO::inTransaction() answers, mysqli's the
+ * status flags mysqlnd kept from the server's last reply. False with an Error
+ * pending for a mysqli object already closed, the one the call would raise. */
+static bool oxphp_db_in_transaction(zend_object *conn, void *key, bool is_pdo)
+{
+#ifdef OXPHP_HAVE_PDO_HEADERS
+    if (is_pdo) {
+        pdo_dbh_t *dbh = key;
+        if (dbh->driver_data == NULL || dbh->methods == NULL) return false;
+        return dbh->methods->in_transaction != NULL ? dbh->methods->in_transaction(dbh)
+                                                    : dbh->in_txn;
+    }
+#else
+    (void) key;
+#endif
+#ifdef OXPHP_HAVE_MYSQLND_HEADERS
+    if (!is_pdo) {
+        /* Found by module name rather than through zval_to_mysqlnd(), which also
+         * renegotiates the connection's client API capabilities. */
+        const MYSQLND_REVERSE_API *api = zend_hash_str_find_ptr(
+            mysqlnd_reverse_api_get_api_list(), "mysqli", sizeof("mysqli") - 1);
+        if (api == NULL || api->conversion_cb == NULL) return false;
+        zval zv;
+        ZVAL_OBJ(&zv, conn);
+        MYSQLND *mysql = api->conversion_cb(&zv);
+        return mysql != NULL && mysql->data != NULL
+               && (mysqlnd_get_server_status(mysql) & SERVER_STATUS_IN_TRANS) != 0;
+    }
+#else
+    (void) conn;
+#endif
+    return false;
+}
+
+/* Whether the transaction open on the connection `key` names is one this fiber
+ * began itself without the claim (see oxphp_db_note_own_txn()). */
+static bool oxphp_db_own_txn(const oxphp_request_fiber *self, const void *key)
+{
+    for (uint32_t i = 0; i < self->db_own_txn_count; i++) {
+        if (self->db_own_txns[i] == key) return true;
+    }
+    return false;
+}
+
 /* Make sure the connection `key` names is this fiber's. False when the call must
  * not go ahead, with the exception that says why pending.
  *
- * `fail_unguarded` picks what happens when the wait gives up, and it differs by
- * client for one reason: what running unguarded costs. mysqlnd refuses a command
- * issued mid-exchange from its own connection state, so delegating there produces
- * a loud, catchable client error and nothing reaches the wire. phpredis has no
- * such check — delegating puts the command on the wire and each fiber reads the
- * other's reply, which is the silent data crossing this whole mechanism exists to
- * prevent. Once the wait is spent, the choice is not between cheap and expensive
- * but between an error and corruption, so that path raises instead.
+ * Once the wait has given up, what the call may still do depends on what running
+ * unguarded costs. For phpredis that is each fiber reading the other's reply with
+ * no error raised, so `fail_unguarded` refuses it. For PDO and mysqli it depends on
+ * where the holder is. mysqlnd refuses a command itself only from the moment a
+ * query is sent until its result has been read. One sent while the holder awaits
+ * the reply to anything else — a prepare, a ping, a change of database — reaches
+ * the socket, whose refusal mysqlnd reads as the connection gone, and one sent
+ * between two of the holder's statements runs. Run inside a transaction the holder
+ * has open, it is committed or rolled back with the holder's work and the caller
+ * is never told, so that case is refused here; the rest is left to the client.
+ * A transaction this fiber began itself by such a call is its own, and its calls
+ * in it go ahead: `db_own_txns` is how it is told from the holder's.
  *
- * `since`: see oxphp_db_await_owner(). */
+ * `since`: see oxphp_db_await_owner(). `unclaimed`, when not NULL, is set when the
+ * call is let go ahead without the claim. */
 static bool oxphp_db_take(zend_object *conn, void *key, bool is_pdo, bool fail_unguarded,
-                          const struct timespec *since)
+                          const struct timespec *since, bool *unclaimed)
 {
     oxphp_request_fiber *self = oxphp_current_fiber;
     ZEND_ASSERT(key != NULL && self != NULL);
@@ -4281,6 +4340,20 @@ static bool oxphp_db_take(zend_object *conn, void *key, bool is_pdo, bool fail_u
                         0);
                     return false;
                 }
+                if (!oxphp_db_own_txn(self, key) && oxphp_db_in_transaction(conn, key, is_pdo)) {
+                    oxphp_throw_exception(
+                        is_pdo ? "PDOException" : "mysqli_sql_exception",
+                        "oxphp: another fiber holds this database connection with a "
+                        "transaction open, and this call could not wait for that fiber to "
+                        "give it up, so it was refused and sent nothing: what it sent would "
+                        "have run inside that transaction and been committed or rolled back "
+                        "with it. The server log says which connection and why, once a "
+                        "second at most",
+                        0);
+                    return false;
+                }
+                if (EG(exception) != NULL) return false; /* mysqli: already closed */
+                if (unclaimed != NULL) *unclaimed = true;
                 break; /* delegate; the client answers for itself */
         }
     }
@@ -4299,6 +4372,38 @@ static bool oxphp_db_take(zend_object *conn, void *key, bool is_pdo, bool fail_u
     return true;
 }
 
+/* After a call that went ahead without the claim, whether it left a transaction
+ * of this fiber's own open on the connection — begun by it, or one it began
+ * earlier and did not end. Not asked when the call threw, so that nothing is
+ * raised over its exception (the next call of this fiber that goes ahead asks
+ * again), nor after mysqli's close(), which ends it and leaves an object whose
+ * connection can no longer be asked anything without an Error. */
+static void oxphp_db_note_own_txn(oxphp_request_fiber *self, zend_object *conn, void *key,
+                                  bool is_pdo, const zend_execute_data *execute_data)
+{
+    if (EG(exception) != NULL) return;
+    const zend_string *name = execute_data->func->common.function_name;
+    bool closed = !is_pdo && name != NULL
+                  && (zend_string_equals_literal(name, "close")
+                      || zend_string_equals_literal(name, "mysqli_close"));
+    bool open = !closed && oxphp_db_in_transaction(conn, key, is_pdo);
+    for (uint32_t i = 0; i < self->db_own_txn_count; i++) {
+        if (self->db_own_txns[i] == key) {
+            if (!open) self->db_own_txns[i] = self->db_own_txns[--self->db_own_txn_count];
+            return;
+        }
+    }
+    if (!open) return;
+    if (self->db_own_txn_count == self->db_own_txn_cap) {
+        /* The capacity is stored only once the array has it: a memory_limit bailout
+         * out of the realloc leaves both as they were. */
+        uint32_t cap = self->db_own_txn_cap == 0 ? 4 : self->db_own_txn_cap * 2;
+        self->db_own_txns = safe_erealloc(self->db_own_txns, cap, sizeof(*self->db_own_txns), 0);
+        self->db_own_txn_cap = cap;
+    }
+    self->db_own_txns[self->db_own_txn_count++] = key;
+}
+
 /* Make sure the connection `key` names is this fiber's, then run the original
  * handler. NULL means no connection to guard: outside a fiber, or a call that
  * names none. Returns whether the handler ran. */
@@ -4309,7 +4414,8 @@ static bool oxphp_db_guarded_run(zif_handler orig, zend_object *conn, void *key,
         orig(INTERNAL_FUNCTION_PARAM_PASSTHRU);
         return true;
     }
-    if (!oxphp_db_take(conn, key, is_pdo, fail_unguarded, NULL)) return false;
+    bool unclaimed = false;
+    if (!oxphp_db_take(conn, key, is_pdo, fail_unguarded, NULL, &unclaimed)) return false;
 
     /* Put back rather than cleared: the handler can run PHP code — an error
      * handler, a serializer — that makes a client call of its own on this fiber. */
@@ -4318,6 +4424,7 @@ static bool oxphp_db_guarded_run(zif_handler orig, zend_object *conn, void *key,
     self->db_call_conn = conn;
     orig(INTERNAL_FUNCTION_PARAM_PASSTHRU);
     self->db_call_conn = outer;
+    if (unclaimed) oxphp_db_note_own_txn(self, conn, key, is_pdo, execute_data);
     return true;
 }
 
@@ -5072,11 +5179,14 @@ static bool oxphp_pdo_called_by_rollback(pdo_dbh_t *dbh)
 }
 
 /* PDO::rollBack() goes to the driver when the caller holds the connection or
- * nobody does. With someone else holding it — reached once the caller's wait
- * for it gave up, or from outside any fiber — the transaction open there is the
+ * nobody does. With someone else holding it, the transaction open there is the
  * holder's, so nothing is sent and the call returns false; PDO then reports, by
  * the error mode, whatever error the shared handle already records, which can
- * be the holder's.
+ * be the holder's. Only code outside any fiber gets here that way: in a fiber
+ * whose wait gave up, oxphp_db_take() refuses the call on a connection with the
+ * holder's transaction open, and PDO itself refuses it on one without. What a
+ * fiber does get here with is a transaction of its own, begun after such a wait
+ * (`db_own_txns`), and that one it rolls back.
  *
  * The destructor ignores what it gets back and clears the handle's transaction
  * flag either way. For pdo_odbc and pdo_dblib that flag is the only record of
@@ -5089,7 +5199,8 @@ static bool oxphp_pdo_called_by_rollback(pdo_dbh_t *dbh)
 static bool oxphp_pdo_rollback(pdo_dbh_t *dbh)
 {
     if (oxphp_pdo_called_by_rollback(dbh)) {
-        if (oxphp_pdo_held_by_other(dbh)) return false;
+        bool own = oxphp_current_fiber != NULL && oxphp_db_own_txn(oxphp_current_fiber, dbh);
+        if (!own && oxphp_pdo_held_by_other(dbh)) return false;
     } else if (!oxphp_pdo_teardown_is_holders(dbh)) {
         oxphp_pdo_teardown *dying = oxphp_pdo_teardown_here();
         dying->rollback_skipped = true;
@@ -6151,8 +6262,8 @@ static ZEND_NAMED_FUNCTION(oxphp_redis_hook)
             if (key == took && opened == took_opened) break;
             took = key;
             took_opened = opened;
-            if (!oxphp_db_take(obj, key, false, true, &started)
-                || (opened != key && !oxphp_db_take(obj, opened, false, true, &started))) {
+            if (!oxphp_db_take(obj, key, false, true, &started, NULL)
+                || (opened != key && !oxphp_db_take(obj, opened, false, true, &started, NULL))) {
                 ran = false;
                 break;
             }

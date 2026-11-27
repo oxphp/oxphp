@@ -105,7 +105,7 @@ That holds for every suspension point listed above, and for the hooked waits of 
 
 Under `streams` a request that has used a PDO, mysqli or phpredis connection holds it until the request ends, and another request's call on it waits (see [the first boundary](runtime-hooks-shared-state.md#first-boundary-a-fiber-that-queried-keeps-the-connection-until-its-request-ends)). B's plain write in the example above then waits for A to end and is kept. Two problems remain.
 
-The requests that use the connection run one after another, each from its first query to its end, not only for the length of each query. A PDO or mysqli call that waits past [its bound](runtime-hooks-shared-state.md#second-boundary-every-wait-is-bounded) goes ahead without the claim, as it would without `streams`, and a phpredis call throws.
+The requests that use the connection run one after another, each from its first query to its end, not only for the length of each query. A PDO or mysqli call that waits past [its bound](runtime-hooks-shared-state.md#second-boundary-every-wait-is-bounded) goes ahead without the claim, as it would without `streams`, unless the connection has another request's transaction open: then it throws and sends nothing (see [Past the bound](runtime-hooks-shared-state.md#past-the-bound)). A phpredis call throws either way.
 
 The framework's count of open transactions is a property of its shared connection object — `$transactions` on Laravel's `Illuminate\Database\Connection`, `$transactionNestingLevel` on Doctrine DBAL's `Connection` — and nothing claims that. When B's first call on the connection is `beginTransaction()` while A's transaction is open, it finds A's transaction counted and treats its own as nested in it, so instead of beginning a transaction it asks for a savepoint, and that statement waits for A. A request that has used the connection before either holds it or has already waited for A's request to end, and is not affected. What happens next depends on the library:
 
@@ -115,6 +115,48 @@ The framework's count of open transactions is a property of its shared connectio
 Checked against Laravel 13.43 and Doctrine DBAL 4.6 on PostgreSQL. On MySQL the count goes wrong the same way, but how the server then answers the misplaced savepoint statements was not checked.
 
 A transaction is the request's own only on a connection that request holds alone for as long as the transaction lasts — one it opens itself without `PDO::ATTR_PERSISTENT`, or one it acquires from a [`Shared\Pool`](../shared-state/shared-pool.md#database-connection-pool) — rather than on the connection the framework keeps for the worker.
+
+### Giving a transaction its own connection
+
+Take the connection from a `Shared\Pool` and keep the whole transaction, from `beginTransaction()` to `commit()` or `rollBack()`, inside one `with()` call. While the closure runs, its connection is out of the pool and no other request gets it, whatever the request waits on in between. A request that finds every connection taken waits for one, suspended, as [What a wait holds](../shared-state/shared-pool.md#what-a-wait-holds) describes.
+
+```php
+<?php
+$db = new OxPHP\Shared\Pool(
+    factory: fn () => new PDO(getenv('DB_DSN'), getenv('DB_USER'), getenv('DB_PASS'), [
+        PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+    ]),
+    maxSize: 16,
+);
+
+oxphp_worker(function () use ($db) {
+    $orderId = $db->with(function (PDO $conn): int {
+        if ($conn->inTransaction()) {
+            $conn->rollBack(); // left open by a request that died inside it
+        }
+        $conn->beginTransaction();
+        try {
+            $conn->exec("INSERT INTO orders (status) VALUES ('new')");
+            $id = (int) $conn->lastInsertId();
+            chargeCard($id); // an HTTP call: the request suspends here
+            $conn->commit();
+            return $id;
+        } catch (\Throwable $e) {
+            $conn->rollBack();
+            throw $e;
+        }
+    });
+    // ...
+});
+```
+
+`with()` gives the connection back as it is. The `catch` keeps an exception from returning it with the transaction still open. The check at the top covers what the `catch` cannot: a fatal error inside the closure, such as running out of memory, still gives the connection back with its transaction open, and the next request to take it would otherwise run its statements in that transaction.
+
+Only the code inside the closure runs on the pool's connection. The framework's database layer keeps using the connection it holds for the worker.
+
+Under the `streams` category the claim on a pooled connection lasts until the end of the request that used it, as on any other connection, and not only until `with()` gives it back. The next request to take that connection from the pool waits until that request has ended, up to [the bound](runtime-hooks-shared-state.md#second-boundary-every-wait-is-bounded). Nothing is mixed up while it waits, but a request that goes on to a long wait after its transaction makes the next user of its connection wait as long.
+
+Checked on MySQL 9 with PDO. On the worker's own connection, a row a second request inserted while the first was suspended inside its transaction was lost with the first request's rollback when `RUNTIME_HOOKS` was off. With `RUNTIME_HOOKS=1` the second request waited for the first and its row was kept. Through the pool the row was kept either way.
 
 ## Running These Frameworks
 

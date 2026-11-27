@@ -17,7 +17,7 @@ A client protocol is a sequence of exchanges — write a command, read the answe
 
 The two clients fail at that differently, and neither well:
 
-- mysqlnd tracks its connection state and refuses the command from it, before sending anything;
+- mysqlnd tracks its connection state, and from the moment a query is sent until its result has been read it refuses a second command from that state, before sending anything; while the reply to anything else is awaited — a prepare, a ping, a change of database — the command goes onto the wire in the middle of that exchange;
 - phpredis has no such check, and the two fibers read each other's replies — one request's data returned to another with no error raised.
 
 ### Two levels of claim
@@ -25,7 +25,7 @@ The two clients fail at that differently, and neither well:
 A fiber therefore claims a connection before using it, at both of the levels this has to happen at:
 
 - the socket ops, which keep the bytes in order;
-- the client entry points of PDO and mysqli, since mysqlnd's refusal comes before any I/O and nothing at the socket can be reached in time to prevent it.
+- the client entry points of PDO and mysqli, since where mysqlnd refuses a command it does so before any I/O, and nothing at the socket is reached in time to prevent it.
 
 Another fiber reaching the same connection waits for it to be given up at the client level, where nothing but the connection's identity is held. At the socket level an `fwrite()` or `fputs()` from PHP code, on a stream with no write filter, waits as well, but only for the exchange the holder is parked in, not for the holder's request: what reaches the socket is the string the call was given, which nothing else touches while it waits. Anything else is refused, the way a socket timeout is refused.
 
@@ -69,12 +69,15 @@ The two are read differently:
 
 #### Past the bound
 
-Past the bound the call falls back on unguarded behaviour and says why in the server log:
+Past the bound the call stops waiting and the server log says why. What it does then depends on the client and on the connection:
 
-- for PDO and mysqli it is handed to the client, whose own refusal of a command issued mid-exchange is the error the application already handles;
+- for PDO and mysqli it is handed to the client, unless the connection has a transaction open that is not the caller's own. What the client does with it depends on where the holder is: mysqlnd refuses it while the holder reads a query's result; the socket level refuses it while the holder awaits the reply to anything else, and mysqlnd reads that as the connection gone ([below](#refusal-at-the-socket-level)); between two of the holder's statements it runs;
+- for PDO and mysqli on a connection with someone else's transaction open, the call sends nothing and throws a `PDOException` or a `mysqli_sql_exception`, whatever the error mode or `mysqli_report()` says, because the statement would run inside that transaction and be committed or rolled back with the work of the request that began it. `PDO::rollBack()` is refused the same way, so it cannot end the holder's transaction;
 - for phpredis, which has no such refusal and would instead read someone else's reply, it raises a `RedisException` and sends nothing.
 
-One PDO call is the exception, both here and for code running outside any fiber ([below](#code-outside-any-fiber)): `PDO::rollBack()` on a persistent connection another fiber holds, finding a transaction open on it, sends nothing and returns `false` — reporting, the way the error mode says, an error the connection already records, which can be the holder's — because that transaction is the holder's and a `ROLLBACK` sent between its statements would end it.
+A transaction is open when the client says so: for PDO, when `PDO::inTransaction()` would return `true`; for mysqli, when the server's last reply on the connection said a transaction was open. MySQL says so from `START TRANSACTION` on, but with autocommit turned off only from the first statement that uses a table: a call that arrives before that is not refused, and its statement starts the transaction the holder then ends. It is the caller's own when one of the caller's calls that went ahead this way began it, in the same request; its statements, its commit and its rollback then go ahead like any other call without the claim, and the statements the holder sends meanwhile run inside it too. It stays the caller's until one of the caller's calls finds it ended, or the request ends: if the holder ends it and begins one of its own before then, that one is taken for the caller's as well. A call that cannot wait at all — in a userland fiber, or where fiber switching is refused — is treated the same way at once, without waiting for the bound.
+
+Code running outside any fiber ([below](#code-outside-any-fiber)) is not refused this way. Only `PDO::rollBack()` is held back there: on a persistent connection another fiber holds, finding a transaction open on it, it sends nothing and returns `false` — reporting, the way the error mode says, an error the connection already records, which can be the holder's — because that transaction is the holder's and a `ROLLBACK` sent between its statements would end it.
 
 #### PDO handle teardown on a persistent connection
 
@@ -88,7 +91,7 @@ Code outside any request — a worker's boot code, say — never holds a connect
 
 #### Refusal at the socket level
 
-At the socket level a read is refused at once, and an `fwrite()` waits for the holder for at most the smaller of the stream's own timeout — the one `stream_set_timeout()` sets — and the bound the client level has, counted from the write. A refused operation of either kind fails the way a timeout does, so `stream_get_meta_data()` reports `timed_out`, and a refused write sends nothing.
+At the socket level a read that would wait is refused at once, and an `fwrite()` waits for the holder for at most the smaller of the stream's own timeout — the one `stream_set_timeout()` sets — and the bound the client level has, counted from the write. A refused operation of either kind fails the way a timeout does, so `stream_get_meta_data()` reports `timed_out`, and a refused write sends nothing. An operation that was not going to wait — on a non-blocking stream, or one whose timeout is zero — is not refused: it gets the answer a socket with nothing ready on it gives.
 
 That can cost more than the call, and on either side of an exchange: a client is free to read a refused operation as something worse than a failed command, and mysqlnd does so for both:
 
@@ -115,7 +118,7 @@ What a refusal costs is the client's, as above. phpredis is refused a step earli
 
 Some cases are deliberately left uncovered:
 
-- A statement or result object kept across requests, which no claimed call precedes — `PDOStatement::execute()` on a statement prepared in an earlier request behaves as it does with no claim at all. What that costs is worth stating, because it is more than the call: such a call reaching the socket while any fiber is parked on the connection is refused there, and for mysqlnd a refusal is the connection rather than the call, as above — on the read that fetches the next row of an unbuffered result as much as on the write that sends the command.
+- A statement or result object kept across requests, which no claimed call precedes — `PDOStatement::execute()` on a statement prepared in an earlier request behaves as it does with no claim at all. So does one on a statement prepared by a call that went ahead [past the bound](#past-the-bound): it is not checked for a transaction the holder has begun since, and runs inside it. What that costs is worth stating, because it is more than the call: such a call reaching the socket while any fiber is parked on the connection is refused there, and for mysqlnd a refusal is the connection rather than the call, as above — on the read that fetches the next row of an unbuffered result as much as on the write that sends the command.
 - A protocol written by hand on a raw socket — write a command, suspend on something else, read the reply later — and a userland client such as Predis between the commands of one exchange, a `MULTI` and its `EXEC` with a wait in between: the socket level only stands in the way while the holder is parked on a reply itself, and outside that another fiber's command takes the connection over. The three clients above are covered here by their client-level claim, which neither has an equivalent of.
 
 #### Persistent connections
