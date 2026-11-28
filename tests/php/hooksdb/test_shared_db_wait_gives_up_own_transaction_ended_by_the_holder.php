@@ -7,12 +7,13 @@ require_once __DIR__ . '/../test_helper.php';
 $t = new TestCase('shared_db_wait_gives_up_own_transaction_ended_by_the_holder', 'hooksdb');
 
 // A transaction a request began itself on a connection whose holder it could not
-// wait for stops being its own once the holder makes a call on that connection:
-// the holder's statement ran inside it, or ended it. Here the holder's START
-// TRANSACTION commits it and opens the holder's own, and the request's next
-// statement and its rollback must be refused rather than land in, or end, the
-// holder's transaction. On a persistent connection the rollback is the case that
-// matters most: nothing else stands between it and the holder's transaction.
+// wait for stops being its own once the holder makes a call on that connection
+// that runs a statement: the statement ran inside it, or ended it. Here the
+// holder's START TRANSACTION commits it and opens the holder's own, and the
+// request's next statement and its rollback must be refused rather than land in,
+// or end, the holder's transaction. On a persistent connection the rollback is
+// the case that matters most: nothing else stands between it and the holder's
+// transaction.
 //
 // Every call here runs in a userland fiber, where the wait for the holder gives up
 // at once.
