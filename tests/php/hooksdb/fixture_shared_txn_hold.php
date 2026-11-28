@@ -21,17 +21,31 @@ declare(strict_types=1);
 // it, as shared_txn_conn2. ?stmt=1 (PDO) prepares START TRANSACTION and INSERT 3
 // before it parks, and setting shared_txn_stmt_begin has it run the two, which
 // begins its transaction with no call on the connection object, and say so in
-// shared_txn_stmt_begun. Setting shared_txn_call to begin, lastid or stat has it
-// make that one call on the connection — beginTransaction(), lastInsertId(),
-// mysqli's stat() — and put what came of it in shared_txn_called. ?count=0 ends
-// the request without the count below, so that its last call on the connection is
-// whatever it made before.
+// shared_txn_stmt_begun. Setting shared_txn_call has it make one call on the
+// connection and put what came of it in shared_txn_called: begin, lastid or stat
+// for beginTransaction(), lastInsertId() or mysqli's stat(); badquery for a query()
+// the server rejects; multi (PDO) for an exec() of START TRANSACTION, INSERT 3 and
+// a statement the server rejects; ctor (PDO) for a query() of START TRANSACTION and
+// INSERT 3 whose statement class throws from its constructor. The last three
+// throw: PDO is switched to ERRMODE_EXCEPTION for them, and mysqli reports
+// strictly. ?count=0 ends the request without the count below, so that its last
+// call on the connection is whatever it made before.
 $client = $_GET['client'] ?? 'pdo';
 $txn = ($_GET['txn'] ?? '1') !== '0';
 $sqlBegin = ($_GET['begin'] ?? '') === 'sql';
 $second = ($_GET['conns'] ?? '1') === '2';
 $stmts = ($_GET['stmt'] ?? '0') === '1';
 $count = ($_GET['count'] ?? '1') !== '0';
+
+if (!class_exists('OxSharedTxnThrowingStatement', false)) {
+    final class OxSharedTxnThrowingStatement extends PDOStatement
+    {
+        protected function __construct()
+        {
+            throw new RuntimeException('statement constructor refused');
+        }
+    }
+}
 
 try {
     $host = getenv('DB_MYSQL_HOST') ?: 'hooksdb-mysql';
@@ -117,11 +131,34 @@ try {
         }
         if (($call = $sharedState['shared_txn_call'] ?? null) !== null) {
             unset($sharedState['shared_txn_call']);
+            // Both begin this request's transaction before they throw.
+            $txn = $txn || $call === 'multi' || $call === 'ctor';
+            $throwing = static function (callable $make) use ($conn, $client): mixed {
+                if ($client === 'mysqli') {
+                    return $make();
+                }
+                $conn->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+                try {
+                    return $make();
+                } finally {
+                    $conn->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_SILENT);
+                    $conn->setAttribute(PDO::ATTR_STATEMENT_CLASS, [PDOStatement::class]);
+                }
+            };
             try {
                 $result = match ($call) {
                     'begin' => $conn->beginTransaction(),
                     'lastid' => $conn->lastInsertId(),
                     'stat' => $conn->stat(),
+                    'badquery' => $throwing(static fn () => $conn->query('INSERT INTO ox_shared_txn_absent VALUES (9)')),
+                    'multi' => $throwing(static fn () => $conn->exec(
+                        'START TRANSACTION; INSERT INTO ox_shared_txn VALUES (3); INSERT INTO ox_shared_txn_absent VALUES (9)'
+                    )),
+                    'ctor' => $throwing(static function () use ($conn) {
+                        $conn->setAttribute(PDO::ATTR_STATEMENT_CLASS, [OxSharedTxnThrowingStatement::class]);
+
+                        return $conn->query('START TRANSACTION; INSERT INTO ox_shared_txn VALUES (3)');
+                    }),
                 };
                 $txn = $txn || ($call === 'begin' && $result === true);
                 $sharedState['shared_txn_called'] = 'ok: ' . var_export($result !== false, true);
