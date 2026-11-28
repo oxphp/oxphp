@@ -1192,14 +1192,21 @@ void oxphp_claim_forget(void *key);
 
 /* Record which fiber other than the holder has a transaction of its own open on
  * the connection `key` names: one its call began after its wait for the holder
- * gave up (see oxphp_db_take()). NULL clears it, as each call of the holder's on
- * the key does once it has run, because that call ran inside the transaction or
- * ended it; so does releasing the recorded fiber's claims, and the key's entry
- * going. A no-op on a key no one holds. */
+ * gave up (see oxphp_db_take()). NULL clears it, as a call of the holder's on the
+ * key does once it has run, when it may have run inside the transaction or ended
+ * it. Releasing the recorded fiber's claims clears it too, and so does the key's
+ * entry going; the holder's release does not, and leaves the entry unheld for
+ * whoever takes the key next. A no-op on a key with no entry. */
 void oxphp_claim_set_own_txn(void *key, oxphp_request_fiber *fiber);
 
 /* The fiber recorded for `key`, or NULL. */
 oxphp_request_fiber *oxphp_claim_own_txn(void *key);
+
+/* A value that changes each time the record for `key` is written, even with what
+ * it already held, and that no other entry for the key ever had; 0 with no entry.
+ * Compared across a call to tell whether another call on the connection recorded
+ * or cleared anything while it ran. */
+uint64_t oxphp_claim_txn_seq(void *key);
 
 /* Whether any key with its low bit set is held by a fiber other than `self`.
  * Pointers the allocator hands out are never odd, so the tag marks keys that are

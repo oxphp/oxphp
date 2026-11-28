@@ -9508,7 +9508,8 @@ void oxphp_fiber_expire_io(oxphp_request_fiber *fiber) {
  * that alone). A connection has no equally cheap hook, so one closed mid-request
  * can leave an entry that a later connection at the same address inherits; the
  * consequence is one bounded wait that ends in the unguarded behaviour, and every
- * entry is gone by the end of the request either way.
+ * entry is gone by the end of the request holding it, or of the one whose own
+ * transaction it records (oxphp_claim_set_own_txn()).
  *
  * Open addressing with linear probing and no tombstones, exactly as
  * oxphp_io_reg_* above: the same traffic shape, and one idiom to read rather
@@ -9520,9 +9521,13 @@ struct oxphp_claim {
     void *key;                       /* NULL marks a free slot */
     oxphp_request_fiber *owner;
     oxphp_request_fiber *own_txn;    /* see oxphp_claim_set_own_txn() */
+    uint64_t txn_seq;                /* see oxphp_claim_txn_seq() */
 };
 
 static __thread struct oxphp_claim *oxphp_claim_slots = NULL;
+/* Where txn_seq values come from: one count per thread, so that an entry made
+ * again for a key never repeats a value an earlier entry for it had. */
+static __thread uint64_t oxphp_claim_txn_clock = 0;
 static __thread uint32_t oxphp_claim_mask = 0;
 static __thread uint32_t oxphp_claim_count = 0;
 
@@ -9621,7 +9626,7 @@ bool oxphp_claim_acquire(void *key, oxphp_request_fiber *owner) {
     }
 
     if (!oxphp_claim_reserve()) return false;
-    const struct oxphp_claim entry = {.key = key, .owner = owner};
+    const struct oxphp_claim entry = {.key = key, .owner = owner, .txn_seq = ++oxphp_claim_txn_clock};
     if (oxphp_claim_insert(oxphp_claim_slots, oxphp_claim_mask, &entry)) {
         oxphp_claim_count++;
     }
@@ -9635,7 +9640,14 @@ oxphp_request_fiber *oxphp_claim_own_txn(void *key) {
 
 void oxphp_claim_set_own_txn(void *key, oxphp_request_fiber *fiber) {
     struct oxphp_claim *slot = oxphp_claim_find(key);
-    if (slot != NULL) slot->own_txn = fiber;
+    if (slot == NULL) return;
+    slot->own_txn = fiber;
+    slot->txn_seq = ++oxphp_claim_txn_clock;
+}
+
+uint64_t oxphp_claim_txn_seq(void *key) {
+    const struct oxphp_claim *slot = oxphp_claim_find(key);
+    return slot != NULL ? slot->txn_seq : 0;
 }
 
 void oxphp_claim_forget(void *key) {
@@ -9810,16 +9822,22 @@ static void oxphp_claim_release_fiber(oxphp_request_fiber *fiber) {
 
     uint32_t i = 0;
     while (i <= oxphp_claim_mask) {
-        if (oxphp_claim_slots[i].key != NULL && oxphp_claim_slots[i].owner == fiber) {
-            /* The erase pulls a later key back into this slot, so the slot has
-             * to be looked at again rather than stepped over. Each pass through
-             * here removes one entry, so this terminates. */
-            oxphp_claim_erase(&oxphp_claim_slots[i]);
-            continue;
+        struct oxphp_claim *slot = &oxphp_claim_slots[i];
+        if (slot->key != NULL) {
+            /* The struct goes back to the free list and comes out for another
+             * request, which a record left here would take for its own. */
+            if (slot->own_txn == fiber) slot->own_txn = NULL;
+            if (slot->owner == fiber) slot->owner = NULL;
+            /* An entry recording another fiber's own transaction stays, unheld, so
+             * that whoever takes the key next still tells that transaction from
+             * its own. The erase pulls a later key back into this slot, so the
+             * slot has to be looked at again rather than stepped over. Each pass
+             * through here removes one entry, so this terminates. */
+            if (slot->owner == NULL && slot->own_txn == NULL) {
+                oxphp_claim_erase(slot);
+                continue;
+            }
         }
-        /* The struct goes back to the free list and comes out for another
-         * request, which a record left here would take for its own. */
-        if (oxphp_claim_slots[i].own_txn == fiber) oxphp_claim_slots[i].own_txn = NULL;
         i++;
     }
 }

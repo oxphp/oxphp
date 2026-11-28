@@ -4302,8 +4302,11 @@ static bool oxphp_db_own_txn(const oxphp_request_fiber *self, void *key)
  * has open, it is committed or rolled back with the holder's work and the caller
  * is never told, so that case is refused here; the rest is left to the client.
  * A transaction this fiber began itself by such a call is its own, and its calls
- * in it go ahead until a call of the holder's on the connection has run: the
- * record oxphp_claim_set_own_txn() keeps is how it is told from the holder's.
+ * in it go ahead until a call of the holder's on the connection that may have run
+ * inside it or ended it has run (oxphp_db_holder_call_clears()): the record
+ * oxphp_claim_set_own_txn() keeps is how it is told from the holder's. The check
+ * is made before the call runs, so a call parked before it sends — in the
+ * __toString() of its SQL — sends into whatever is open by then.
  *
  * `since`: see oxphp_db_await_owner(). `unclaimed`, when not NULL, is set when the
  * call is let go ahead without the claim. */
@@ -4373,11 +4376,12 @@ static bool oxphp_db_take(zend_object *conn, void *key, bool is_pdo, bool fail_u
 /* After a call that went ahead without the claim, whether it left a transaction
  * of this fiber's own open on the connection — begun by it, or one it began
  * earlier and did not end. Not asked when the call threw, so that nothing is
- * raised over its exception (a call of the holder's still drops the record), nor
- * after mysqli's close(), which ends it and leaves an object whose connection can
- * no longer be asked anything without an Error. */
+ * raised over its exception, nor after mysqli's close(), which ends it and leaves
+ * an object whose connection can no longer be asked anything without an Error.
+ * `seq` is oxphp_claim_txn_seq() from before the call ran. */
 static void oxphp_db_note_own_txn(oxphp_request_fiber *self, zend_object *conn, void *key,
-                                  bool is_pdo, const zend_execute_data *execute_data)
+                                  bool is_pdo, const zend_execute_data *execute_data,
+                                  uint64_t seq)
 {
     if (EG(exception) != NULL) return;
     const zend_string *name = execute_data->func->common.function_name;
@@ -4385,7 +4389,35 @@ static void oxphp_db_note_own_txn(oxphp_request_fiber *self, zend_object *conn, 
                   && (zend_string_equals_literal(name, "close")
                       || zend_string_equals_literal(name, "mysqli_close"));
     bool open = !closed && oxphp_db_in_transaction(conn, key, is_pdo);
+    /* The call was parked partway — in an error handler it raised, in a statement
+     * class's constructor — while another call on the connection ran, so what is
+     * open now can hold that call's work, or be its transaction. */
+    if (open && oxphp_claim_txn_seq(key) != seq) return;
     oxphp_claim_set_own_txn(key, open ? self : NULL);
+}
+
+/* Whether a call of the holder's that has just run may have run inside a
+ * transaction open on the connection or ended it, so that it is no longer only
+ * the fiber's that began it. Not one that threw: PDO refuses beginTransaction()
+ * inside an open transaction that way, before sending anything, and a statement
+ * the server rejects is undone on its own. Nor a call that runs no statement that
+ * could write or end one: lastInsertId() reads what pdo_mysql kept, or a
+ * sequence's value for pdo_pgsql, getAttribute() what the driver reports, and the
+ * rest are mysqlnd commands outside SQL. prepare() and stmt_init() do count,
+ * since the statements they make are run by methods that are not hooked. */
+static bool oxphp_db_holder_call_clears(const zend_execute_data *execute_data)
+{
+    if (EG(exception) != NULL) return false;
+    const zend_string *name = execute_data->func->common.function_name;
+    return name == NULL
+           || !(zend_string_equals_literal(name, "lastInsertId")
+                || zend_string_equals_literal(name, "getAttribute")
+                || zend_string_equals_literal(name, "ping")
+                || zend_string_equals_literal(name, "mysqli_ping")
+                || zend_string_equals_literal(name, "stat")
+                || zend_string_equals_literal(name, "mysqli_stat")
+                || zend_string_equals_literal(name, "dump_debug_info")
+                || zend_string_equals_literal(name, "mysqli_dump_debug_info"));
 }
 
 /* Make sure the connection `key` names is this fiber's, then run the original
@@ -4405,14 +4437,15 @@ static bool oxphp_db_guarded_run(zif_handler orig, zend_object *conn, void *key,
      * handler, a serializer — that makes a client call of its own on this fiber. */
     oxphp_request_fiber *self = oxphp_current_fiber;
     zend_object *outer = self->db_call_conn;
+    uint64_t seq = unclaimed ? oxphp_claim_txn_seq(key) : 0;
     self->db_call_conn = conn;
     orig(INTERNAL_FUNCTION_PARAM_PASSTHRU);
     self->db_call_conn = outer;
     /* Cleared once the holder's call has run rather than when it begins: a call
      * without the claim that ends while the holder's is parked on its reply would
      * record its transaction again, and the holder's call ran inside it. */
-    if (unclaimed) oxphp_db_note_own_txn(self, conn, key, is_pdo, execute_data);
-    else oxphp_claim_set_own_txn(key, NULL);
+    if (unclaimed) oxphp_db_note_own_txn(self, conn, key, is_pdo, execute_data, seq);
+    else if (oxphp_db_holder_call_clears(execute_data)) oxphp_claim_set_own_txn(key, NULL);
     return true;
 }
 
@@ -5174,8 +5207,8 @@ static bool oxphp_pdo_called_by_rollback(pdo_dbh_t *dbh)
  * whose wait gave up, oxphp_db_take() refuses the call on a connection with the
  * holder's transaction open, and PDO itself refuses it on one without. What a
  * fiber does get here with is a transaction of its own, begun after such a wait
- * with no call of the holder's on the connection since (oxphp_claim_set_own_txn()),
- * and that one it rolls back.
+ * with no call of the holder's on the connection since that could have run inside
+ * it (oxphp_claim_set_own_txn()), and that one it rolls back.
  *
  * The destructor ignores what it gets back and clears the handle's transaction
  * flag either way. For pdo_odbc and pdo_dblib that flag is the only record of
