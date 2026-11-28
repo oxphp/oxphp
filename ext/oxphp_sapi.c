@@ -4398,17 +4398,35 @@ static void oxphp_db_note_own_txn(oxphp_request_fiber *self, zend_object *conn, 
 
 /* Whether a call of the holder's that has just run may have run inside a
  * transaction open on the connection or ended it, so that it is no longer only
- * the fiber's that began it. Not one that threw: PDO refuses beginTransaction()
- * inside an open transaction that way, before sending anything, and a statement
- * the server rejects is undone on its own. Nor a call that runs no statement that
- * could write or end one: lastInsertId() reads what pdo_mysql kept, or a
- * sequence's value for pdo_pgsql, getAttribute() what the driver reports, and the
- * rest are mysqlnd commands outside SQL. prepare() and stmt_init() do count,
- * since the statements they make are run by methods that are not hooked. */
-static bool oxphp_db_holder_call_clears(const zend_execute_data *execute_data)
+ * the fiber's that began it. Of the calls that threw, two may have: PDO's exec(),
+ * which runs every statement of a string holding several (pdo_mysql allows that
+ * by default) and throws on the first that fails, and query() with a statement
+ * class of the application's, whose constructor runs once the statement has
+ * (PHP 8.4.28 / 8.5.13 ext/pdo/pdo_dbh.c, ext/pdo_mysql/mysql_driver.c). Any
+ * other that threw did not: it threw for the statement the server stopped at,
+ * with whatever ran before that one reported by an earlier call that returned —
+ * multi_query() for the first of several, next_result() for each after — or it
+ * was PDO refusing beginTransaction() inside an open transaction, before sending
+ * anything. Nor did a call that runs no statement that could write or end one:
+ * lastInsertId() reads what pdo_mysql kept, or a sequence's value for pdo_pgsql,
+ * getAttribute() what the driver reports, and the rest are mysqlnd commands
+ * outside SQL. prepare() and stmt_init() do count, since the statements they make
+ * are run by methods that are not hooked. */
+static bool oxphp_db_holder_call_clears(const zend_execute_data *execute_data, void *key,
+                                        bool is_pdo)
 {
-    if (EG(exception) != NULL) return false;
     const zend_string *name = execute_data->func->common.function_name;
+    if (EG(exception) != NULL) {
+        if (!is_pdo || name == NULL) return false;
+        if (zend_string_equals_literal(name, "exec")) return true;
+        if (!zend_string_equals_literal(name, "query")) return false;
+#ifdef OXPHP_HAVE_PDO_HEADERS
+        return ((const pdo_dbh_t *) key)->def_stmt_ce->type == ZEND_USER_CLASS;
+#else
+        (void) key;
+        return true;
+#endif
+    }
     return name == NULL
            || !(zend_string_equals_literal(name, "lastInsertId")
                 || zend_string_equals_literal(name, "getAttribute")
@@ -4445,7 +4463,7 @@ static bool oxphp_db_guarded_run(zif_handler orig, zend_object *conn, void *key,
      * without the claim that ends while the holder's is parked on its reply would
      * record its transaction again, and the holder's call ran inside it. */
     if (unclaimed) oxphp_db_note_own_txn(self, conn, key, is_pdo, execute_data, seq);
-    else if (oxphp_db_holder_call_clears(execute_data)) oxphp_claim_set_own_txn(key, NULL);
+    else if (oxphp_db_holder_call_clears(execute_data, key, is_pdo)) oxphp_claim_set_own_txn(key, NULL);
     return true;
 }
 
