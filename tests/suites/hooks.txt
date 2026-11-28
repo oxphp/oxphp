@@ -135,6 +135,21 @@ hooks/test_cwd_is_request_state >> ?mode=include_expect
 hooks/test_cwd_is_request_state >> ?mode=task
 hooks/test_cwd_is_request_state >> ?mode=task_park
 
+# And the file mode mask umask() sets, which is the whole process's: a request's
+# mask ends with it and is off the process while the request is parked, and what
+# the worker entry script set (OXPHP_TEST_UMASK_BOOT) is what it ends back to.
+# The boot line comes first, before any request here has set a mask.
+hooks/test_umask_is_request_state >> ?mode=boot
+hooks/test_umask_is_request_state >> ?mode=seed
+hooks/test_umask_is_request_state >> ?mode=expect
+hooks/test_umask_is_request_state >> ?mode=expect
+hooks/test_umask_is_request_state >> ?mode=park
+hooks/test_umask_is_request_state >> ?mode=after_park
+hooks/test_umask_is_request_state >> ?mode=task
+hooks/test_umask_is_request_state >> ?mode=park_window
+hooks/test_umask_is_request_state >> ?mode=task_park
+hooks/test_umask_is_request_state >> ?mode=window
+hooks/test_umask_is_request_state >> ?mode=expect
 
 # The directive that same rebasing must not re-announce: phar.readonly takes
 # whatever it is told at the startup stage as the floor for every later change.

@@ -7365,6 +7365,10 @@ static void oxphp_chdir_hook_restore(void)
     oxphp_orig_chdir = NULL;
 }
 
+/* The builtin umask() handler, kept only to be put back at shutdown: the
+ * replacement (oxphp_umask_replacement) does not call it. */
+static zif_handler oxphp_orig_umask = NULL;
+
 /* setlocale() per PHP thread. libc's setlocale() changes the locale of the
  * whole process, and outside Windows PHP's setlocale() calls it as it is
  * (try_setlocale_str, ext/standard/string.c, 8.4.27 and 8.5.12): a request's
@@ -9563,8 +9567,10 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
     oxphp_scheduler_own_putenv(&sched);
 
     /* And the directory the boot left the thread in is where every request
-     * starts, as the script's own directory is under PHP-FPM. */
+     * starts, as the script's own directory is under PHP-FPM; and a file mode
+     * mask the boot set is the one every request's is put back to. */
     oxphp_cwd_own();
+    oxphp_umask_own();
 
     #define WORKER_GC_INTERVAL 100
     #define WORKER_MAX_CONSECUTIVE_ERRORS 3
@@ -9952,6 +9958,7 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
         oxphp_scheduler_release_execution_timer(&sched);
         oxphp_scheduler_release_putenv(&sched);
         oxphp_cwd_leave();
+        oxphp_umask_end();
         oxphp_scheduler_return_session_holder(&sched);
         oxphp_scheduler_release_thread(&sched);
         oxphp_stream_waiters_abandon();
@@ -9960,6 +9967,7 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
     oxphp_scheduler_release_execution_timer(&sched);
     oxphp_scheduler_release_putenv(&sched);
     oxphp_cwd_leave();
+    oxphp_umask_end();
 }
 
 /* ─── Native plugin function dispatch ─────────────────────── */
@@ -13097,6 +13105,8 @@ PHP_MINIT_FUNCTION(oxphp_sapi)
     oxphp_putenv_hook_install();
 #endif
     oxphp_chdir_hook_install();
+    oxphp_umask_minit();
+    oxphp_hook_swap("umask", sizeof("umask") - 1, oxphp_umask_replacement, &oxphp_orig_umask);
     oxphp_setlocale_hook_install();
     oxphp_define_hook_install();
     oxphp_curl_hooks_install();
@@ -13132,6 +13142,8 @@ PHP_MSHUTDOWN_FUNCTION(oxphp_sapi)
     oxphp_define_hook_restore();
     oxphp_setlocale_hook_restore();
     oxphp_chdir_hook_restore();
+    oxphp_hook_restore("umask", sizeof("umask") - 1, oxphp_orig_umask);
+    oxphp_orig_umask = NULL;
 #ifdef HAVE_PUTENV
     oxphp_putenv_hook_restore();
 #endif
@@ -13246,6 +13258,10 @@ ZEND_MODULE_POST_ZEND_DEACTIVATE_D(oxphp_sapi)
     /* Again, for a setlocale() from PHP code that ran after RSHUTDOWN reset the
      * locale — a session save handler — so that it ends with the request. */
     oxphp_locale_request_end();
+
+    /* Where the request ends with PHP's shutdown, the mask it set ends here,
+     * past the last of its PHP code, a session save handler included. */
+    oxphp_umask_end();
 
     /* Tables a cURL call made after RSHUTDOWN — from a session save handler, say,
      * whose module shuts down after this one — opened: the arena they are in goes

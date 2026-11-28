@@ -440,6 +440,12 @@ typedef struct {
      * stands where it started, which is the common case. */
     char *cwd_parked;
 
+    /* The file mode mask this request or task set with umask(), taken off the
+     * process while it is parked: the kernel keeps one mask for every thread.
+     * See oxphp_fiber_park_umask. `umask_parked` is false when it set none. */
+    bool umask_parked;
+    int umask_parked_mask;
+
     /* This request's session, taken off the thread while it is parked: the id,
      * which the next session_start() on the thread would take before it looks
      * at any cookie, the array behind $_SESSION and the $_SESSION entry itself
@@ -1114,6 +1120,18 @@ void oxphp_cwd_release(void);
 void oxphp_cwd_leave(void);
 /* chdir() has just moved the thread. */
 void oxphp_fiber_note_chdir(void);
+/* Take the process's file mode mask as the server's; at startup, before any
+ * worker thread runs. */
+void oxphp_umask_minit(void);
+/* The thread runs requests or tasks one after another from now on, each
+ * starting with the server's mask, which a mask the boot set becomes; called
+ * once, before the first. */
+void oxphp_umask_own(void);
+/* Give the process the server's mask back if what ran on this thread set one:
+ * as a request or task ends, and as the thread stops running them. */
+void oxphp_umask_end(void);
+/* umask(), each request's own; installed over the builtin's handler. */
+ZEND_NAMED_FUNCTION(oxphp_umask_replacement);
 /* max_execution_time has been changed on a serving worker — set_time_limit(),
  * ini_set(), ini_restore(). Inside a request, it is that request's limit and
  * deadline that change; outside every request the timer is stopped again. */

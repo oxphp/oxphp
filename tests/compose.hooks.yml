@@ -66,6 +66,11 @@ services:
       # every profile that shares the script: with several workers each boot
       # would set the same name.
       OXPHP_TEST_PUTENV_BOOT: "1"
+      # The file mode mask the worker entry script sets at boot, for
+      # hooks/test_umask_is_request_state: what a request's umask() ends back to.
+      # Other than the image's 022, so that a mask put back to the one the server
+      # started with instead fails the test.
+      OXPHP_TEST_UMASK_BOOT: "0027"
     volumes:
       - ../www:/var/www/html
       - ./php:/var/www/html/public/tests
