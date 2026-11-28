@@ -19,7 +19,7 @@ for ($i = 0; $i < 3; $i++) {
 $results = oxphp_async_await_all($tasks);
 $elapsed = microtime(true) - $t0;
 
-$t->assertSame('every hooked sleep returned 0', $results, [0, 0, 0]);
+$t->assertSame('every hooked sleep returned 0', $results, array_fill_keys($tasks, 0));
 $t->assertTrue('sleeps overlapped on one worker (elapsed < 2.0s, serial would be >= 3s)',
     $elapsed < 2.0);
 $t->assertTrue('sleeps actually slept (elapsed >= 1.0s)', $elapsed >= 1.0);

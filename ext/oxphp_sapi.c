@@ -7339,6 +7339,32 @@ static void oxphp_putenv_hook_restore(void)
 }
 #endif
 
+/* chdir(), with the move recorded for the scheduler, which puts each request
+ * and task it runs in its own directory — see oxphp_cwd_own(). Swapped before
+ * OPcache's post-startup wraps the same handler, so its wrapper calls this one.
+ *
+ * SYNC: php-src/ext/standard/dir.c PHP_FUNCTION(chdir) */
+static zif_handler oxphp_orig_chdir = NULL;
+
+static ZEND_NAMED_FUNCTION(oxphp_chdir_hook)
+{
+    oxphp_orig_chdir(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+    if (Z_TYPE_P(return_value) == IS_TRUE) {
+        oxphp_fiber_note_chdir();
+    }
+}
+
+static void oxphp_chdir_hook_install(void)
+{
+    oxphp_hook_swap("chdir", sizeof("chdir") - 1, oxphp_chdir_hook, &oxphp_orig_chdir);
+}
+
+static void oxphp_chdir_hook_restore(void)
+{
+    oxphp_hook_restore("chdir", sizeof("chdir") - 1, oxphp_orig_chdir);
+    oxphp_orig_chdir = NULL;
+}
+
 /* setlocale() per PHP thread. libc's setlocale() changes the locale of the
  * whole process, and outside Windows PHP's setlocale() calls it as it is
  * (try_setlocale_str, ext/standard/string.c, 8.4.27 and 8.5.12): a request's
@@ -9536,6 +9562,10 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
      * putenv() is put back to. */
     oxphp_scheduler_own_putenv(&sched);
 
+    /* And the directory the boot left the thread in is where every request
+     * starts, as the script's own directory is under PHP-FPM. */
+    oxphp_cwd_own();
+
     #define WORKER_GC_INTERVAL 100
     #define WORKER_MAX_CONSECUTIVE_ERRORS 3
     /* How much the heap may grow between two moments with no request in flight
@@ -9921,6 +9951,7 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
          * this jump abandons. The cleanup above is not run. */
         oxphp_scheduler_release_execution_timer(&sched);
         oxphp_scheduler_release_putenv(&sched);
+        oxphp_cwd_leave();
         oxphp_scheduler_return_session_holder(&sched);
         oxphp_scheduler_release_thread(&sched);
         oxphp_stream_waiters_abandon();
@@ -9928,6 +9959,7 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
     } zend_end_try();
     oxphp_scheduler_release_execution_timer(&sched);
     oxphp_scheduler_release_putenv(&sched);
+    oxphp_cwd_leave();
 }
 
 /* ─── Native plugin function dispatch ─────────────────────── */
@@ -13064,6 +13096,7 @@ PHP_MINIT_FUNCTION(oxphp_sapi)
 #ifdef HAVE_PUTENV
     oxphp_putenv_hook_install();
 #endif
+    oxphp_chdir_hook_install();
     oxphp_setlocale_hook_install();
     oxphp_define_hook_install();
     oxphp_curl_hooks_install();
@@ -13098,6 +13131,7 @@ PHP_MSHUTDOWN_FUNCTION(oxphp_sapi)
     oxphp_curl_hooks_restore();
     oxphp_define_hook_restore();
     oxphp_setlocale_hook_restore();
+    oxphp_chdir_hook_restore();
 #ifdef HAVE_PUTENV
     oxphp_putenv_hook_restore();
 #endif

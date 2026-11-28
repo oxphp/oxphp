@@ -180,6 +180,21 @@ oxphp_worker(function () {
             echo 'pause-done';
             return;
 
+        case '/chdir_pause': // /pause from another directory, for Scenario N:
+                             // the deadline sweep resumes it with the drain's
+                             // interrupt raised on a worker that has run no
+                             // PHP since, and moving it back into its directory
+                             // must leave that interrupt to the request
+            ini_set('display_errors', '0');
+            chdir('/tmp');
+            register_shutdown_function(static function (): void {
+                error_log('chdir-pause-shutdown ' . getcwd() . ' ' . (error_get_last()['message'] ?? 'no error'));
+            });
+            error_log('chdir-pause-started');
+            oxphp_sleep((float)($_GET['s'] ?? 60));
+            echo 'pause-done';
+            return;
+
         case '/poolfatal': // parks a Shared\Pool slot whose $destroy ends in a
                            // fatal error and returns, so the slot goes stale a
                            // second later on a worker with nothing in flight. A

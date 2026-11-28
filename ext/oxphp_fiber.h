@@ -434,6 +434,12 @@ typedef struct {
      * nothing that travels with it, which is the common case. */
     HashTable *ini_parked;
 
+    /* The directory this request or task moved to with chdir(), taken off the
+     * thread while it is parked: PHP keeps the working directory per thread.
+     * See oxphp_fiber_park_cwd. Owned (emalloc) while parked; NULL when it
+     * stands where it started, which is the common case. */
+    char *cwd_parked;
+
     /* This request's session, taken off the thread while it is parked: the id,
      * which the next session_start() on the thread would take before it looks
      * at any cookie, the array behind $_SESSION and the $_SESSION entry itself
@@ -1097,6 +1103,17 @@ void oxphp_scheduler_release_putenv(oxphp_fiber_scheduler *sched);
 /* putenv() has just answered `set` for `setting`: record the request the name
  * now belongs to, whose end puts it back. */
 void oxphp_fiber_note_putenv(const char *setting, size_t setting_len, bool set);
+/* Take the directory the thread stands in as the one every request or task the
+ * thread runs from now on starts in; called once, before the first. */
+void oxphp_cwd_own(void);
+/* And let go of it as the thread stops running them. */
+void oxphp_cwd_release(void);
+/* Put the thread back there and let go of it, as the serve loop ends: what runs
+ * after it, the worker script past oxphp_worker() and its shutdown functions,
+ * stands where the boot did, not in the last request's directory. */
+void oxphp_cwd_leave(void);
+/* chdir() has just moved the thread. */
+void oxphp_fiber_note_chdir(void);
 /* max_execution_time has been changed on a serving worker — set_time_limit(),
  * ini_set(), ini_restore(). Inside a request, it is that request's limit and
  * deadline that change; outside every request the timer is stopped again. */

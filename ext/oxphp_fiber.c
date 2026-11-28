@@ -4367,6 +4367,10 @@ static void oxphp_fiber_free_task_payload(oxphp_request_fiber *fiber) {
         FREE_HASHTABLE(fiber->php_state.ini_parked);
         fiber->php_state.ini_parked = NULL;
     }
+    if (fiber->php_state.cwd_parked) {
+        efree(fiber->php_state.cwd_parked);
+        fiber->php_state.cwd_parked = NULL;
+    }
     /* And the body it parked, with the temp files of its uploads. A fiber torn
      * down while parked never reaches the end of a request that would have
      * released them, and the worker's resource list — the only other thing that
@@ -5319,6 +5323,188 @@ void oxphp_scheduler_own_putenv(oxphp_fiber_scheduler *sched) { (void)sched; }
 void oxphp_scheduler_release_putenv(oxphp_fiber_scheduler *sched) { (void)sched; }
 static inline void oxphp_fiber_end_request_putenv(const oxphp_request_fiber *fiber) { (void)fiber; }
 #endif /* HAVE_PUTENV */
+
+/* ─── Working directory per request ───────────────────── */
+
+/* The directory each request or task on this thread starts in, from
+ * oxphp_cwd_own() to oxphp_cwd_release(); NULL on a thread that runs one
+ * request at a time, whose shutdown puts the directory back, and the chdir()
+ * hook then records nothing. */
+static __thread char *oxphp_cwd_base = NULL;
+
+/* Whether the thread is owed a move back to the base: set by the chdir() hook
+ * when a move leaves it anywhere else, cleared by the move back — see
+ * oxphp_cwd_to_base(). A request that never calls chdir() costs one test of it
+ * at each start, park and resume. */
+static __thread bool oxphp_cwd_away = false;
+
+void oxphp_cwd_own(void) {
+    char cwd[MAXPATHLEN];
+    ZEND_ASSERT(oxphp_cwd_base == NULL);
+    if (VCWD_GETCWD(cwd, sizeof(cwd)) != NULL) {
+        oxphp_cwd_base = pestrdup(cwd, 1);
+    }
+    oxphp_cwd_away = false;
+}
+
+void oxphp_cwd_release(void) {
+    if (oxphp_cwd_base != NULL) {
+        pefree(oxphp_cwd_base, 1);
+        oxphp_cwd_base = NULL;
+    }
+    oxphp_cwd_away = false;
+}
+
+void oxphp_fiber_note_chdir(void) {
+    if (oxphp_cwd_base == NULL) {
+        return;
+    }
+    char cwd[MAXPATHLEN];
+    oxphp_cwd_away = VCWD_GETCWD(cwd, sizeof(cwd)) == NULL || strcmp(cwd, oxphp_cwd_base) != 0;
+}
+
+typedef enum {
+    OXPHP_CWD_MOVED,
+    OXPHP_CWD_REFUSED,
+    OXPHP_CWD_BAILED,
+} oxphp_cwd_outcome;
+
+/* Move the thread to `dir` through chdir()'s handler, the one a script's call
+ * reaches: OPcache's wrapper keeps the copy of the directory relative includes
+ * are resolved and cached under, and the builtin drops the relative entries of
+ * the stat cache. Moved any other way, include would go on finding the files
+ * of the directory the thread has left.
+ *
+ * On a frame of its own, as the VM calls an internal function, and not through
+ * zend_call_function(), which past the call acts on an interrupt pending for a
+ * request — its deadline, a cancellation — that would land here, outside it;
+ * reports a delayed out-of-memory error into whatever runs; and shows
+ * observers a call no script made (8.4.28, 8.5.13, 8.6.0; the delayed
+ * out-of-memory report is not in their release candidates). In the quiet
+ * window the ini moves use: a warning reaches no request's error handler,
+ * nothing parks, the last error stays the request's. open_basedir is lifted,
+ * since `dir` is one the thread has stood in already. A bailout from inside
+ * retires the worker, as one out of an ini move does, and takes what it left
+ * on the VM stack above the frame down with the frame.
+ *
+ * SYNC: php-src/ext/opcache/ZendAccelerator.c accel_chdir();
+ *       php-src/ext/standard/dir.c PHP_FUNCTION(chdir);
+ *       php-src/Zend/zend_vm_def.h ZEND_DO_ICALL;
+ *       php-src/Zend/zend_execute_API.c zend_call_function() */
+static oxphp_cwd_outcome oxphp_cwd_call_chdir(const char *dir) {
+    zend_function *fn = zend_hash_str_find_ptr(CG(function_table), "chdir", sizeof("chdir") - 1);
+    if (fn == NULL || fn->type != ZEND_INTERNAL_FUNCTION) {
+        return OXPHP_CWD_REFUSED;
+    }
+
+    zval ret;
+    ZVAL_NULL(&ret);
+    oxphp_vm_stack_mark mark;
+    oxphp_vm_stack_save(&mark);
+    zend_execute_data *call = zend_vm_stack_push_call_frame(ZEND_CALL_TOP_FUNCTION, fn, 1, NULL);
+    ZVAL_STRING(ZEND_CALL_ARG(call, 1), dir);
+    call->prev_execute_data = EG(current_execute_data);
+
+    char *open_basedir = PG(open_basedir);
+    PG(open_basedir) = NULL;
+
+    oxphp_ini_quiet q;
+    oxphp_ini_engine_state engine;
+    volatile bool bailed = false;
+    oxphp_ini_quiet_begin(&q);
+    oxphp_ini_engine_save(&engine);
+    zend_try {
+        EG(current_execute_data) = call;
+        fn->internal_function.handler(call, &ret);
+        EG(current_execute_data) = call->prev_execute_data;
+    } zend_catch {
+        oxphp_ini_engine_restore(&engine);
+        bailed = true;
+    } zend_end_try();
+    oxphp_ini_quiet_end(&q);
+    PG(open_basedir) = open_basedir;
+    bool moved = Z_TYPE(ret) == IS_TRUE;
+    zval_ptr_dtor(&ret);
+    zend_vm_stack_free_args(call);
+
+    if (bailed) {
+        /* Not zend_vm_stack_free_call_frame(): it puts the top back on the page
+         * current now, which need not be the frame's. */
+        oxphp_vm_stack_rewind(&mark);
+        php_log_err("oxphp: a bailout interrupted moving a request's working directory — "
+                    "this worker is retiring and the pool will replace it");
+        oxphp_bridge_schedule_exit();
+        return OXPHP_CWD_BAILED;
+    }
+    zend_vm_stack_free_call_frame(call);
+    return moved ? OXPHP_CWD_MOVED : OXPHP_CWD_REFUSED;
+}
+
+/* Put the thread in `dir`; where that is gone, in the directory the process
+ * started in, which is where a thread stands that has never moved. Never left
+ * where it was, which is some other request's. */
+static void oxphp_cwd_set(const char *dir) {
+    oxphp_cwd_outcome outcome = oxphp_cwd_call_chdir(dir);
+    if (outcome == OXPHP_CWD_MOVED) {
+        return;
+    }
+    virtual_cwd_deactivate();
+    virtual_cwd_activate();
+    /* And through chdir() once more, for OPcache's copy and the stat cache —
+     * not after a bailout, which retires the worker. */
+    if (outcome == OXPHP_CWD_REFUSED) {
+        oxphp_cwd_call_chdir(".");
+    }
+}
+
+/* Where the base is gone, oxphp_cwd_set() leaves the thread where the process
+ * started, and that stands for the base until a request moves again: retried at
+ * every start, park and resume, the move would fail at each of them for as long
+ * as the worker lives. */
+static void oxphp_cwd_to_base(void) {
+    oxphp_cwd_set(oxphp_cwd_base);
+    oxphp_cwd_away = false;
+}
+
+/* A request or task starts at the base, wherever what ran before it left the
+ * thread. */
+static void oxphp_cwd_enter_new(void) {
+    if (oxphp_cwd_away) {
+        oxphp_cwd_to_base();
+    }
+}
+
+void oxphp_cwd_leave(void) {
+    oxphp_cwd_enter_new();
+    oxphp_cwd_release();
+}
+
+/* Take the directory a parking request or task stands in with it and put the
+ * thread back at the base, for what the worker runs in the window. */
+static void oxphp_fiber_park_cwd(oxphp_request_fiber *fiber) {
+    ZEND_ASSERT(fiber->php_state.cwd_parked == NULL);
+    if (!oxphp_cwd_away) {
+        return;
+    }
+    char cwd[MAXPATHLEN];
+    if (VCWD_GETCWD(cwd, sizeof(cwd)) != NULL) {
+        fiber->php_state.cwd_parked = estrdup(cwd);
+    }
+    oxphp_cwd_to_base();
+}
+
+/* And give it back on resume: its own directory, or the base where it parked
+ * there. */
+static void oxphp_fiber_unpark_cwd(oxphp_request_fiber *fiber) {
+    char *dir = fiber->php_state.cwd_parked;
+    if (dir == NULL) {
+        oxphp_cwd_enter_new();
+        return;
+    }
+    fiber->php_state.cwd_parked = NULL;
+    oxphp_cwd_set(dir);
+    efree(dir);
+}
 
 /* Defined with the rest of the session bookkeeping below. */
 static bool oxphp_session_state_present(void);
@@ -6725,6 +6911,9 @@ void oxphp_fiber_save_php_state(oxphp_request_fiber *fiber) {
      * anything a handler reports on the way is logged against this request. */
     oxphp_fiber_park_ini(fiber);
 
+    /* And the directory it moved to. */
+    oxphp_fiber_park_cwd(fiber);
+
     /* Step 1g: and the class names whose autoloaders it is running. After the
      * last step that can run PHP for it, a handler step 1e puts back. */
     oxphp_fiber_park_autoloading(fiber);
@@ -7058,6 +7247,9 @@ void oxphp_fiber_restore_php_state(oxphp_request_fiber *fiber) {
      * per-thread pointer last. Without this, cancellation under fiber
      * multiplexing targets the wrong request. */
     oxphp_bridge_set_cancel_ptr(fiber->request_cancel_ptr);
+
+    /* And its working directory. */
+    oxphp_fiber_unpark_cwd(fiber);
 
     /* And the class names it is autoloading, ahead of the ini directives,
      * whose handlers run PHP for it. */
@@ -8450,6 +8642,10 @@ void oxphp_scheduler_start_fiber(oxphp_fiber_scheduler *sched, oxphp_request_fib
     /* Running out of memory in what the thread ran since the last slice is not
      * this request's — see oxphp_recover_from_reported_oom(). */
     oxphp_recover_from_reported_oom();
+
+    /* Both paths into a request meet here, after anything the worker ran
+     * between two requests that could have moved the thread. */
+    oxphp_cwd_enter_new();
 
     if (!sched->first_started) {
         sched->first_started = true;
@@ -10076,9 +10272,20 @@ static void oxphp_task_start_fiber(oxphp_fiber_scheduler *sched, oxphp_request_f
 static void oxphp_task_resume_fiber(oxphp_fiber_scheduler *sched,
                                     oxphp_request_fiber *fiber, zval *value);
 
+/* A task that came back from its slice suspended takes its directory with it.
+ * One that finished leaves its directory for the next task's start to undo: the
+ * fiber goes on to that task, and what was parked on it would be handed to that
+ * task's first resume. */
+static void oxphp_task_park_thread_state(oxphp_request_fiber *fiber) {
+    if (!fiber->completed) {
+        oxphp_fiber_park_cwd(fiber);
+    }
+}
+
 static inline oxphp_fiber_scheduler *oxphp_task_sched_get(void) {
     if (!oxphp_task_sched_inited) {
         oxphp_scheduler_init(&oxphp_task_sched);
+        oxphp_cwd_own();
         oxphp_task_sched_inited = true;
     }
     return &oxphp_task_sched;
@@ -10199,6 +10406,7 @@ static void oxphp_task_last_error_unpark(oxphp_request_fiber *fiber) {
 static void oxphp_task_start_fiber(oxphp_fiber_scheduler *sched, oxphp_request_fiber *fiber) {
     /* As oxphp_scheduler_start_fiber() does, for the task's sake. */
     oxphp_recover_from_reported_oom();
+    oxphp_cwd_enter_new();
 
     sched->current = fiber;
 
@@ -10212,6 +10420,7 @@ static void oxphp_task_start_fiber(oxphp_fiber_scheduler *sched, oxphp_request_f
     php_stream_error_state_cleanup();
 #endif
     oxphp_fiber_enter(fiber, NULL);
+    oxphp_task_park_thread_state(fiber);
     oxphp_task_last_error_park(fiber);
     oxphp_error_mode_park(fiber);
     oxphp_error_handler_lend(fiber);
@@ -10244,7 +10453,9 @@ static void oxphp_task_resume_fiber(oxphp_fiber_scheduler *sched,
     oxphp_error_handler_take_back(fiber);
     oxphp_stream_errors_unpark(fiber);
     oxphp_fiber_unpark_autoloading(fiber);
+    oxphp_fiber_unpark_cwd(fiber);
     oxphp_fiber_enter(fiber, value);
+    oxphp_task_park_thread_state(fiber);
     oxphp_task_last_error_park(fiber);
     oxphp_error_mode_park(fiber);
     oxphp_error_handler_lend(fiber);
@@ -10775,5 +10986,6 @@ void oxphp_async_sched_shutdown(void) {
         return;
     }
     oxphp_scheduler_destroy(&oxphp_task_sched);
+    oxphp_cwd_release();
     oxphp_task_sched_inited = false;
 }

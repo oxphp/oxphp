@@ -18,6 +18,8 @@ A value can now be an array, so code that passes `query('x')` on where a string 
 
 **A class of your own that implements `OxPHP\Http\RequestInterface`, such as a test double, has to implement six more methods:** `scriptName(): string`, `scriptFilename(): string`, `pathInfo(): ?string`, `remotePort(): int`, `deniedPattern(): ?string` and `traceContext(): ?\OxPHP\Http\TraceContextInterface`. Until it does, PHP refuses to load the class with a fatal error.
 
+**A worker bootstrap that runs lazily, inside the first request, no longer passes its `chdir()` on to the requests after it**, as it already did not pass on its `putenv()` calls: the next request starts in the worker's directory. Call `chdir()` before `oxphp_worker()` for every request to start where it moved.
+
 ### Added
 
 - **Request methods for the script, client and trace-context keys of `$_SERVER`, readable with `SUPERGLOBALS_ENABLED=false`, where nothing returned them.** `scriptName()` returns `SCRIPT_NAME` (also `DOCUMENT_URI`), `scriptFilename()` `SCRIPT_FILENAME`, `pathInfo()` `PATH_INFO` or `null` when the request has none, and `remotePort()` `REMOTE_PORT`. On a request sent to the `PHP_DENY_FALLBACK` script, `pathInfo()` is the denied path and `deniedPattern()` the pattern that matched; on any other, `deniedPattern()` is `null`. `traceContext()` returns the `OXPHP_TRACE_ID`, `OXPHP_SPAN_ID` and `OXPHP_PARENT_SPAN_ID` ids as an `OxPHP\Http\TraceContextInterface`, with `parentSpanId()` `null` rather than empty for a new trace, or `null` when trace context is off. See [Script](docs/php/request-api.md#script) and [Trace Context](docs/php/request-api.md#trace-context).
@@ -59,6 +61,7 @@ A value can now be an array, so code that passes `query('x')` on where a string 
 - **`oxphp_finish_request()` in a streaming response now ends the stream for its client.** The output not flushed yet goes out as the last chunk and the response ends there while the script goes on; the stream stayed open until the script ended.
 - **Outside worker mode, what a stream writes after its last flush now reaches its client when the script ends.** It was dropped.
 - **`oxphp_finish_request()` now answers with the status set by `http_response_code()`.** The early response went out as `200`: PHP keeps that status apart from the headers, and it was read only once the request had ended.
+- **A worker-mode request's `chdir()` no longer becomes the working directory of the requests after it on its worker, or of those the worker runs while it is paused; nor does an `oxphp_async()` task's for the tasks after it on its thread.** PHP puts the working directory back when a request shuts down, which a worker and an async thread do once in their lives, so where one request moved was where every later request on that thread resolved its relative paths from — a relative `include` included the other directory's file. Every request now starts in the directory the worker was in when it called `oxphp_worker()`, a paused request takes its directory with it and finds it again when it resumes, and a task starts in the directory OxPHP was started in. See [Worker State Between Requests](docs/features/worker-state.md#what-gets-reset-between-requests).
 
 ### Security
 
