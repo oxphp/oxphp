@@ -5506,6 +5506,106 @@ static void oxphp_fiber_unpark_cwd(oxphp_request_fiber *fiber) {
     efree(dir);
 }
 
+/* ─── umask() per request ─────────────────────────────── */
+
+/* The file mode mask is one per process, and PHP's umask() sets it as it is.
+ * Request shutdown puts back the mask the thread's first umask() call found,
+ * read or set, kept in BG(umask), which nothing resets: in a worker, which shuts
+ * its request down once in its life, one request's umask(0) would stay every
+ * thread's for good, and a traditional thread whose first call came while
+ * another thread's request held 0 would put 0 back after each of its requests.
+ *
+ * So umask() is replaced and PHP's never runs: BG(umask) stays unset and
+ * shutdown puts nothing back. A mask a request or task sets is held on its
+ * thread and gives way to the server's at its end and its park. A read answers
+ * the calling request's mask, not the process's, which a request on another
+ * thread may have changed.
+ *
+ * BG(umask) is not ours to write: it sits after a field php_basic_globals has
+ * only under _REENTRANT, which the engine is built with and phpize does not
+ * pass (8.4.28, 8.5.13, 8.6.0), so this file's BG(umask) is another field of
+ * the engine's. */
+
+/* Taken at startup, before any worker thread runs, and replaced by a mask a
+ * worker's boot set; atomic because every thread reads it. */
+static int oxphp_umask_server = 022;
+
+/* The mask set on this thread by what runs there now; -1 for none. */
+static __thread int oxphp_umask_cell = -1;
+
+static inline int oxphp_umask_server_get(void) {
+    return __atomic_load_n(&oxphp_umask_server, __ATOMIC_RELAXED);
+}
+
+void oxphp_umask_minit(void) {
+    mode_t mask = umask(0);
+    umask(mask);
+    __atomic_store_n(&oxphp_umask_server, (int)mask, __ATOMIC_RELAXED);
+}
+
+void oxphp_umask_end(void) {
+    if (oxphp_umask_cell != -1) {
+        umask((mode_t)oxphp_umask_server_get());
+        oxphp_umask_cell = -1;
+    }
+}
+
+void oxphp_umask_own(void) {
+    /* The mask the boot set is the server's from now on. */
+    if (oxphp_umask_cell != -1) {
+        __atomic_store_n(&oxphp_umask_server, oxphp_umask_cell, __ATOMIC_RELAXED);
+        umask((mode_t)oxphp_umask_cell);
+        oxphp_umask_cell = -1;
+    }
+}
+
+/* SYNC: php-src/ext/standard/file.c PHP_FUNCTION(umask) — the same parameters,
+ * without the umask(077) the read goes through, which would hand every other
+ * thread that mask for the length of the call. */
+ZEND_NAMED_FUNCTION(oxphp_umask_replacement)
+{
+    zend_long mask = 0;
+    bool mask_is_null = 1;
+
+    ZEND_PARSE_PARAMETERS_START(0, 1)
+        Z_PARAM_OPTIONAL
+        Z_PARAM_LONG_OR_NULL(mask, mask_is_null)
+    ZEND_PARSE_PARAMETERS_END();
+
+    int before = oxphp_umask_cell != -1 ? oxphp_umask_cell : oxphp_umask_server_get();
+    if (!mask_is_null) {
+        umask((mode_t)mask);
+        oxphp_umask_cell = (int)((mode_t)mask & 0777);
+    }
+    RETURN_LONG(before);
+}
+
+/* A request or task starts with the server's mask, whatever ran before it. */
+static inline void oxphp_umask_enter_new(void) {
+    oxphp_umask_end();
+}
+
+/* Take the mask a parking request or task set with it, giving the process the
+ * server's for what the worker runs in the window. */
+static void oxphp_fiber_park_umask(oxphp_request_fiber *fiber) {
+    if (oxphp_umask_cell == -1) {
+        return;
+    }
+    fiber->php_state.umask_parked = true;
+    fiber->php_state.umask_parked_mask = oxphp_umask_cell;
+    oxphp_umask_end();
+}
+
+static void oxphp_fiber_unpark_umask(oxphp_request_fiber *fiber) {
+    if (!fiber->php_state.umask_parked) {
+        oxphp_umask_end();
+        return;
+    }
+    fiber->php_state.umask_parked = false;
+    oxphp_umask_cell = fiber->php_state.umask_parked_mask;
+    umask((mode_t)oxphp_umask_cell);
+}
+
 /* Defined with the rest of the session bookkeeping below. */
 static bool oxphp_session_state_present(void);
 
@@ -5884,6 +5984,10 @@ static ZEND_NAMED_FUNCTION(oxphp_fiber_loop_handler) {
             if (oxphp_late_oom_reported()) {
                 oxphp_recover_from_bailout(&mark);
             }
+
+            /* The file mode mask it set ends with it, past the last point above
+             * that runs user code for it, and before its awaiter is woken. */
+            oxphp_umask_end();
 
             oxphp_current_fiber = NULL;
             fiber->completed = true;
@@ -6444,6 +6548,8 @@ static ZEND_NAMED_FUNCTION(oxphp_fiber_loop_handler) {
          * putenv() there has no owner and the next request to end on this
          * worker puts it back. */
         oxphp_fiber_end_request_putenv(fiber);
+        /* And the file mode mask it set, at the same point for the same reason. */
+        oxphp_umask_end();
 
         oxphp_current_fiber = NULL;
 
@@ -6911,8 +7017,9 @@ void oxphp_fiber_save_php_state(oxphp_request_fiber *fiber) {
      * anything a handler reports on the way is logged against this request. */
     oxphp_fiber_park_ini(fiber);
 
-    /* And the directory it moved to. */
+    /* And the directory it moved to, with the file mode mask it set. */
     oxphp_fiber_park_cwd(fiber);
+    oxphp_fiber_park_umask(fiber);
 
     /* Step 1g: and the class names whose autoloaders it is running. After the
      * last step that can run PHP for it, a handler step 1e puts back. */
@@ -7248,8 +7355,9 @@ void oxphp_fiber_restore_php_state(oxphp_request_fiber *fiber) {
      * multiplexing targets the wrong request. */
     oxphp_bridge_set_cancel_ptr(fiber->request_cancel_ptr);
 
-    /* And its working directory. */
+    /* And its working directory and file mode mask. */
     oxphp_fiber_unpark_cwd(fiber);
+    oxphp_fiber_unpark_umask(fiber);
 
     /* And the class names it is autoloading, ahead of the ini directives,
      * whose handlers run PHP for it. */
@@ -8644,8 +8752,9 @@ void oxphp_scheduler_start_fiber(oxphp_fiber_scheduler *sched, oxphp_request_fib
     oxphp_recover_from_reported_oom();
 
     /* Both paths into a request meet here, after anything the worker ran
-     * between two requests that could have moved the thread. */
+     * between two requests that could have moved the thread or set a mask. */
     oxphp_cwd_enter_new();
+    oxphp_umask_enter_new();
 
     if (!sched->first_started) {
         sched->first_started = true;
@@ -10272,13 +10381,14 @@ static void oxphp_task_start_fiber(oxphp_fiber_scheduler *sched, oxphp_request_f
 static void oxphp_task_resume_fiber(oxphp_fiber_scheduler *sched,
                                     oxphp_request_fiber *fiber, zval *value);
 
-/* A task that came back from its slice suspended takes its directory with it.
- * One that finished leaves its directory for the next task's start to undo: the
- * fiber goes on to that task, and what was parked on it would be handed to that
- * task's first resume. */
+/* A task that came back from its slice suspended takes its directory and mask
+ * with it. One that finished has put its mask back already and leaves its
+ * directory for the next task's start to undo: the fiber goes on to that task,
+ * and what was parked on it would be handed to that task's first resume. */
 static void oxphp_task_park_thread_state(oxphp_request_fiber *fiber) {
     if (!fiber->completed) {
         oxphp_fiber_park_cwd(fiber);
+        oxphp_fiber_park_umask(fiber);
     }
 }
 
@@ -10286,6 +10396,7 @@ static inline oxphp_fiber_scheduler *oxphp_task_sched_get(void) {
     if (!oxphp_task_sched_inited) {
         oxphp_scheduler_init(&oxphp_task_sched);
         oxphp_cwd_own();
+        oxphp_umask_own();
         oxphp_task_sched_inited = true;
     }
     return &oxphp_task_sched;
@@ -10407,6 +10518,7 @@ static void oxphp_task_start_fiber(oxphp_fiber_scheduler *sched, oxphp_request_f
     /* As oxphp_scheduler_start_fiber() does, for the task's sake. */
     oxphp_recover_from_reported_oom();
     oxphp_cwd_enter_new();
+    oxphp_umask_enter_new();
 
     sched->current = fiber;
 
@@ -10454,6 +10566,7 @@ static void oxphp_task_resume_fiber(oxphp_fiber_scheduler *sched,
     oxphp_stream_errors_unpark(fiber);
     oxphp_fiber_unpark_autoloading(fiber);
     oxphp_fiber_unpark_cwd(fiber);
+    oxphp_fiber_unpark_umask(fiber);
     oxphp_fiber_enter(fiber, value);
     oxphp_task_park_thread_state(fiber);
     oxphp_task_last_error_park(fiber);
@@ -10987,5 +11100,6 @@ void oxphp_async_sched_shutdown(void) {
     }
     oxphp_scheduler_destroy(&oxphp_task_sched);
     oxphp_cwd_release();
+    oxphp_umask_end();
     oxphp_task_sched_inited = false;
 }

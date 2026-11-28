@@ -83,6 +83,15 @@ if (getenv('OXPHP_TEST_PUTENV_BOOT') === '1') {
     putenv('OX_PUTENV_BOOT=boot-value');
 }
 
+// The file mode mask the bootstrap sets, as an application that wants its files
+// group-private does. hooks/test_umask_is_request_state reads it as the mask a
+// request's umask() ends back to. Only the profile that sets
+// OXPHP_TEST_UMASK_BOOT does it: the mask is the whole process's.
+$umaskBoot = getenv('OXPHP_TEST_UMASK_BOOT');
+if ($umaskBoot !== false && $umaskBoot !== '') {
+    umask(octdec($umaskBoot));
+}
+
 oxphp_worker(function () use (&$requestCount, &$previousHeaders, &$sharedState, $bootInfo, $iniBoot, $pharReadonlyPhpIni) {
     $requestCount++;
 

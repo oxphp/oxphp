@@ -1,5 +1,5 @@
 # profile: locale
-# description: setlocale() changes the locale of the request that calls it — not of requests on other workers — and only until that request ends
+# description: setlocale() changes the locale of the request that calls it — not of requests on other workers — and only until that request ends; the end of a request puts back the server's file mode mask only if that request set one
 
 # A request running at the same time on the other worker keeps its own locale,
 # by name and in what locale-dependent functions return.
@@ -21,3 +21,8 @@ locale/test_setlocale_applies_to_own_request
 # The same series of setlocale() calls answers, call by call, what it answers in
 # the PHP CLI: the name returned, the LC_ALL name after it, and which calls fail.
 locale/test_setlocale_matches_php_cli
+
+# The file mode mask is the whole process's too. A request's umask() read does
+# not make the other thread put back a mask this request was holding, and the
+# end of a request puts back the server's mask only if that request set one.
+umask/test_umask_ends_with_its_request
