@@ -84,6 +84,15 @@
 # that drives it has shut down — and without waiting for an answer that never
 # comes. An await of a task that answered before the stop still returns it.
 #
+# Scenario N (a request away from the worker's directory at the deadline): a
+# request moves with chdir() and parks with no streaming, so only the deadline
+# sweep ends it. The broadcast kick raises the interrupt on a worker that runs
+# nothing, and the sweep resumes the request, which first puts the thread back
+# in the request's directory. That move must leave the interrupt to the
+# request: taken there instead, the drain's fatal error lands outside the
+# request and retires the worker, and the request is ended in another
+# directory.
+#
 # NOT wired into run_all.sh or CI (like tests/cli_run.sh) — run manually after
 # touching the drain machinery (fiber sweep, cancel plumbing, drain latches).
 #
@@ -112,6 +121,7 @@ DRAIN_K2="drain_k2_$$"
 DRAIN_L="drain_l_$$"
 DRAIN_L2="drain_l2_$$"
 DRAIN_M="drain_m_$$"
+DRAIN_N="drain_n_$$"
 # Ephemeral free port unless the caller pins one via PORT=.
 PORT="${PORT:-$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')}"
 PASS=0
@@ -122,7 +132,7 @@ ok()   { printf '  \033[32mPASS\033[0m %s\n' "$1"; PASS=$((PASS + 1)); }
 bad()  { printf '  \033[31mFAIL\033[0m %s\n' "$1"; FAIL=$((FAIL + 1)); }
 
 cleanup() {
-	docker rm -f "$DRAIN_A" "$DRAIN_B" "$DRAIN_C" "$DRAIN_D" "$DRAIN_E" "$DRAIN_F" "$DRAIN_G" "$DRAIN_H" "$DRAIN_I" "$DRAIN_J" "$DRAIN_J2" "$DRAIN_J3" "$DRAIN_K" "$DRAIN_K2" "$DRAIN_L" "$DRAIN_L2" "$DRAIN_M" >/dev/null 2>&1
+	docker rm -f "$DRAIN_A" "$DRAIN_B" "$DRAIN_C" "$DRAIN_D" "$DRAIN_E" "$DRAIN_F" "$DRAIN_G" "$DRAIN_H" "$DRAIN_I" "$DRAIN_J" "$DRAIN_J2" "$DRAIN_J3" "$DRAIN_K" "$DRAIN_K2" "$DRAIN_L" "$DRAIN_L2" "$DRAIN_M" "$DRAIN_N" >/dev/null 2>&1
 	rm -rf "$TMP"
 }
 trap cleanup EXIT
@@ -836,6 +846,35 @@ else
 	bad "M: container failed to start"; docker logs "$DRAIN_M" 2>&1 | tail -5
 fi
 docker rm -f "$DRAIN_M" >/dev/null 2>&1
+
+# ── Scenario N: a request away from the worker's directory at the deadline ──
+if start_container "$DRAIN_N" 2; then
+	ok "N: container up"
+	curl -s --max-time 20 "http://localhost:${PORT}/chdir_pause?s=60" > "$TMP/n_pause" 2>&1 &
+	started=no
+	for _ in $(seq 1 10); do
+		docker logs "$DRAIN_N" 2>&1 | grep -q "chdir-pause-started" && { started=yes; break; }
+		sleep 1
+	done
+	[ "$started" = yes ] \
+		&& ok "N: the request moved and parked before SIGTERM" \
+		|| bad "N: the request never started"
+	docker kill -s TERM "$DRAIN_N" >/dev/null
+	ELAPSED=$(wait_exit_seconds "$DRAIN_N" 15)
+	logs="$(docker logs "$DRAIN_N" 2>&1)"
+	printf '%s' "$logs" | grep -q "Drain timeout reached, cancelling in-flight requests" \
+		&& ok "N: the drain deadline was reached, ${ELAPSED}s after SIGTERM" \
+		|| bad "N: the hard-cancel phase was never entered"
+	printf '%s' "$logs" | grep -q "a bailout interrupted moving a request's working directory" \
+		&& bad "N: the drain's interrupt was taken while moving the request back into its directory" \
+		|| ok "N: moving the request back left the drain's interrupt to the request"
+	printf '%s' "$logs" | grep -q "chdir-pause-shutdown /tmp Request cancelled (shutdown)" \
+		&& ok "N: the drain ended the request in its own directory" \
+		|| bad "N: not ended by the drain in /tmp: $(printf '%s' "$logs" | grep 'chdir-pause-shutdown' | head -1)"
+else
+	bad "N: container failed to start"; docker logs "$DRAIN_N" 2>&1 | tail -5
+fi
+docker rm -f "$DRAIN_N" >/dev/null 2>&1
 
 echo
 echo "== result: $PASS passed, $FAIL failed =="

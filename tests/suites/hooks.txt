@@ -115,6 +115,27 @@ hooks/test_putenv_rolled_back >> ?mode=expect
 hooks/test_putenv_rolled_back >> ?mode=park
 hooks/test_putenv_rolled_back >> ?mode=after_park
 
+# The working directory chdir() moves to is the request's: the next request
+# starts in the worker entry script's directory, and requests the worker runs
+# while one is parked do not see the parked one's directory, nor it theirs. The
+# expect lines come twice because a directory left behind stays for every later
+# request. The vanish line is a request whose directory is removed while it is
+# parked. The include pair is the same under OPcache, which caches relative
+# includes by a directory of its own; the task pair is the same for oxphp_async()
+# tasks on the one async worker this profile has.
+hooks/test_cwd_is_request_state >> ?mode=seed
+hooks/test_cwd_is_request_state >> ?mode=expect
+hooks/test_cwd_is_request_state >> ?mode=expect
+hooks/test_cwd_is_request_state >> ?mode=park
+hooks/test_cwd_is_request_state >> ?mode=after_park
+hooks/test_cwd_is_request_state >> ?mode=vanish
+hooks/test_cwd_is_request_state >> ?mode=expect
+hooks/test_cwd_is_request_state >> ?mode=include_seed
+hooks/test_cwd_is_request_state >> ?mode=include_expect
+hooks/test_cwd_is_request_state >> ?mode=task
+hooks/test_cwd_is_request_state >> ?mode=task_park
+
+
 # The directive that same rebasing must not re-announce: phar.readonly takes
 # whatever it is told at the startup stage as the floor for every later change.
 # Listed twice on purpose — the first run proves a request can still relax it
