@@ -6469,6 +6469,26 @@ void oxphp_compile_slots_install(void) {
     zend_compile_string = oxphp_slots_compile_string;
 }
 
+/* === Opcode handler table, built before any PHP thread but this one === */
+
+#include "Zend/zend_vm.h"  /* zend_vm_set_opcode_handler(), zend_serialize_opcode_handler() */
+
+/* zend_serialize_opcode_handler() builds its handler table on first use, with no
+ * lock, and publishes the pointer before filling it. OPcache calls it to store a
+ * script in opcache.file_cache under no lock two scripts share, so two threads'
+ * first stores can read an empty table and crash (PHP 8.4.28 / 8.5.13 / 8.6.0,
+ * php-src GH-25910).
+ * Drop this once every supported version builds the table in zend_vm_init(). */
+void oxphp_opcode_handlers_table_build(void) {
+    zend_op op;
+    memset(&op, 0, sizeof(op));
+    op.opcode = ZEND_NOP;
+    op.op1_type = op.op2_type = op.result_type = IS_UNUSED;
+    /* The table lookup needs a handler that is in it; NULL is not. */
+    zend_vm_set_opcode_handler(&op);
+    zend_serialize_opcode_handler(&op);
+}
+
 /* === Async Promise: Fixup run_time_cache for cross-thread execution === */
 
 /* A task's closure is built from a copy of the dispatching closure, whose

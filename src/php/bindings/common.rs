@@ -300,6 +300,12 @@ extern "C" {
     /// worker thread runs.
     pub fn oxphp_compile_slots_install();
 
+    /// Build the engine's opcode handler table, which storing a script in
+    /// OPcache's file cache otherwise builds on first use, unlocked, on
+    /// whichever threads get there together. Once, after
+    /// `php_module_startup`, before any other thread runs PHP.
+    pub fn oxphp_opcode_handlers_table_build();
+
     /// Close the calling thread's persistent resources (pooled DB connections,
     /// persistent streams). Must be the last PHP call before `ts_free_thread()`.
     pub fn oxphp_bridge_destroy_persistent_list();
