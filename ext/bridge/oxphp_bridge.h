@@ -1430,6 +1430,12 @@ void oxphp_script_guard_install(void);
  *  php_module_startup(), before any worker thread runs. */
 void oxphp_compile_slots_install(void);
 
+/** Build the engine's opcode handler table, which storing a script in OPcache's
+ *  file cache otherwise builds on first use, unlocked, on whichever threads get
+ *  there together. Once, after php_module_startup(), before any other thread
+ *  runs PHP. */
+void oxphp_opcode_handlers_table_build(void);
+
 /** Close the calling thread's persistent resources. Last PHP call before ts_free_thread(). */
 void oxphp_bridge_destroy_persistent_list(void);
 

@@ -69,6 +69,10 @@ fn php_startup() {
     unsafe {
         bindings::oxphp_compile_slots_install();
     }
+    // SAFETY: after php_module_startup, and before any other thread runs PHP.
+    unsafe {
+        bindings::oxphp_opcode_handlers_table_build();
+    }
 
     // 6. The limit request parsing shares with PHP.
     // SAFETY: this is the thread that ran `php_module_startup()`, which returned
