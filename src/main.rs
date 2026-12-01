@@ -714,6 +714,11 @@ async fn async_main(
                         error = %e,
                         "Client closed the connection"
                     ),
+                    ConnectionEnd::Cut => tracing::debug!(
+                        remote_addr = %remote_addr,
+                        error = %e,
+                        "Response cut short"
+                    ),
                     ConnectionEnd::Timeout => tracing::warn!(
                         remote_addr = %remote_addr,
                         error = %e,

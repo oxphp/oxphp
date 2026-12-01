@@ -1022,7 +1022,7 @@ mod tests {
         // Streaming bodies (unknown upper size hint) must never be compressed —
         // compressing would require buffering the whole stream.
         let (tx, rx) = tokio::sync::mpsc::channel(4);
-        tx.send(Bytes::from("x".repeat(500))).await.unwrap();
+        tx.send(Ok(Bytes::from("x".repeat(500)))).await.unwrap();
         drop(tx);
 
         let response = Response::builder()
@@ -1042,7 +1042,7 @@ mod tests {
     async fn test_streaming_body_not_buffered() {
         // The sender stays open: if maybe_compress buffered the stream it
         // would await channel close and never return within the timeout.
-        let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(4);
+        let (tx, rx) = tokio::sync::mpsc::channel::<crate::types::StreamChunk>(4);
 
         let response = Response::builder()
             .status(StatusCode::OK)

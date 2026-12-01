@@ -413,6 +413,8 @@ extern "C" {
     pub fn oxphp_bridge_pop_unhandled_trace(out_len: *mut usize) -> *mut c_char;
     pub fn oxphp_bridge_pop_unhandled_file(out_len: *mut usize) -> *mut c_char;
     pub fn oxphp_bridge_get_unhandled_line() -> u32;
+    /// Whether a capture is set and not yet popped.
+    pub fn oxphp_bridge_has_unhandled() -> bool;
     /// Clear the thread-active unhandled-exception slot (freeing any un-popped
     /// fields). Called at worker request teardown so a request that never popped
     /// (e.g. an early-sent `finish_request()` request that later threw) cannot

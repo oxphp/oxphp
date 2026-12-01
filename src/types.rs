@@ -12,6 +12,88 @@ use hyper::body::{Body, Frame, SizeHint};
 /// Used throughout the codebase for fallible operations.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
+/// One item of a streamed response body. The channel closing ends the body as
+/// complete; an `Err` ends it cut short, which the client sees as a transfer
+/// that failed.
+pub type StreamChunk = std::io::Result<Bytes>;
+
+/// The error that cuts a response short on purpose, so that ending the
+/// connection over it is not reported as a server fault.
+#[derive(Debug)]
+pub struct ResponseCut;
+
+impl std::fmt::Display for ResponseCut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("response cut short")
+    }
+}
+
+impl std::error::Error for ResponseCut {}
+
+impl ResponseCut {
+    pub fn error() -> std::io::Error {
+        std::io::Error::other(ResponseCut)
+    }
+}
+
+/// The chunks a streamed body receives, its cut held back for two polls.
+///
+/// hyper drops what it has not written yet when a body fails: HTTP/1.1 closes
+/// the connection without flushing its write buffer, and HTTP/2's reset
+/// discards the stream's frames still queued (hyper 1.10, h2 0.4.17). A cut
+/// sent right behind a stream's last chunk would take that chunk with it.
+/// Over HTTP/1.1 the body is polled by the connection's own loop, which
+/// flushes after a poll that finds the body pending — except the poll it makes
+/// right after a flush, after which it returns without flushing again. Of two
+/// pending polls in a row one is always followed by a flush, which gets the
+/// chunk out unless the client is too slow to take it. Over HTTP/2 the body is
+/// polled by a task of its own, and the reset drops every frame of the stream
+/// still queued, its response headers included: the two polls yield to the
+/// scheduler twice, which on an idle runtime lets the connection's task write
+/// them first and on a busy one need not. The cut is only delayed, never
+/// dropped.
+pub fn receive_chunks(
+    rx: tokio::sync::mpsc::Receiver<StreamChunk>,
+) -> impl futures_util::Stream<Item = StreamChunk> + Send + Unpin + 'static {
+    HeldBackCut {
+        chunks: tokio_stream::wrappers::ReceiverStream::new(rx),
+        cut: None,
+    }
+}
+
+type Turns = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + Sync>>;
+
+struct HeldBackCut {
+    chunks: tokio_stream::wrappers::ReceiverStream<StreamChunk>,
+    cut: Option<(std::io::Error, Turns)>,
+}
+
+impl futures_util::Stream for HeldBackCut {
+    type Item = StreamChunk;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<StreamChunk>> {
+        loop {
+            if let Some((_, turns)) = &mut self.cut {
+                std::task::ready!(turns.as_mut().poll(cx));
+                return std::task::Poll::Ready(self.cut.take().map(|(cut, _)| Err(cut)));
+            }
+            match std::task::ready!(std::pin::Pin::new(&mut self.chunks).poll_next(cx)) {
+                Some(Err(cut)) => {
+                    let two_pending_polls = async {
+                        tokio::task::yield_now().await;
+                        tokio::task::yield_now().await;
+                    };
+                    self.cut = Some((cut, Box::pin(two_pending_polls)));
+                }
+                other => return std::task::Poll::Ready(other),
+            }
+        }
+    }
+}
+
 /// Unified response body type supporting both buffered and streaming responses.
 /// Uses `std::io::Error` as the error type to be compatible with `ReaderStream`.
 ///
@@ -71,10 +153,13 @@ pub fn full_body(bytes: Bytes) -> ResponseBody {
 
 /// Create a streaming `ResponseBody` from an optional first chunk and an mpsc receiver.
 /// The first chunk (if non-empty) is sent before draining the channel.
-/// The stream ends when the channel is closed (sender dropped).
-pub fn stream_body(first_chunk: Bytes, rx: tokio::sync::mpsc::Receiver<Bytes>) -> ResponseBody {
-    let rx_stream =
-        tokio_stream::wrappers::ReceiverStream::new(rx).map(Ok::<Bytes, std::io::Error>);
+/// The stream ends when the channel is closed (sender dropped), or cut short
+/// at the first `Err` it carries.
+pub fn stream_body(
+    first_chunk: Bytes,
+    rx: tokio::sync::mpsc::Receiver<StreamChunk>,
+) -> ResponseBody {
+    let rx_stream = receive_chunks(rx);
 
     if first_chunk.is_empty() {
         ResponseBody::boxed(StreamBody::new(
@@ -207,8 +292,9 @@ pub struct ScriptResponse {
     pub spool: Option<Box<crate::php::response_spool::Spool>>,
     pub execution_time_us: u64,
     /// If Some, response is streaming: `body` is the first chunk (may be empty),
-    /// subsequent chunks arrive via this channel. Channel close = stream end.
-    pub stream_rx: Option<tokio::sync::mpsc::Receiver<Bytes>>,
+    /// subsequent chunks arrive via this channel. Channel close = stream end;
+    /// an `Err` cuts it short.
+    pub stream_rx: Option<tokio::sync::mpsc::Receiver<StreamChunk>>,
     /// PHP errors captured during script execution.
     ///
     /// For a streaming (or `finish_request()` early-sent) response this is the
@@ -368,7 +454,7 @@ mod tests {
     #[tokio::test]
     async fn test_stream_body_with_first_chunk() {
         let (tx, rx) = tokio::sync::mpsc::channel(4);
-        tx.send(Bytes::from_static(b"chunk2")).await.unwrap();
+        tx.send(Ok(Bytes::from_static(b"chunk2"))).await.unwrap();
         drop(tx);
 
         let body = stream_body(Bytes::from_static(b"chunk1"), rx);
@@ -379,7 +465,7 @@ mod tests {
     #[tokio::test]
     async fn test_stream_body_empty_first_chunk() {
         let (tx, rx) = tokio::sync::mpsc::channel(4);
-        tx.send(Bytes::from_static(b"only")).await.unwrap();
+        tx.send(Ok(Bytes::from_static(b"only"))).await.unwrap();
         drop(tx);
 
         let body = stream_body(Bytes::new(), rx);
@@ -389,7 +475,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_stream_body_empty() {
-        let (_tx, rx) = tokio::sync::mpsc::channel::<Bytes>(4);
+        let (_tx, rx) = tokio::sync::mpsc::channel::<StreamChunk>(4);
         drop(_tx);
 
         let body = stream_body(Bytes::new(), rx);

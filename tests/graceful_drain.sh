@@ -9,8 +9,10 @@
 # ordinary in-flight request is left alone to finish with its full response,
 # a request that finished its response via oxphp_finish_request() keeps its
 # background work, and the sweep kills must not trip the worker's
-# consecutive-error breaker. The container must exit well before
-# DRAIN_TIMEOUT_SECONDS.
+# consecutive-error breaker. The clients of the cancelled streams are told
+# their transfer was cut short (curl exit 18 over HTTP/1.1, 92 for the one over
+# HTTP/2); the stream that finished its response ends as a complete one. The
+# container must exit well before DRAIN_TIMEOUT_SECONDS.
 #
 # Scenario B (hard cancel): a CPU-bound request that never suspends or
 # flushes survives the soft phase and is killed by the broadcast vm_interrupt
@@ -74,7 +76,8 @@
 # holds do not — with display_errors off, as in production. The destructor of
 # an object a global holds runs in a worker (L), whose recovery clears the
 # engine's flag once the request's frames are given back, and not in a
-# classic process (L2).
+# classic process (L2). A stream the drain ends at a write, without an error,
+# is cut short all the same, in a worker (L3) and in a classic process (L4).
 #
 # Scenario M (an await after the async pool has stopped): once oxphp_worker()
 # returns, the worker awaits tasks still queued behind two that keep both async
@@ -120,6 +123,8 @@ DRAIN_K="drain_k_$$"
 DRAIN_K2="drain_k2_$$"
 DRAIN_L="drain_l_$$"
 DRAIN_L2="drain_l2_$$"
+DRAIN_L3="drain_l3_$$"
+DRAIN_L4="drain_l4_$$"
 DRAIN_M="drain_m_$$"
 DRAIN_N="drain_n_$$"
 # Ephemeral free port unless the caller pins one via PORT=.
@@ -132,7 +137,7 @@ ok()   { printf '  \033[32mPASS\033[0m %s\n' "$1"; PASS=$((PASS + 1)); }
 bad()  { printf '  \033[31mFAIL\033[0m %s\n' "$1"; FAIL=$((FAIL + 1)); }
 
 cleanup() {
-	docker rm -f "$DRAIN_A" "$DRAIN_B" "$DRAIN_C" "$DRAIN_D" "$DRAIN_E" "$DRAIN_F" "$DRAIN_G" "$DRAIN_H" "$DRAIN_I" "$DRAIN_J" "$DRAIN_J2" "$DRAIN_J3" "$DRAIN_K" "$DRAIN_K2" "$DRAIN_L" "$DRAIN_L2" "$DRAIN_M" "$DRAIN_N" >/dev/null 2>&1
+	docker rm -f "$DRAIN_A" "$DRAIN_B" "$DRAIN_C" "$DRAIN_D" "$DRAIN_E" "$DRAIN_F" "$DRAIN_G" "$DRAIN_H" "$DRAIN_I" "$DRAIN_J" "$DRAIN_J2" "$DRAIN_J3" "$DRAIN_K" "$DRAIN_K2" "$DRAIN_L" "$DRAIN_L2" "$DRAIN_L3" "$DRAIN_L4" "$DRAIN_M" "$DRAIN_N" >/dev/null 2>&1
 	rm -rf "$TMP"
 }
 trap cleanup EXIT
@@ -198,12 +203,20 @@ curl -fsS "http://localhost:${PORT}/" >/dev/null 2>&1
 # First stream arrives on an idle worker → fast path (regression: fiber
 # created there never captured its cancel cell and survived the drain).
 curl -N -s --max-time 40 "http://localhost:${PORT}/sse"   > "$TMP/a1" 2>&1 &
+A_PIDS="$!"
 sleep 1
 # The rest arrive while fibers are active → event-loop path.
 curl -N -s --max-time 40 "http://localhost:${PORT}/sse"   > "$TMP/a2" 2>&1 &
+A_PIDS="$A_PIDS $!"
 curl -N -s --max-time 40 "http://localhost:${PORT}/await" > "$TMP/a3" 2>&1 &
+A_PIDS="$A_PIDS $!"
 curl -N -s --max-time 40 "http://localhost:${PORT}/empty" > "$TMP/a4" 2>&1 &
+A_PIDS="$A_PIDS $!"
 curl -N -s --max-time 40 "http://localhost:${PORT}/catch" > "$TMP/a5" 2>&1 &
+A_PIDS="$A_PIDS $!"
+# One over HTTP/2, where cutting a stream short resets it.
+curl --http2-prior-knowledge -N -s --max-time 40 "http://localhost:${PORT}/sse" > "$TMP/a6" 2>&1 &
+A_H2_PID=$!
 sleep 2
 
 # A stream that will FINISH its response (oxphp_finish_request) mid-drain and
@@ -211,6 +224,7 @@ sleep 2
 # finished the suspended fiber counts as ordinary — the soft sweep must spare
 # it. Its native pre-finish sleep spans the SIGTERM below.
 curl -N -s --max-time 30 "http://localhost:${PORT}/bg?ms=2500" > "$TMP/bg" 2>&1 &
+BG_PID=$!
 sleep 0.5
 
 # Ordinary requests in flight at SIGTERM: must complete, not be cancelled —
@@ -242,9 +256,32 @@ grep -q "pause-done" "$TMP/pause" \
 
 LOGS_A="$(docker logs "$DRAIN_A" 2>&1)"
 CANCELLED=$(printf '%s' "$LOGS_A" | grep -c "Request cancelled (shutdown)")
-[ "$CANCELLED" -ge 5 ] \
-	&& ok "A: all 5 streams cancelled uncatchably ($CANCELLED)" \
-	|| bad "A: only $CANCELLED/5 'Request cancelled (shutdown)' lines"
+[ "$CANCELLED" -ge 6 ] \
+	&& ok "A: all 6 streams cancelled uncatchably ($CANCELLED)" \
+	|| bad "A: only $CANCELLED/6 'Request cancelled (shutdown)' lines"
+
+# The drain ends the streams before their scripts do, and their clients are
+# told: HTTP/1.1 closes without the terminating chunk (curl exit 18), HTTP/2
+# resets the stream (curl exit 92). The stream that finished its response
+# itself ends as a complete one.
+CUT=""
+for pid in $A_PIDS; do
+	wait "$pid"
+	CUT="$CUT $?"
+done
+[ "$CUT" = " 18 18 18 18 18" ] \
+	&& ok "A: every HTTP/1.1 stream was cut short" \
+	|| bad "A: curl exit codes of the HTTP/1.1 streams:$CUT (want 18 each)"
+wait "$A_H2_PID"
+RC=$?
+[ "$RC" = 92 ] \
+	&& ok "A: the HTTP/2 stream was reset" \
+	|| bad "A: curl exit code of the HTTP/2 stream: $RC (want 92)"
+wait "$BG_PID"
+RC=$?
+[ "$RC" = 0 ] \
+	&& ok "A: the stream that finished its response ended as a complete one" \
+	|| bad "A: curl exit code of the finished stream: $RC (want 0)"
 
 printf '%s' "$LOGS_A" | grep -q "bg-done" \
 	&& ok "A: post-finish_request background work survived the drain" \
@@ -767,7 +804,9 @@ ending_scenario() {
 	# ending_scenario <label> <name> <path> <runs|skipped> — the container is
 	# up; the last argument is what becomes of the global's destructor
 	local label="$1" name="$2" logs state started=no
+	local client rc
 	curl -N -s --max-time 20 "http://localhost:${PORT}$3" > "$TMP/${label}_ending" 2>&1 &
+	client=$!
 	for _ in $(seq 1 10); do
 		docker logs "$name" 2>&1 | grep -q "ending-started" && { started=yes; break; }
 		sleep 1
@@ -789,6 +828,11 @@ ending_scenario() {
 	printf '%s' "$logs" | grep -q -E "Drain timeout reached|Forcing shutdown" \
 		&& bad "$label: the drain deadline ended the stream, not the soft phase" \
 		|| ok "$label: the soft phase ended the stream, before the drain deadline"
+	wait "$client"
+	rc=$?
+	[ "$rc" = 18 ] \
+		&& ok "$label: its client was told the stream was cut short" \
+		|| bad "$label: curl exit code of the stream: $rc (want 18)"
 	printf '%s' "$logs" | grep -q "ending-shutdown Request cancelled (shutdown)" \
 		&& ok "$label: the shutdown function ran and read the drain's error" \
 		|| bad "$label: no shutdown function with 'Request cancelled (shutdown)' (exited ${ELAPSED}s after SIGTERM)"
@@ -820,6 +864,52 @@ if start_classic "$DRAIN_L2" 10; then
 	ending_scenario L2 "$DRAIN_L2" /ending.php skipped
 else
 	bad "L2: container failed to start"; docker logs "$DRAIN_L2" 2>&1 | tail -5
+fi
+
+# ── Scenario L3: a stream the drain ends without an error ───
+# Ended at a write rather than by a fatal error, the request has not failed, so
+# only the drain having ended it can tell the server to cut its transfer short.
+split_scenario() {
+	# split_scenario <label> <name> <path> — the container is up
+	local label="$1" name="$2" logs started=no client rc
+	curl -N -s --max-time 20 "http://localhost:${PORT}$3" > "$TMP/${label}_split" 2>&1 &
+	client=$!
+	for _ in $(seq 1 10); do
+		docker logs "$name" 2>&1 | grep -q "split-started" && { started=yes; break; }
+		sleep 1
+	done
+	[ "$started" = yes ] \
+		&& ok "$label: the stream was running at SIGTERM" \
+		|| bad "$label: the stream never started"
+	docker kill -s TERM "$name" >/dev/null
+	ELAPSED=$(wait_exit_seconds "$name" 15)
+	logs="$(docker logs "$name" 2>&1)"
+	printf '%s' "$logs" | grep -q -E "Drain timeout reached|Forcing shutdown" \
+		&& bad "$label: the drain deadline ended the stream, not the soft phase" \
+		|| ok "$label: the soft phase ended the stream (exited ${ELAPSED}s after SIGTERM)"
+	printf '%s' "$logs" | grep -q "split-shutdown no error" \
+		&& ok "$label: the stream ended without an error" \
+		|| bad "$label: the stream did not end at a write: $(printf '%s' "$logs" | grep 'split-shutdown' | head -1)"
+	wait "$client"
+	rc=$?
+	[ "$rc" = 18 ] \
+		&& ok "$label: its client was told the stream was cut short" \
+		|| bad "$label: curl exit code of the stream: $rc (want 18)"
+	docker rm -f "$name" >/dev/null 2>&1
+}
+
+if start_container "$DRAIN_L3" 10; then
+	ok "L3: container up"
+	split_scenario L3 "$DRAIN_L3" /split
+else
+	bad "L3: container failed to start"; docker logs "$DRAIN_L3" 2>&1 | tail -5
+fi
+
+if start_classic "$DRAIN_L4" 10; then
+	ok "L4: container up"
+	split_scenario L4 "$DRAIN_L4" /split.php
+else
+	bad "L4: container failed to start"; docker logs "$DRAIN_L4" 2>&1 | tail -5
 fi
 
 # ── Scenario M: an await after the async pool has stopped ───

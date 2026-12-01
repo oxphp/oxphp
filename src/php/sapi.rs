@@ -19,7 +19,7 @@ use crate::php::request_decode::{header_field_value, parse_cookie_pairs, value_p
 use crate::php::response_spool::{self, Spool, Spooled};
 use crate::php::stream_wait::{NoRoom, StreamSender};
 use crate::plugin::php::{PluginNativeFunction, PluginNativeFunctionDef};
-use crate::types::{ScriptRequest, ScriptResponse};
+use crate::types::{ResponseCut, ScriptRequest, ScriptResponse, StreamChunk};
 
 /// Per-request response state consolidated in a single thread-local
 /// to avoid 3 separate TLS lookups + RefCell borrows on the hot path.
@@ -30,6 +30,10 @@ pub(crate) struct ResponseBuffers {
     pub(crate) status_code: u16,
     /// Whether the start of `output` has moved to a spool file.
     pub(crate) spooled: Spooled,
+    /// Whether the request failed: a fatal error, or an exception that left
+    /// the script or the worker handler. Kept apart from `status_code`, which
+    /// a stream has already sent and which the script may have set.
+    pub(crate) failed: bool,
 }
 
 impl ResponseBuffers {
@@ -39,6 +43,7 @@ impl ResponseBuffers {
             headers: PackedPairs::default(),
             status_code: 200,
             spooled: Spooled::InMemory,
+            failed: false,
         }
     }
 }
@@ -178,7 +183,7 @@ thread_local! {
     static WORKER_CANCEL_STATE: RefCell<Option<std::sync::Arc<crate::bridge::cancel::CancellationState>>> = const { RefCell::new(None) };
     /// Streaming body chunk sender — the PHP thread sends chunks through `flush_stream_chunk()`.
     /// Created lazily in `send_streaming_headers()` to avoid heap alloc for non-streaming requests.
-    static STREAM_TX: RefCell<Option<StreamSender<Bytes>>> = const { RefCell::new(None) };
+    static STREAM_TX: RefCell<Option<StreamSender<StreamChunk>>> = const { RefCell::new(None) };
     /// Worker mode: channel receiver for incoming requests.
     static WORKER_RX: RefCell<Option<crossbeam_channel::Receiver<WorkerIncomingRequest>>> = const { RefCell::new(None) };
     /// Worker mode: the end of this thread's `PhpThreadWaker` the wait for the
@@ -317,12 +322,12 @@ pub fn restore_request_errors(errors: Vec<crate::types::PhpScriptError>) {
 /// thread-global slot: another fiber's request running on the same worker thread
 /// would overwrite it, and this request's later chunks would then flow to the
 /// other client's body channel (and vice versa).
-pub fn take_stream_tx() -> Option<StreamSender<Bytes>> {
+pub fn take_stream_tx() -> Option<StreamSender<StreamChunk>> {
     STREAM_TX.with(|s| s.borrow_mut().take())
 }
 
 /// Restore a fiber's streaming chunk sender (counterpart of `take_stream_tx`).
-pub fn restore_stream_tx(tx: Option<StreamSender<Bytes>>) {
+pub fn restore_stream_tx(tx: Option<StreamSender<StreamChunk>>) {
     STREAM_TX.with(|s| *s.borrow_mut() = tx);
 }
 
@@ -720,6 +725,15 @@ pub fn parse_raw_headers(raw: &PackedPairs) -> HeaderMap {
     headers
 }
 
+/// How a stream ends for its client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResponseEnd {
+    Complete,
+    /// The transfer fails where the body stops: HTTP/1.1 closes the
+    /// connection before the terminating chunk, HTTP/2 resets the stream.
+    Cut,
+}
+
 /// Attempt to send the response early if `oxphp_bridge_is_finished()` is true
 /// and the sender hasn't been consumed yet. Returns true if response was sent.
 pub fn try_early_send() -> bool {
@@ -728,11 +742,15 @@ pub fn try_early_send() -> bool {
         return false;
     }
 
-    // If streaming is active, finish_request means "end the stream"
+    // If streaming is active, finish_request means "end the stream", as the
+    // request's end would: one a shutdown function finishes after a failure, or
+    // after the drain ended it, is cut.
     if unsafe { bindings::oxphp_bridge_is_streaming() } {
-        // Flush any remaining buffered output as a final chunk, then drop the
-        // sender to close the body channel → stream ends
-        finish_stream();
+        // SAFETY: reads the cancel cell the bridge holds for this thread's
+        // request, which the request keeps alive while its code runs; a null
+        // cell reads as no reason.
+        let reason = unsafe { bindings::oxphp_bridge_get_cancel_reason() };
+        finish_stream(stream_end_at_request_end(reason, request_failed()));
         return true;
     }
 
@@ -784,7 +802,7 @@ pub fn send_streaming_headers() -> bool {
         if let Some((start, tx)) = entry {
             // Create streaming channel on-demand — only when streaming actually starts.
             // This avoids a heap allocation for the vast majority of non-streaming requests.
-            let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel::<Bytes>(64);
+            let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel::<StreamChunk>(64);
             STREAM_TX.with(|s| {
                 *s.borrow_mut() = Some(StreamSender::new(chunk_tx));
             });
@@ -876,7 +894,7 @@ fn flush_stream_chunk(wait_here: bool, room_fd: &mut c_int) -> bool {
                 Err(NoRoom::Stopped) => return true,
             };
             let chunk = RESPONSE.with(|r| take_output(&mut r.borrow_mut().output));
-            room.send(chunk);
+            room.send(Ok(chunk));
         }
         cancel_stream_for_drain();
         false
@@ -940,38 +958,70 @@ pub fn set_stream_tokio_handle(handle: tokio::runtime::Handle) {
     let _ = STREAM_TOKIO_HANDLE.set(handle);
 }
 
-/// Send the output not flushed yet as the stream's last chunk, and close the
-/// stream. Called where the request does not wait for its client: once it is
-/// over — outside its fiber, on the scheduler's own stack in worker mode — and
-/// at oxphp_finish_request(), whose script goes on without it. So a queue with
-/// no room for that chunk gets it from a task that waits for the room in the
-/// request's place and closes the stream once it has sent it. Without a stream
-/// it does nothing.
-pub fn finish_stream() {
-    if flush_stream_chunk(false, &mut -1) {
-        let tx = STREAM_TX.with(|slot| slot.borrow_mut().take().map(StreamSender::into_sender));
-        let chunk = RESPONSE.with(|r| take_output(&mut r.borrow_mut().output));
-        if let Some(tx) = tx {
-            match STREAM_TOKIO_HANDLE.get() {
-                Some(handle) => {
-                    handle.spawn(async move {
-                        let _ = tx.send(chunk).await;
-                    });
-                }
-                None => {
-                    let _ = tx.blocking_send(chunk);
+/// Send the output not flushed yet as the stream's last chunk, then end the
+/// stream as `end` says: closed, or cut. Called where the request does not wait
+/// for its client: once it is over — outside its fiber, on the scheduler's own
+/// stack in worker mode — and where the script ends its response and goes on
+/// without it. So what finds no room in the queue is sent by a task that waits
+/// for the room in the request's place and ends the stream once it has. Without
+/// a stream it does nothing.
+pub fn finish_stream(end: ResponseEnd) {
+    let unsent = flush_stream_chunk(false, &mut -1);
+    let Some(tx) = STREAM_TX.with(|slot| slot.borrow_mut().take().map(StreamSender::into_sender))
+    else {
+        return;
+    };
+    let chunk = unsent.then(|| Ok(RESPONSE.with(|r| take_output(&mut r.borrow_mut().output))));
+    let cut = (end == ResponseEnd::Cut).then(|| Err(ResponseCut::error()));
+    let mut last = chunk.into_iter().chain(cut);
+    while let Some(item) = last.next() {
+        let item = match tx.try_send(item) {
+            Ok(()) => continue,
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return,
+            Err(tokio::sync::mpsc::error::TrySendError::Full(item)) => item,
+        };
+        let rest: Vec<StreamChunk> = std::iter::once(item).chain(last).collect();
+        match STREAM_TOKIO_HANDLE.get() {
+            Some(handle) => {
+                handle.spawn(async move {
+                    for item in rest {
+                        if tx.send(item).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            None => {
+                for item in rest {
+                    if tx.blocking_send(item).is_err() {
+                        break;
+                    }
                 }
             }
         }
+        return;
     }
-    close_stream();
 }
 
-/// Drop the STREAM_TX sender to close the body channel (signals stream end).
-fn close_stream() {
-    STREAM_TX.with(|slot| {
-        slot.borrow_mut().take();
-    });
+/// How a stream still open when its request ends ends for its client: cut
+/// short when the request failed or the server ended it by draining, complete
+/// otherwise. A failure before the headers went out gets an error status
+/// instead; once they have, the cut is all that keeps the client from taking
+/// what it received for the whole response.
+pub fn stream_end_at_request_end(cancel_reason: u8, failed: bool) -> ResponseEnd {
+    if failed || cancel_reason == crate::bridge::cancel::CancelReason::Shutdown as u8 {
+        ResponseEnd::Cut
+    } else {
+        ResponseEnd::Complete
+    }
+}
+
+/// Whether the request on this thread has failed: `ResponseBuffers::failed`, or
+/// in worker mode an exception that left the closure, which the request's end
+/// records only once its shutdown functions have run.
+pub fn request_failed() -> bool {
+    // SAFETY: reads this thread's own capture slot; no preconditions.
+    RESPONSE.with(|r| r.borrow().failed) || unsafe { bindings::oxphp_bridge_has_unhandled() }
 }
 
 /// Build request data from a ScriptRequest and store in thread-local.
@@ -2387,6 +2437,7 @@ pub fn clear_buffers() {
         resp.headers.reset();
         resp.status_code = 200;
         resp.spooled = Spooled::InMemory;
+        resp.failed = false;
     });
     // Drop any unconsumed early sender from a previous request.
     EARLY_TX.with(|slot| {
@@ -2402,8 +2453,8 @@ pub fn clear_buffers() {
     REQUEST_ERRORS.with(|errors| errors.borrow_mut().clear());
 }
 
-/// Stamp the fatal-error status onto `RESPONSE` unless it already holds a
-/// non-200 one.
+/// Record that the request failed, and stamp the fatal-error status onto
+/// `RESPONSE` unless it already holds a non-200 one.
 ///
 /// A recorded cancel reason picks the status; a client abort's 499 is only
 /// logged, since the connection is gone. A status the script set, with
@@ -2414,6 +2465,7 @@ pub fn clear_buffers() {
 pub fn set_fatal_error_status_if_default() {
     RESPONSE.with(|r| {
         let mut resp = r.borrow_mut();
+        resp.failed = true;
         if resp.status_code != 200 {
             return;
         }
@@ -3456,8 +3508,8 @@ unsafe extern "C" fn worker_send_callback() -> std::os::raw::c_int {
     // before that drain — its accumulated errors are a documented streaming
     // boundary and are dropped at teardown.) Also force a 500 — the worker path
     // can't drive status off `ctx.handler_failed` (it is never set on the fiber
-    // path). For an already-streaming response the status is committed on the
-    // wire, so this only takes effect if the script had not set one yet.
+    // path). A stream's status is already on the wire, but the failure this
+    // records cuts the stream below.
     if let Some(exc) = pop_worker_unhandled_exception() {
         // This capture bypassed oxphp_error_cb, so emit the same error-level log
         // the traditional fatal path produces — otherwise a worker 500 is silent.
@@ -3481,9 +3533,12 @@ unsafe extern "C" fn worker_send_callback() -> std::os::raw::c_int {
         set_fatal_error_status_if_default();
     }
 
-    // If streaming was active, close the stream
+    // A started stream ends here, complete or cut.
     if bindings::oxphp_bridge_is_streaming() {
-        finish_stream();
+        finish_stream(stream_end_at_request_end(
+            bindings::oxphp_bridge_get_cancel_reason(),
+            request_failed(),
+        ));
         // If early TX was already consumed by streaming headers, we're done
         if was_early_sent() {
             #[cfg(feature = "plugin-profiler")]
@@ -6496,6 +6551,42 @@ mod tests {
         }
 
         unsafe { bindings::oxphp_bridge_set_cancel_ptr(std::ptr::null()) };
+    }
+
+    #[test]
+    fn a_failure_is_recorded_whatever_the_status_until_the_buffers_clear() {
+        let _g = FATAL_STATUS_LOCK.lock().unwrap();
+        // SAFETY: null is the bridge's "no request" cell, which it reads as no
+        // cancel reason and never dereferences.
+        unsafe { bindings::oxphp_bridge_set_cancel_ptr(std::ptr::null()) };
+        clear_buffers();
+        assert!(!request_failed());
+        // A status the script set already decides the answer, so it must not
+        // decide whether the request failed.
+        RESPONSE.with(|r| r.borrow_mut().status_code = 201);
+        set_fatal_error_status_if_default();
+        assert!(request_failed());
+        clear_buffers();
+        assert!(!request_failed());
+    }
+
+    #[test]
+    fn a_stream_is_cut_when_its_request_failed_or_the_drain_ended_it() {
+        use crate::bridge::cancel::CancelReason;
+        for (reason, failed, end) in [
+            (CancelReason::None, false, ResponseEnd::Complete),
+            (CancelReason::None, true, ResponseEnd::Cut),
+            (CancelReason::Timeout, true, ResponseEnd::Cut),
+            (CancelReason::ClientAbort, false, ResponseEnd::Complete),
+            (CancelReason::Shutdown, false, ResponseEnd::Cut),
+            (CancelReason::Shutdown, true, ResponseEnd::Cut),
+        ] {
+            assert_eq!(
+                stream_end_at_request_end(reason as u8, failed),
+                end,
+                "{reason:?}, failed: {failed}"
+            );
+        }
     }
 
     #[test]

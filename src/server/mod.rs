@@ -35,6 +35,12 @@ pub enum ConnectionEnd {
     ClientGone,
     /// A deadline of ours fired — the peer was too slow, or sent nothing.
     Timeout,
+    /// A response was cut short on purpose (`ResponseCut`): its request failed
+    /// after the headers had gone out, or the drain ended its stream. The
+    /// client learns of it from the transfer failing; a script failure behind
+    /// it is logged where it was raised. Only HTTP/1.1 ends a connection this
+    /// way: HTTP/2 resets the stream and keeps the connection.
+    Cut,
     /// Anything else, including everything unrecognised.
     Fault,
 }
@@ -71,6 +77,14 @@ pub fn classify_connection_end(err: &(dyn std::error::Error + 'static)) -> Conne
             }
         }
         if let Some(io) = e.downcast_ref::<std::io::Error>() {
+            // `source()` of an `io::Error` skips the error it wraps, so the
+            // marker is looked for here rather than one link down.
+            if io
+                .get_ref()
+                .is_some_and(|inner| inner.is::<crate::types::ResponseCut>())
+            {
+                return ConnectionEnd::Cut;
+            }
             use std::io::ErrorKind::*;
             match io.kind() {
                 TimedOut => return ConnectionEnd::Timeout,

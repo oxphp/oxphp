@@ -162,6 +162,10 @@ oxphp_worker(function () {
             require __DIR__ . '/ending.php';
             return;
 
+        case '/split': // stream the soft drain ends at a write, with no error
+            require __DIR__ . '/split.php';
+            return;
+
         case '/flood': // stream for a client that reads nothing: its flush
                        // waits for room in its queue, and the soft drain must
                        // end it there

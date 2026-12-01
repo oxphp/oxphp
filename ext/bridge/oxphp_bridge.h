@@ -811,6 +811,8 @@ char *oxphp_bridge_pop_unhandled_message(size_t *out_len);
 char *oxphp_bridge_pop_unhandled_trace(size_t *out_len);
 char *oxphp_bridge_pop_unhandled_file(size_t *out_len);
 uint32_t oxphp_bridge_get_unhandled_line(void);
+/* Whether a capture is set and not yet popped. */
+bool oxphp_bridge_has_unhandled(void);
 void oxphp_bridge_clear_unhandled(void);
 
 /* Per-fiber save/restore of the active capture. The scheduler parks a suspended
