@@ -505,10 +505,11 @@ fn large_last_chunk() -> Bytes {
         .into()
 }
 
-/// Of a last chunk the socket cannot take at once, hyper's one flush before
-/// the cut gets out only a prefix, and how long a prefix depends on the
-/// socket's buffer. Whatever arrives, the client still sees the cut rather
-/// than a complete end, and nothing but the chunk's own bytes in order.
+/// hyper's one flush before the cut gets out what the socket's send buffer
+/// takes at once: a prefix of this chunk on a macOS loopback, all of it where
+/// the buffer is larger. Whatever arrives, the client still sees the cut
+/// rather than a complete end, and nothing but the chunk as hyper frames it,
+/// in order.
 #[tokio::test]
 async fn a_cut_after_a_large_last_chunk_still_closes_without_the_last_chunk() {
     use tokio::io::AsyncReadExt;
@@ -553,14 +554,20 @@ async fn a_cut_after_a_large_last_chunk_still_closes_without_the_last_chunk() {
         .position(|w| w == b"\r\n\r\n")
         .expect("no response head")
         + 4;
-    let chunk_size = format!("{:x}\r\n", sent.len());
-    let body = received[head_end..]
-        .strip_prefix(chunk_size.as_bytes())
-        .expect("the chunk's size line is missing");
-    assert!(!body.is_empty(), "nothing of the chunk arrived");
+    // The chunk on the wire: its size line, its data and the CRLF closing it.
+    let size_line = format!("{:x}\r\n", sent.len());
+    let framed = [size_line.as_bytes(), &sent[..], b"\r\n"].concat();
+    let body = &received[head_end..];
     assert!(
-        body.len() <= sent.len() && sent.starts_with(body),
-        "what arrived is not a prefix of the chunk"
+        body.len() > size_line.len(),
+        "nothing of the chunk arrived: {} bytes after the head",
+        body.len()
+    );
+    assert!(
+        framed.starts_with(body),
+        "what arrived is not a prefix of the chunk: {} bytes of {}",
+        body.len(),
+        framed.len()
     );
     assert!(
         !received.ends_with(b"0\r\n\r\n"),
