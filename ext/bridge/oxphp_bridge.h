@@ -836,6 +836,12 @@ void oxphp_bridge_install_throw_hook(void);
 const char *oxphp_bridge_peek_thrown_class(size_t *out_len);
 void oxphp_bridge_clear_thrown_class(void);
 
+/* Marks the request on the calling thread as failed, through a callback Rust
+ * sets once before any PHP thread runs; a no-op until then. */
+typedef void (*oxphp_request_failed_fn_t)(void);
+void oxphp_bridge_set_request_failed_callback(oxphp_request_failed_fn_t fn);
+void oxphp_bridge_mark_request_failed(void);
+
 typedef void (*oxphp_decorator_register_php_fn_t)(
     const char *class_name,
     uint32_t targets

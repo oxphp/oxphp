@@ -434,6 +434,10 @@ extern "C" {
     /// right after copying the class of an Uncaught `E_ERROR` fatal.
     pub fn oxphp_bridge_clear_thrown_class();
 
+    /// Set the callback that marks the request on the calling thread as failed.
+    /// Call once, before any PHP thread runs.
+    pub fn oxphp_bridge_set_request_failed_callback(f: Option<unsafe extern "C" fn()>);
+
     // ─── SAPI response code ─────────────────────────────
     pub fn oxphp_bridge_get_response_code() -> c_int;
 

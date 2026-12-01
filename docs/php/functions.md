@@ -331,7 +331,7 @@ oxphp_stream_start(): bool
 
 Puts the current request in streaming mode without sending anything. The status and headers go out with the request's first flush — `flush()`, `oxphp_stream_flush()`, `oxphp_finish_request()`, or the flush PHP makes after each write under `ob_implicit_flush()` — and each later flush sends the output written since as an HTTP chunk.
 
-Until that first flush the request is answered as any other. `header()` and `http_response_code()` work until output first leaves PHP's output buffers, as under any server. A request that ends, or fails, before its first flush gets an ordinary response: with a `Content-Length`, compressed as any other response is, and with the status a failure gives it, such as a 500 for an uncaught exception.
+Until that first flush the request is answered as any other. `header()` and `http_response_code()` work until output first leaves PHP's output buffers, as under any server. A request that ends, or fails, before its first flush gets an ordinary response: with a `Content-Length`, compressed as any other response is, and with the status a failure gives it, such as a 500 for an uncaught exception. If code that runs after the failure flushes, such as a shutdown function, the response goes out as a stream instead, which can be cut short: see [When a stream fails](../features/sse.md#when-a-stream-fails).
 
 Use it for a response written as it is produced whose `Content-Type` is not `text/event-stream` — which enters streaming mode by itself — such as a CSV export or a large JSON document. Calling it again does nothing.
 
@@ -365,7 +365,7 @@ Activates streaming mode and flushes any buffered output to the client as an HTT
 
 **Returns:** `true` on success, `false` if `oxphp_finish_request()` was already called.
 
-> **Note:** A request that fails once its stream's headers have gone out — on a fatal error, or an exception that leaves the script (outside worker mode, not one a `set_exception_handler()` handler takes) — has its transfer cut short rather than ended as complete; `exit()` is not a failure and ends it as complete. See [When a stream fails](../features/sse.md#when-a-stream-fails).
+> **Note:** A request that fails once its stream's headers have gone out — on a fatal error, or an exception that leaves the script, whether or not a `set_exception_handler()` handler then takes it — has its transfer cut short rather than ended as complete; `exit()` is not a failure and ends it as complete. See [When a stream fails](../features/sse.md#when-a-stream-fails).
 
 > **Note:** Streaming mode is also entered by [`oxphp_stream_start()`](#oxphp_stream_start), which sends nothing, and automatically when PHP sets `Content-Type: text/event-stream`. In either case you can use PHP's built-in `flush()`, but call `ob_end_flush()` first to bypass PHP's output buffering layer.
 
