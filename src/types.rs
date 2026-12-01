@@ -45,13 +45,15 @@ impl ResponseCut {
 /// Over HTTP/1.1 the body is polled by the connection's own loop, which
 /// flushes after a poll that finds the body pending — except the poll it makes
 /// right after a flush, after which it returns without flushing again. Of two
-/// pending polls in a row one is always followed by a flush, which gets the
-/// chunk out unless the client is too slow to take it. Over HTTP/2 the body is
-/// polled by a task of its own, and the reset drops every frame of the stream
-/// still queued, its response headers included: the two polls yield to the
-/// scheduler twice, which on an idle runtime lets the connection's task write
-/// them first and on a busy one need not. The cut is only delayed, never
-/// dropped.
+/// pending polls in a row one is always followed by a flush. That flush is a
+/// single attempt and writes what the socket takes at once: a chunk that fits
+/// arrives whole, and of a larger one, or of output a slow client has not yet
+/// read, the rest is lost with the cut. Over HTTP/2 the body is polled by a
+/// task of its own, and the reset drops every frame of the stream still
+/// queued, its response headers included: the two polls yield to the scheduler
+/// twice, which on an idle runtime lets the connection's task write the headers
+/// and the first DATA frame, and on a busy one need not. The cut is only
+/// delayed, never dropped.
 pub fn receive_chunks(
     rx: tokio::sync::mpsc::Receiver<StreamChunk>,
 ) -> impl futures_util::Stream<Item = StreamChunk> + Send + Unpin + 'static {

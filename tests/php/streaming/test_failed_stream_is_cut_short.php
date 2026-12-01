@@ -11,11 +11,11 @@ require_once __DIR__ . '/stream_probe.php';
 // before the terminating chunk (curl error 18), over HTTP/2 the stream is
 // reset (curl error 92) and the connection stays up — and so is one that a
 // shutdown function then ends with oxphp_finish_request(). Over HTTP/1.1 what
-// was written before the failure reaches the client first; over HTTP/2 the
-// reset drops what the stream still has queued, which on a busy server can be
-// its headers as well, so only the cut is certain there. A failure before the
-// headers went out is answered with 500 instead, and a script that calls
-// exit() ends its stream as complete. An exception that a
+// was written before the failure, short here, reaches the client first; over
+// HTTP/2 the reset drops what the stream still has queued, which on a busy
+// server can be its headers as well, so only the cut is certain there. A
+// failure before the headers went out is answered with 500 instead, and a
+// script that calls exit() ends its stream as complete. An exception that a
 // set_exception_handler() handler then takes still left the script, so it cuts
 // the stream too, though PHP counts it as handled; one that leaves an included
 // file and that the script catches does not. Nor does one after which the

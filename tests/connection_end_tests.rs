@@ -430,8 +430,8 @@ async fn the_chunk_before_a_cut_arriving_mid_write_still_goes_out() {
 
 /// Over HTTP/2 the same cut resets the stream and leaves the connection up,
 /// and the client's next request goes out on the same connection. On an idle
-/// runtime, as here, what was written before the cut reaches the client first;
-/// a busy one can let the reset discard it.
+/// runtime, as here, a short write before the cut reaches the client first; a
+/// busy one can let the reset discard it.
 #[tokio::test]
 async fn a_cut_response_resets_its_http2_stream_after_the_data_before_it() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -494,4 +494,149 @@ async fn a_cut_response_resets_its_http2_stream_after_the_data_before_it() {
         whole.extend_from_slice(&chunk.expect("an uncut response was reset"));
     }
     assert_eq!(whole, b"partial");
+}
+
+/// A last chunk larger than the socket takes at once, as a script's last
+/// write can be: 400 KiB, past what a macOS loopback socket took in one flush.
+fn large_last_chunk() -> Bytes {
+    (0..409_600u32)
+        .map(|i| b'a' + (i % 26) as u8)
+        .collect::<Vec<u8>>()
+        .into()
+}
+
+/// Of a last chunk the socket cannot take at once, hyper's one flush before
+/// the cut gets out only a prefix, and how long a prefix depends on the
+/// socket's buffer. Whatever arrives, the client still sees the cut rather
+/// than a complete end, and nothing but the chunk's own bytes in order.
+#[tokio::test]
+async fn a_cut_after_a_large_last_chunk_still_closes_without_the_last_chunk() {
+    use tokio::io::AsyncReadExt;
+
+    let sent = large_last_chunk();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let chunk = sent.clone();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let service = service_fn(move |_req: Request<Incoming>| {
+            let chunk = chunk.clone();
+            async move {
+                let (chunks, body) = tokio::sync::mpsc::channel(2);
+                chunks.send(Ok(chunk)).await.unwrap();
+                chunks
+                    .send(Err(oxphp::types::ResponseCut::error()))
+                    .await
+                    .unwrap();
+                Ok::<_, Infallible>(Response::new(oxphp::types::stream_body(Bytes::new(), body)))
+            }
+        });
+        let result = hyper::server::conn::http1::Builder::new()
+            .serve_connection(TokioIo::new(stream), service)
+            .await;
+        let _ = tx.send(result);
+    });
+
+    let mut sock = TcpStream::connect(addr).await.unwrap();
+    sock.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    let mut received = Vec::new();
+    // A reset rather than a close still leaves what was read in `received`.
+    let _ = tokio::time::timeout(Duration::from_secs(5), sock.read_to_end(&mut received))
+        .await
+        .expect("the connection stayed open after the cut");
+
+    let head_end = received
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("no response head")
+        + 4;
+    let chunk_size = format!("{:x}\r\n", sent.len());
+    let body = received[head_end..]
+        .strip_prefix(chunk_size.as_bytes())
+        .expect("the chunk's size line is missing");
+    assert!(!body.is_empty(), "nothing of the chunk arrived");
+    assert!(
+        body.len() <= sent.len() && sent.starts_with(body),
+        "what arrived is not a prefix of the chunk"
+    );
+    assert!(
+        !received.ends_with(b"0\r\n\r\n"),
+        "the body ended as complete"
+    );
+
+    let err = rx
+        .await
+        .unwrap()
+        .expect_err("the cut ended the connection cleanly");
+    let boxed: oxphp::types::BoxError = Box::new(err);
+    assert_eq!(
+        oxphp::server::classify_connection_end(boxed.as_ref()),
+        oxphp::server::ConnectionEnd::Cut
+    );
+}
+
+/// The same over HTTP/2, where the reset drops the frames still queued: the
+/// client gets a prefix of the chunk, then the reset, never the stream's end.
+#[tokio::test]
+async fn a_cut_after_a_large_last_chunk_still_resets_its_http2_stream() {
+    let sent = large_last_chunk();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let chunk = sent.clone();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let service = service_fn(move |_req: Request<Incoming>| {
+            let chunk = chunk.clone();
+            async move {
+                let (chunks, body) = tokio::sync::mpsc::channel(2);
+                chunks.send(Ok(chunk)).await.unwrap();
+                chunks
+                    .send(Err(oxphp::types::ResponseCut::error()))
+                    .await
+                    .unwrap();
+                Ok::<_, Infallible>(Response::new(oxphp::types::stream_body(Bytes::new(), body)))
+            }
+        });
+        let _ = hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+            .serve_connection(TokioIo::new(stream), service)
+            .await;
+    });
+
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let (mut client, conn) = h2::client::handshake(tcp).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let request = Request::get("http://localhost/").body(()).unwrap();
+    let (response, _) = client.send_request(request, true).unwrap();
+    let mut body = tokio::time::timeout(Duration::from_secs(5), response)
+        .await
+        .unwrap()
+        .expect("the reset took the response headers too, as it can on a busy runtime")
+        .into_body();
+
+    let mut received = Vec::new();
+    let end = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match body.data().await {
+                Some(Ok(data)) => {
+                    let _ = body.flow_control().release_capacity(data.len());
+                    received.extend_from_slice(&data);
+                }
+                Some(Err(e)) => return Some(e),
+                None => return None,
+            }
+        }
+    })
+    .await
+    .expect("the stream stayed open after the cut")
+    .expect("the stream ended as complete");
+    assert!(end.is_reset(), "not a reset: {end}");
+    assert!(
+        received.len() <= sent.len() && sent.starts_with(&received),
+        "what arrived is not a prefix of the chunk"
+    );
 }
