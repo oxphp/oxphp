@@ -198,6 +198,10 @@ streaming/test_stream_start_sends_the_first_write_while_the_script_runs
 streaming/test_stream_finish_request_ends_the_stream
 streaming/test_stream_tail_after_the_last_flush_arrives
 
+# A stream whose request fails after its headers have gone out is cut short.
+# The test is the client, so the response runs on the profile's other worker.
+streaming/test_failed_stream_is_cut_short
+
 # Last in the file on purpose: the gauge is written at the end of a request, so
 # a worker only has one to report once it has served something. By here the pool
 # has served the whole suite.

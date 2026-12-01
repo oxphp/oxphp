@@ -204,7 +204,7 @@ struct FiberTlsSlot {
     /// another streaming request on this worker thread would overwrite it and
     /// this request's later chunks would flow to the other client's body channel.
     #[cfg(feature = "php")]
-    stream_tx: Option<super::stream_wait::StreamSender<bytes::Bytes>>,
+    stream_tx: Option<super::stream_wait::StreamSender<crate::types::StreamChunk>>,
     /// This request's SAPI data (`REQUEST_DATA`): its path, headers, cookies,
     /// query, body and the strings `SG(request_info)` points at. Thread-global
     /// like the rest, and rewritten by every request the scheduler accepts — so

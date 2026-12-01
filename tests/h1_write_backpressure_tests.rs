@@ -47,14 +47,14 @@ struct StreamingExecutor {
 impl ScriptExecutor for StreamingExecutor {
     fn execute(&self, request: ScriptRequest) -> ExecuteResult {
         request.cancel_state.mark_taken();
-        let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(CHANNEL_CAPACITY);
+        let (tx, rx) = tokio::sync::mpsc::channel::<oxphp::types::StreamChunk>(CHANNEL_CAPACITY);
         let handed_over = Arc::clone(&self.handed_over);
         std::thread::spawn(move || {
             // One allocation shared by every chunk: whatever the test process
             // grows by is the HTTP layer's own buffering.
             let chunk = Bytes::from(vec![b'x'; CHUNK]);
             for _ in 0..TOTAL_CHUNKS {
-                if tx.blocking_send(chunk.clone()).is_err() {
+                if tx.blocking_send(Ok(chunk.clone())).is_err() {
                     return;
                 }
                 handed_over.fetch_add(1, Ordering::SeqCst);

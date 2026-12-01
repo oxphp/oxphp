@@ -17,7 +17,7 @@ function stream_probe_marker(string $token): string
  * Fetches $path from this server over HTTP/1.1 or, over cleartext, HTTP/2,
  * handing the body received so far to $onBody each time more of it arrives.
  *
- * @return array{status: int, headers: array<string, string>, body: string, error: string}
+ * @return array{status: int, headers: array<string, string>, body: string, error: string, errno: int}
  */
 function stream_probe_fetch(string $path, int $httpVersion, ?callable $onBody = null): array
 {
@@ -51,6 +51,7 @@ function stream_probe_fetch(string $path, int $httpVersion, ?callable $onBody = 
         'headers' => $headers,
         'body' => $body,
         'error' => curl_error($ch),
+        'errno' => curl_errno($ch),
     ];
 }
 

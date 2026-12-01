@@ -308,7 +308,7 @@ pub fn refusal() -> (Bytes, HeaderMap, u16) {
 pub fn body(
     spool: Option<Box<Spool>>,
     tail: Bytes,
-    rx: Option<tokio::sync::mpsc::Receiver<Bytes>>,
+    rx: Option<tokio::sync::mpsc::Receiver<crate::types::StreamChunk>>,
 ) -> ResponseBody {
     let Some(spool) = spool else {
         return match rx {
@@ -336,11 +336,7 @@ pub fn body(
         .chain(futures_util::stream::iter(
             (!tail.is_empty()).then_some(Ok(tail)),
         ))
-        .chain(
-            futures_util::stream::iter(rx)
-                .flat_map(tokio_stream::wrappers::ReceiverStream::new)
-                .map(Ok),
-        )
+        .chain(futures_util::stream::iter(rx).flat_map(crate::types::receive_chunks))
         .map(|chunk| chunk.map(Frame::data));
     ResponseBody::boxed(SpooledBody {
         inner: ResponseBody::boxed(StreamBody::new(frames)),
@@ -666,7 +662,7 @@ mod tests {
         append(&mut spooled, &mut output, b"0123456789", &config);
         append(&mut spooled, &mut output, b"ab", &config);
         let (tx, rx) = tokio::sync::mpsc::channel(4);
-        tx.send(Bytes::from_static(b"cd")).await.unwrap();
+        tx.send(Ok(Bytes::from_static(b"cd"))).await.unwrap();
         drop(tx);
 
         let spool = spooled.take(&mut output, &config);
@@ -682,7 +678,7 @@ mod tests {
         let mut output = Vec::new();
         append(&mut spooled, &mut output, &[1u8; 100], &config);
         let (tx, rx) = tokio::sync::mpsc::channel(4);
-        tx.send(Bytes::from_static(b"cd")).await.unwrap();
+        tx.send(Ok(Bytes::from_static(b"cd"))).await.unwrap();
 
         let spool = spooled.take(&mut output, &config);
         let mut body = body(spool, Bytes::new(), Some(rx));

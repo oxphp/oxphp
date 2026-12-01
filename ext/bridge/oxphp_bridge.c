@@ -5123,6 +5123,10 @@ uint32_t oxphp_bridge_get_unhandled_line(void) {
     return unhandled_exc.line;
 }
 
+bool oxphp_bridge_has_unhandled(void) {
+    return unhandled_exc.cls != NULL;
+}
+
 void oxphp_bridge_clear_unhandled(void) {
     free(unhandled_exc.cls);   unhandled_exc.cls = NULL;   unhandled_exc.cls_len = 0;
     free(unhandled_exc.msg);   unhandled_exc.msg = NULL;   unhandled_exc.msg_len = 0;

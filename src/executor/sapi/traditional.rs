@@ -590,9 +590,13 @@ fn execute_request(
     drop(request_open);
 
     // If the response was already sent early (finish_request or streaming), we're done,
-    // once a stream has its last chunk — what the script wrote after its last flush.
+    // once a stream has its last chunk — what the script wrote after its last flush —
+    // and its end, complete or cut.
     if sapi::was_early_sent() {
-        sapi::finish_stream();
+        sapi::finish_stream(sapi::stream_end_at_request_end(
+            request.cancel_state.get() as u8,
+            sapi::request_failed(),
+        ));
         sapi::clear_buffers();
         return Ok(None);
     }

@@ -210,7 +210,7 @@ Flushes the response to the client and continues PHP execution in the background
 
 > **Note:** The PHP worker thread remains occupied until the script finishes. Keep background work short or offload heavy processing to a queue.
 
-In streaming mode it ends the stream: the output not flushed yet goes out as the last chunk, and the client sees the response end while the script goes on. It does not wait for the client to read that chunk.
+In streaming mode it ends the stream: the output not flushed yet goes out as the last chunk, and the client sees the response end while the script goes on — unless the request has already failed, in a shutdown function for instance, or the server's drain has ended it: then the stream is cut short (see [When a stream fails](../features/sse.md#when-a-stream-fails)). It does not wait for the client to read that chunk.
 
 **Example:**
 
@@ -364,6 +364,8 @@ oxphp_stream_flush(): bool
 Activates streaming mode and flushes any buffered output to the client as an HTTP chunk. The first flush of a stream sends its HTTP headers: after it `header()` has no effect, `headers_sent()` returns `true`, and a callback set with `header_register_callback()` has run. Each subsequent call flushes output written since the last flush.
 
 **Returns:** `true` on success, `false` if `oxphp_finish_request()` was already called.
+
+> **Note:** A request that fails once its stream's headers have gone out — on a fatal error, or an exception that leaves the script (outside worker mode, not one a `set_exception_handler()` handler takes) — has its transfer cut short rather than ended as complete; `exit()` is not a failure and ends it as complete. See [When a stream fails](../features/sse.md#when-a-stream-fails).
 
 > **Note:** Streaming mode is also entered by [`oxphp_stream_start()`](#oxphp_stream_start), which sends nothing, and automatically when PHP sets `Content-Type: text/event-stream`. In either case you can use PHP's built-in `flush()`, but call `ob_end_flush()` first to bypass PHP's output buffering layer.
 
