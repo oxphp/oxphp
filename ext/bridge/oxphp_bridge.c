@@ -5235,6 +5235,18 @@ void oxphp_bridge_install_throw_hook(void) {
     zend_throw_exception_hook = oxphp_throw_exception_hook;
 }
 
+static oxphp_request_failed_fn_t rust_request_failed = NULL;
+
+void oxphp_bridge_set_request_failed_callback(oxphp_request_failed_fn_t fn) {
+    rust_request_failed = fn;
+}
+
+void oxphp_bridge_mark_request_failed(void) {
+    if (rust_request_failed) {
+        rust_request_failed();
+    }
+}
+
 /* Borrow the most-recent thrown class (length-delimited, NUL-inclusive). NULL
  * when none has been thrown. Valid until the next throw overwrites it — the Rust
  * error callback copies it synchronously while recording the Uncaught fatal. */

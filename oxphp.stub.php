@@ -228,11 +228,11 @@ function oxphp_stream_start(): bool {}
  * which sends nothing, and when PHP sets Content-Type: text/event-stream.
  *
  * A request that fails once the headers have gone out — a fatal error, or an
- * exception that leaves the script (in worker mode, the worker closure) and,
- * outside worker mode, is not taken by a set_exception_handler() handler — has
- * its transfer cut short so the client does not take it for complete: the
- * HTTP/1.1 connection closes before the chunk that ends the body, the HTTP/2
- * stream is reset. exit() is not a failure and ends the stream as complete.
+ * exception that leaves the script (in worker mode, the worker closure), even
+ * one a set_exception_handler() handler then takes — has its transfer cut
+ * short so the client does not take it for complete: the HTTP/1.1 connection
+ * closes before the chunk that ends the body, the HTTP/2 stream is reset.
+ * exit() is not a failure and ends the stream as complete.
  *
  * Returns false if oxphp_finish_request() was already called.
  *

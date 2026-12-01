@@ -2174,6 +2174,17 @@ pub unsafe fn install_error_cb() {
     // path's "Uncaught …" fatal can report the true `exception.type` without
     // parsing it out of the (partly user-controlled) fatal text.
     crate::php::bindings::oxphp_bridge_install_throw_hook();
+    // An exception that leaves the script fails its request even when a handler
+    // set with set_exception_handler() then takes it, and so raises no error.
+    crate::php::bindings::oxphp_bridge_set_request_failed_callback(Some(
+        mark_request_failed_callback,
+    ));
+}
+
+/// FFI callback: an exception left the script running on this thread once its
+/// status could no longer change.
+unsafe extern "C" fn mark_request_failed_callback() {
+    RESPONSE.with(|r| r.borrow_mut().failed = true);
 }
 
 /// Map PHP error type constant to (tracing level, human-readable name).

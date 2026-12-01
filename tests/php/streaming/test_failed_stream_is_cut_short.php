@@ -15,10 +15,12 @@ require_once __DIR__ . '/stream_probe.php';
 // reset drops what the stream still has queued, which on a busy server can be
 // its headers as well, so only the cut is certain there. A failure before the
 // headers went out is answered with 500 instead, and a script that calls
-// exit() ends its stream as complete. So does one whose exception a
-// set_exception_handler() handler takes, outside worker mode: PHP counts that
-// exception as handled. In worker mode it still leaves the oxphp_worker()
-// closure, and the server sees it.
+// exit() ends its stream as complete. An exception that a
+// set_exception_handler() handler then takes still left the script, so it cuts
+// the stream too, though PHP counts it as handled; one that leaves an included
+// file and that the script catches does not. Nor does one after which the
+// handler can still set the status: its error page goes out with it. In worker
+// mode that handler is never given an exception that leaves the closure.
 //
 // The test is the client, so the inner request runs on another worker.
 
@@ -28,7 +30,7 @@ $protocols = ['h1' => [CURL_HTTP_VERSION_1_1, 18], 'h2' => [CURL_HTTP_VERSION_2_
 $fixture = '/tests/streaming/fixture_failed_stream.php';
 
 foreach ($protocols as $proto => [$version, $cut]) {
-    foreach (['throw', 'timeout', 'memory', 'finish'] as $mode) {
+    foreach (['throw', 'timeout', 'memory', 'finish', 'handled'] as $mode) {
         $r = stream_probe_fetch("$fixture?mode=$mode", $version);
         $label = "$mode over $proto";
         $t->assertSame("$label: the transfer is cut short", $r['errno'], $cut);
@@ -42,16 +44,25 @@ foreach ($protocols as $proto => [$version, $cut]) {
     $t->assertSame("exit over $proto: ends the stream as complete", $r['errno'], 0);
     $t->assertSame("exit over $proto: with all it wrote", $r['body'], "a\nb\n");
 
+    $r = stream_probe_fetch("$fixture?mode=caught", $version);
+    $t->assertSame("caught over $proto: an exception caught in the script does not cut it", $r['errno'], 0);
+    $t->assertSame("caught over $proto: with all it wrote", $r['body'], "a\nb\n");
+
+    if (!oxphp_is_worker()) {
+        $r = stream_probe_fetch("$fixture?mode=rendered", $version);
+        $t->assertSame("rendered over $proto: the handler's error page is not cut", $r['errno'], 0);
+        $t->assertSame("rendered over $proto: with its status", $r['status'], 500);
+        $t->assertSame("rendered over $proto: and its body", $r['body'], "a\nb\nerror page\n");
+
+        foreach (['stuck' => 'PHP sent the headers', 'early' => 'the stream sent the headers'] as $late => $why) {
+            $r = stream_probe_fetch("$fixture?mode=$late", $version);
+            $t->assertSame("$late over $proto: cut short, since $why before the handler ran", $r['errno'], $cut);
+        }
+    }
+
     $r = stream_probe_fetch("$fixture?mode=unsent", $version);
     $t->assertSame("unsent over $proto: a failure before the headers is not cut", $r['errno'], 0);
     $t->assertSame("unsent over $proto: it is answered with 500", $r['status'], 500);
-
-    $r = stream_probe_fetch("$fixture?mode=handled", $version);
-    $t->assertSame(
-        "handled over $proto: " . (oxphp_is_worker() ? 'cut short in worker mode' : 'complete outside worker mode'),
-        $r['errno'],
-        oxphp_is_worker() ? $cut : 0,
-    );
 }
 
 // The reset ends one stream, not the connection: the next request on the same

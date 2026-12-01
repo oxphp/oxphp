@@ -7,10 +7,16 @@ declare(strict_types=1);
 // Writes "a\n", flushed as a stream with status 201, and "b\n", not flushed,
 // then ends as ?mode= says: throw (an uncaught exception), timeout (the time
 // limit runs out), memory (the memory limit runs out), exit, handled (an
-// exception a set_exception_handler() handler takes), or finish (an uncaught
-// exception, after which a shutdown function calls oxphp_finish_request()).
+// exception a set_exception_handler() handler takes), finish (an uncaught
+// exception, after which a shutdown function calls oxphp_finish_request()), or
+// caught (an exception that leaves an included file and that the script catches
+// before it returns).
 // ?mode=unsent starts a stream with oxphp_stream_start(), flushes nothing, and
-// throws.
+// throws. rendered, stuck and early do the same, and a set_exception_handler()
+// handler answers with 500 and an error page it flushes: rendered writes into
+// an output buffer, so the handler can still set the status; stuck writes
+// without one, so PHP has sent the headers and refuses it; early also flushes
+// the stream before writing, so the client has them.
 
 $mode = (string) ($_GET['mode'] ?? '');
 
@@ -18,13 +24,24 @@ $mode = (string) ($_GET['mode'] ?? '');
 // test compares the body exactly.
 ini_set('display_errors', '0');
 
-if ($mode === 'unsent') {
+$rendering = in_array($mode, ['rendered', 'stuck', 'early'], true);
+$unsent = $mode === 'unsent' || $rendering;
+if ($mode === 'rendered' || $mode === 'early') {
+    ob_start();
+}
+while ($mode === 'stuck' && ob_get_level() > 0) {
+    ob_end_flush();
+}
+if ($unsent) {
     oxphp_stream_start();
 } else {
     http_response_code(201);
 }
+if ($mode === 'early') {
+    oxphp_stream_flush();
+}
 echo "a\n";
-if ($mode !== 'unsent') {
+if (!$unsent) {
     oxphp_stream_flush();
 }
 echo "b\n";
@@ -44,11 +61,25 @@ if ($mode === 'memory') {
 if ($mode === 'exit') {
     exit;
 }
+if ($mode === 'caught') {
+    try {
+        include __DIR__ . '/fixture_failed_stream_include.php';
+    } catch (RuntimeException) {
+    }
+    return;
+}
 if ($mode === 'finish') {
     register_shutdown_function('oxphp_finish_request');
 }
 if ($mode === 'handled') {
     set_exception_handler(static function (Throwable $e): void {
+    });
+}
+if ($rendering) {
+    set_exception_handler(static function (Throwable $e): void {
+        http_response_code(500);
+        echo "error page\n";
+        oxphp_stream_flush();
     });
 }
 throw new RuntimeException('the stream failed');
