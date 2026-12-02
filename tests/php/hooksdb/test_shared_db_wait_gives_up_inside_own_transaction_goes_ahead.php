@@ -13,9 +13,10 @@ $t = new TestCase('shared_db_wait_gives_up_inside_own_transaction_goes_ahead', '
 // transaction the holder begins next is the holder's, and refused again.
 //
 // The first call of each round waits out the bound, the startup
-// default_socket_timeout, two seconds in this image. The rest run in a userland
-// fiber, where the wait gives up at once, so the three rounds fit in the runner's
-// timeout; both kinds of give-up take the same branch.
+// default_socket_timeout, two seconds in this image. The statement after it is
+// made the same way and must not wait at all: the transaction open is its own.
+// The rest run in a userland fiber, where the wait gives up at once, so the three
+// rounds fit in the runner's timeout; both kinds of give-up take the same branch.
 set_time_limit(30);
 
 $attempt = static function (callable $call): array {
@@ -86,12 +87,15 @@ foreach (['pdo', 'mysqli', 'pdo-persistent'] as $client) {
     $t->assertSame("{$client}: this request began a transaction: {$error}", [$began, $error], [true, '']);
     $t->assertGreaterThan("{$client}: after waiting for the holder first", $waited, 1.5);
 
-    [$inserted, $error] = $inFiber(static fn () => $insert(2));
+    $started = microtime(true);
+    [$inserted, $error] = $attempt(static fn () => $insert(2));
+    $waited = microtime(true) - $started;
     $t->assertSame(
         "{$client}: a statement in it went ahead: {$error}",
         [$inserted, $error],
         [$pdo ? 1 : true, '']
     );
+    $t->assertTrue("{$client}: without waiting for the holder ({$waited}s)", $waited < 1.0);
     [$rolledBack, $error] = $inFiber(
         static fn () => $pdo ? $conn->rollBack() : mysqli_rollback($conn)
     );
@@ -116,7 +120,7 @@ foreach (['pdo', 'mysqli', 'pdo-persistent'] as $client) {
         "{$client}: a statement in the holder's transaction is refused (returned "
             . var_export($late, true) . ')',
         $error,
-        'holds this database connection with a transaction open'
+        'has a transaction open on this database connection'
     );
     $t->assertTrue(
         "{$client}: while the holder was still inside its transaction",

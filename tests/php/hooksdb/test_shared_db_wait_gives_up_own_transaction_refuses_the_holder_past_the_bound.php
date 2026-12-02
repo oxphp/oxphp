@@ -4,25 +4,18 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/../test_helper.php';
 
-$t = new TestCase('shared_db_wait_gives_up_own_transaction_after_a_holder_call_that_throws', 'hooksdb');
+$t = new TestCase('shared_db_wait_gives_up_own_transaction_refuses_the_holder_past_the_bound', 'hooksdb');
 
 // A transaction a request began itself on a connection whose holder it could not
-// wait for, and the holder's next call on that connection throws. Whether the
-// transaction is still only this request's depends on what ran before the throw.
-//
-// A PDO exec() of several statements runs them in turn and throws on the first
-// that fails, and a query() whose statement class throws from its constructor
-// throws once the statement has run: here both commit this request's transaction
-// with a START TRANSACTION and begin the holder's. This request's commit must then
-// be refused, or it would commit the holder's transaction, and the holder's
-// rollback would find nothing to end.
-//
-// A query() the server rejects, on PDO or mysqli, ran nothing that stays: this
-// request's commit must go ahead, or its transaction would stay open on the
-// holder's connection with no one left to end it.
+// wait for holds that connection against the holder too, and the holder's wait
+// for it is bounded like any other: a holder call that outwaits it is refused,
+// with the exception of its client, and sends nothing, so the transaction stays
+// the request's and its commit goes ahead. That holds for a call that would have
+// changed nothing in it as much as for one that would.
 //
 // Every call of this request's runs in a userland fiber, where the wait for the
-// holder gives up at once.
+// holder gives up at once. The holder's waits out the startup
+// default_socket_timeout, two seconds in this image.
 set_time_limit(30);
 
 $inFiber = static function (callable $call): array {
@@ -39,16 +32,12 @@ $inFiber = static function (callable $call): array {
     return $out;
 };
 
-$refusal = 'holds this database connection with a transaction open';
-// 1 went in before this request began, 5 in this request's transaction, 3 in the
-// holder's, which the holder then rolls back.
+$refusal = 'has a transaction open on this database connection';
 $cases = [
-    ['pdo', 'multi', 'threw: PDOException: SQLSTATE[42S02]', true, 'shared-txn-done: rows:1,3,5 after:2'],
-    ['pdo', 'ctor', 'threw: RuntimeException: statement constructor refused', true, 'shared-txn-done: rows:1,3,5 after:2'],
-    ['pdo', 'badquery', 'threw: PDOException: SQLSTATE[42S02]', false, 'shared-txn-done: rows:1,5 after:2'],
-    ['mysqli', 'badquery', 'threw: mysqli_sql_exception: Table', false, 'shared-txn-done: rows:1,5 after:2'],
+    ['pdo', 'begin', 'threw: PDOException: oxphp: another fiber '],
+    ['mysqli', 'stat', 'threw: mysqli_sql_exception: oxphp: another fiber '],
 ];
-foreach ($cases as [$client, $call, $called, $refused, $holderEnd]) {
+foreach ($cases as [$client, $call, $prefix]) {
     $label = "{$client} {$call}";
     unset(
         $sharedState['shared_txn_conn'],
@@ -94,19 +83,20 @@ foreach ($cases as [$client, $call, $called, $refused, $holderEnd]) {
         : mysqli_query($conn, 'INSERT INTO ox_shared_txn VALUES (5)'));
     $t->assertSame("{$label}: and a statement in it went ahead: {$error}", [$result, $error], [$pdo ? 1 : true, '']);
 
+    $started = microtime(true);
     $sharedState['shared_txn_call'] = $call;
-    $deadline = microtime(true) + 3.0;
+    $deadline = microtime(true) + 5.0;
     while (!isset($sharedState['shared_txn_called']) && microtime(true) < $deadline) {
         oxphp_usleep(20_000);
     }
-    $t->assertContains("{$label}: the holder's call threw", $sharedState['shared_txn_called'] ?? 'no call', $called);
+    $waited = microtime(true) - $started;
+    $called = $sharedState['shared_txn_called'] ?? 'no call';
+    $t->assertContains("{$label}: the holder's call was refused", $called, $prefix);
+    $t->assertContains("{$label}: for this request's transaction", $called, $refusal);
+    $t->assertTrue("{$label}: once it had waited out the bound ({$waited}s)", $waited >= 1.5);
 
     [$result, $error] = $inFiber(static fn () => $pdo ? $conn->commit() : mysqli_commit($conn));
-    if ($refused) {
-        $t->assertContains("{$label}: this request's commit was refused", $error, $refusal);
-    } else {
-        $t->assertSame("{$label}: this request's commit went ahead: {$error}", [$result, $error], [true, '']);
-    }
+    $t->assertSame("{$label}: this request's commit went ahead: {$error}", [$result, $error], [true, '']);
     $t->assertTrue(
         "{$label}: all while the holder still had the connection",
         !($sharedState['shared_txn_released'] ?? false)
@@ -116,7 +106,9 @@ foreach ($cases as [$client, $call, $called, $refused, $holderEnd]) {
     $body = oxphp_async_await($task)['body'];
     unset($conn, $sharedState['shared_txn_conn'], $sharedState['shared_txn_parked'], $sharedState['shared_txn_called']);
 
-    $t->assertContains("{$label}: what the holder found at its end", $body, $holderEnd);
+    // The refused call began nothing of the holder's: 1 went in before this
+    // request began, 5 in this request's transaction.
+    $t->assertContains("{$label}: the holder ended with no transaction of its own", $body, 'shared-txn-done: rows:1,5 after:2');
 }
 
 $t->done();

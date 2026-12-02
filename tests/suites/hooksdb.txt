@@ -178,23 +178,44 @@ hooksdb/test_persistent_dtor_leaves_transaction_to_holders_other_handle
 hooksdb/test_persistent_rollback_refused_on_held_connection
 # Any PDO or mysqli call on a connection the worker keeps for all its requests,
 # once its wait for the request holding it gives up or cannot happen at all, is
-# refused if that request has a transaction open, and sent as before if not. A
-# transaction the caller began itself that way is its own, and goes ahead.
+# refused if that request has a transaction open, or MySQL autocommit off, and
+# sent as before if not. A transaction the caller began itself that way is its
+# own: its calls go ahead at once, and every other request's, the holder's
+# included, waits for it to end or is refused the same way.
 hooksdb/test_shared_pdo_wait_gives_up_inside_holders_transaction
 hooksdb/test_shared_mysqli_wait_gives_up_inside_holders_transaction
 hooksdb/test_shared_db_wait_gives_up_without_transaction_still_sends
+hooksdb/test_shared_db_wait_gives_up_autocommit_off_counts_as_a_transaction
 hooksdb/test_shared_db_wait_gives_up_inside_own_transaction_goes_ahead
 hooksdb/test_shared_db_wait_gives_up_own_transactions_on_two_connections
-hooksdb/test_shared_db_wait_gives_up_own_transaction_ended_by_the_holder
+hooksdb/test_shared_db_wait_gives_up_own_transaction_holds_off_the_holder
+hooksdb/test_shared_db_wait_gives_up_own_transaction_refuses_the_holder_past_the_bound
 hooksdb/test_shared_db_wait_gives_up_own_transaction_left_by_an_ended_request
 hooksdb/test_shared_db_wait_gives_up_own_transaction_committed_then_holder_statement_begins
-hooksdb/test_shared_db_wait_gives_up_own_transaction_kept_past_a_holder_call_that_changes_nothing
 hooksdb/test_shared_db_wait_gives_up_own_transaction_not_recorded_across_a_parked_call
+hooksdb/test_shared_mysqli_wait_gives_up_own_transaction_not_recorded_for_a_call_resumed_elsewhere
 hooksdb/test_shared_db_wait_gives_up_own_transaction_kept_past_the_holders_end
-hooksdb/test_shared_db_wait_gives_up_own_transaction_after_a_holder_call_that_throws
+# Such a call holds the connection the same way while it is partway through a
+# query, a mysqli query sent with MYSQLI_ASYNC until it is reaped, so that what it
+# opens is recorded as its caller's; and a mysqli connection whose status flags a
+# change of user cleared, or one never connected, is not taken for one with
+# autocommit off.
+hooksdb/test_shared_db_wait_gives_up_call_in_flight_holds_off_the_holder >> ?client=pdo&phase=call
+hooksdb/test_shared_db_wait_gives_up_call_in_flight_holds_off_the_holder >> ?client=pdo&phase=end
+hooksdb/test_shared_db_wait_gives_up_call_in_flight_holds_off_the_holder >> ?client=mysqli&phase=call
+hooksdb/test_shared_db_wait_gives_up_call_in_flight_holds_off_the_holder >> ?client=mysqli&phase=end
+hooksdb/test_shared_mysqli_wait_gives_up_async_query_held_until_reaped
+hooksdb/test_shared_mysqli_wait_gives_up_status_cleared_by_change_user
+# Dropping a PDO object on the pooled connection leaves such a transaction alone,
+# whether the object is another request's or one of the caller's own beside another,
+# and rolls it back once it is the caller's last, the holder still holding it or not.
+hooksdb/test_persistent_dtor_keeps_a_transaction_begun_past_the_bound
+hooksdb/test_persistent_dtor_rolls_back_the_callers_own_transaction_while_another_holds
 # After such a call OxPHP reads the connection's transaction state; a mysqli
-# close() must come back as mysqli answers it rather than with an Error from that.
+# close() must come back as mysqli answers it rather than with an Error from that,
+# and so must a call whose error handler closed the object.
 hooksdb/test_shared_mysqli_close_after_wait_gives_up
+hooksdb/test_shared_mysqli_wait_gives_up_call_whose_handler_closes_the_object
 
 # A destructor that reads from the server while an exception unwinds — PDO
 # rolling back an open transaction, a statement skipping the rest of an
@@ -224,6 +245,25 @@ hooksdb/test_stream_closed_under_parked_reader
 hooksdb/test_shared_mysqli_close_under_parked_reader
 hooksdb/test_shared_mysqli_close_under_unwinding_reader
 hooksdb/test_stream_closed_under_waiting_writer
+
+# Where closing or connecting again would free a connection under another fiber's
+# call without ending it, past the bound, it is refused instead: a persistent
+# connection while another fiber holds it, any other while another fiber is inside
+# a call on it waiting on something else. One case per entry, each about five
+# seconds. init-query is the one that closes. The test after them waits in a
+# write to another stream, which a close of the connection's own does not end.
+hooksdb/test_shared_mysqli_release_while_another_fiber_uses_it >> ?case=p-query
+hooksdb/test_shared_mysqli_release_while_another_fiber_uses_it >> ?case=p-idle
+hooksdb/test_shared_mysqli_release_while_another_fiber_uses_it >> ?case=init-p-query
+hooksdb/test_shared_mysqli_release_while_another_fiber_uses_it >> ?case=init-query
+hooksdb/test_shared_mysqli_release_while_another_fiber_uses_it >> ?case=handler
+hooksdb/test_shared_mysqli_release_while_another_fiber_uses_it >> ?case=handler-connect
+hooksdb/test_shared_mysqli_release_while_another_fiber_uses_it >> ?case=handler-own-txn
+hooksdb/test_shared_mysqli_release_while_another_fiber_uses_it >> ?case=handler-tls
+hooksdb/test_shared_mysqli_close_refused_while_a_call_waits_on_another_stream
+
+# A connect that fails on a closed object returns false, as mysqli's own does.
+hooksdb/test_mysqli_failed_connect_on_a_closed_object_returns_false
 
 # After everything else, because the first of these retires the worker. A
 # persistent connection belongs to the thread that opened it, and a thread that

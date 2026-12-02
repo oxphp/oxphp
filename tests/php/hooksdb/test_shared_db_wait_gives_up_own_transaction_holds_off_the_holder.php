@@ -4,19 +4,19 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/../test_helper.php';
 
-$t = new TestCase('shared_db_wait_gives_up_own_transaction_ended_by_the_holder', 'hooksdb');
+$t = new TestCase('shared_db_wait_gives_up_own_transaction_holds_off_the_holder', 'hooksdb');
 
 // A transaction a request began itself on a connection whose holder it could not
-// wait for stops being its own once the holder makes a call on that connection
-// that runs a statement: the statement ran inside it, or ended it. Here the
-// holder's START TRANSACTION commits it and opens the holder's own, and the
-// request's next statement and its rollback must be refused rather than land in,
-// or end, the holder's transaction. On a persistent connection the rollback is
-// the case that matters most: nothing else stands between it and the holder's
-// transaction.
+// wait for holds that connection against the holder too, until it ends. Here the
+// holder's START TRANSACTION waits while the request's statement and commit go
+// ahead, and goes once the commit has ended the transaction; the request's next
+// statement and its rollback must then be refused rather than land in, or end,
+// the holder's transaction. On a persistent connection the rollback is the case
+// that matters most: nothing else stands between it and the holder's transaction.
 //
-// Every call here runs in a userland fiber, where the wait for the holder gives up
-// at once.
+// Every call of this request's runs in a userland fiber, where the wait for the
+// holder gives up at once. The holder's waits out up to the startup
+// default_socket_timeout, two seconds in this image.
 set_time_limit(30);
 
 $inFiber = static function (callable $call): array {
@@ -32,7 +32,7 @@ $inFiber = static function (callable $call): array {
 
     return $out;
 };
-$refusal = 'holds this database connection with a transaction open';
+$refusal = 'has a transaction open on this database connection';
 
 foreach (['pdo', 'mysqli', 'pdo-persistent'] as $client) {
     unset(
@@ -40,12 +40,14 @@ foreach (['pdo', 'mysqli', 'pdo-persistent'] as $client) {
         $sharedState['shared_txn_parked'],
         $sharedState['shared_txn_released'],
         $sharedState['shared_txn_reopen'],
+        $sharedState['shared_txn_reopening'],
         $sharedState['shared_txn_reopened'],
         $sharedState['shared_txn_done']
     );
 
-    // START TRANSACTION rather than beginTransaction() for PDO: PDO refuses to begin
-    // while it sees a transaction open, and the one open then is this request's.
+    // START TRANSACTION rather than beginTransaction() for PDO: where the holder
+    // did not wait, PDO would refuse it for the transaction it sees open and send
+    // nothing, and the statement reaching the server is the case to rule out.
     $task = oxphp_async(function () use ($client): array {
         $sock = stream_socket_client('tcp://127.0.0.1:80', $errno, $errstr, 3.0);
         if ($sock === false) {
@@ -84,18 +86,34 @@ foreach (['pdo', 'mysqli', 'pdo-persistent'] as $client) {
 
     $sharedState['shared_txn_reopen'] = true;
     $deadline = microtime(true) + 3.0;
+    while (!($sharedState['shared_txn_reopening'] ?? false) && microtime(true) < $deadline) {
+        oxphp_usleep(20_000);
+    }
+    $t->assertTrue("{$client}: the holder set about beginning a transaction", $sharedState['shared_txn_reopening'] ?? false);
+    oxphp_usleep(300_000);
+    $t->assertTrue(
+        "{$client}: and its START TRANSACTION waited for this request's transaction",
+        !($sharedState['shared_txn_reopened'] ?? false)
+    );
+
+    [$result, $error] = $inFiber($insert(7));
+    $t->assertSame("{$client}: meanwhile this request's next statement went ahead: {$error}", [$result, $error], [$pdo ? 1 : true, '']);
+    [$result, $error] = $inFiber(static fn () => $pdo ? $conn->commit() : mysqli_commit($conn));
+    $t->assertSame("{$client}: and so did its commit: {$error}", [$result, $error], [true, '']);
+
+    $deadline = microtime(true) + 3.0;
     while (!($sharedState['shared_txn_reopened'] ?? false) && microtime(true) < $deadline) {
         oxphp_usleep(20_000);
     }
     $t->assertTrue(
-        "{$client}: the holder began a transaction of its own over this one",
+        "{$client}: after which the holder began a transaction of its own",
         $sharedState['shared_txn_reopened'] ?? false
     );
 
-    [, $error] = $inFiber($insert(7));
-    $t->assertContains("{$client}: the next statement was refused", $error, $refusal);
+    [, $error] = $inFiber($insert(9));
+    $t->assertContains("{$client}: this request's next statement was refused", $error, $refusal);
     [, $error] = $inFiber(static fn () => $pdo ? $conn->rollBack() : mysqli_rollback($conn));
-    $t->assertContains("{$client}: and so was the rollback", $error, $refusal);
+    $t->assertContains("{$client}: and so was a rollback", $error, $refusal);
     $t->assertTrue(
         "{$client}: all while the holder still had its transaction open",
         !($sharedState['shared_txn_released'] ?? false)
@@ -108,14 +126,15 @@ foreach (['pdo', 'mysqli', 'pdo-persistent'] as $client) {
         $insert,
         $sharedState['shared_txn_conn'],
         $sharedState['shared_txn_parked'],
+        $sharedState['shared_txn_reopening'],
         $sharedState['shared_txn_reopened']
     );
 
-    // 1 went in before anything; 5 was committed by the holder's START TRANSACTION,
-    // which is the mixing a transaction begun past the bound cannot avoid; 3 is the
-    // holder's, still there for it to roll back. 7 would mean the refused statement
-    // ran, and a missing 3 that the rollback reached the holder's transaction.
-    $t->assertContains("{$client}: the holder's transaction kept only its own row", $body, 'shared-txn-done: rows:1,3,5 after:2');
+    // 1 went in before anything; 5 and 7 were committed by this request's commit;
+    // 3 is the holder's, still there for it to roll back. 9 would mean the refused
+    // statement ran, and a missing 3 that the rollback reached the holder's
+    // transaction.
+    $t->assertContains("{$client}: the holder's transaction kept only its own row", $body, 'shared-txn-done: rows:1,3,5,7 after:3');
 }
 
 $t->done();

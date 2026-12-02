@@ -500,6 +500,9 @@ typedef struct {
  * park lends after that, until the request or task ends: the unrecorded call can
  * stand where a recorded one did and be taken for it. */
 #define OXPHP_ERROR_HANDLER_CALLS 8
+
+/* Database calls one fiber can be inside at once and have recorded: see `db_calls`. */
+#define OXPHP_DB_CALLS 4
 typedef struct {
     zval handler;                   /* owned */
     const zend_execute_data *call;
@@ -630,6 +633,18 @@ typedef struct _oxphp_request_fiber {
      * one that only still holds the claim. Only compared, never dereferenced. One
      * of the operation names oxphp_fiber_forget_io_names() clears. */
     zend_object *db_call_conn;
+
+    /* Every connection object this fiber is inside a guarded database call on, as
+     * many times as it is inside one, not only the innermost: what a close or a
+     * reconnect by another fiber would free under it (oxphp_db_release_allowed()
+     * in oxphp_sapi.c). Left by value, not by position, since the userland Fibers
+     * of a request can leave their calls in another order than they entered them.
+     * A call past the array is counted in `db_calls_unrecorded`, and the fiber
+     * then counts as inside a call on every connection. Only compared, never
+     * dereferenced; cleared with the operation names. */
+    zend_object *db_calls[OXPHP_DB_CALLS];
+    uint8_t db_call_count;
+    uint32_t db_calls_unrecorded;
 
     /* The zend_fcall_info/cache for the handler closure (shared, not owned) */
     zend_fcall_info *fci;
@@ -1192,21 +1207,56 @@ void oxphp_claim_forget(void *key);
 
 /* Record which fiber other than the holder has a transaction of its own open on
  * the connection `key` names: one its call began after its wait for the holder
- * gave up (see oxphp_db_take()). NULL clears it, as a call of the holder's on the
- * key does once it has run, when it may have run inside the transaction or ended
- * it. Releasing the recorded fiber's claims clears it too, and so does the key's
- * entry going; the holder's release does not, and leaves the entry unheld for
- * whoever takes the key next. A no-op on a key with no entry. */
+ * gave up (see oxphp_db_take()). While recorded, that transaction holds the key
+ * against every other fiber, the holder included (oxphp_claim_blocker()). NULL
+ * clears it, as a call on the connection does once it finds the transaction ended.
+ * Releasing the recorded fiber's claims clears it too, and so does the key's entry
+ * going; the holder's release does not, and leaves the entry unheld for whoever
+ * takes the key next. A no-op on a key with no entry. */
 void oxphp_claim_set_own_txn(void *key, oxphp_request_fiber *fiber);
 
 /* The fiber recorded for `key`, or NULL. */
 oxphp_request_fiber *oxphp_claim_own_txn(void *key);
 
+/* Record that `fiber` has a call running on the connection `key` names without the
+ * claim, one let through after its wait gave up (see oxphp_db_take()). Until
+ * oxphp_claim_unmark_unclaimed() oxphp_claim_blocker() names it to every other
+ * fiber, the holder included — which of them wait for it is the caller's to
+ * decide — and the key's entry stays when the holder's claims are released.
+ * Returns whether it recorded `fiber`. A call of another fiber's recorded already
+ * is left in place and the key's oxphp_claim_txn_seq() changed instead, so that
+ * the call already out, which read it before, does not take what is open when it
+ * returns for its own. A no-op on a key with no entry. */
+bool oxphp_claim_mark_unclaimed(void *key, oxphp_request_fiber *fiber);
+
+/* Clear what oxphp_claim_mark_unclaimed() recorded for `fiber`, once its call has
+ * returned. Releasing the fiber's claims clears it too, for a call that never
+ * returns. */
+void oxphp_claim_unmark_unclaimed(void *key, oxphp_request_fiber *fiber);
+
+/* The fiber `self` has to wait for before using `key`: the one holding it, or else
+ * the one with a transaction of its own recorded on it, or else the one with a call
+ * running on it without the claim; NULL when that is nobody or `self`. */
+oxphp_request_fiber *oxphp_claim_blocker(void *key, const oxphp_request_fiber *self);
+
+/* Record that the server status mysqlnd keeps for the connection `key` names was
+ * last cleared by a change of user rather than set by a reply, and how far the
+ * connection's stream had got then, as a nonzero count; 0 forgets it (see
+ * oxphp_db_note_status_reset()). Kept with the key's entry and gone with it. A
+ * no-op on a key with no entry. */
+void oxphp_claim_set_status_reset(void *key, uint64_t at);
+uint64_t oxphp_claim_status_reset(void *key);
+
 /* A value that changes each time the record for `key` is written, even with what
- * it already held, and that no other entry for the key ever had; 0 with no entry.
- * Compared across a call to tell whether another call on the connection recorded
- * or cleared anything while it ran. */
+ * it already held, each time oxphp_claim_touch() is called on it and each time
+ * oxphp_claim_mark_unclaimed() finds another fiber's call there, and that no other
+ * entry for the key ever had; 0 with no entry. Compared across a call to tell
+ * whether anything else used the connection while the call ran. */
 uint64_t oxphp_claim_txn_seq(void *key);
+
+/* Change oxphp_claim_txn_seq() for `key`: called after every guarded call on the
+ * connection, whoever made it. A no-op on a key with no entry. */
+void oxphp_claim_touch(void *key);
 
 /* Whether any key with its low bit set is held by a fiber other than `self`.
  * Pointers the allocator hands out are never odd, so the tag marks keys that are

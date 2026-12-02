@@ -84,7 +84,7 @@ foreach (['beginTransaction()' => '', 'START TRANSACTION' => '?begin=sql'] as $h
     $t->assertContains(
         "{$how}: saying the other fiber has a transaction open",
         $fiberError?->getMessage() ?? '',
-        'holds this database connection with a transaction open'
+        'has a transaction open on this database connection'
     );
     $t->assertLessThan("{$how}: without waiting for the holder", $fiberTook, 1.0);
     $t->assertTrue("{$how}: while the holder was still inside its transaction", $fiberStillHeld);
@@ -111,7 +111,7 @@ foreach (['beginTransaction()' => '', 'START TRANSACTION' => '?begin=sql'] as $h
     $t->assertContains(
         "{$how}: saying the other fiber has a transaction open",
         $error?->getMessage() ?? '',
-        'holds this database connection with a transaction open'
+        'has a transaction open on this database connection'
     );
     $t->assertGreaterThan("{$how}: after waiting for the holder first", $waited, 1.5);
     $t->assertTrue("{$how}: while the holder was still inside its transaction", $stillHeld);

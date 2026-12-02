@@ -91,7 +91,7 @@ $t->assertInstanceOf(
 $t->assertContains(
     'saying the other fiber has a transaction open',
     $error?->getMessage() ?? '',
-    'holds this database connection with a transaction open'
+    'has a transaction open on this database connection'
 );
 $t->assertTrue('this request gave up waiting for the connection first', $waited >= 1.5);
 $t->assertTrue('while the holder was still inside its transaction', $stillHeld);

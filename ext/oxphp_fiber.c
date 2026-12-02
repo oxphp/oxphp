@@ -9506,10 +9506,12 @@ void oxphp_fiber_expire_io(oxphp_request_fiber *fiber) {
  * No key outlives what it names by construction, so all of them rely on the entry
  * going away in time. A closed stream erases its entry (the close op is hooked for
  * that alone). A connection has no equally cheap hook, so one closed mid-request
- * can leave an entry that a later connection at the same address inherits; the
- * consequence is one bounded wait that ends in the unguarded behaviour, and every
- * entry is gone by the end of the request holding it, or of the one whose own
- * transaction it records (oxphp_claim_set_own_txn()).
+ * can leave an entry that a later connection at the same address inherits, and
+ * that connection is then guarded as if the fiber the entry names held it: a call
+ * on it waits out the bound for that fiber, and then goes ahead unguarded or is
+ * refused, as any call that gave up its wait. Every entry is gone by the end of
+ * the request holding it, or of the one whose own transaction or unclaimed call it
+ * records (oxphp_claim_set_own_txn(), oxphp_claim_mark_unclaimed()).
  *
  * Open addressing with linear probing and no tombstones, exactly as
  * oxphp_io_reg_* above: the same traffic shape, and one idiom to read rather
@@ -9521,7 +9523,9 @@ struct oxphp_claim {
     void *key;                       /* NULL marks a free slot */
     oxphp_request_fiber *owner;
     oxphp_request_fiber *own_txn;    /* see oxphp_claim_set_own_txn() */
+    oxphp_request_fiber *unclaimed;  /* see oxphp_claim_mark_unclaimed() */
     uint64_t txn_seq;                /* see oxphp_claim_txn_seq() */
+    uint64_t status_reset;           /* see oxphp_claim_set_status_reset() */
 };
 
 static __thread struct oxphp_claim *oxphp_claim_slots = NULL;
@@ -9645,9 +9649,49 @@ void oxphp_claim_set_own_txn(void *key, oxphp_request_fiber *fiber) {
     slot->txn_seq = ++oxphp_claim_txn_clock;
 }
 
+bool oxphp_claim_mark_unclaimed(void *key, oxphp_request_fiber *fiber) {
+    struct oxphp_claim *slot = oxphp_claim_find(key);
+    if (slot == NULL || slot->unclaimed == fiber) return false;
+    if (slot->unclaimed != NULL) {
+        slot->txn_seq = ++oxphp_claim_txn_clock;
+        return false;
+    }
+    slot->unclaimed = fiber;
+    return true;
+}
+
+void oxphp_claim_unmark_unclaimed(void *key, oxphp_request_fiber *fiber) {
+    struct oxphp_claim *slot = oxphp_claim_find(key);
+    if (slot != NULL && slot->unclaimed == fiber) slot->unclaimed = NULL;
+}
+
+oxphp_request_fiber *oxphp_claim_blocker(void *key, const oxphp_request_fiber *self) {
+    const struct oxphp_claim *slot = oxphp_claim_find(key);
+    if (slot == NULL) return NULL;
+    if (slot->owner != NULL && slot->owner != self) return slot->owner;
+    if (slot->own_txn != NULL && slot->own_txn != self) return slot->own_txn;
+    if (slot->unclaimed != NULL && slot->unclaimed != self) return slot->unclaimed;
+    return NULL;
+}
+
+void oxphp_claim_set_status_reset(void *key, uint64_t at) {
+    struct oxphp_claim *slot = oxphp_claim_find(key);
+    if (slot != NULL) slot->status_reset = at;
+}
+
+uint64_t oxphp_claim_status_reset(void *key) {
+    const struct oxphp_claim *slot = oxphp_claim_find(key);
+    return slot != NULL ? slot->status_reset : 0;
+}
+
 uint64_t oxphp_claim_txn_seq(void *key) {
     const struct oxphp_claim *slot = oxphp_claim_find(key);
     return slot != NULL ? slot->txn_seq : 0;
+}
+
+void oxphp_claim_touch(void *key) {
+    struct oxphp_claim *slot = oxphp_claim_find(key);
+    if (slot != NULL) slot->txn_seq = ++oxphp_claim_txn_clock;
 }
 
 void oxphp_claim_forget(void *key) {
@@ -9785,12 +9829,12 @@ void oxphp_stream_waiters_abandon(void) {
  * group in `io_op` — the stream it is inside, whether that stream was freed under
  * it, whether it is a TLS loop, whether a connect is going on — the cURL call in
  * `curl_op`, its place among the calls waiting for a cURL handle and among the
- * socket writes waiting for a stream, the database call in `db_call_conn`, and the
- * count of holds on the thread. Each is put back by the frame that set it, and a
- * bailout walks past those frames without running them — so every place that
- * recovers from one has to do it, or the shutdown functions and destructors that
- * follow see an operation that is over, the name of a stream that may be freed by
- * then included.
+ * socket writes waiting for a stream, the database calls in `db_call_conn` and
+ * `db_calls`, and the count of holds on the thread. Each is put back by the frame
+ * that set it, and a bailout walks past those frames without running them — so
+ * every place that recovers from one has to do it, or the shutdown functions and
+ * destructors that follow see an operation that is over, the name of a stream that
+ * may be freed by then included.
  * The recovery does it for all of them; the two arms of the loop do it again before
  * anything else, because what they run next is userland. `net_park_off` is not
  * among them: it says what has happened to the fiber and not what it is in the
@@ -9804,6 +9848,8 @@ static void oxphp_fiber_forget_io_names(oxphp_request_fiber *fiber) {
     /* A close walks a waiting write's io_op chain, which was just cut. */
     oxphp_stream_wait_leave(fiber);
     fiber->db_call_conn = NULL;
+    fiber->db_call_count = 0;
+    fiber->db_calls_unrecorded = 0;
     fiber->net_park_hold = 0;
 }
 
@@ -9828,12 +9874,13 @@ static void oxphp_claim_release_fiber(oxphp_request_fiber *fiber) {
              * request, which a record left here would take for its own. */
             if (slot->own_txn == fiber) slot->own_txn = NULL;
             if (slot->owner == fiber) slot->owner = NULL;
-            /* An entry recording another fiber's own transaction stays, unheld, so
-             * that whoever takes the key next still tells that transaction from
-             * its own. The erase pulls a later key back into this slot, so the
-             * slot has to be looked at again rather than stepped over. Each pass
-             * through here removes one entry, so this terminates. */
-            if (slot->owner == NULL && slot->own_txn == NULL) {
+            if (slot->unclaimed == fiber) slot->unclaimed = NULL;
+            /* An entry recording another fiber's own transaction, or its call out
+             * without the claim, stays, unheld, so that whoever takes the key next
+             * still waits for it. The erase pulls a later key back into this slot,
+             * so the slot has to be looked at again rather than stepped over. Each
+             * pass through here removes one entry, so this terminates. */
+            if (slot->owner == NULL && slot->own_txn == NULL && slot->unclaimed == NULL) {
                 oxphp_claim_erase(slot);
                 continue;
             }

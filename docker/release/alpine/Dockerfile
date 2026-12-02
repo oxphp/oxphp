@@ -40,6 +40,15 @@ ARG OXPHP_WITH_PROFILER
 
 RUN apk add --no-cache gcc musl-dev make autoconf
 
+# mysqli's struct headers, which the extension's mirror of those structs is
+# checked against at build time. mysqli installs them only when it is built,
+# and the base image does not build it.
+RUN docker-php-source extract && \
+    mkdir -p /usr/local/include/php/ext/mysqli && \
+    cp /usr/src/php/ext/mysqli/php_mysqli_structs.h /usr/src/php/ext/mysqli/mysqli_mysqlnd.h \
+        /usr/local/include/php/ext/mysqli/ && \
+    docker-php-source delete
+
 COPY --from=bridge-builder /usr/local/lib/liboxphp_bridge.so /usr/local/lib/
 COPY --from=bridge-builder /usr/local/include/oxphp_bridge.h /usr/local/include/
 
