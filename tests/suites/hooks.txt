@@ -298,6 +298,15 @@ hooks/test_curl_holder_in_a_userland_fiber_is_not_refused_for_a_waiter
 hooks/test_curl_shared_multi_waiter_ends_the_holders_select_early
 hooks/test_curl_shared_multi_loops_on_one_handle_do_not_end_each_others_selects
 hooks/test_curl_shared_multi_loops_on_one_handle_do_not_end_each_others_selects >> ?arrive=select
+
+# A loop's curl_multi_select() that waited while another loop's select on the same
+# multi handle returned on data returns that count at once, without going into
+# libcurl, so the loop sees its transfer done without waiting out its timeout. A
+# select that returned on another multi handle ends no wait early, and one given a
+# timeout ext/curl refuses is refused by it.
+hooks/test_curl_shared_multi_waiting_select_returns_the_holders_activity
+hooks/test_curl_shared_multi_waiting_select_returns_the_holders_activity >> ?scope=other-multi
+hooks/test_curl_shared_multi_waiting_select_returns_the_holders_activity >> ?timeout=negative
 hooks/test_curl_shared_multi_waiter_held_up_elsewhere_ends_the_select_once_it_can_go
 hooks/test_curl_waiter_held_up_by_the_holders_outer_call_does_not_end_each_select
 
@@ -335,11 +344,19 @@ hooks/test_curl_shared_client_does_not_reenter_perform >> ?arrive=add
 
 # PHP that runs in no request, a destructor the worker runs between two slices,
 # cannot wait for a handle: its call on one a parked request is in the middle of a
-# call on is refused, curl_multi_exec() included. A handle that is only in a multi
-# handle no call is on is not refused.
+# call on is refused, curl_multi_exec() included, all but a transfer's cleanup
+# (below). A handle that is only in a multi handle no call is on is not refused.
 hooks/test_curl_call_outside_a_fiber_is_refused_while_a_fiber_is_in_one >> ?via=easy
 hooks/test_curl_call_outside_a_fiber_is_refused_while_a_fiber_is_in_one >> ?via=multi
 hooks/test_curl_call_outside_a_fiber_is_refused_while_a_fiber_is_in_one >> ?via=member
+
+# The cleanup such code makes of a transfer in a multi handle a parked request is in
+# a call on is not refused: taking the handle out and setting options on it after
+# return at once and are carried out, in order, by the holder's next call, and
+# curl_setopt() of CURLOPT_PRIVATE or CURLOPT_VERBOSE goes ahead, also when the
+# removal was made through a Closure freed by then.
+hooks/test_curl_cleanup_outside_a_fiber_completes_once_the_holder_lets_go
+hooks/test_curl_cleanup_outside_a_fiber_completes_once_the_holder_lets_go >> ?call=closure
 
 # curl_multi_exec() given an easy handle another request is in curl_exec() on is not
 # taken for a multi handle and returned from at once: ext/curl refuses the argument.

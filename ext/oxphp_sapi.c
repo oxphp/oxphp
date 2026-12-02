@@ -8275,11 +8275,45 @@ static void oxphp_curl_member_add(zend_object *easy, zend_object *multi,
     if (self != NULL) (void) oxphp_claim_acquire(member->claim, self);
 }
 
+/* A call made outside any fiber that takes an easy handle out of a multi handle
+ * another fiber is in a call on, or sets options on a handle so taken out, kept
+ * until the multi handle is free (oxphp_curl_defer() says which). In the order
+ * made, in the request's arena. Each entry holds its arguments and the multi
+ * handle. */
+typedef struct oxphp_curl_deferred {
+    struct oxphp_curl_deferred *next;
+    zend_function *fn;
+    const oxphp_curl_guard *g;
+    zend_object *multi;
+    zend_object *easy;
+    uint32_t argc;
+    zval args[3];
+} oxphp_curl_deferred;
+
+static __thread oxphp_curl_deferred *oxphp_curl_deferred_head = NULL;
+static __thread bool oxphp_curl_deferred_running = false;
+
+static void oxphp_curl_deferred_free(oxphp_curl_deferred *e)
+{
+    for (uint32_t i = 0; i < e->argc; i++) zval_ptr_dtor(&e->args[i]);
+    OBJ_RELEASE(e->multi);
+    efree(e);
+}
+
 /* Before the executor frees the objects: an entry left in a weak table past it
  * would be reached from its object's destruction after the table is gone.
- * zend_weakrefs_hash_clean() is 8.5 only. */
+ * zend_weakrefs_hash_clean() is 8.5 only. A deferred call still waiting is
+ * dropped: zend_call_destructors() has run, so releasing what it holds runs no
+ * destructor. */
 static void oxphp_curl_members_destroy(void)
 {
+    while (oxphp_curl_deferred_head != NULL) {
+        oxphp_curl_deferred *e = oxphp_curl_deferred_head;
+        oxphp_curl_deferred_head = e->next;
+        oxphp_curl_deferred_free(e);
+    }
+    oxphp_curl_deferred_running = false;
+
     if (oxphp_curl_multis == NULL) return;
 
     zend_object *multi;
@@ -8306,7 +8340,9 @@ static void oxphp_curl_members_destroy(void)
  * curl_multi_add_handle() and curl_multi_remove_handle() change ext/curl's list on
  * CURLM_OK alone, which they return only once their arguments have passed. A
  * handle a server push brings in is added inside curl_multi_exec() and is not
- * tracked. */
+ * tracked. A curl_multi_select() that returned activity hands the count to the
+ * calls waiting for the handle, for a select among them (oxphp_curl_guarded()
+ * says why). */
 static void oxphp_curl_track(const oxphp_curl_guard *g, zend_execute_data *execute_data,
                              const zval *return_value, oxphp_request_fiber *self)
 {
@@ -8341,6 +8377,12 @@ static void oxphp_curl_track(const oxphp_curl_guard *g, zend_execute_data *execu
         ZEND_HASH_FOREACH_PTR(oxphp_curl_members, member) {
             if (member->multi == multi) member->done = true;
         } ZEND_HASH_FOREACH_END();
+    } else if (g == &oxphp_curl_guards[OXPHP_CURL_GUARD_curl_multi_select]) {
+        zval *multi = ZEND_NUM_ARGS() >= 1 ? ZEND_CALL_ARG(execute_data, 1) : NULL;
+        if (multi != NULL && Z_TYPE_P(multi) == IS_OBJECT
+            && Z_TYPE_P(return_value) == IS_LONG && Z_LVAL_P(return_value) > 0) {
+            oxphp_curl_waiters_saw_activity(Z_OBJ_P(multi), Z_LVAL_P(return_value));
+        }
     } else if (g == &oxphp_curl_guards[OXPHP_CURL_GUARD_curl_multi_close]) {
         /* It returns nothing either way. Only a multi handle is in the table, so
          * an object the call refused finds nothing to remove. */
@@ -8546,28 +8588,193 @@ static bool oxphp_curl_exec_passed_over(const oxphp_curl_guard *g, zend_execute_
     return true;
 }
 
+/* Whether a fiber is in a call on `key` now, rather than holding its claim past a
+ * bailout out of one, which lasts to the end of the request. */
+static bool oxphp_curl_in_call(const void *key)
+{
+    const oxphp_request_fiber *owner = oxphp_claim_owner(key);
+    return owner != NULL && owner->curl_op.frame != NULL;
+}
+
+/* Code outside any fiber cleaning up a transfer in a multi handle another fiber is
+ * in a call on, as an HTTP client's response destructor does: taking the easy
+ * handle out, then unsetting its callbacks. It cannot wait; made now, the removal
+ * is refused by libcurl as a call inside the one under way (CURLM_RECURSIVE_API_CALL,
+ * lib/api.c Curl_mapi_enter(), 8.23.0); and a refusal leaves the client's cleanup
+ * half done, the handle in the multi handle for good. So curl_multi_remove_handle()
+ * returns CURLM_OK, curl_setopt() and curl_setopt_array() on a handle so taken out
+ * return true, and the calls are made in order, through their guards, by the
+ * first call that takes the multi handle free (oxphp_curl_deferred_run()). The
+ * handle stays in the multi handle until then. curl_setopt() of an option that
+ * skips the membership goes ahead at once even on a handle so taken out: a client
+ * turns CURLOPT_VERBOSE off and then closes the stream libcurl logs to (Symfony
+ * HttpClient 8.2.0 CurlResponse::closeDebugBuffer()), and the removal, carried out
+ * later, would log to the closed stream. Any other call takes the ordinary path. */
+static bool oxphp_curl_defer(const oxphp_curl_guard *g, zend_execute_data *execute_data,
+                             zval *return_value)
+{
+    const oxphp_curl_guard *remove = &oxphp_curl_guards[OXPHP_CURL_GUARD_curl_multi_remove_handle];
+    zend_object *multi;
+    zend_object *easy;
+    if (g == remove) {
+        if (ZEND_NUM_ARGS() != 2 || Z_TYPE_P(ZEND_CALL_ARG(execute_data, 1)) != IS_OBJECT
+            || Z_TYPE_P(ZEND_CALL_ARG(execute_data, 2)) != IS_OBJECT) {
+            return false;
+        }
+        easy = Z_OBJ_P(ZEND_CALL_ARG(execute_data, 2));
+        const oxphp_curl_member *member = oxphp_curl_member_find(easy);
+        if (member == NULL || member->multi != Z_OBJ_P(ZEND_CALL_ARG(execute_data, 1))) {
+            return false;
+        }
+        multi = member->multi;
+    } else if ((g == &oxphp_curl_guards[OXPHP_CURL_GUARD_curl_setopt] && ZEND_NUM_ARGS() == 3
+                && Z_TYPE_P(ZEND_CALL_ARG(execute_data, 2)) == IS_LONG
+                && !oxphp_curl_skips_membership(g, execute_data))
+               || (g == &oxphp_curl_guards[OXPHP_CURL_GUARD_curl_setopt_array]
+                   && ZEND_NUM_ARGS() == 2
+                   && Z_TYPE_P(ZEND_CALL_ARG(execute_data, 2)) == IS_ARRAY)) {
+        if (Z_TYPE_P(ZEND_CALL_ARG(execute_data, 1)) != IS_OBJECT) return false;
+        easy = Z_OBJ_P(ZEND_CALL_ARG(execute_data, 1));
+        const oxphp_curl_deferred *pending = oxphp_curl_deferred_head;
+        while (pending != NULL && !(pending->g == remove && pending->easy == easy)) {
+            pending = pending->next;
+        }
+        if (pending == NULL) return false;
+        multi = pending->multi;
+    } else {
+        return false;
+    }
+    /* A multi handle no call is on runs the queue and goes ahead instead. */
+    if (!oxphp_curl_in_call(multi) || oxphp_curl_in_call(easy)) return false;
+
+    oxphp_curl_deferred *e = emalloc(sizeof(*e));
+    e->next = NULL;
+    /* Not EX(func): a call made through a Closure of the function runs the copy
+     * inside that Closure, which can be freed before the call is carried out. */
+    e->fn = zend_hash_str_find_ptr(CG(function_table), g->name, g->name_len);
+    ZEND_ASSERT(e->fn != NULL);
+    e->g = g;
+    e->multi = multi;
+    GC_ADDREF(multi);
+    e->easy = easy;
+    e->argc = ZEND_NUM_ARGS();
+    for (uint32_t i = 0; i < e->argc; i++) {
+        ZVAL_COPY_DEREF(&e->args[i], ZEND_CALL_ARG(execute_data, i + 1));
+    }
+    oxphp_curl_deferred **tail = &oxphp_curl_deferred_head;
+    while (*tail != NULL) tail = &(*tail)->next;
+    *tail = e;
+
+    if (g == remove) {
+        RETVAL_LONG(0); /* CURLM_OK */
+    } else {
+        RETVAL_TRUE;
+    }
+    return true;
+}
+
+/* Make the calls deferred on `multi`, in order. They run in the current fiber, or
+ * outside any, and an exception one throws is logged and dropped: the code that
+ * made it was told it succeeded long ago. An exit or a fiber's unwinding stops the
+ * queue and is left pending, and true tells the caller to return with it. */
+static bool oxphp_curl_deferred_drain(const void *multi)
+{
+    for (;;) {
+        oxphp_curl_deferred **link = &oxphp_curl_deferred_head;
+        while (*link != NULL && (*link)->multi != multi) link = &(*link)->next;
+        oxphp_curl_deferred *e = *link;
+        if (e == NULL) break;
+        *link = e->next;
+
+        /* A bailout out of the call leaves `e` to the arena: releasing what it
+         * holds there could run destructors on the way to the fatal's handler. */
+        zval rv;
+        ZVAL_UNDEF(&rv);
+        zend_call_known_function(e->fn, NULL, NULL, &rv, e->argc, e->args, NULL);
+
+        zend_object *ex = EG(exception);
+        bool failed = ex != NULL || Z_TYPE(rv) == IS_FALSE
+                      || (Z_TYPE(rv) == IS_LONG && Z_LVAL(rv) != 0);
+        static __thread int64_t last_ns = 0;
+        if (failed && (ex == NULL || !(zend_is_unwind_exit(ex) || zend_is_graceful_exit(ex)))
+            && oxphp_contended_log_ready(&last_ns)) {
+            char line[384];
+            snprintf(line, sizeof(line),
+                     "oxphp: %s(), made outside any fiber while another fiber was in the "
+                     "middle of a cURL call on the multi handle, failed when it was carried "
+                     "out after that call%s%s (logged at most once a second on this thread)",
+                     e->g->name, ex != NULL ? ": " : "",
+                     ex != NULL ? ZSTR_VAL(ex->ce->name) : "");
+            php_log_err(line);
+        }
+        zval_ptr_dtor(&rv);
+        oxphp_curl_deferred_free(e);
+
+        if (EG(exception) != NULL) {
+            if (zend_is_unwind_exit(EG(exception)) || zend_is_graceful_exit(EG(exception))) {
+                return true;
+            }
+            oxphp_discard_pending_exception();
+        }
+    }
+    return false;
+}
+
+/* Run the queue of `multi` before a call goes ahead on it (oxphp_curl_deferred_drain()).
+ * Outside any fiber a call made from the queue finds the multi handle free, and
+ * would run the queue itself, making the calls after it first: `running` stops
+ * that, and a bailout out of anything the queue runs, a destructor included, must
+ * not leave it set for the rest of the thread. A fiber holds the multi handle while
+ * it runs the queue, so its calls do not take it and run nothing; and a flag it kept
+ * while parked in one of them would hold up every other fiber's queue. */
+static bool oxphp_curl_deferred_run(const void *multi)
+{
+    if (oxphp_curl_deferred_head == NULL) return false;
+    if (oxphp_current_fiber != NULL) return oxphp_curl_deferred_drain(multi);
+    if (oxphp_curl_deferred_running) return false;
+
+    volatile bool stop = false;
+    oxphp_curl_deferred_running = true;
+    zend_try {
+        stop = oxphp_curl_deferred_drain(multi);
+    } zend_catch {
+        oxphp_curl_deferred_running = false;
+        zend_bailout();
+    } zend_end_try();
+    oxphp_curl_deferred_running = false;
+    return stop;
+}
+
 static void oxphp_curl_guarded(const oxphp_curl_guard *g, INTERNAL_FUNCTION_PARAMETERS)
 {
     oxphp_request_fiber *self = oxphp_current_fiber;
     if (self == NULL) {
         /* Code outside any fiber, a destructor the worker runs between two slices,
          * cannot wait, so a handle another fiber is in the middle of a call on
-         * refuses it. `frame` tells such a call from a claim left by a bailout out
-         * of one, which lasts to the end of the request, unless its owner has
-         * since gone into another call, a shutdown function's say. The membership
-         * alone does not refuse it: it lasts until the handle is taken out, and
-         * would turn away a handle no call is using. curl_multi_exec() is refused
-         * too rather than passed over: the holder cannot go on before this code
-         * returns, so a loop run until no transfer is left would never end. */
+         * refuses it, unless the call is one of a transfer's cleanup that can be
+         * deferred (oxphp_curl_defer()). The claim left by a bailout out of a call
+         * does not refuse it, unless its owner has since gone into another call, a
+         * shutdown function's say. The membership alone does not refuse it: it
+         * lasts until the handle is taken out, and would turn away a handle no call
+         * is using; nor does the multi handle refuse curl_setopt() of the options
+         * that skip the membership. curl_multi_exec() is refused too rather than
+         * passed over: the holder cannot go on before this code returns, so a loop
+         * run until no transfer is left would never end. */
+        if (oxphp_curl_defer(g, execute_data, return_value)) return;
         void *keys[OXPHP_CURL_MAX_KEYS];
         size_t total;
         size_t nkeys = oxphp_curl_keys(g, execute_data, NULL, keys, &total);
-        for (size_t i = 0; i < nkeys; i++) {
-            const oxphp_request_fiber *owner = oxphp_claim_owner(keys[i]);
-            if (owner != NULL && owner->curl_op.frame != NULL) {
+        size_t checked = g == &oxphp_curl_guards[OXPHP_CURL_GUARD_curl_setopt]
+                                 && oxphp_curl_skips_membership(g, execute_data)
+                             ? MIN(nkeys, 1) : nkeys;
+        for (size_t i = 0; i < checked; i++) {
+            if (oxphp_curl_in_call(keys[i])) {
                 oxphp_curl_guard_refuse(g, OXPHP_CLAIM_WAIT_UNSUSPENDABLE, keys[i], false, 0);
                 return;
             }
+        }
+        for (size_t i = 0; i < nkeys; i++) {
+            if (!oxphp_curl_in_call(keys[i]) && oxphp_curl_deferred_run(keys[i])) return;
         }
         g->orig(INTERNAL_FUNCTION_PARAM_PASSTHRU);
         oxphp_curl_track(g, execute_data, return_value, NULL);
@@ -8640,13 +8847,41 @@ static void oxphp_curl_guarded(const oxphp_curl_guard *g, INTERNAL_FUNCTION_PARA
          * handles. */
         nkeys = oxphp_curl_keys(g, execute_data, self, keys, &total);
     }
+    zend_long activity = self->curl_wait.activity;
     oxphp_curl_wait_leave(self);
+
+    /* A curl_multi_select() that waited while another one on the handle returned
+     * on data returns that count without going into libcurl: its loop learns at
+     * once what the holder's curl_multi_exec() did, rather than after waiting for
+     * data on the transfers left, up to its timeout. It marks no other waiter, or
+     * two loops would pass the turn back and forth, every select returning at once.
+     * Other arguments, and a timeout out of the range ext/curl takes (multi.c,
+     * 8.4.28 to 8.6.0), go to ext/curl as usual. */
+    zval *timeout = ZEND_NUM_ARGS() == 2 ? ZEND_CALL_ARG(execute_data, 2) : NULL;
+    double seconds = timeout == NULL                ? 0.0
+                     : Z_TYPE_P(timeout) == IS_DOUBLE ? Z_DVAL_P(timeout)
+                     : Z_TYPE_P(timeout) == IS_LONG   ? (double) Z_LVAL_P(timeout)
+                                                      : -1.0;
+    if (activity > 0 && g == &oxphp_curl_guards[OXPHP_CURL_GUARD_curl_multi_select]
+        && ZEND_NUM_ARGS() <= 2 && seconds >= 0.0 && seconds <= INT_MAX / 1000.0) {
+        RETVAL_LONG(activity);
+        return;
+    }
 
     /* A handle this fiber already holds is in a call further out — this one runs
      * from a callback of it — and that call gives it back. */
     bool acquired[OXPHP_CURL_MAX_KEYS] = { false };
     for (size_t i = 0; i < nkeys; i++) {
         if (oxphp_claim_owner(keys[i]) == NULL) acquired[i] = oxphp_claim_acquire(keys[i], self);
+    }
+    /* Only on a handle this call takes: one held further out is inside libcurl. */
+    for (size_t i = 0; i < nkeys; i++) {
+        if (acquired[i] && oxphp_curl_deferred_run(keys[i])) {
+            for (size_t j = 0; j < nkeys; j++) {
+                if (acquired[j]) oxphp_claim_forget(keys[j]);
+            }
+            return;
+        }
     }
 
     oxphp_curl_op outer = self->curl_op;

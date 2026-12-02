@@ -9,7 +9,8 @@ require_once __DIR__ . '/../fibers/session_inner_request.php';
 // PHP that runs in no request — here a session save handler's destructor the worker
 // runs between two slices — cannot wait for a cURL handle. Made on a handle a
 // parked request is in the middle of a call on, the call is refused with an
-// exception, and the parked transfer goes on undisturbed; see
+// exception, and the parked transfer goes on undisturbed (a transfer's cleanup is
+// not, test_curl_cleanup_outside_a_fiber_completes_once_the_holder_lets_go.php); see
 // fixture_curl_outside_fiber.php for the calls each variant makes.
 //
 //   ?via=easy   the handle is in curl_exec(): curl_setopt() on it would have the
@@ -24,7 +25,8 @@ require_once __DIR__ . '/../fibers/session_inner_request.php';
 //   ?via=member the call is on an easy handle in a multi handle no call is on,
 //               added by this request, which is in curl_exec() on another handle
 //               meanwhile: being in a multi handle is not being in a call, so the
-//               call goes ahead.
+//               call goes ahead. So does taking the handle out of that multi
+//               handle, there and then: it goes straight into another one.
 
 $via = (string) ($_GET['via'] ?? 'easy');
 $t = new TestCase('curl_call_outside_a_fiber_is_refused_while_a_fiber_is_in_one', 'hooks');
@@ -36,6 +38,7 @@ if ($via === 'member') {
     $member = curl_init('http://' . net_peer_ip() . ':8080/100/member');
     curl_multi_add_handle($memberMh, $member);
     $sharedState['curl_member'] = $member;
+    $sharedState['curl_member_mh'] = $memberMh;
 }
 $parked = curl_hold_parked($sharedState) && isset($sharedState['curl_ch']);
 $t->assertTrue('the holding request is parked in its transfer', $parked);
@@ -77,9 +80,13 @@ $t->assertTrue('while the request was parked in its transfer', $outside['curl_pa
 if ($via === 'member') {
     $t->assertTrue('while the request that added the handle was in curl_exec() on another one', $outside['adder_in_exec'] ?? false);
     $t->assertSame('curl_setopt() went ahead', $outside['setopt'] ?? null, 'returned true');
+    $t->assertSame('so did curl_multi_remove_handle() from its multi handle', $outside['remove'] ?? null, 'returned 0');
+    // Still in the multi handle, it would be refused as CURLM_ADDED_ALREADY.
+    $t->assertSame('there and then: curl_multi_add_handle() to another one succeeded straight after',
+        $outside['add_elsewhere'] ?? null, 'returned 0');
     $t->assertSame("and this request's curl_exec() got its whole answer", $mineBody, 'curl-done:/2000/mine');
     curl_multi_remove_handle($memberMh, $member);
-    unset($sharedState['curl_member'], $sharedState['curl_member_adder_in_exec']);
+    unset($sharedState['curl_member'], $sharedState['curl_member_mh'], $sharedState['curl_member_adder_in_exec']);
 } else {
     $t->assertContains('curl_setopt() was refused with an AsyncException', $outside['setopt'] ?? '', 'OxPHP\Async\AsyncException');
     $t->assertContains('naming the call the other fiber is in', $outside['setopt'] ?? '', 'another fiber is in the middle of a cURL call');
