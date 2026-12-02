@@ -26,14 +26,20 @@ require_once __DIR__ . '/../fibers/session_inner_request.php';
 // curl_multi_remove_handle() that is freed before the holder's call carries it out,
 // and a Closure of another function takes its memory; the call carried out is still
 // curl_multi_remove_handle().
+// ?then=setopt: the holder then suspends between its select and its next
+// curl_multi_exec(), no call on the multi handle, and PHP outside any request sets
+// the URL of the handle taken out; that comes after the calls carried out for the
+// cleanup, which take the handle out and set the URL the cleanup gave it.
 
 $byClosure = ($_GET['call'] ?? '') === 'closure';
+$thenSetopt = ($_GET['then'] ?? '') === 'setopt';
 $t = new TestCase('curl_cleanup_outside_a_fiber_completes_once_the_holder_lets_go', 'hooks');
 
-unset($sharedState['curl_outside'], $sharedState['curl_outside_neighbour'], $sharedState['curl_in_select']);
+unset($sharedState['curl_outside'], $sharedState['curl_outside_neighbour'], $sharedState['curl_in_select'],
+    $sharedState['curl_outside_late'], $sharedState['curl_gap'], $sharedState['curl_gapped']);
 $peer = net_peer_ip();
 $startedAt = microtime(true);
-$holder = curl_hold_start('mode=multi&delay=3000');
+$holder = curl_hold_start('mode=multi&delay=3000' . ($thenSetopt ? '&gap=3000' : ''));
 $parked = curl_hold_parked($sharedState) && isset($sharedState['curl_mh']);
 $t->assertTrue('the holding request is parked in its curl_multi_select() loop', $parked);
 if (!$parked) {
@@ -42,7 +48,9 @@ if (!$parked) {
 }
 
 $mh = $sharedState['curl_mh'];
-$victim = curl_init("http://{$peer}:8080/6000/victim");
+// Long enough to keep the holder's loop going past its gap, were it not taken out.
+$victimDelay = $thenSetopt ? 7500 : 6000;
+$victim = curl_init("http://{$peer}:8080/{$victimDelay}/victim");
 curl_setopt_array($victim, [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 8]);
 // A debug log, as Symfony HttpClient keeps one for each response.
 $debug = fopen('php://temp', 'w+');
@@ -60,17 +68,40 @@ $deadline = microtime(true) + 3.0;
 while (!isset($sharedState['curl_outside_neighbour']) && microtime(true) < $deadline) {
     oxphp_usleep(10_000);
 }
-$sessionSock = session_inner_send('/tests/hooks/fixture_curl_outside_fiber.php?role=holder&via=cleanup' . ($byClosure ? '&call=closure' : ''), str_repeat('d4', 16), 8.0);
+$sessionSock = session_inner_send('/tests/hooks/fixture_curl_outside_fiber.php?role=holder&via=cleanup'
+    . ($byClosure ? '&call=closure' : '') . ($thenSetopt ? '&then=setopt' : ''), str_repeat('d4', 16), 8.0);
 // Parked, so that nothing of this request is what the worker runs when the session
 // holder lets go of its handler.
 oxphp_sleep(2.0);
 
 $session = json_decode(session_inner_read($sessionSock, 8.0), true);
 $neighbour = json_decode(session_inner_read($neighbourSock, 8.0), true);
+$late = null;
+if ($thenSetopt) {
+    $deadline = microtime(true) + 3.0;
+    while (!isset($sharedState['curl_gapped']) && microtime(true) < $deadline) {
+        oxphp_usleep(10_000);
+    }
+    unset($sharedState['curl_outside_neighbour']);
+    $neighbourSock = session_inner_send('/tests/hooks/fixture_curl_outside_fiber.php?role=neighbour', str_repeat('e5', 16), 8.0);
+    $deadline = microtime(true) + 3.0;
+    while (!isset($sharedState['curl_outside_neighbour']) && microtime(true) < $deadline) {
+        oxphp_usleep(10_000);
+    }
+    $sessionSock = session_inner_send('/tests/hooks/fixture_curl_outside_fiber.php?role=holder&via=late', str_repeat('f6', 16), 8.0);
+    oxphp_sleep(2.0);
+    session_inner_read($sessionSock, 8.0);
+    session_inner_read($neighbourSock, 8.0);
+    $late = $sharedState['curl_outside_late'] ?? null;
+}
 $held = oxphp_async_await($holder, 12.0);
 $outside = $sharedState['curl_outside'] ?? null;
 
 $t->meta('outside', $outside);
+if ($thenSetopt) {
+    $t->meta('late', $late);
+    $t->meta('gapped', $sharedState['curl_gapped'] ?? null);
+}
 $t->meta('holder_finished_after', isset($held['finished']) ? round($held['finished'] - $startedAt, 3) : $held);
 $t->assertSame('curl_multi_add_handle() succeeded', $added, CURLM_OK);
 $t->assertSame('the session holder answered', $session['who'] ?? $session, 'holder');
@@ -90,10 +121,16 @@ if ($byClosure) {
 $t->assertContains('curl_multi_remove_handle() of it from a multi handle it is not in was refused',
     $outside['other_mh'] ?? '', 'another fiber is in the middle of a cURL call');
 
-// The taken-out transfer answers 6 s after it was added; still in the multi handle,
-// it would keep the holder's loop going until then.
+if ($thenSetopt) {
+    $t->assertTrue('the later curl_setopt() ran while the holder was between two calls on the multi handle',
+        $late['in_gap'] ?? false);
+    $t->assertSame('and returned true', $late['setopt'] ?? null, 'returned true');
+}
+
+// Still in the multi handle, the taken-out transfer would keep the holder's loop
+// going until it answers, $victimDelay ms after it was added.
 $t->assertTrue('the holder\'s loop ended with its own transfer, the other one taken out by then',
-    isset($held['finished']) && $held['finished'] - $startedAt < 5.0);
+    isset($held['finished']) && $held['finished'] - $startedAt < ($thenSetopt ? 6.5 : 5.0));
 $t->assertSame("the holder's transfer got its whole answer", $held['body'] ?? $held, 'curl-done:/3000/holder');
 $t->assertSame("and every one of the holder's curl_multi_exec() calls succeeded", $held['codes'] ?? null, [CURLM_OK]);
 
@@ -109,11 +146,11 @@ $t->assertSame('and nothing after the destructor turned CURLOPT_VERBOSE off', $d
 // Out of the multi handle, with the URL and CURLOPT_RETURNTRANSFER set by the
 // curl_setopt_array() that was carried out after it was taken out.
 $t->assertSame('the handle runs a transfer of its own with the options set after it was taken out',
-    curl_exec($victim), 'curl-done:/100/replayed');
+    curl_exec($victim), $thenSetopt ? 'curl-done:/100/late' : 'curl-done:/100/replayed');
 
 curl_multi_remove_handle($mh, $victim);
 unset($sharedState['curl_outside'], $sharedState['curl_outside_neighbour'], $sharedState['curl_ch'],
     $sharedState['curl_mh'], $sharedState['curl_parked'], $sharedState['curl_victim'], $sharedState['curl_victim_debug'],
-    $sharedState['curl_other_mh']);
+    $sharedState['curl_other_mh'], $sharedState['curl_outside_late'], $sharedState['curl_gap'], $sharedState['curl_gapped']);
 
 $t->done();

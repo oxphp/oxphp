@@ -39,7 +39,10 @@ declare(strict_types=1);
 // does and reporting its selects in `selects`. `?yield=1` (multi mode) suspends the
 // loop for 20 ms after each curl_multi_select(), and `?yield=exec` after each
 // curl_multi_exec(), as an HTTP client does while it runs its promise callbacks.
-// `?select=` (multi mode) is the
+// `?gap=` (multi mode) is the milliseconds the loop suspends for, between a
+// curl_multi_select() and the curl_multi_exec() after it, once after a select that
+// ends with $sharedState['curl_gap'] raised; it keeps [began, ended] in
+// $sharedState['curl_gapped']. `?select=` (multi mode) is the
 // timeout the loop passes curl_multi_select(), 1.0 s by default; the loop raises
 // $sharedState['curl_in_select'] for the length of each call, with the time it
 // began in $sharedState['curl_select_started'], and reports each one as
@@ -92,6 +95,7 @@ try {
         $yield = (string) ($_GET['yield'] ?? '');
         $inFiber = ($_GET['fiber'] ?? '') === '1';
         $selectTimeout = (float) ($_GET['select'] ?? 1.0);
+        $gap = (int) ($_GET['gap'] ?? 0);
         $selects = [];
         $codes = [];
         $deadline = microtime(true) + 8.0;
@@ -120,6 +124,12 @@ try {
                 $selects[] = [$selectStarted, microtime(true), $selected];
                 if ($yield === '1') {
                     usleep(20_000);
+                }
+                if ($gap > 0 && ($sharedState['curl_gap'] ?? false)) {
+                    $sharedState['curl_gap'] = false;
+                    $sharedState['curl_gapped'] = [microtime(true), null];
+                    usleep($gap * 1000);
+                    $sharedState['curl_gapped'][1] = microtime(true);
                 }
             }
         } while ($running > 0 && microtime(true) < $deadline);

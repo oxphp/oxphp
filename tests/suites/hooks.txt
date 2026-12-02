@@ -354,9 +354,11 @@ hooks/test_curl_call_outside_a_fiber_is_refused_while_a_fiber_is_in_one >> ?via=
 # a call on is not refused: taking the handle out and setting options on it after
 # return at once and are carried out, in order, by the holder's next call, and
 # curl_setopt() of CURLOPT_PRIVATE or CURLOPT_VERBOSE goes ahead, also when the
-# removal was made through a Closure freed by then.
+# removal was made through a Closure freed by then; a call made outside a fiber on
+# the handle taken out, while no call is on the multi handle, comes after them.
 hooks/test_curl_cleanup_outside_a_fiber_completes_once_the_holder_lets_go
 hooks/test_curl_cleanup_outside_a_fiber_completes_once_the_holder_lets_go >> ?call=closure
+hooks/test_curl_cleanup_outside_a_fiber_completes_once_the_holder_lets_go >> ?then=setopt
 
 # curl_multi_exec() given an easy handle another request is in curl_exec() on is not
 # taken for a multi handle and returned from at once: ext/curl refuses the argument.
