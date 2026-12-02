@@ -8425,8 +8425,10 @@ static bool oxphp_curl_skips_membership(const oxphp_curl_guard *g,
 /* The keys a call waits for: its handle arguments and, for an easy handle in a
  * multi handle, that multi handle and the membership, which comes last and is only
  * waited for, never taken. A fiber that holds the multi handle is driving it, and
- * its call comes from a callback of the transfer, which libcurl allows. Returns the
- * count of keys to take; `*total` adds the membership. */
+ * its call comes from a callback of the transfer, which libcurl allows. Outside any
+ * fiber the multi handle is a key even when nobody holds it: the calls deferred on
+ * it run first (oxphp_curl_defer()). Returns the count of keys to take; `*total`
+ * adds the membership. */
 #define OXPHP_CURL_MAX_KEYS 4
 static size_t oxphp_curl_keys(const oxphp_curl_guard *g, zend_execute_data *execute_data,
                               oxphp_request_fiber *self, void **keys, size_t *total)
@@ -8442,7 +8444,7 @@ static size_t oxphp_curl_keys(const oxphp_curl_guard *g, zend_execute_data *exec
                      ? ZEND_CALL_ARG(execute_data, g->easy_arg) : NULL;
     oxphp_curl_member *member = easy != NULL && Z_TYPE_P(easy) == IS_OBJECT
                                     ? oxphp_curl_member_find(Z_OBJ_P(easy)) : NULL;
-    if (member == NULL || oxphp_claim_owner(member->multi) == self) return n;
+    if (member == NULL || (self != NULL && oxphp_claim_owner(member->multi) == self)) return n;
 
     /* The multi handle argument of curl_multi_remove_handle() is usually this one. */
     if (keys[0] != member->multi) keys[n++] = member->multi;
@@ -8644,7 +8646,7 @@ static bool oxphp_curl_defer(const oxphp_curl_guard *g, zend_execute_data *execu
     } else {
         return false;
     }
-    /* A multi handle no call is on runs the queue and goes ahead instead. */
+    /* On a multi handle no call is on, the ordinary path runs the queue first. */
     if (!oxphp_curl_in_call(multi) || oxphp_curl_in_call(easy)) return false;
 
     oxphp_curl_deferred *e = emalloc(sizeof(*e));

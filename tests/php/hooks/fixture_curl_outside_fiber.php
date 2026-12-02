@@ -38,7 +38,12 @@ declare(strict_types=1);
 //               &call=closure makes the curl_multi_remove_handle() through a Closure
 //               of it, freed once it returns, whose memory a Closure of strlen()
 //               made right after takes. Closure::fromCallable(), as PHP 8.6 caches
-//               the closure of `f(...)` for the request.
+//               the closure of `f(...)` for the request. &then=setopt raises
+//               $sharedState['curl_gap'] once done.
+//   ?via=late   the parked request is suspended between two calls on curl_mh, no
+//               call on it: curl_setopt() of CURLOPT_URL on $sharedState['curl_victim'],
+//               stored, with whether that request was in its gap, in
+//               $sharedState['curl_outside_late'].
 
 set_error_handler(null);
 set_exception_handler(null);
@@ -46,6 +51,7 @@ set_exception_handler(null);
 $role = (string) ($_GET['role'] ?? '');
 $via = (string) ($_GET['via'] ?? 'easy');
 $byClosure = ($_GET['call'] ?? '') === 'closure';
+$thenSetopt = ($_GET['then'] ?? '') === 'setopt';
 
 if (!class_exists('OxphpCurlOutsideFiberQuietHandler', false)) {
     class OxphpCurlOutsideFiberQuietHandler implements SessionHandlerInterface
@@ -112,7 +118,7 @@ ini_set('session.use_strict_mode', '0');
 header('Content-Type: application/json');
 
 if ($role === 'holder') {
-    $calls = static function () use (&$sharedState, $via, $byClosure): void {
+    $calls = static function () use (&$sharedState, $via, $byClosure, $thenSetopt): void {
         $attempt = static function (\Closure $call): string {
             try {
                 return 'returned ' . var_export($call(), true);
@@ -167,6 +173,15 @@ if ($role === 'holder') {
             rewind($debug);
             $out['debug_length'] = strlen((string) stream_get_contents($debug));
             $out['other_mh'] = $attempt(static fn () => curl_multi_remove_handle($otherMh, $victim));
+            if ($thenSetopt) {
+                $sharedState['curl_gap'] = true;
+            }
+        } elseif ($via === 'late') {
+            $gapped = $sharedState['curl_gapped'] ?? null;
+            $out['in_gap'] = is_array($gapped) && $gapped[1] === null;
+            $victim = $sharedState['curl_victim'];
+            $peer = getenv('NET_PEER') ?: 'hooks-netpeer';
+            $out['setopt'] = $attempt(static fn () => curl_setopt($victim, CURLOPT_URL, "http://{$peer}:8080/100/late"));
         } elseif ($via === 'easy') {
             $out['setopt'] = $attempt(static fn () => curl_setopt($ch, CURLOPT_RETURNTRANSFER, false));
             $out['multi_exec'] = $attempt(static function () use ($ch): int {
@@ -185,7 +200,7 @@ if ($role === 'holder') {
             });
             $out['multi_exec_calls'] = $calls;
         }
-        $sharedState['curl_outside'] = $out;
+        $sharedState[$via === 'late' ? 'curl_outside_late' : 'curl_outside'] = $out;
     };
     session_set_save_handler(new OxphpCurlOutsideFiberHandler($calls), false);
     session_start();
