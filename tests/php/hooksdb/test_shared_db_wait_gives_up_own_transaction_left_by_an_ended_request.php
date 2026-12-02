@@ -76,7 +76,7 @@ foreach (['pdo', 'mysqli'] as $client) {
     $t->assertContains(
         "{$client}: the next request's statement was refused",
         $next,
-        'holds this database connection with a transaction open'
+        'has a transaction open on this database connection'
     );
     $t->assertTrue(
         "{$client}: all while the holder still had the connection",

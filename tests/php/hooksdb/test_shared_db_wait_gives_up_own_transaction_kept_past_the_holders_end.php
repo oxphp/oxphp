@@ -7,10 +7,10 @@ require_once __DIR__ . '/../test_helper.php';
 $t = new TestCase('shared_db_wait_gives_up_own_transaction_kept_past_the_holders_end', 'hooksdb');
 
 // A transaction a request began itself on a connection whose holder it could not
-// wait for stays its own when that holder's request ends, and when another request
-// then takes the connection with a call that cannot have run inside it: PDO's
-// beginTransaction(), refused with an exception, or mysqli's stat(). The commit
-// this request makes while that second request holds the connection must go ahead.
+// wait for stays its own when that holder's request ends, and holds the connection
+// against the next request to take it: that request's call — PDO's
+// beginTransaction(), mysqli's stat() — waits while this request's commit goes
+// ahead, and goes once the commit has ended the transaction.
 //
 // Every call of this request's runs in a userland fiber, where the wait for the
 // holder gives up at once.
@@ -42,16 +42,14 @@ $get = static fn (string $query) => oxphp_async(function () use ($query): string
     return $body;
 });
 
-$cases = [
-    ['pdo', 'other-failed: PDOException: There is already an active transaction'],
-    ['mysqli', 'other-ok: true'],
-];
-foreach ($cases as [$client, $taken]) {
+$taken = 'other-ok: true';
+foreach (['pdo', 'mysqli'] as $client) {
     unset(
         $sharedState['shared_txn_conn'],
         $sharedState['shared_txn_parked'],
         $sharedState['shared_txn_released'],
         $sharedState['shared_txn_done'],
+        $sharedState['shared_txn_taking'],
         $sharedState['shared_txn_taken'],
         $sharedState['shared_txn_take_done']
     );
@@ -85,16 +83,27 @@ foreach ($cases as [$client, $taken]) {
 
     $other = $get('fixture_shared_txn_other.php?op=take');
     $deadline = microtime(true) + 3.0;
-    while (!isset($sharedState['shared_txn_taken']) && microtime(true) < $deadline) {
+    while (!($sharedState['shared_txn_taking'] ?? false) && microtime(true) < $deadline) {
         oxphp_usleep(20_000);
     }
-    $t->assertSame("{$client}: another request took the connection", $sharedState['shared_txn_taken'] ?? 'not taken', $taken);
+    $t->assertTrue("{$client}: another request set about taking the connection", $sharedState['shared_txn_taking'] ?? false);
+    oxphp_usleep(300_000);
+    $t->assertTrue(
+        "{$client}: and its call waited for this request's transaction",
+        !isset($sharedState['shared_txn_taken'])
+    );
 
     [$result, $error] = $inFiber(static fn () => $pdo ? $conn->commit() : mysqli_commit($conn));
     $t->assertSame("{$client}: this request's commit went ahead: {$error}", [$result, $error], [true, '']);
 
+    $deadline = microtime(true) + 3.0;
+    while (!isset($sharedState['shared_txn_taken']) && microtime(true) < $deadline) {
+        oxphp_usleep(20_000);
+    }
+    $t->assertSame("{$client}: after which that call went ahead", $sharedState['shared_txn_taken'] ?? 'not taken', $taken);
+
     $sharedState['shared_txn_take_done'] = true;
-    $t->assertContains("{$client}: while that request still held it", oxphp_async_await($other), $taken);
+    $t->assertContains("{$client}: and that request ended", oxphp_async_await($other), $taken);
 
     // No one holds the connection now, so this takes it and reads what the commit
     // left; an open transaction would be ended by the rollback below instead.

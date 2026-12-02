@@ -88,7 +88,7 @@ foreach (['pdo', 'pdo-persistent'] as $client) {
     $t->assertContains(
         "{$client}: the next statement was refused",
         $error,
-        'holds this database connection with a transaction open'
+        'has a transaction open on this database connection'
     );
     $t->assertTrue(
         "{$client}: all while the holder still had its transaction open",
