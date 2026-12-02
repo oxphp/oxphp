@@ -22,14 +22,30 @@ declare(strict_types=1);
 //               curl_multi_exec() on curl_mh run while it reports a transfer
 //               running, cut off after 1000 calls.
 //   ?via=member curl_setopt() of CURLOPT_URL on $sharedState['curl_member'], in a
-//               multi handle no call is on, added by a request that is in
-//               curl_exec() on another handle.
+//               multi handle no call is on ($sharedState['curl_member_mh']), added
+//               by a request that is in curl_exec() on another handle; then
+//               curl_multi_remove_handle() of it from that multi handle, and
+//               curl_multi_add_handle() of it to a new one.
+//   ?via=cleanup the parked request is in curl_multi_select() on curl_mh, and
+//               $sharedState['curl_victim'] is a transfer another request added to
+//               it: what Symfony HttpClient's CurlResponse does once a response is
+//               destroyed — curl_setopt() of CURLOPT_PRIVATE, curl_multi_remove_handle(),
+//               curl_setopt_array() unsetting its callbacks, here also giving it a
+//               URL and CURLOPT_RETURNTRANSFER, and curl_setopt() of CURLOPT_VERBOSE
+//               and CURLOPT_STDERR that ends its debug log, whose length it records
+//               — then curl_multi_remove_handle() of it from
+//               $sharedState['curl_other_mh'], a multi handle it is not in.
+//               &call=closure makes the curl_multi_remove_handle() through a Closure
+//               of it, freed once it returns, whose memory a Closure of strlen()
+//               made right after takes. Closure::fromCallable(), as PHP 8.6 caches
+//               the closure of `f(...)` for the request.
 
 set_error_handler(null);
 set_exception_handler(null);
 
 $role = (string) ($_GET['role'] ?? '');
 $via = (string) ($_GET['via'] ?? 'easy');
+$byClosure = ($_GET['call'] ?? '') === 'closure';
 
 if (!class_exists('OxphpCurlOutsideFiberQuietHandler', false)) {
     class OxphpCurlOutsideFiberQuietHandler implements SessionHandlerInterface
@@ -96,7 +112,7 @@ ini_set('session.use_strict_mode', '0');
 header('Content-Type: application/json');
 
 if ($role === 'holder') {
-    $calls = static function () use (&$sharedState, $via): void {
+    $calls = static function () use (&$sharedState, $via, $byClosure): void {
         $attempt = static function (\Closure $call): string {
             try {
                 return 'returned ' . var_export($call(), true);
@@ -114,6 +130,43 @@ if ($role === 'holder') {
             $out['adder_in_exec'] = $sharedState['curl_member_adder_in_exec'] ?? null;
             $member = $sharedState['curl_member'];
             $out['setopt'] = $attempt(static fn () => curl_setopt($member, CURLOPT_URL, 'http://127.0.0.1:1/member'));
+            $memberMh = $sharedState['curl_member_mh'];
+            $out['remove'] = $attempt(static fn () => curl_multi_remove_handle($memberMh, $member));
+            $elsewhere = curl_multi_init();
+            $out['add_elsewhere'] = $attempt(static fn () => curl_multi_add_handle($elsewhere, $member));
+            curl_multi_remove_handle($elsewhere, $member);
+        } elseif ($via === 'cleanup') {
+            $mh = $sharedState['curl_mh'];
+            $victim = $sharedState['curl_victim'];
+            $otherMh = $sharedState['curl_other_mh'];
+            $peer = getenv('NET_PEER') ?: 'hooks-netpeer';
+            $out['private'] = $attempt(static fn () => curl_setopt($victim, CURLOPT_PRIVATE, '_0'));
+            $out['remove'] = $attempt($byClosure
+                ? static function () use ($mh, $victim, &$out): int {
+                    $remove = \Closure::fromCallable('curl_multi_remove_handle');
+                    $id = spl_object_id($remove);
+                    $result = $remove($mh, $victim);
+                    unset($remove);
+                    $GLOBALS['oxphp_curl_outside_strlen'] = \Closure::fromCallable('strlen');
+                    $out['closure_slot_reused'] = spl_object_id($GLOBALS['oxphp_curl_outside_strlen']) === $id;
+                    return $result;
+                }
+                : static fn () => curl_multi_remove_handle($mh, $victim));
+            $out['setopt_array'] = $attempt(static fn () => curl_setopt_array($victim, [
+                CURLOPT_NOPROGRESS => true,
+                CURLOPT_PROGRESSFUNCTION => null,
+                CURLOPT_HEADERFUNCTION => null,
+                CURLOPT_WRITEFUNCTION => null,
+                CURLOPT_READFUNCTION => null,
+                CURLOPT_URL => "http://{$peer}:8080/100/replayed",
+                CURLOPT_RETURNTRANSFER => true,
+            ]));
+            $out['verbose'] = $attempt(static fn () => curl_setopt($victim, CURLOPT_VERBOSE, false));
+            $out['stderr'] = $attempt(static fn () => curl_setopt($victim, CURLOPT_STDERR, null));
+            $debug = $sharedState['curl_victim_debug'];
+            rewind($debug);
+            $out['debug_length'] = strlen((string) stream_get_contents($debug));
+            $out['other_mh'] = $attempt(static fn () => curl_multi_remove_handle($otherMh, $victim));
         } elseif ($via === 'easy') {
             $out['setopt'] = $attempt(static fn () => curl_setopt($ch, CURLOPT_RETURNTRANSFER, false));
             $out['multi_exec'] = $attempt(static function () use ($ch): int {

@@ -9711,6 +9711,18 @@ bool oxphp_curl_turn_is_anothers(const oxphp_request_fiber *self, void *const *k
     return false;
 }
 
+void oxphp_curl_waiters_saw_activity(const void *multi, zend_long count) {
+    for (oxphp_request_fiber *waiter = oxphp_curl_waiters; waiter != NULL;
+         waiter = waiter->curl_wait.next) {
+        for (uint32_t i = 0; i < waiter->curl_wait.take; i++) {
+            if (waiter->curl_wait.keys[i] == multi) {
+                waiter->curl_wait.activity = count;
+                break;
+            }
+        }
+    }
+}
+
 /* Socket writes waiting for the fiber parked on their stream, for the close hook to
  * find: each holds the stream across its wait, as the parked fiber does. */
 static __thread oxphp_request_fiber *oxphp_stream_waiters = NULL;

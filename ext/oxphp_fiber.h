@@ -160,12 +160,15 @@ typedef struct oxphp_curl_op {
  * them in (oxphp_curl_turn_is_anothers). `keys` is the call's array on its own C
  * stack, read by other fibers only while this one is suspended in the wait: the
  * first `take` are the handles the call claims, the rest up to `total` are only
- * waited for. `ticket` is 0 while the fiber is not waiting. */
+ * waited for. `ticket` is 0 while the fiber is not waiting. `activity` is the
+ * count a curl_multi_select() on one of the handles it claims returned while it
+ * waited, if above 0 (oxphp_curl_waiters_saw_activity). */
 typedef struct oxphp_curl_wait {
     void *const *keys;
     uint32_t take;
     uint32_t total;
     uint64_t ticket;
+    zend_long activity;
     struct _oxphp_request_fiber *next;
 } oxphp_curl_wait;
 
@@ -1204,6 +1207,10 @@ void oxphp_curl_wait_leave(oxphp_request_fiber *self);
  * waiting), claims one of the same handles, and could have all of its handles now. */
 bool oxphp_curl_turn_is_anothers(const oxphp_request_fiber *self, void *const *keys,
                                  uint32_t take);
+
+/* A curl_multi_select() on `multi` returned `count`, above 0: every waiting call
+ * that claims `multi` keeps it in its `activity`. */
+void oxphp_curl_waiters_saw_activity(const void *multi, zend_long count);
 
 /* A socket write waiting for the fiber parked on its stream to finish its
  * exchange. The waiter names the stream in its own `io_op` for the length of the
