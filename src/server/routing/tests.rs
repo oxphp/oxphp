@@ -2,6 +2,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
+use proptest::prelude::*;
 use tempfile::TempDir;
 
 use super::*;
@@ -75,6 +76,25 @@ fn test_sanitize_path_removes_empty_segments() {
 #[test]
 fn test_sanitize_path_removes_dot() {
     assert_eq!(sanitize_path("/foo/./bar"), "foo/bar");
+}
+
+proptest! {
+    /// The borrowing fast path must return what the segment filter builds.
+    /// Segments over `{a, .}` make `.`, `..`, `...` and empty segments common
+    /// instead of one-in-a-million.
+    #[test]
+    fn prop_sanitize_path_matches_the_segment_filter(
+        leading_slash in any::<bool>(),
+        segments in prop::collection::vec("[a.]{0,3}", 0..8),
+    ) {
+        let path = format!("{}{}", if leading_slash { "/" } else { "" }, segments.join("/"));
+        let expected = path
+            .split('/')
+            .filter(|s| !matches!(*s, "" | "." | ".."))
+            .collect::<Vec<_>>()
+            .join("/");
+        prop_assert_eq!(sanitize_path(&path), expected);
+    }
 }
 
 // --- classify_uri / has_php_component tests ---

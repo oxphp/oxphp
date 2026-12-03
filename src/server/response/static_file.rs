@@ -1379,6 +1379,7 @@ pub async fn serve(
 mod tests {
     use super::*;
     use crate::config::SymlinkAllowList;
+    use proptest::prelude::*;
     use std::fs;
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -2377,6 +2378,86 @@ mod tests {
             parse_range("bytes=0-0", 1),
             Some(RangePlan::Partial { start: 0, end: 0 })
         );
+    }
+
+    /// A range position as a client may send it: empty, small, around the
+    /// `u64` overflow boundary, or with the sign / whitespace the grammar
+    /// rejects.
+    fn range_pos_text() -> impl Strategy<Value = String> {
+        prop_oneof![
+            Just(String::new()),
+            "[0-9]{1,4}",
+            "[0-9]{19,21}",
+            "[+ ][0-9]{1,2}",
+        ]
+    }
+
+    /// Sizes small enough that generated positions land on both sides of EOF,
+    /// plus the extremes.
+    fn representation_size() -> impl Strategy<Value = u64> {
+        prop_oneof![Just(0u64), Just(1u64), 2..=1100u64, Just(u64::MAX)]
+    }
+
+    /// Positions centred on `representation_size()`, plus the `u64` extremes.
+    fn range_pos() -> impl Strategy<Value = u64> {
+        prop_oneof![0..=1200u64, Just(u64::MAX - 1), Just(u64::MAX)]
+    }
+
+    proptest! {
+        /// Whatever the client sends, a 206 never names a byte outside the
+        /// representation, and an empty representation is always served whole.
+        #[test]
+        fn prop_parse_range_partial_stays_inside_the_representation(
+            unit in prop_oneof![Just("bytes"), Just(" BYTES "), Just("items"), Just("")],
+            first in range_pos_text(),
+            sep in prop_oneof![Just("-"), Just(","), Just("")],
+            last in range_pos_text(),
+            size in representation_size(),
+        ) {
+            let value = format!("{unit}={first}{sep}{last}");
+            let plan = parse_range(&value, size);
+            if size == 0 {
+                prop_assert_eq!(plan, None);
+            } else if let Some(RangePlan::Partial { start, end }) = plan {
+                prop_assert!(start <= end && end < size, "{value:?} against {size}: {start}..={end}");
+            }
+        }
+
+        /// A well-formed single range maps onto the representation as
+        /// RFC 9110 §14.1.2 defines it.
+        #[test]
+        fn prop_parse_range_follows_rfc_9110_for_one_range(
+            first in range_pos(),
+            last in prop::option::of(range_pos()),
+            size in representation_size().prop_filter("non-empty", |s| *s > 0),
+        ) {
+            let last = last.map(|l| l.max(first));
+            let value = match last {
+                Some(l) => format!("bytes={first}-{l}"),
+                None => format!("bytes={first}-"),
+            };
+            let expected = if first >= size {
+                RangePlan::NotSatisfiable
+            } else {
+                RangePlan::Partial { start: first, end: last.map_or(size - 1, |l| l.min(size - 1)) }
+            };
+            prop_assert_eq!(parse_range(&value, size), Some(expected));
+        }
+
+        /// `bytes=-N` selects the last N bytes, the whole representation when
+        /// N exceeds it, and nothing satisfiable when N is zero.
+        #[test]
+        fn prop_parse_range_suffix_selects_the_tail(
+            n in range_pos(),
+            size in representation_size().prop_filter("non-empty", |s| *s > 0),
+        ) {
+            let expected = if n == 0 {
+                RangePlan::NotSatisfiable
+            } else {
+                RangePlan::Partial { start: size - n.min(size), end: size - 1 }
+            };
+            prop_assert_eq!(parse_range(&format!("bytes=-{n}"), size), Some(expected));
+        }
     }
 
     #[test]
