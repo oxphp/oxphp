@@ -157,6 +157,8 @@ plugin-shared = ["plugin-async"]
 # part of `php`; enable explicitly for the decorators test image.
 decorator-test = ["plugin-profiler"]
 
+# No `panic = "abort"`: the worker loops recover from a panicking request with
+# `catch_unwind`, and request-state guards clear thread-locals on unwind.
 [profile.release]
 lto = "fat"
 codegen-units = 1
@@ -173,6 +175,9 @@ criterion = { version = "0.5", default-features = false, features = ["async_toki
 h2 = "0.4"
 http = "1"
 loom = "0.7"
+# Property tests for parsers and normalizers of untrusted input. Without the
+# default `fork` and `timeout` features, which pull in rusty-fork.
+proptest = { version = "1", default-features = false, features = ["std"] }
 # Throwaway self-signed certs for TLS handshake tests — generated at test
 # runtime so no private key (even a fake one) lives in the repository, where
 # it would trip gitleaks/secret-scanning forever.

@@ -107,6 +107,7 @@ pub fn value_ptr(v: &[u8]) -> (*const c_char, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     fn url_decode(s: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
@@ -207,6 +208,136 @@ mod tests {
             owned(&[("a", "1"), ("b", "2")])
         );
         assert!(cookies("a=1", 0).is_empty());
+    }
+
+    fn cookie_bytes(header: &str, limit: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut out = PackedPairs::default();
+        parse_cookie_pairs(header, limit, &mut out);
+        out.iter()
+            .map(|(name, value)| (name.to_vec(), value.to_vec()))
+            .collect()
+    }
+
+    #[test]
+    fn parse_cookie_pairs_splits_a_pair_at_its_first_equals() {
+        // Base64 padding is the everyday `=` inside a value.
+        assert_eq!(
+            cookies("t=YWJj==; e=; x==", usize::MAX),
+            owned(&[("t", "YWJj=="), ("e", ""), ("x", "=")])
+        );
+    }
+
+    #[test]
+    fn parse_cookie_pairs_keeps_whitespace_around_the_equals() {
+        assert_eq!(
+            cookies("a =1; b= 2;  c\t=\t3", usize::MAX),
+            owned(&[("a ", "1"), ("b", " 2"), ("c\t", "\t3")])
+        );
+    }
+
+    #[test]
+    fn parse_cookie_pairs_decodes_a_value_only_after_splitting() {
+        // Decoded first, an escaped `;` would let a value add a cookie of its own.
+        assert_eq!(
+            cookies("sid=x%3B%20admin%3D1; c=3", usize::MAX),
+            owned(&[("sid", "x; admin=1"), ("c", "3")])
+        );
+    }
+
+    #[test]
+    fn parse_cookie_pairs_keeps_decoded_bytes_that_are_not_text() {
+        assert_eq!(
+            cookie_bytes("sid=%00%FF%FE; n=%C3%28", usize::MAX),
+            [
+                (b"sid".to_vec(), vec![0x00, 0xFF, 0xFE]),
+                (b"n".to_vec(), vec![0xC3, 0x28]),
+            ]
+        );
+    }
+
+    /// A cookie name as a client may send it: visible ASCII but `;` and `=`.
+    /// Names over `[%0-9a-f]` make repeats and escape-like names common.
+    fn cookie_name() -> impl Strategy<Value = String> {
+        prop_oneof!["[%0-9a-f]{1,3}", "[!-:<>-~]{1,8}"]
+    }
+
+    /// A cookie value as raw bytes and as a client may send it: each byte
+    /// percent-encoded in either case, or as itself where that cannot end the
+    /// pair or start an escape. The bytes a wrong split or decoding would trip
+    /// on (`=`, `;`, `%`, `+`, space, tab, NUL) are half of them, not 7 in 256.
+    fn cookie_value() -> impl Strategy<Value = (Vec<u8>, String)> {
+        let byte = prop_oneof![any::<u8>(), prop::sample::select(b"=;% \t\0+".to_vec())];
+        prop::collection::vec((byte, any::<bool>(), any::<bool>()), 0..12).prop_map(|bytes| {
+            let mut sent = String::new();
+            for &(b, escape, upper) in &bytes {
+                let literal =
+                    b == b' ' || b == b'\t' || (b.is_ascii_graphic() && b != b';' && b != b'%');
+                if literal && !escape {
+                    sent.push(b as char);
+                } else if upper {
+                    sent.push_str(&format!("%{b:02X}"));
+                } else {
+                    sent.push_str(&format!("%{b:02x}"));
+                }
+            }
+            (bytes.into_iter().map(|(b, _, _)| b).collect(), sent)
+        })
+    }
+
+    proptest! {
+        /// Pairs joined into a header come back as they were: in order, names
+        /// as sent, values decoded to their bytes, whatever empty,
+        /// whitespace-only or nameless segments lie between them.
+        #[test]
+        fn prop_parse_cookie_pairs_returns_the_pairs_a_header_was_built_from(
+            lead in prop::sample::select(vec!["", " ", ";", "=x; ", "\t; "]),
+            pairs in prop::collection::vec(
+                (
+                    prop::sample::select(vec![";", "; ", ";\t", "; ;", ";;  ", "; =x; ", "; \t=; "]),
+                    cookie_name(),
+                    prop::option::of(cookie_value()),
+                ),
+                0..6,
+            ),
+            trail in prop::sample::select(vec!["", ";", "; ", "; =x"]),
+        ) {
+            let mut header = String::new();
+            let mut expected = Vec::new();
+            for (i, (separator, name, value)) in pairs.iter().enumerate() {
+                header.push_str(if i == 0 { lead } else { separator });
+                header.push_str(name);
+                let decoded = match value {
+                    Some((decoded, sent)) => {
+                        header.push('=');
+                        header.push_str(sent);
+                        decoded.clone()
+                    }
+                    None => Vec::new(),
+                };
+                expected.push((name.as_bytes().to_vec(), decoded));
+            }
+            header.push_str(trail);
+            prop_assert_eq!(cookie_bytes(&header, usize::MAX), expected, "{:?}", header);
+        }
+
+        /// Whatever the header holds, every pair has a name, and a limit keeps
+        /// the first pairs of the unlimited parse: a pair skipped for having no
+        /// name never uses up the limit.
+        #[test]
+        fn prop_parse_cookie_pairs_limit_keeps_the_first_named_pairs(
+            header in "[ab=; \t%]{0,24}",
+            limit in 0usize..6,
+        ) {
+            let all = cookie_bytes(&header, usize::MAX);
+            for (name, _) in &all {
+                prop_assert!(
+                    name.first().is_some_and(|&b| b != b'=' && !b.is_ascii_whitespace()),
+                    "{:?} gave name {:?}", header, name
+                );
+            }
+            let kept = cookie_bytes(&header, limit);
+            prop_assert_eq!(&kept[..], &all[..limit.min(all.len())], "{:?}", header);
+        }
     }
 
     fn header_map(lines: &[(&'static str, &[u8])]) -> HeaderMap {
