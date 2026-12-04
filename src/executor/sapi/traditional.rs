@@ -20,7 +20,7 @@ use crate::php::{bindings, sapi};
 use crate::plugin::RequestScope;
 use crate::types::{ScriptRequest, ScriptResponse};
 
-use super::pool::{WorkerExit, WorkerRequest};
+use super::pool::{SpawnArgs, WorkerExit, WorkerRequest};
 
 thread_local! {
     /// Whether &EG(vm_interrupt) has been captured for this traditional
@@ -40,17 +40,21 @@ pub(super) enum WorkerLoopMode {
 }
 
 pub(super) fn spawn_worker(
-    id: usize,
-    rx: crossbeam_channel::Receiver<WorkerRequest>,
-    shutdown: Arc<AtomicBool>,
-    last_active: Arc<LastActive>,
+    args: SpawnArgs,
     loop_mode: WorkerLoopMode,
     metrics: Arc<crate::metrics::Metrics>,
 ) -> std::thread::JoinHandle<WorkerExit> {
+    let SpawnArgs {
+        id,
+        rx,
+        shutdown,
+        last_active,
+        exit,
+    } = args;
     std::thread::Builder::new()
         .name(format!("php-worker-{id}"))
         .spawn(move || {
-            let _release = super::pool::ReleaseWorkerThread(id);
+            let _release = super::pool::ReleaseWorkerThread(id, exit);
             worker_thread(id, rx, shutdown, last_active, loop_mode, metrics)
         })
         .expect("failed to spawn PHP worker thread")

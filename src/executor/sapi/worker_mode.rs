@@ -14,7 +14,7 @@ use crate::php::{bindings, sapi};
 use crate::plugin::RequestScope;
 use crate::types::ScriptResponse;
 
-use super::pool::{WorkerExit, WorkerRequest};
+use super::pool::{SpawnArgs, WorkerExit, WorkerRequest};
 use super::traditional::WorkerLoopMode;
 
 /// Configuration for worker mode threads.
@@ -35,18 +35,22 @@ pub(super) struct WorkerModeMetrics {
 }
 
 pub(super) fn spawn_worker_mode(
-    id: usize,
-    rx: crossbeam_channel::Receiver<WorkerRequest>,
-    shutdown: Arc<AtomicBool>,
-    last_active: Arc<LastActive>,
+    args: SpawnArgs,
     loop_mode: WorkerLoopMode,
     config: Arc<WorkerModeConfig>,
     metrics: WorkerModeMetrics,
 ) -> std::thread::JoinHandle<WorkerExit> {
+    let SpawnArgs {
+        id,
+        rx,
+        shutdown,
+        last_active,
+        exit,
+    } = args;
     std::thread::Builder::new()
         .name(format!("php-worker-{id}"))
         .spawn(move || {
-            let _release = super::pool::ReleaseWorkerThread(id);
+            let _release = super::pool::ReleaseWorkerThread(id, exit);
             worker_mode_thread(id, rx, shutdown, last_active, loop_mode, config, metrics)
         })
         .expect("failed to spawn PHP worker mode thread")

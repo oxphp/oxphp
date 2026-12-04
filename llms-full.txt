@@ -8924,7 +8924,7 @@ Unlike the [internal-function check](#memory-left-behind-by-an-internal-function
 
 ### What happens when a worker is recycled
 
-When a worker is recycled, that worker's loop ends and its replacement re-executes the outer scope of the worker script. Workers are OS threads inside the single OxPHP process rather than separate processes, so nothing the operating system sees restarts and `getmypid()` returns the same value in every worker, before and after. Whether a replacement arrives at once depends on the pool: a static pool (`PHP_WORKERS=N`) refills to `N` on its next scan, so the replacement is one-for-one, while a dynamic pool (`PHP_WORKERS=MIN:MAX`) refills only to `MIN` — a worker recycled above the minimum leaves the pool one smaller until ordinary scale-up grows it again. For memory-based and scheduled exit, the current request completes normally before the worker exits. For error-based recycling, the worker exits after the failed request.
+When a worker is recycled, that worker's loop ends and its replacement re-executes the outer scope of the worker script. Workers are OS threads inside the single OxPHP process rather than separate processes, so nothing the operating system sees restarts and `getmypid()` returns the same value in every worker, before and after. Whether a replacement arrives at once depends on the pool: a static pool (`PHP_WORKERS=N`) starts it as soon as the old worker's thread has ended, so the replacement is one-for-one, while a dynamic pool (`PHP_WORKERS=MIN:MAX`) refills only to `MIN` — a worker recycled above the minimum leaves the pool one smaller until ordinary scale-up grows it again. For memory-based and scheduled exit, the current request completes normally before the worker exits. For error-based recycling, the worker exits after the failed request, and its replacement waits for the pool's next scan, up to half a second later, as for a worker that died: a worker that fails every request, or a bootstrap that fails every time, is not restarted as fast as it fails.
 
 A memory-based or scheduled recycle is logged at `INFO`: the worker writes `Worker mode thread recycled` with `reason` set to the label `oxphp_worker_recycles_by_reason_total` counts it under — `max_memory`, together with `memory_bytes` (the usage that passed the limit) and `max_memory_bytes` (the limit), or `scheduled`, which covers `Worker::scheduleExit()` and the recycles the worker schedules for itself — and the pool follows with `Recycled workers detected`. A worker recycled after consecutive errors is logged at `WARN` as `Worker mode thread retired after consecutive request failures`, and the pool reports it, like any worker thread that ends without choosing to, as `Dead workers detected, respawning`. So at `LOG_LEVEL=warn` a recycle on `WORKER_MAX_MEMORY_MIB` or on `Worker::scheduleExit()` leaves no line of its own: a worker that recycles on memory often is a leak worth chasing, and the place to see that is the rate of `oxphp_worker_recycles_by_reason_total{reason="max_memory"}`.
 
@@ -15985,7 +15985,7 @@ The count goes up as a request starts, so if `bootstrap()` can suspend (`oxphp_s
 
 ### scheduleExit
 
-Application-driven worker recycling. The current request completes normally; the loop checks `isExitScheduled()` afterwards and breaks out. The supervisor brings a fresh worker up in its place, re-running the outer scope of the worker file — on the pool's next scan for a static pool, and on a dynamic one only while the pool is at or below its minimum; see [Recycling](../features/worker-recycling.md#recycling).
+Application-driven worker recycling. The current request completes normally; the loop checks `isExitScheduled()` afterwards and breaks out. The supervisor brings a fresh worker up in its place, re-running the outer scope of the worker file — as soon as the old worker's thread has ended for a static pool, and on a dynamic one only while the pool is at or below its minimum; see [Recycling](../features/worker-recycling.md#recycling).
 
 ```php
 <?php
@@ -16011,6 +16011,18 @@ if (getenv('OXPHP_DEV') === '1') {
   ```
 
 - **Coordinated rolling restarts** — gate the call on a sentinel file or signal so an external orchestrator can drain workers cleanly.
+- **Recycling after a number of requests** — the habit `pm.max_requests` taught under PHP-FPM. Spread the threshold per worker rather than using one number for all:
+
+  ```php
+  $limit = random_int(9_000, 11_000);   // in the outer scope, once per worker
+
+  // after each request:
+  if ($worker->requestCount() >= $limit) {
+      $worker->scheduleExit();
+  }
+  ```
+
+  Below saturation the pool hands requests to its workers in turn, so their counts rise together and a shared threshold recycles all of them within milliseconds of each other. Their replacements then run the bootstrap at the same time, and until the first of them finishes nothing serves: with a 2 ms handler at a fifth of the pool's capacity and a 200 ms bootstrap, that put the 99th percentile at 125 ms instead of 4 ms.
 
 ### Worker entry point
 
