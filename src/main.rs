@@ -88,15 +88,13 @@ fn main() -> Result<(), types::BoxError> {
     // cross-thread `setuid` broadcast. `serve --user` requires starting as
     // root; the drop is irreversible and happens before any request-handling
     // thread exists, so nothing in the request path ever runs as root.
-    let http_listener = std::net::TcpListener::bind(&config.server.listen_addr)
+    let http_listener = oxphp::server::listen::bind_listener(&config.server.listen_addr)
         .map_err(|e| format!("failed to bind {}: {e}", config.server.listen_addr))?;
-    http_listener.set_nonblocking(true)?;
 
     let internal_listener = match &config.internal_addr {
         Some(addr) => {
-            let listener = std::net::TcpListener::bind(addr)
+            let listener = oxphp::server::listen::bind_listener(addr)
                 .map_err(|e| format!("failed to bind internal address {addr}: {e}"))?;
-            listener.set_nonblocking(true)?;
             Some(listener)
         }
         None => None,
