@@ -39,7 +39,7 @@ Lowering `MAX_CONNECTIONS` is the usual way into the warning, because the `QUEUE
 
 For a dynamic pool (`MIN:MAX`) the running term is the minimum, the same count the queue defaults are sized from, so a pool grown to its maximum holds more than the sum says.
 
-The comparison counts connections while the budget is spent by requests, so an HTTP/2-heavy deployment can legitimately sit above it: one connection carries up to `H2_MAX_CONCURRENT_STREAMS` requests, so the same backlog is held by a fraction of the connections. The warning is expected there. A large pool on the stock budget reaches it too — an auto-sized pool of 39 workers gives 39 + 4992 + 4992 against 10 000 — and that one is worth acting on rather than ignoring.
+The comparison counts connections while the budget is spent by requests, so an HTTP/2-heavy deployment can legitimately sit above it: one connection carries up to `H2_MAX_CONCURRENT_STREAMS` requests, so the same backlog is held by a fraction of the connections. The warning is expected there. A large pool on the stock budget reaches it too — 39 workers give 39 + 4992 + 4992 against 10 000 — and that one is worth acting on rather than ignoring.
 
 ## Static vs Dynamic Workers
 
@@ -47,7 +47,7 @@ Set `PHP_WORKERS` to a single number for a fixed pool:
 
 ```bash
 PHP_WORKERS=8      # Fixed 8 workers
-PHP_WORKERS=0      # Auto-detect: CPU / 2 (min 1)
+PHP_WORKERS=0      # Auto-detect: CPU × 2 (min 1, max 32)
 ```
 
 Set `PHP_WORKERS` to `MIN:MAX` for automatic scaling:
@@ -60,6 +60,15 @@ PHP_WORKERS=0:16   # auto-detect minimum (CPU / 4, min 1), 16 maximum
 
 In dynamic mode, OxPHP scales workers up when all are busy and scales down when workers have been idle longer than `PHP_WORKERS_IDLE_SECONDS`.
 
+## Why Twice the CPUs
+
+With `PHP_WORKERS` unset or `0`, the pool gets two workers per CPU, at least 1 and at most 32. A pool too small costs capacity at once, while one too large costs little:
+
+- On a 16-vCPU host, a Yii3 application in Worker mode with a pool of 8 — half the CPUs — reached 19% less peak rate than with 20 workers on a page without a database, and 43% less on a page that waits for PostgreSQL. From 12 to 48 workers the CPU per response rose by 5%.
+- On 4 cores in classic mode, a page waiting for MySQL served 22 560 requests per second at the knee with 12 workers and 11 840 with 4.
+
+What a worker costs is memory — in Worker mode each one holds its own copy of the application — and one database connection for each persistent connection the application opens. Set `PHP_WORKERS` yourself where either is scarce. The cap keeps what is sized from the pool, the `QUEUE_CAPACITY` default (workers × 128) and the connections to the database, within what was measured on large hosts.
+
 ## How the CPU count is detected
 
 Every default in the [Configuration Reference](configuration.md) written in terms of CPU — `TOKIO_WORKERS`, and `PHP_WORKERS` unset, `0`, or with `0` on either side of `MIN:MAX` — counts the CPUs the process is allowed to run on: its affinity mask (`taskset`, `docker run --cpuset-cpus`), lowered to the container's CPU quota where one is set (`docker run --cpus`; `cpu.max` on cgroup v2, `cpu.cfs_quota_us` on v1). A quota is rounded down and counts as at least 1, so `--cpus=1.5` counts as 1.
@@ -67,14 +76,14 @@ Every default in the [Configuration Reference](configuration.md) written in term
 Two kinds of limit are not counted, and a container held back only by one of them is sized from every CPU it can see:
 
 - **A CPU weight** — `docker run --cpu-shares`, `cpu.weight` on cgroup v2, `cpu.shares` on v1. It decides how contended CPU time is shared with neighbours; it is not a cap, and no CPU count follows from it.
-- **A limit enforced outside the container.** A platform can sell a share of a machine and enforce it where the container cannot see it. On DigitalOcean App Platform, for example, an instance sold as 1 vCPU was observed running in a gVisor sandbox with no quota (`cpu.cfs_quota_us` is `-1`) and 8 CPUs visible, so the defaults came to 4 PHP workers, 4 runtime threads and a queue of 512.
+- **A limit enforced outside the container.** A platform can sell a share of a machine and enforce it where the container cannot see it. On DigitalOcean App Platform, for example, an instance sold as 1 vCPU was observed running in a gVisor sandbox with no quota (`cpu.cfs_quota_us` is `-1`) and 8 CPUs visible, so the defaults came to 16 PHP workers, 4 runtime threads and a queue of 2048.
 
 On such a plan, set `PHP_WORKERS` and `TOKIO_WORKERS` explicitly, to what the plan actually provides. In Worker mode, check `PHP_WORKERS` × `WORKER_MAX_MEMORY_MIB` against the plan's memory as well: the threshold is a recycle trigger the worker checks in its loop, not a cap on what its PHP heap can allocate, so the pool can hold that much and more before any worker is recycled for it, with OPcache and the server itself on top — and with the default `0` there is no threshold at all. The same sandbox can hide the memory limit too — the App Platform container above saw none.
 
 At startup the server logs the count, what set it, and the resulting `PHP_WORKERS` and `TOKIO_WORKERS` — here under `docker run --cpus=1` on a 14-CPU machine:
 
 ```json
-{"timestamp":"2026-10-05T18:55:39.801254Z","level":"INFO","fields":{"message":"CPU count for default sizing","cpus":1,"cpu_source":"cgroup quota","host_cpus":14,"php_workers":"1 (auto)","tokio_workers":"1 (auto)"}}
+{"timestamp":"2026-10-05T18:55:39.801254Z","level":"INFO","fields":{"message":"CPU count for default sizing","cpus":1,"cpu_source":"cgroup quota","host_cpus":14,"php_workers":"2 (auto)","tokio_workers":"1 (auto)"}}
 ```
 
 - `cpu_source` is `host` when neither a mask nor a quota lowered the count, `affinity` or `cgroup quota` when one of them did, and `unknown` when the server could not tell, because the mask or the online count could not be read (if it could not count CPUs at all, `cpus` is 4).

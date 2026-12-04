@@ -670,7 +670,7 @@ impl Config {
         let superglobals_enabled = parse_env_bool("SUPERGLOBALS_ENABLED", true)?;
 
         let cpu = cpu::detect();
-        let default_workers = (cpu.cpus / 2).max(1);
+        let default_workers = workers::default_static_workers(cpu.cpus);
 
         let (worker_mode, worker_mode_auto) = match std::env::var("PHP_WORKERS") {
             Ok(val) if !val.is_empty() => {
@@ -690,7 +690,9 @@ impl Config {
             .ok()
             .and_then(|v| v.parse::<usize>().ok());
         let tokio_workers_auto = tokio_workers_env.is_none();
-        let tokio_workers = tokio_workers_env.unwrap_or(default_workers);
+        // Half the machine, as in main.rs, which builds the runtime from its
+        // own read of the variable: the pool's threads compete for the rest.
+        let tokio_workers = tokio_workers_env.unwrap_or((cpu.cpus / 2).max(1));
 
         let (queue_capacity, queue_wait_timeout_ms, queue_max_waiting, queue_max_waiting_bytes) =
             resolve_queue_env(worker_mode.worker_count(), max_connections)?;
@@ -1255,9 +1257,10 @@ mod tests {
     fn worker_counts_left_to_the_default_are_marked_auto() {
         test_env::with_env(&[("PHP_WORKERS", None), ("TOKIO_WORKERS", None)], || {
             let config = Config::from_env().unwrap();
-            let default = (config.cpu.cpus / 2).max(1);
-            assert_eq!(config.php_workers_display(), format!("{default} (auto)"));
-            assert_eq!(config.tokio_workers_display(), format!("{default} (auto)"));
+            let php = workers::default_static_workers(config.cpu.cpus);
+            let tokio = (config.cpu.cpus / 2).max(1);
+            assert_eq!(config.php_workers_display(), format!("{php} (auto)"));
+            assert_eq!(config.tokio_workers_display(), format!("{tokio} (auto)"));
         });
         test_env::with_env(
             &[("PHP_WORKERS", Some("3")), ("TOKIO_WORKERS", Some("2"))],

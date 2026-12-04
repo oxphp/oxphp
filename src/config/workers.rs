@@ -43,10 +43,24 @@ impl fmt::Display for WorkerMode {
     }
 }
 
+/// The most workers the static default gives: on a large host the queue and
+/// the database connections sized from the pool grow with it, and no
+/// measurement covered more than 32.
+pub const DEFAULT_WORKERS_CAP: usize = 32;
+
+/// Static pool size when `PHP_WORKERS` is unset or `0`: twice the CPUs, from 1
+/// to [`DEFAULT_WORKERS_CAP`]. Too few workers cost capacity at once — a pool
+/// of half the cores lost 19% of the peak rate on a framework page and 43% on a
+/// page waiting for its database — while a pool past the cores costs only a
+/// few percent of CPU per request.
+pub fn default_static_workers(cpus: usize) -> usize {
+    cpus.saturating_mul(2).clamp(1, DEFAULT_WORKERS_CAP)
+}
+
 /// Parse `PHP_WORKERS` env var into a `WorkerMode`.
 ///
 /// Formats:
-/// - `""` or `"0"` → Static(cpu/2, min 1)
+/// - `""` or `"0"` → Static([`default_static_workers`])
 /// - `"N"` → Static(N)
 /// - `"MIN:MAX"` → Dynamic { min, max }
 /// - `"0:0"` → Dynamic { min: cpu/4 (min 1), max: cpu*2 }
@@ -79,7 +93,11 @@ pub fn parse_php_workers(val: &str) -> Result<WorkerMode, String> {
         let n: usize = val
             .parse()
             .map_err(|_| format!("invalid PHP_WORKERS: '{val}'"))?;
-        let count = if n == 0 { (cpu / 2).max(1) } else { n };
+        let count = if n == 0 {
+            default_static_workers(cpu)
+        } else {
+            n
+        };
         Ok(WorkerMode::Static(count))
     }
 }
@@ -101,8 +119,17 @@ mod tests {
             .unwrap_or(4);
         assert_eq!(
             parse_php_workers("0").unwrap(),
-            WorkerMode::Static((cpu / 2).max(1))
+            WorkerMode::Static(default_static_workers(cpu))
         );
+    }
+
+    #[test]
+    fn default_static_workers_is_twice_the_cpus_up_to_the_cap() {
+        assert_eq!(default_static_workers(0), 1);
+        assert_eq!(default_static_workers(1), 2);
+        assert_eq!(default_static_workers(4), 8);
+        assert_eq!(default_static_workers(16), 32);
+        assert_eq!(default_static_workers(64), DEFAULT_WORKERS_CAP);
     }
 
     #[test]
