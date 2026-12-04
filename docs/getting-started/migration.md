@@ -21,7 +21,7 @@ Most applications move without code changes. The default mode runs each request 
 
 **2. Build the image.** Start from the two-line Dockerfile in [Quick Start](quick-start.md). Extensions must be built for thread-safe PHP, in a `php:*-zts-alpine` stage (`php:8.6-alpine` for 8.6) with the same PHP minor as the OxPHP image — see [Installing PHP extensions](docker.md#installing-php-extensions-in-production). Check that every third-party extension you use supports ZTS.
 
-**3. Translate the configuration.** The image loads no `php.ini`. Keep your PHP settings (`memory_limit`, `upload_max_filesize`, OPcache, …) in a file of your own anywhere in the project, for example `docker/php.ini`, and copy it into the image's PHP config directory — a path inside the container, not in your project:
+**3. Translate the configuration.** The image's `php.ini` sets only [`opcache.enable_file_override=1`](../php/opcache.md#file-checks-answered-from-the-cache), and a `php.ini` of your own put in its place drops that setting. Keep your PHP settings (`memory_limit`, `upload_max_filesize`, OPcache, …) in a file of your own anywhere in the project, for example `docker/php.ini`, and copy it into the image's PHP config directory — a path inside the container, not in your project:
 
 ```dockerfile
 FROM ghcr.io/oxphp/oxphp:0.17.0
