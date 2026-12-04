@@ -14,7 +14,7 @@ use crate::php::{bindings, sapi};
 use crate::plugin::PluginManager;
 
 /// Register all plugin-contributed PHP artifacts with Zend and set the
-/// superglobals flag — the full ordered sequence that MUST run after
+/// startup switches — the full ordered sequence that MUST run after
 /// `PluginManager::init_all` and before `php_module_startup` (MINIT).
 ///
 /// Drains `plugin_manager` of its native functions, PHP definitions
@@ -31,12 +31,14 @@ use crate::plugin::PluginManager;
 /// serves requests. The `serve` path installs them separately.
 pub fn register_plugin_artifacts(
     plugin_manager: &mut PluginManager,
-    superglobals_enabled: bool,
+    switches: StartupSwitches,
 ) -> Arc<DecoratorRegistry> {
     // Set the superglobals flag before MINIT (read during MINIT and request
     // handling). Both frontends pass the `SUPERGLOBALS_ENABLED` value they parsed.
+    // SAFETY: a plain store into a bridge global, on the startup thread, before
+    // any PHP thread exists.
     unsafe {
-        bindings::oxphp_bridge_set_superglobals_enabled(superglobals_enabled);
+        bindings::oxphp_bridge_set_superglobals_enabled(switches.superglobals);
     }
 
     let native_fns = plugin_manager.take_native_php_functions();
@@ -67,5 +69,28 @@ pub fn register_plugin_artifacts(
         registry.register_rust(Arc::from(def.decorator));
     }
     dispatch::install_bridge_callbacks(Arc::clone(&registry));
+
+    // While any fcall observer is registered, every call of every function
+    // takes the VM's observed path: each one is registered only when
+    // something will use it.
+    // SAFETY: plain stores into bridge globals, made on the startup thread
+    // before php_module_startup() reads them and before any PHP thread exists.
+    unsafe {
+        bindings::oxphp_bridge_set_php_decorators_enabled(switches.php_decorators);
+        bindings::oxphp_bridge_set_fcall_observers(
+            switches.php_decorators || registry.rust_decorator_count() > 0,
+            switches.async_pool,
+        );
+    }
     registry
+}
+
+/// What the operator switched on that PHP startup has to know about.
+pub struct StartupSwitches {
+    /// `SUPERGLOBALS_ENABLED`.
+    pub superglobals: bool,
+    /// `DECORATORS_ENABLED`: `oxphp_register_decorator()` accepts a class.
+    pub php_decorators: bool,
+    /// An async pool will run (`ASYNC_WORKERS` > 0).
+    pub async_pool: bool,
 }

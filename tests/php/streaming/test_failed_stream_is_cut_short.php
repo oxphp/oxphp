@@ -19,7 +19,8 @@ require_once __DIR__ . '/stream_probe.php';
 // set_exception_handler() handler then takes still left the script, so it cuts
 // the stream too, though PHP counts it as handled; one that leaves an included
 // file and that the script catches does not. Nor does one after which the
-// handler can still set the status: its error page goes out with it. In worker
+// handler can still set the status: its error page goes out with it, unless the
+// exception's own unwinding has PHP send the headers first. In worker
 // mode that handler is never given an exception that leaves the closure.
 //
 // The test is the client, so the inner request runs on another worker.
@@ -54,7 +55,12 @@ foreach ($protocols as $proto => [$version, $cut]) {
         $t->assertSame("rendered over $proto: with its status", $r['status'], 500);
         $t->assertSame("rendered over $proto: and its body", $r['body'], "a\nb\nerror page\n");
 
-        foreach (['stuck' => 'PHP sent the headers', 'early' => 'the stream sent the headers'] as $late => $why) {
+        $late_cases = [
+            'stuck' => 'PHP sent the headers',
+            'early' => 'the stream sent the headers',
+            'unwound' => 'the unwinding sent the headers',
+        ];
+        foreach ($late_cases as $late => $why) {
             $r = stream_probe_fetch("$fixture?mode=$late", $version);
             $t->assertSame("$late over $proto: cut short, since $why before the handler ran", $r['errno'], $cut);
         }

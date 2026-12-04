@@ -987,13 +987,13 @@ int oxphp_bridge_eval(const char *code);
 
 /** Tell the Zend compiler to skip a leading `#!` shebang line when compiling
  *  the next script (php-cli parity; CG(skip_shebang)). Call after
- *  php_request_startup() and before php_execute_script(). */
+ *  php_request_startup() and before oxphp_execute_script_safe(). */
 void oxphp_bridge_skip_shebang(void);
 
-/** Keep the working directory when php_execute_script() runs the primary
- *  script, instead of changing into its directory (php-cli parity;
+/** Keep the working directory when oxphp_execute_script_safe() runs the
+ *  primary script, instead of changing into its directory (php-cli parity;
  *  SAPI_OPTION_NO_CHDIR). Applies to every later script on the calling thread:
- *  the engine never clears SG(options). Call before php_execute_script(). */
+ *  the engine never clears SG(options). Call before oxphp_execute_script_safe(). */
 void oxphp_bridge_set_no_chdir(void);
 
 /** Initialise a primary script's zend_file_handle from the file at `path`,
@@ -1090,6 +1090,17 @@ void oxphp_bridge_set_superglobals_enabled(bool enabled);
 
 /** Check if superglobals are enabled. */
 bool oxphp_bridge_get_superglobals_enabled(void);
+
+/** Which fcall observers startup registers: the decorator observer, and the
+ *  entry check on async pool threads. Call before php_module_startup(). */
+void oxphp_bridge_set_fcall_observers(bool decorators, bool async_entry);
+bool oxphp_bridge_observe_decorators(void);
+bool oxphp_bridge_observe_async_entry(void);
+
+/** Whether oxphp_register_decorator() accepts a class (DECORATORS_ENABLED).
+ *  Call before php_module_startup(). */
+void oxphp_bridge_set_php_decorators_enabled(bool enabled);
+bool oxphp_bridge_get_php_decorators_enabled(void);
 
 /* ─── Input Limits ────────────────────────────────────────── */
 

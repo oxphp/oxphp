@@ -7,6 +7,18 @@ description: Intercept PHP function and method calls with attribute-based decora
 
 OxPHP decorators intercept PHP function and method calls using PHP 8 attributes. Add an attribute to any function or method, and OxPHP calls your decorator's `before()` and `after()` methods around every invocation — with zero changes to the original code.
 
+## Enabling PHP Decorators
+
+PHP decorators are off by default. Set `DECORATORS_ENABLED=true` to use them:
+
+```bash
+DECORATORS_ENABLED=true oxphp serve
+```
+
+Without it, `oxphp_register_decorator()` throws an `Error` naming the setting.
+
+The setting has a cost. To see each call, OxPHP has PHP run every function call through its observer hooks, and PHP then takes a slower path for every call, decorated or not: about 1% more CPU per request on a framework app (Yii3, classic mode). The built-in `#[OxPHP\Apm\Trace]` decorator (see [Built-in Decorators](#built-in-decorators)) needs no setting: enabling APM turns those hooks on by itself.
+
 ## How It Works
 
 1. **Define** a decorator class that implements `OxPHP\Decorator\AttributeInterface` and is annotated with `#[Attribute]`
@@ -289,7 +301,7 @@ A call ended by `exit()` or `die()`, or by the destruction of a `Fiber` suspende
 
 The `#[Trace]` attribute targets both functions and methods. It works on user-defined PHP code (not internal C functions — those are handled by the APM auto-instrumentation hooks).
 
-No `oxphp_register_decorator()` call is needed — the APM plugin registers this decorator automatically during server initialization. The decorator is available in both standard and worker modes.
+No `oxphp_register_decorator()` call and no `DECORATORS_ENABLED` are needed — the APM plugin registers this decorator automatically during server initialization. The decorator is available in both standard and worker modes.
 
 For more on APM tracing, see [Distributed Tracing & APM](distributed-tracing.md).
 
@@ -301,6 +313,10 @@ For more on APM tracing, see [Distributed Tracing & APM](distributed-tracing.md)
 - **Max 256 nesting levels** — the decorator context stack supports up to 256 levels of nested decorated function calls. Beyond that, the call throws `OxPHP\Decorator\StackOverflowException` instead of silently corrupting decorator context
 
 ## Troubleshooting
+
+### `oxphp_register_decorator()` throws "PHP decorators are disabled"
+
+`DECORATORS_ENABLED` is not set to a true value. **Fix:** set `DECORATORS_ENABLED=true` (see [Enabling PHP Decorators](#enabling-php-decorators)).
 
 ### Decorator not intercepting calls
 

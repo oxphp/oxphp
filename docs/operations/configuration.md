@@ -66,6 +66,7 @@ Set `WORKER_MODE_ENABLED=true` and point `ENTRY_FILE` at your worker bootstrap s
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `SUPERGLOBALS_ENABLED` | `true` | Describe the request to PHP so it builds `$_SERVER` and `$_GET` before script execution. Set to a [falsy value](#boolean-values) to skip that work in an application that reads neither. It reaches those two only: `$_POST`, `$_FILES` and `$_COOKIE` are built from the request body and the `Cookie` header, which are handed to PHP either way, and `php://input` is a stream rather than a superglobal. See [SUPERGLOBALS_ENABLED](../php/request-api.md#superglobals_enabled) for the full table |
+| `DECORATORS_ENABLED` | `false` | Let `oxphp_register_decorator()` register [PHP decorators](../features/decorators.md#enabling-php-decorators). Off, the call throws an `Error`. On, PHP runs every function call through its observer hooks, which cost about 1% CPU per request on a framework app even where no decorator applies. Boolean — see [Boolean values](#boolean-values) |
 
 ## Response Buffering
 
@@ -355,6 +356,7 @@ curl -s http://localhost:9090/config | jq .
   "async_queue_capacity": 0,
   "async_workers": 0,
   "brotli_level": 5,
+  "decorators_enabled": false,
   "deny_file": {"loaded": false},
   "document_root": "/var/www/html/public",
   "drain_timeout_seconds": 30,

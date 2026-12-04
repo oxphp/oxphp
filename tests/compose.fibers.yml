@@ -29,6 +29,8 @@ services:
       PHP_WORKERS: "1"
       ASYNC_WORKERS: 1
       RUNTIME_HOOKS: "1"
+      # Several fiber tests register PHP decorators.
+      DECORATORS_ENABLED: "true"
       # A worker the server retires is replaced only after the replacement has
       # booted the entry file, and with one worker nobody serves in between: the
       # request that follows a retire has to be allowed to wait for it, where the

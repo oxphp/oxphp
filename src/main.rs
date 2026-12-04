@@ -197,7 +197,11 @@ fn main() -> Result<(), types::BoxError> {
         // MINIT (shared with the `oxphp run` frontend, single source of order).
         let registry = oxphp::php::bootstrap::register_plugin_artifacts(
             &mut plugin_manager,
-            config.superglobals_enabled,
+            oxphp::php::bootstrap::StartupSwitches {
+                superglobals: config.superglobals_enabled,
+                php_decorators: config.decorators_enabled,
+                async_pool: config.async_workers > 0,
+            },
         );
         tracing::info!(
             rust_decorators = registry.rust_decorator_count(),

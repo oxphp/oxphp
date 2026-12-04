@@ -4,6 +4,18 @@ All notable changes to OxPHP are documented in this file.
 
 ## [Unreleased]
 
+### Migration
+
+**PHP decorators are off unless `DECORATORS_ENABLED=true` is set.** Without it `oxphp_register_decorator()` throws an `Error` instead of registering the class. Set the variable where an application registers decorators of its own. `#[OxPHP\Apm\Trace]` needs no setting: enabling APM keeps it working. See [Enabling PHP Decorators](docs/features/decorators.md#enabling-php-decorators).
+
+### Changed
+
+- **PHP calls run on the engine's fast path by default.** OxPHP no longer has PHP observe every function call unless something uses it: PHP decorators (`DECORATORS_ENABLED`), APM, the profiler, or an async pool (`ASYNC_WORKERS` above 0). A Yii3 app in classic mode spends 5.5% less CPU per request on its home page and 4.1% less on a database page.
+
+### Fixed
+
+- **A stream whose request fails with an exception that a `set_exception_handler()` handler takes is cut short when the script's unwinding sent its headers** — the `finally` block of a generator a `foreach` was walking, say. It used to end as complete. See [When a stream fails](docs/features/sse.md#when-a-stream-fails).
+
 ## [0.17.0] - 2026-12-04
 
 ### Migration from 0.16.0

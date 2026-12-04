@@ -3820,6 +3820,18 @@ Custom error pages apply to responses that flow through the normal request pipel
 
 OxPHP decorators intercept PHP function and method calls using PHP 8 attributes. Add an attribute to any function or method, and OxPHP calls your decorator's `before()` and `after()` methods around every invocation — with zero changes to the original code.
 
+## Enabling PHP Decorators
+
+PHP decorators are off by default. Set `DECORATORS_ENABLED=true` to use them:
+
+```bash
+DECORATORS_ENABLED=true oxphp serve
+```
+
+Without it, `oxphp_register_decorator()` throws an `Error` naming the setting.
+
+The setting has a cost. To see each call, OxPHP has PHP run every function call through its observer hooks, and PHP then takes a slower path for every call, decorated or not: about 1% more CPU per request on a framework app (Yii3, classic mode). The built-in `#[OxPHP\Apm\Trace]` decorator (see [Built-in Decorators](#built-in-decorators)) needs no setting: enabling APM turns those hooks on by itself.
+
 ## How It Works
 
 1. **Define** a decorator class that implements `OxPHP\Decorator\AttributeInterface` and is annotated with `#[Attribute]`
@@ -4102,7 +4114,7 @@ A call ended by `exit()` or `die()`, or by the destruction of a `Fiber` suspende
 
 The `#[Trace]` attribute targets both functions and methods. It works on user-defined PHP code (not internal C functions — those are handled by the APM auto-instrumentation hooks).
 
-No `oxphp_register_decorator()` call is needed — the APM plugin registers this decorator automatically during server initialization. The decorator is available in both standard and worker modes.
+No `oxphp_register_decorator()` call and no `DECORATORS_ENABLED` are needed — the APM plugin registers this decorator automatically during server initialization. The decorator is available in both standard and worker modes.
 
 For more on APM tracing, see [Distributed Tracing & APM](distributed-tracing.md).
 
@@ -4114,6 +4126,10 @@ For more on APM tracing, see [Distributed Tracing & APM](distributed-tracing.md)
 - **Max 256 nesting levels** — the decorator context stack supports up to 256 levels of nested decorated function calls. Beyond that, the call throws `OxPHP\Decorator\StackOverflowException` instead of silently corrupting decorator context
 
 ## Troubleshooting
+
+### `oxphp_register_decorator()` throws "PHP decorators are disabled"
+
+`DECORATORS_ENABLED` is not set to a true value. **Fix:** set `DECORATORS_ENABLED=true` (see [Enabling PHP Decorators](#enabling-php-decorators)).
 
 ### Decorator not intercepting calls
 
@@ -5316,6 +5332,7 @@ curl -s http://localhost:9090/config | jq .
   "async_queue_capacity": 0,
   "async_workers": 0,
   "brotli_level": 5,
+  "decorators_enabled": false,
   "deny_file": {
     "allow": 1,
     "deny": 3,
@@ -7781,7 +7798,7 @@ Once a stream's headers have gone out its status cannot change, so a request tha
 
 A request fails here on a fatal error — `max_execution_time` running out and running out of memory included — and on an uncaught exception: one that leaves the script, or in worker mode one that leaves the `oxphp_worker()` closure. `exit()` and `die()` are not failures: a script that calls one ends its stream as complete. A fatal error, or an exception no handler takes, that comes before the first flush is answered with its status instead, unless code that runs after it, such as a shutdown function, flushes the stream: the stream then goes out and is cut short.
 
-An exception that leaves the script counts even when a handler set with `set_exception_handler()` takes it, which PHP then treats as handled, if PHP had sent the headers when the exception left the script, so that the handler could no longer set the status. PHP sends them once output leaves its output buffers, or at the stream's first flush. Until then the handler's response, its status included, is the request's answer and is not cut short, so a framework that renders its error pages from such a handler gets them out whole as long as its output is buffered. Output that the script's unwinding sends after the exception has left it, such as the `finally` block of a generator a `foreach` was walking, comes too late: if that output is what sends the headers, the stream ends as complete. In worker mode that handler is never given an exception that leaves the closure.
+An exception that leaves the script counts even when a handler set with `set_exception_handler()` takes it, which PHP then treats as handled, if PHP had sent the headers by the time the handler is called, so that it could no longer set the status. PHP sends them once output leaves its output buffers, or at the stream's first flush — output the script's unwinding sends included, such as the `finally` block of a generator a `foreach` was walking. Until then the handler's response, its status included, is the request's answer and is not cut short, so a framework that renders its error pages from such a handler gets them out whole as long as its output is buffered. In worker mode that handler is never given an exception that leaves the closure.
 
 Over HTTP/1.1 what the script wrote before it failed, flushed or not, reaches the client before the cut while it is short: the connection gets one attempt to send what it still holds, so the end of a large last write, or of output a slow client has not yet read, is lost with the cut. Over HTTP/2 the reset discards what the stream still has queued, so what the script wrote shortly before it failed can be lost, even on an idle server once its last write is larger than one 16 KiB frame, and a stream that fails right after its first flush can reach the client as a reset with no response at all; this is likelier on a busy server. A client that sent its request over HTTP/1.0 gets a body that ends when the connection closes, so it cannot tell a cut from the end.
 
@@ -16105,6 +16122,7 @@ Set `WORKER_MODE_ENABLED=true` and point `ENTRY_FILE` at your worker bootstrap s
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `SUPERGLOBALS_ENABLED` | `true` | Describe the request to PHP so it builds `$_SERVER` and `$_GET` before script execution. Set to a [falsy value](#boolean-values) to skip that work in an application that reads neither. It reaches those two only: `$_POST`, `$_FILES` and `$_COOKIE` are built from the request body and the `Cookie` header, which are handed to PHP either way, and `php://input` is a stream rather than a superglobal. See [SUPERGLOBALS_ENABLED](../php/request-api.md#superglobals_enabled) for the full table |
+| `DECORATORS_ENABLED` | `false` | Let `oxphp_register_decorator()` register [PHP decorators](../features/decorators.md#enabling-php-decorators). Off, the call throws an `Error`. On, PHP runs every function call through its observer hooks, which cost about 1% CPU per request on a framework app even where no decorator applies. Boolean — see [Boolean values](#boolean-values) |
 
 ## Response Buffering
 
@@ -16394,6 +16412,7 @@ curl -s http://localhost:9090/config | jq .
   "async_queue_capacity": 0,
   "async_workers": 0,
   "brotli_level": 5,
+  "decorators_enabled": false,
   "deny_file": {"loaded": false},
   "document_root": "/var/www/html/public",
   "drain_timeout_seconds": 30,
@@ -16901,6 +16920,7 @@ curl -s http://localhost:9090/config | jq .
   "async_queue_capacity": 0,
   "async_workers": 0,
   "brotli_level": 5,
+  "decorators_enabled": false,
   "deny_file": {"loaded": false},
   "document_root": "/var/www/html/public",
   "drain_timeout_seconds": 30,

@@ -334,6 +334,14 @@ extern "C" {
     pub fn oxphp_bridge_set_superglobals_enabled(enabled: bool);
     pub fn oxphp_bridge_get_superglobals_enabled() -> bool;
 
+    // ─── Fcall observers ────────────────────────────────
+    /// Which fcall observers PHP startup registers. Call before
+    /// `php_module_startup()`.
+    pub fn oxphp_bridge_set_fcall_observers(decorators: bool, async_entry: bool);
+    /// Whether `oxphp_register_decorator()` accepts a class. Call before
+    /// `php_module_startup()`.
+    pub fn oxphp_bridge_set_php_decorators_enabled(enabled: bool);
+
     // ─── Input limits ───────────────────────────────────
     /// PHP's `max_input_vars` as the engine parsed it. Call after
     /// `php_module_startup()`, on the thread that ran it.
