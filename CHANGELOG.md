@@ -8,9 +8,12 @@ All notable changes to OxPHP are documented in this file.
 
 **With `PHP_WORKERS` unset or `0`, the pool now has twice as many workers as CPUs, at most 32, instead of half as many.** On 4 CPUs that is 8 workers instead of 2. Every worker can hold a database connection, and in Worker mode its own copy of the application, so check `max_connections` on the database and the memory limit of the container against the new count, or set `PHP_WORKERS` to keep the old one. The `QUEUE_CAPACITY` and `QUEUE_MAX_WAITING` defaults are sized from the pool and grow with it, and so does the `H2_MAX_CONCURRENT_STREAMS` default (`PHP_WORKERS` × 4, at least 32): from 32 to 64 streams per connection on 8 CPUs, and to 128 from 16 CPUs up. Above 64 CPUs the cap makes the pool smaller than before — 32 workers instead of 64 on 128 CPUs — so set `PHP_WORKERS` there to keep the larger pool. `TOKIO_WORKERS` still defaults to half the CPUs.
 
+**The production images now set `opcache.enable_file_override=1` in their `php.ini`.** `file_exists()`, `is_file()` and `is_readable()` on a script OPcache has cached answer from the cache, so a script deleted while the server runs still exists for them until OPcache next checks it: up to `opcache.revalidate_freq` seconds, or until a restart with `opcache.validate_timestamps=0`. Set `opcache.enable_file_override=0` in a file under `conf.d` to turn it off. A `php.ini` you mount or copy over the image's replaces it.
+
 ### Changed
 
 - **The default PHP pool is twice the CPUs, at most 32.** Half the CPUs left capacity unused wherever a request waits for anything: measured on 16 vCPUs, a Yii3 application in Worker mode reached 19% less peak rate with the old default than with 20 workers, and 43% less on a page waiting for PostgreSQL. See [Why Twice the CPUs](docs/operations/sizing-workers.md#why-twice-the-cpus).
+- **The production images answer a framework's checks for its own scripts from OPcache.** Their `php.ini` sets `opcache.enable_file_override=1`; PHP's own default is `0` and the images shipped no `php.ini`. On a Yii3 page in classic mode, 239 of the 366 system calls per request were the autoloader's `file_exists()` probes for class files; with the setting they are gone and the CPU per request fell by a fifth. See [File Checks Answered From the Cache](docs/php/opcache.md#file-checks-answered-from-the-cache).
 
 ### Fixed
 

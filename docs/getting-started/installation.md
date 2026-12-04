@@ -69,6 +69,7 @@ File layout of the runtime image:
 │       ├── oxphp_sapi.so                            # OxPHP PHP extension
 │       └── sodium.so, ...                           # from the PHP base image; the set depends on the tag
 └── etc/php/
+    ├── php.ini                                      # opcache.enable_file_override=1
     └── conf.d/
         ├── docker-php-ext-*.ini                     # from the PHP base image; the set depends on the tag
         └── extension.ini                            # extension=oxphp_sapi.so
@@ -83,7 +84,7 @@ File layout of the runtime image:
 >
 > Use `$(php -r 'echo ini_get("extension_dir");')` in shell commands to avoid hardcoding.
 
-The image carries no `php.ini` of its own — beside `conf.d/`, `/usr/local/etc/php/` holds only the upstream `php.ini-development` and `php.ini-production` samples, and PHP loads neither — and no application settings either. Supply yours as a `.ini` file under `conf.d`, mounted or copied in; see the [Docker Guide](docker.md). PHP parses every `.ini` file in that directory in alphabetical order and skips any other name without a word, so what you call the file decides both whether it is read at all and where it lands relative to the image's own. For an ordinary setting the last value read is the one that applies, so a file that overrides one has to sort after the file that sets it; `extension=` and `zend_extension=` are collected from every file instead and all loaded, so a later `extension=` never replaces an earlier one.
+The image's `php.ini` holds one setting, [`opcache.enable_file_override=1`](../php/opcache.md#file-checks-answered-from-the-cache), and no application settings; the upstream `php.ini-development` and `php.ini-production` samples beside it are not loaded. Supply your settings as a `.ini` file under `conf.d`, mounted or copied in; see the [Docker Guide](docker.md). PHP reads `conf.d` after `php.ini`, so a file there overrides the image's setting too, and a `php.ini` of your own put in its place replaces it. PHP parses every `.ini` file in that directory in alphabetical order and skips any other name without a word, so what you call the file decides both whether it is read at all and where it lands relative to the image's own. For an ordinary setting the last value read is the one that applies, so a file that overrides one has to sort after the file that sets it; `extension=` and `zend_extension=` are collected from every file instead and all loaded, so a later `extension=` never replaces an earlier one.
 
 The three OxPHP components and their purpose, with the sizes measured in the `0.11.0` image — they differ between `linux/amd64` and `linux/arm64` and move from release to release:
 

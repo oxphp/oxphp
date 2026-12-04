@@ -158,9 +158,11 @@ COPY --from=bridge-builder /usr/local/lib/liboxphp_bridge.so /usr/local/lib/
 # extensions dir provided by the PHP base image)
 COPY --from=ext-builder /usr/local/lib/php/extensions/ /usr/local/lib/php/extensions/
 
-# Enable the SAPI extension. Production intentionally does NOT ship a
-# custom.ini — production users mount their own PHP config.
+# Enable the SAPI extension. Application settings are the user's, in their own
+# conf.d/ file or php.ini; the image's php.ini holds only server-wide defaults
+# that such a file overrides.
 RUN echo "extension=oxphp_sapi.so" > /usr/local/etc/php/conf.d/extension.ini
+COPY docker/release/php.ini /usr/local/etc/php/php.ini
 
 # Build-time assert: bare `php` CLI must dlopen the extension successfully.
 # Without this guard, a stale buildx layer cache or an upstream PHP patch
