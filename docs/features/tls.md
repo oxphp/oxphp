@@ -38,6 +38,7 @@ If only one of `TLS_CERT` or `TLS_KEY` is set, the server refuses to start: a ha
 | TLS versions | TLS 1.2 and TLS 1.3 (floor configurable via `TLS_MIN_VERSION`) |
 | ALPN protocols | `h2` (HTTP/2) and `http/1.1`, negotiated in that order |
 | Client certificates | Not supported (no mutual TLS) |
+| Session resumption | Session tickets on TLS 1.2 and TLS 1.3, plus a server-side cache of 256 sessions for TLS 1.2 clients that do not take tickets; see [Session Resumption](#session-resumption) |
 
 ### Minimum Protocol Version
 
@@ -67,6 +68,14 @@ TLS 1.0 and 1.1 are not supported at all and cannot be enabled.
 > knob has nothing to remove. `TLS_MIN_VERSION` is a protocol floor only; it
 > does not change the cryptography provider and is not a FIPS compliance
 > switch.
+
+### Session Resumption
+
+A client that connects again resumes its earlier session instead of running a full handshake, which saves the server a certificate signature. The server issues session tickets on TLS 1.2 and TLS 1.3; TLS 1.2 clients that do not take tickets resume from a server-side cache of the last 256 sessions.
+
+The ticket key is generated at startup and never written out, so a restart, or another replica behind the same load balancer, cannot resume a session another process started. A new key is made every 6 hours and the previous one keeps decrypting until the next rotation, so a ticket resumes a session for 6 to 12 hours after it was issued.
+
+On TLS 1.2, tickets weaken forward secrecy. A TLS 1.2 ticket carries the session's master secret, encrypted under the ticket key, and is sent before the connection is encrypted. Whoever records a TLS 1.2 session and, while the key that encrypted its ticket is still in memory, reads that key out of the server process can decrypt the session. A key stays in memory for at least 12 hours, and longer when no TLS connection arrives to trigger the rotation. TLS 1.3 resumption runs a fresh key exchange and has no such exposure: set `TLS_MIN_VERSION=1.3` if recorded traffic must stay unreadable after the server process itself is compromised.
 
 ## HTTP/2
 
