@@ -178,8 +178,9 @@ COPY --from=bridge-builder /usr/local/lib/liboxphp_bridge.so /usr/local/lib/
 # Merges into the extensions directory provided by the PHP base image.
 COPY --from=ext-builder /usr/local/lib/php/extensions/ /usr/local/lib/php/extensions/
 
-# Production intentionally does NOT ship a custom.ini.
+# See the Alpine release Dockerfile for what php.ini holds.
 RUN echo "extension=oxphp_sapi.so" > /usr/local/etc/php/conf.d/extension.ini
+COPY docker/release/php.ini /usr/local/etc/php/php.ini
 
 # Build-time assert that the bare `php` CLI can load the extension — see the
 # Alpine release Dockerfile for why this is a build failure, not a smoke-test one.
