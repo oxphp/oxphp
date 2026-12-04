@@ -184,6 +184,15 @@ RUN out=$(php -n -d extension=oxphp_sapi.so -m 2>&1) && \
         exit 1; \
     }
 
+# Build-time assert: PHP reads the php.ini copied above. A base image whose PHP
+# looks for php.ini in another directory would ship without the setting, and
+# nothing after the build notices a setting that only saves time.
+RUN v=$(php -r 'echo ini_get("opcache.enable_file_override");') && [ "$v" = 1 ] || { \
+        echo "FATAL: opcache.enable_file_override is '$v', not 1. php --ini:"; \
+        php --ini; \
+        exit 1; \
+    }
+
 # Copy oxphp binary from builder
 COPY --from=builder /build/target/release/oxphp /usr/local/bin/oxphp
 

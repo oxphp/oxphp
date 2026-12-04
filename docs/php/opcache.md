@@ -54,7 +54,13 @@ opcache.jit=tracing
 
 With `opcache.enable_file_override=1`, `file_exists()`, `is_file()` and `is_readable()` on a script OPcache already holds answer from the cache, without asking the filesystem; for any other path they work as usual. A framework's autoloader probes for class files exactly this way. On a Yii3 page in classic mode it removed 239 of the 366 system calls per request and cut the CPU per request from 2.1 to 1.67 ms (measured under Docker Desktop, where file checks on a bind-mounted directory cost more than on a local disk).
 
-The OxPHP production image sets it in its `php.ini`. The price: a cached script that is deleted still exists for these three functions until OPcache next checks it — up to `revalidate_freq` seconds with `validate_timestamps=1`, and until a restart or `opcache_reset()` with `validate_timestamps=0`. Set `opcache.enable_file_override=0` under `conf.d` where code relies on seeing a script vanish at once.
+The OxPHP production image sets it in its `php.ini`. The price is that these three functions answer `true` for what OPcache holds, where PHP would look at the file:
+
+- A cached script that is deleted still exists for them until OPcache next checks it — up to `revalidate_freq` seconds with `validate_timestamps=1`, and until a restart or `opcache_reset()` with `validate_timestamps=0`.
+- A cached script whose read permission is taken away stays readable for `is_readable()` as long as OPcache keeps it, whatever `validate_timestamps` says: OPcache compares only the modification time, and `chmod` leaves it as it was.
+- A relative name that a script included through `include_path` exists for them in that script too, while PHP's own functions look for a relative name in the current directory only.
+
+Set `opcache.enable_file_override=0` under `conf.d` where code relies on any of these answers.
 
 ## Development Settings
 
