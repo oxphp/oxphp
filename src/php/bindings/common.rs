@@ -333,6 +333,13 @@ extern "C" {
     // ─── Superglobals configuration ─────────────────────
     pub fn oxphp_bridge_set_superglobals_enabled(enabled: bool);
     pub fn oxphp_bridge_get_superglobals_enabled() -> bool;
+    pub fn oxphp_bridge_set_env(
+        keys: *const *const c_char,
+        vals: *const *const c_char,
+        val_lens: *const usize,
+        count: usize,
+    );
+    pub fn oxphp_bridge_register_env(track_vars_array: *mut c_void);
 
     // ─── Input limits ───────────────────────────────────
     /// PHP's `max_input_vars` as the engine parsed it. Call after

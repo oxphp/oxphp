@@ -2177,6 +2177,75 @@ bool oxphp_bridge_get_superglobals_enabled(void) {
     return g_superglobals_enabled;
 }
 
+/* ─── $_SERVER: the process environment ─── */
+#include "php_variables.h"
+
+/* Global, not __thread, like the flag above: set before php_module_startup()
+ * and interned during it, then only read. The pointers are into the
+ * environment snapshot Rust keeps for the life of the process. */
+static const char *const *g_env_keys;
+static const size_t *g_env_val_lens;
+static const char *const *g_env_vals;
+static size_t g_env_count;
+/* NULL name: one php_register_variable_ex() would rewrite or store under an
+ * integer key, which goes through it instead. NULL array: the extension's
+ * MINIT never ran (`oxphp run -n` loads no extension), so every variable does. */
+static zend_string **g_env_names;
+static zend_string **g_env_values;
+
+void oxphp_bridge_set_env(const char *const *keys, const char *const *vals,
+                          const size_t *val_lens, size_t count) {
+    g_env_keys = keys;
+    g_env_vals = vals;
+    g_env_val_lens = val_lens;
+    g_env_count = count;
+}
+
+/* Whether php_register_variable_ex() (main/php_variables.c, 8.4.28, 8.5.13,
+ * 8.6.0) stores `name` in an array that is not a symbol table as itself, a
+ * string key: no leading space, no ' ' or '.' it turns into '_', no '[' that
+ * opens a nested array, not a number it stores as an integer key. */
+static bool oxphp_env_name_is_plain(const char *name, size_t len) {
+    zend_ulong idx;
+    if (len == 0 || strpbrk(name, " .[") != NULL) {
+        return false;
+    }
+    return !ZEND_HANDLE_NUMERIC_STR(name, len, idx);
+}
+
+void oxphp_bridge_env_intern(void) {
+    if (g_env_count == 0) {
+        return;
+    }
+    zend_string **names = pemalloc(sizeof(zend_string *) * g_env_count, 1);
+    zend_string **values = pemalloc(sizeof(zend_string *) * g_env_count, 1);
+    for (size_t i = 0; i < g_env_count; i++) {
+        size_t key_len = strlen(g_env_keys[i]);
+        names[i] = oxphp_env_name_is_plain(g_env_keys[i], key_len)
+            ? zend_string_init_interned(g_env_keys[i], key_len, 1)
+            : NULL;
+        values[i] = zend_string_init_interned(g_env_vals[i], g_env_val_lens[i], 1);
+    }
+    g_env_names = names;
+    g_env_values = values;
+}
+
+void oxphp_bridge_register_env(void *track_vars_array) {
+    zval *arr = (zval *)track_vars_array;
+    if (Z_TYPE_P(arr) != IS_ARRAY) {
+        return;
+    }
+    for (size_t i = 0; i < g_env_count; i++) {
+        if (g_env_names && g_env_names[i]) {
+            zval value;
+            ZVAL_INTERNED_STR(&value, g_env_values[i]);
+            zend_hash_update_ind(Z_ARRVAL_P(arr), g_env_names[i], &value);
+        } else {
+            php_register_variable_safe(g_env_keys[i], g_env_vals[i], g_env_val_lens[i], arr);
+        }
+    }
+}
+
 /* ─── Runtime Hooks Reporting ─── */
 /* Same global-not-__thread reasoning as the flag above: written once from the
  * extension's MINIT, on the startup thread, before any worker thread is

@@ -532,6 +532,44 @@ fn env_snapshot() -> &'static [(CString, CString)] {
     })
 }
 
+/// The snapshot as the bridge reads it: names, values, value lengths.
+struct EnvForBridge {
+    keys: Vec<*const c_char>,
+    vals: Vec<*const c_char>,
+    val_lens: Vec<usize>,
+}
+
+// SAFETY: the pointers are into `ENV_SNAPSHOT`, which is never changed or
+// dropped once made, and they are only read.
+unsafe impl Send for EnvForBridge {}
+// SAFETY: as for `Send`.
+unsafe impl Sync for EnvForBridge {}
+
+static ENV_FOR_BRIDGE: OnceLock<EnvForBridge> = OnceLock::new();
+
+/// Hand the environment snapshot to the bridge, which interns it in MINIT and
+/// folds it into every `$_SERVER`. Call before `php_module_startup()`.
+pub fn install_env_snapshot() {
+    let env = ENV_FOR_BRIDGE.get_or_init(|| {
+        let snapshot = env_snapshot();
+        EnvForBridge {
+            keys: snapshot.iter().map(|(k, _)| k.as_ptr()).collect(),
+            vals: snapshot.iter().map(|(_, v)| v.as_ptr()).collect(),
+            val_lens: snapshot.iter().map(|(_, v)| v.to_bytes().len()).collect(),
+        }
+    });
+    // SAFETY: the three arrays hold `keys.len()` entries each and live in a
+    // static, as do the strings they point to; the bridge only reads them.
+    unsafe {
+        bindings::oxphp_bridge_set_env(
+            env.keys.as_ptr(),
+            env.vals.as_ptr(),
+            env.val_lens.as_ptr(),
+            env.keys.len(),
+        );
+    }
+}
+
 /// Push a server variable, skipping entries with embedded null bytes.
 #[inline]
 fn push_server_var(vars: &mut PackedPairs, key: &str, val: &str) {
@@ -1277,12 +1315,8 @@ fn fill_request_data(req: &ScriptRequest) {
                 );
             }
 
-            // REQUEST_TIME and REQUEST_TIME_FLOAT from bridge (set in setup_request_tls)
-            let rt = unsafe { bindings::oxphp_bridge_get_request_time() };
-            if rt > 0.0 {
-                push_server_var_fmt(vars, "REQUEST_TIME", format_args!("{}", rt as u64));
-                push_server_var_fmt(vars, "REQUEST_TIME_FLOAT", format_args!("{rt:.6}"));
-            }
+            // No REQUEST_TIME / REQUEST_TIME_FLOAT: php_register_server_variables()
+            // sets both, as numbers, right after the SAPI callback returns.
 
             // Trace context variables (when tracing is enabled)
             if !data.trace_id_str.is_empty() {
@@ -1800,17 +1834,10 @@ unsafe extern "C" fn oxphp_register_server_variables(track_vars_array: *mut c_vo
         return;
     };
 
-    // Register static process environment vars first (zero clones).
-    // Per-request CGI vars below will override any matching keys.
+    // Process environment first; per-request CGI vars below override any
+    // matching keys.
     if sg_enabled {
-        for (key, value) in env_snapshot() {
-            php_register_variable_safe(
-                key.as_ptr(),
-                value.as_ptr(),
-                value.to_bytes().len(),
-                track_vars_array,
-            );
-        }
+        bindings::oxphp_bridge_register_env(track_vars_array);
     }
 
     // Register per-request CGI/HTTP variables (override env vars).

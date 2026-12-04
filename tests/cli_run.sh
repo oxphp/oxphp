@@ -152,6 +152,12 @@ off_env="$(printf '%s\n' "$sg_off" | sed -n 3p)"
 	&& ok "SUPERGLOBALS_ENABLED=false: env fold skipped, skeleton + argv kept" \
 	|| bad "sg off (argc='$off_argc' skel='$off_skel' env='$off_env')"
 
+# Under -n OxPHP's own extension is not loaded, and the environment still
+# reaches $_SERVER.
+sg_n="$(docker run --rm -e OXPHP_SG_PROBE=present -v "$FIX:/cli:ro" "$IMAGE" oxphp run -n /cli/superglobals.php)"
+n_env="$(printf '%s\n' "$sg_n" | sed -n 3p)"
+[ "$n_env" = "env-yes" ] && ok "-n: env folded without the extension" || bad "sg -n (env='$n_env')"
+
 # 8d. implicit run: `oxphp <script>` with no `run` keyword.
 out="$(docker run --rm -v "$FIX:/cli:ro" "$IMAGE" oxphp /cli/hello.php)"; code=$?
 { [ "$out" = "hello from oxphp run" ] && [ $code -eq 0 ]; } \

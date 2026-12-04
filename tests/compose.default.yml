@@ -25,6 +25,13 @@ services:
     environment:
       LOG_LEVEL: error
       INTERNAL_ADDR: 0.0.0.0:9090
+      # Read by superglobals/test_env_vars_in_server.
+      OXPHP_TEST_ENV_VALUE: "a b=c&d"
+      OXPHP_TEST_ENV_EMPTY: ""
+      OXPHP_TEST.ENV_DOT: "dot"
+      OXPHP_TEST_ENV_NESTED[a]: "nested"
+      "4711": "number"
+      SCRIPT_NAME: "/from-env"
     volumes:
       - ../www:/var/www/html
       - ./php:/var/www/html/public/tests
