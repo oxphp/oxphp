@@ -252,9 +252,17 @@ curl -fsS --max-time 30 "http://localhost:${PORT_C}/slow.php?s=10" >"$SLOW_OUT1"
 SLOW1=$!
 curl -fsS --max-time 30 "http://localhost:${PORT_C}/slow.php?s=10" >"$SLOW_OUT2" 2>&1 &
 SLOW2=$!
-sleep 5
 
-docker logs "$SCALE_C" 2>&1 | grep -q '"message":"Scale-down: retired worker"' \
+# Count retirements from here on only. The warm-up's pings come one at a time
+# and go to the worker that finished last, so the other one may sit idle past
+# 1s and retire before the long requests, as it should. Half a second in, both
+# workers hold a long request and neither stamp has reached 1s yet.
+sleep 0.5
+retirements() { docker logs "$SCALE_C" 2>&1 | grep -c '"message":"Scale-down: retired worker"'; }
+RETIRED_BEFORE=$(retirements)
+sleep 4.5
+
+[ "$(retirements)" -gt "$RETIRED_BEFORE" ] \
 	&& bad "retired a worker that was still serving — the stamp says idle, the worker is not" \
 	|| ok "busy workers were not offered up"
 
@@ -269,7 +277,7 @@ rm -f "$SLOW_OUT1" "$SLOW_OUT2"
 
 retired=0
 for _ in $(seq 1 40); do
-	if docker logs "$SCALE_C" 2>&1 | grep -q '"message":"Scale-down: retired worker"'; then retired=1; break; fi
+	if [ "$(retirements)" -gt "$RETIRED_BEFORE" ]; then retired=1; break; fi
 	sleep 1
 done
 [ "$retired" = 1 ] \

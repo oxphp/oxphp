@@ -1,8 +1,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::executor::handoff::{self, TrySendError};
 use bytes::Bytes;
-use crossbeam_channel::{self, TrySendError};
 use http::{HeaderName, HeaderValue};
 
 use crate::config::{Config, WorkerMode};
@@ -175,7 +175,7 @@ fn log_startup(
 /// invariant rather than backpressure — it is still mapped to the overload
 /// response because the request cannot run either way.
 fn send_admitted(
-    tx: &crossbeam_channel::Sender<WorkerRequest>,
+    tx: &handoff::Sender<WorkerRequest>,
     metrics: &Metrics,
     script: ScriptRequest,
     response_tx: tokio::sync::oneshot::Sender<ScriptResponse>,
@@ -271,8 +271,8 @@ fn pool_unavailable_response() -> ScriptResponse {
 }
 
 pub struct SapiExecutor {
-    request_tx: Option<crossbeam_channel::Sender<WorkerRequest>>,
-    request_rx: crossbeam_channel::Receiver<WorkerRequest>,
+    request_tx: Option<handoff::Sender<WorkerRequest>>,
+    request_rx: handoff::Receiver<WorkerRequest>,
     /// One permit per queue slot. A request only enters the channel once it
     /// holds one, so `try_send` can no longer legitimately report a full
     /// queue. `Arc` because the wait path moves it into a `'static` future.
@@ -298,7 +298,7 @@ impl SapiExecutor {
 
         php_startup();
 
-        let (request_tx, request_rx) = crossbeam_channel::bounded(queue_capacity);
+        let (request_tx, request_rx) = handoff::bounded(queue_capacity);
 
         let strategy = Arc::new(build_spawn_strategy(config, &metrics));
         let worker_exit = Arc::new(tokio::sync::Notify::new());
@@ -717,7 +717,7 @@ const WAIT_BUDGET_TICK: std::time::Duration = std::time::Duration::from_millis(2
 /// to move the budget is the budget's own business — this task only feeds it.
 async fn run_wait_budget_controller(
     admission: Arc<Admission>,
-    queue: crossbeam_channel::Receiver<WorkerRequest>,
+    queue: handoff::Receiver<WorkerRequest>,
     global_shutdown: Arc<AtomicBool>,
 ) {
     let mut interval = tokio::time::interval(WAIT_BUDGET_TICK);
@@ -806,7 +806,7 @@ mod tests {
     /// is therefore never dropped, including when a failed assertion unwinds
     /// the test.
     fn test_executor(capacity: usize, wait_timeout_ms: u64) -> ManuallyDrop<SapiExecutor> {
-        let (tx, rx) = crossbeam_channel::bounded::<WorkerRequest>(capacity);
+        let (tx, rx) = handoff::bounded::<WorkerRequest>(capacity);
         ManuallyDrop::new(SapiExecutor {
             request_tx: Some(tx),
             request_rx: rx,

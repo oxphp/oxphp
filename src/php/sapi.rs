@@ -11,6 +11,7 @@ use http::{HeaderMap, HeaderName, HeaderValue};
 use tokio::sync::oneshot;
 
 use crate::async_types::{await_timeout, AsyncResult, AsyncTask, CancelShared, PromiseCleanup};
+use crate::executor::handoff;
 use crate::executor::idle_clock::LastActive;
 use crate::metrics::{WorkerMetrics, WorkerStats};
 use crate::php::bindings::{self, *};
@@ -185,7 +186,7 @@ thread_local! {
     /// Created lazily in `send_streaming_headers()` to avoid heap alloc for non-streaming requests.
     static STREAM_TX: RefCell<Option<StreamSender<StreamChunk>>> = const { RefCell::new(None) };
     /// Worker mode: channel receiver for incoming requests.
-    static WORKER_RX: RefCell<Option<crossbeam_channel::Receiver<WorkerIncomingRequest>>> = const { RefCell::new(None) };
+    static WORKER_RX: RefCell<Option<handoff::Receiver<WorkerIncomingRequest>>> = const { RefCell::new(None) };
     /// Worker mode: the end of this thread's `PhpThreadWaker` the wait for the
     /// next request also listens on. See `set_worker_wake_rx`.
     static WORKER_WAKE_RX: RefCell<Option<crossbeam_channel::Receiver<()>>> = const { RefCell::new(None) };
@@ -3227,8 +3228,8 @@ fn build_param_arrays(params: &[PhpParamDef]) -> ParamArrays {
 
 // ─── Worker Mode Helpers ────────────────────────────────────
 
-/// Store the crossbeam receiver in thread-local for worker mode.
-pub fn set_worker_rx(rx: crossbeam_channel::Receiver<WorkerIncomingRequest>) {
+/// Store this worker's end of the request queue in thread-local for worker mode.
+pub(crate) fn set_worker_rx(rx: handoff::Receiver<WorkerIncomingRequest>) {
     WORKER_RX.with(|slot| {
         *slot.borrow_mut() = Some(rx);
     });
@@ -3321,33 +3322,18 @@ fn worker_recv_blocking() -> WorkerWait {
         };
         WORKER_WAKE_RX.with(|wake_slot| {
             let wake_slot = wake_slot.borrow();
-            let never = crossbeam_channel::never();
-            let mut wake = wake_slot.as_ref().unwrap_or(&never);
             let retire_poll = WORKER_SHUTDOWN.with(|s| s.borrow().is_some());
+            let timeout = retire_poll.then_some(crate::executor::sapi::WORKER_RETIRE_POLL);
             loop {
                 if retire_poll && worker_retiring() {
                     return WorkerWait::Shutdown;
                 }
-                // The thread holds a sender of its own waker for as long as it
-                // runs, so the wake end does not disconnect; were it to, it is
-                // dropped from the wait rather than read as a wake each turn.
-                if retire_poll {
-                    crossbeam_channel::select! {
-                        recv(rx) -> req => return req.map_or(WorkerWait::Shutdown, WorkerWait::Request),
-                        recv(wake) -> woken => match woken {
-                            Ok(()) => return WorkerWait::Woken,
-                            Err(_) => wake = &never,
-                        },
-                        default(crate::executor::sapi::WORKER_RETIRE_POLL) => {}
-                    }
-                } else {
-                    crossbeam_channel::select! {
-                        recv(rx) -> req => return req.map_or(WorkerWait::Shutdown, WorkerWait::Request),
-                        recv(wake) -> woken => match woken {
-                            Ok(()) => return WorkerWait::Woken,
-                            Err(_) => wake = &never,
-                        },
-                    }
+                // `PhpThreadWaker::wake` unparks this thread after it sends.
+                match rx.wait(wake_slot.as_ref(), timeout) {
+                    handoff::Waited::Item(req) => return WorkerWait::Request(req),
+                    handoff::Waited::Woken => return WorkerWait::Woken,
+                    handoff::Waited::Disconnected => return WorkerWait::Shutdown,
+                    handoff::Waited::TimedOut => {}
                 }
             }
         })
@@ -6916,7 +6902,7 @@ mod tests {
 
     #[test]
     fn try_recv_returns_empty_on_empty_channel() {
-        let (tx, rx) = crossbeam_channel::bounded::<WorkerIncomingRequest>(8);
+        let (tx, rx) = handoff::bounded::<WorkerIncomingRequest>(8);
         WORKER_RX.with(|slot| {
             *slot.borrow_mut() = Some(rx);
         });

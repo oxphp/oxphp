@@ -1,6 +1,9 @@
 pub mod admission;
 pub mod async_fiber;
 pub mod async_pool;
+// Only the PHP pool uses it; its tests run without PHP.
+#[cfg_attr(not(feature = "php"), allow(dead_code))]
+pub(crate) mod handoff;
 pub(crate) mod idle_clock;
 #[cfg(feature = "php")]
 pub mod sapi;

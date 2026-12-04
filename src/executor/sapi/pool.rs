@@ -249,7 +249,7 @@ fn to_respawn(short: usize, recycled: usize, woke_on_exit: bool) -> usize {
 /// Bundles the parameters every spawn call needs, regardless of model.
 pub(super) struct SpawnArgs {
     pub id: usize,
-    pub rx: crossbeam_channel::Receiver<WorkerRequest>,
+    pub rx: crate::executor::handoff::Receiver<WorkerRequest>,
     pub shutdown: Arc<AtomicBool>,
     pub last_active: Arc<LastActive>,
     pub exit: ExitSignal,
@@ -310,7 +310,7 @@ impl SpawnStrategy {
 /// Spawn `count` workers and return the initial `ManagedWorker` vector.
 pub(super) fn spawn_initial(
     strategy: &SpawnStrategy,
-    request_rx: &crossbeam_channel::Receiver<WorkerRequest>,
+    request_rx: &crate::executor::handoff::Receiver<WorkerRequest>,
     count: usize,
     worker_exit: &Arc<Notify>,
 ) -> Vec<ManagedWorker> {
@@ -358,7 +358,7 @@ pub(super) fn seed_metrics(metrics: &Metrics, mode: &WorkerMode, initial_count: 
 /// Health monitor for static mode: detects dead workers and respawns to target count.
 pub(super) async fn run_worker_monitor(
     workers: Arc<Mutex<Vec<ManagedWorker>>>,
-    request_rx: crossbeam_channel::Receiver<WorkerRequest>,
+    request_rx: crate::executor::handoff::Receiver<WorkerRequest>,
     target: usize,
     global_shutdown: Arc<AtomicBool>,
     metrics: Arc<Metrics>,
@@ -442,7 +442,7 @@ pub(super) async fn run_worker_monitor(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_scale_manager(
     workers: Arc<Mutex<Vec<ManagedWorker>>>,
-    request_rx: crossbeam_channel::Receiver<WorkerRequest>,
+    request_rx: crate::executor::handoff::Receiver<WorkerRequest>,
     min: usize,
     max: usize,
     idle_timeout_seconds: u64,

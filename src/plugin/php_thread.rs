@@ -231,7 +231,12 @@ impl PhpThreadHandlers {
 /// [`thread_started`](PluginPhpThreadHandler::thread_started) and can wake the
 /// thread from any thread afterwards.
 #[derive(Clone, Debug)]
-pub struct PhpThreadWaker(crossbeam_channel::Sender<()>);
+pub struct PhpThreadWaker {
+    tx: crossbeam_channel::Sender<()>,
+    /// Unparked after each send: a waiting thread sleeps in
+    /// `handoff::Receiver::wait`, which looks at the channel only when woken.
+    thread: std::thread::Thread,
+}
 
 impl PhpThreadWaker {
     /// The waker of the PHP thread this is called on, or `None` on a thread
@@ -246,7 +251,8 @@ impl PhpThreadWaker {
     /// the server has begun its graceful drain, the thread wakes but raises
     /// nothing.
     pub fn wake(&self) {
-        let _ = self.0.try_send(());
+        let _ = self.tx.try_send(());
+        self.thread.unpark();
     }
 }
 
@@ -260,7 +266,12 @@ thread_local! {
 #[cfg_attr(not(feature = "php"), allow(dead_code))]
 pub(crate) fn install_waker() -> crossbeam_channel::Receiver<()> {
     let (tx, rx) = crossbeam_channel::bounded(1);
-    WAKER.with(|w| *w.borrow_mut() = Some(PhpThreadWaker(tx)));
+    WAKER.with(|w| {
+        *w.borrow_mut() = Some(PhpThreadWaker {
+            tx,
+            thread: std::thread::current(),
+        })
+    });
     rx
 }
 
