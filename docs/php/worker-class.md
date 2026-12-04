@@ -113,7 +113,7 @@ if (getenv('OXPHP_DEV') === '1') {
   }
   ```
 
-  Below saturation the pool hands requests to its workers in turn, so their counts rise together and a shared threshold recycles all of them within milliseconds of each other. Their replacements then run the bootstrap at the same time, and until the first of them finishes nothing serves: with a 2 ms handler at a fifth of the pool's capacity and a 200 ms bootstrap, that put the 99th percentile at 125 ms instead of 4 ms.
+  In a pool larger than its load the idle worker that finished last takes the next request, so the counts drift apart by themselves. A load that keeps every worker busy can make them rise together, and a shared threshold then recycles them all within a short time: their replacements run the bootstrap at the same time, and until the first of them finishes nothing serves. A spread threshold keeps the recycles apart whatever the load.
 
 ### Worker entry point
 

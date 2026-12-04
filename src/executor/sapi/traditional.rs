@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::executor::handoff::RecvTimeoutError;
 use bytes::Bytes;
-use crossbeam_channel::RecvTimeoutError;
 
 use crate::executor::idle_clock::LastActive;
 use crate::path_guard::ScriptOpenError;
@@ -180,7 +180,7 @@ fn refuse_script(path: &Path, error: ScriptOpenError) -> ScriptResponse {
 /// every other way out, of which the pool's scan only ever sees a panic.
 fn worker_thread(
     worker_id: usize,
-    request_rx: crossbeam_channel::Receiver<WorkerRequest>,
+    request_rx: crate::executor::handoff::Receiver<WorkerRequest>,
     shutdown: Arc<AtomicBool>,
     last_active: Arc<LastActive>,
     loop_mode: WorkerLoopMode,

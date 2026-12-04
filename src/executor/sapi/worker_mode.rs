@@ -58,10 +58,10 @@ pub(super) fn spawn_worker_mode(
 
 /// Worker mode thread: runs a single PHP request context for the lifetime of the thread.
 /// The worker file calls `oxphp_worker()` which loops internally, receiving requests
-/// via the crossbeam channel and calling the PHP handler for each one.
+/// from the request queue and calling the PHP handler for each one.
 fn worker_mode_thread(
     worker_id: usize,
-    request_rx: crossbeam_channel::Receiver<WorkerRequest>,
+    request_rx: crate::executor::handoff::Receiver<WorkerRequest>,
     shutdown: Arc<AtomicBool>,
     last_active: Arc<LastActive>,
     loop_mode: WorkerLoopMode,

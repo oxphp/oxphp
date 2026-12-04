@@ -15,7 +15,7 @@ OxPHP combines two runtime layers in a single process:
 2. **PHP worker pool** — a pool of dedicated PHP workers executes your PHP scripts. In standard mode, each worker handles one request at a time. In [Worker mode](../features/worker-mode.md) with [fiber multiplexing](../features/fiber-multiplexing.md) enabled, a single worker can serve multiple concurrent requests — when a script calls `oxphp_sleep()` or `oxphp_async_await()`, the fiber yields the thread and the worker switches to the next request.
 3. **Async pool** (optional) — separate OS threads for tasks submitted via `oxphp_async()`. Enabled by setting `ASYNC_WORKERS > 0`. Isolated from the worker pool so background tasks do not block HTTP request handling.
 
-The two layers communicate through a bounded queue. When an HTTP request arrives that needs PHP execution, the async layer places it in the queue. An available PHP worker picks it up, executes the script, and returns the response to the async layer for delivery to the client.
+The two layers communicate through a bounded queue. When an HTTP request arrives that needs PHP execution, the async layer places it in the queue. An available PHP worker picks it up, executes the script, and returns the response to the async layer for delivery to the client. Of the idle workers, the one that finished last takes the next request, so a pool larger than its load keeps the same few workers busy and leaves the rest idle.
 
 This separation means that network I/O — accepting connections, reading headers, compressing responses, serving static files — never competes with PHP execution for resources. Each layer scales independently.
 
@@ -40,7 +40,7 @@ Workers scale up and down based on demand. Specify a minimum and maximum count s
 PHP_WORKERS=2:16    # start with 2, scale up to 16 under load
 ```
 
-When all current workers are busy, OxPHP spawns new workers up to the maximum. When a worker has been idle for longer than `PHP_WORKERS_IDLE_SECONDS` (default: 30 seconds), it is retired back down toward the minimum.
+When all current workers are busy, OxPHP spawns new workers up to the maximum. When a worker has been idle for longer than `PHP_WORKERS_IDLE_SECONDS` (default: 30 seconds), it is retired back down toward the minimum. Because the worker that finished last takes the next request, light load stays on a few workers and the rest reach that limit.
 
 Retirement is taken at a moment when the worker has nothing in flight, so a request it is still serving always runs to its own response. The same rule sets the boundary: a worker holding a request that never ends — an open stream, a read from a peer that stops answering — never reaches such a moment, and so is not retired while it holds it.
 
