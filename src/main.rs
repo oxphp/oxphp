@@ -231,15 +231,15 @@ fn main() -> Result<(), types::BoxError> {
     );
 
     let cpu = config.cpu.cpus;
-    // Half the machine, because the other half belongs to the PHP worker pool:
-    // its threads are not the runtime's, and the two sets compete for the same
-    // cores. Widening the runtime to the full core count is a loss, not a gain,
-    // wherever the pool is already sized near it — measured on a 4-core box
-    // serving compressed responses with a 4-worker pool, going from 2 runtime
-    // threads to 4 cost 13% on a 1.6 KB JSON body and 26% on a 5 KB one, while
-    // burning more CPU for the lower rate. Raise it only where the pool is
-    // small relative to the machine, or where the work is I/O-bound rather
-    // than PHP-bound, and measure the pool when you do.
+    // Half the CPUs. The PHP worker pool's threads are not the runtime's and
+    // compete with it for the same cores, so a wider runtime takes cycles from
+    // the pool: on a 4-core box serving compressed responses with a 4-worker
+    // pool, going from 2 runtime threads to 4 cost 13% on a 1.6 KB JSON body
+    // and 26% on a 5 KB one, while burning more CPU for the lower rate. At half
+    // it limited no pool-size sweep: on 16 vCPUs it kept 1.3–1.4 cores busy
+    // whatever its width. Raise it only where the pool is small relative to the
+    // machine, or where the work is I/O-bound rather than PHP-bound, and
+    // measure the pool when you do.
     let tokio_workers: usize = std::env::var("TOKIO_WORKERS")
         .ok()
         .and_then(|v| v.parse().ok())

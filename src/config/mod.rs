@@ -690,8 +690,8 @@ impl Config {
             .ok()
             .and_then(|v| v.parse::<usize>().ok());
         let tokio_workers_auto = tokio_workers_env.is_none();
-        // Half the machine, as in main.rs, which builds the runtime from its
-        // own read of the variable: the pool's threads compete for the rest.
+        // Same default as main.rs, which builds the runtime from its own read
+        // of the variable; why half the CPUs is explained there.
         let tokio_workers = tokio_workers_env.unwrap_or((cpu.cpus / 2).max(1));
 
         let (queue_capacity, queue_wait_timeout_ms, queue_max_waiting, queue_max_waiting_bytes) =

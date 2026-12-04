@@ -54,7 +54,7 @@ services:
       # ── PHP Workers (only used when EXECUTOR=sapi with SapiExecutor) ──
 
       # PHP worker thread count. Formats:
-      #   0        — auto-detect: CPU / 2 (min 1), static pool
+      #   0        — auto-detect: CPU × 2 (min 1, max 32), static pool
       #   N        — fixed N worker threads
       #   MIN:MAX  — dynamic pool: scales between MIN and MAX based on load
       # - PHP_WORKERS=0
