@@ -67,7 +67,7 @@ With `PHP_WORKERS` unset or `0`, the pool gets two workers per CPU, at least 1 a
 - On a 16-vCPU host, a Yii3 application in Worker mode with a pool of 8 — half the CPUs — reached 19% less peak rate than with 20 workers on a page without a database, and 43% less on a page that waits for PostgreSQL. From 12 to 48 workers the CPU per response rose by 5%.
 - On 4 cores in classic mode, a page waiting for MySQL served 22 560 requests per second at the knee with 12 workers and 11 840 with 4.
 
-What a worker costs is memory — in Worker mode each one holds its own copy of the application — and one database connection for each persistent connection the application opens. Set `PHP_WORKERS` yourself where either is scarce. The cap keeps what is sized from the pool, the `QUEUE_CAPACITY` default (workers × 128) and the connections to the database, within what was measured on large hosts.
+What a worker costs is memory — in Worker mode each one holds its own copy of the application — and one database connection for each persistent connection the application opens. Set `PHP_WORKERS` yourself where either is scarce. The cap, 32, is twice the CPUs of the largest host the default was measured on. Past it, what is sized from the pool would keep growing with the host with no measurement behind it: the `QUEUE_CAPACITY`, `QUEUE_MAX_WAITING` and `H2_MAX_CONCURRENT_STREAMS` defaults and the connections to the database. On a larger host, set `PHP_WORKERS` yourself if the pool should be larger.
 
 ## How the CPU count is detected
 
@@ -76,7 +76,7 @@ Every default in the [Configuration Reference](configuration.md) written in term
 Two kinds of limit are not counted, and a container held back only by one of them is sized from every CPU it can see:
 
 - **A CPU weight** — `docker run --cpu-shares`, `cpu.weight` on cgroup v2, `cpu.shares` on v1. It decides how contended CPU time is shared with neighbours; it is not a cap, and no CPU count follows from it.
-- **A limit enforced outside the container.** A platform can sell a share of a machine and enforce it where the container cannot see it. On DigitalOcean App Platform, for example, an instance sold as 1 vCPU was observed running in a gVisor sandbox with no quota (`cpu.cfs_quota_us` is `-1`) and 8 CPUs visible, so the defaults came to 16 PHP workers, 4 runtime threads and a queue of 2048.
+- **A limit enforced outside the container.** A platform can sell a share of a machine and enforce it where the container cannot see it. On DigitalOcean App Platform, for example, an instance sold as 1 vCPU was observed running in a gVisor sandbox with no quota (`cpu.cfs_quota_us` is `-1`) and 8 CPUs visible, so the defaults come to 16 PHP workers, 4 runtime threads and a queue of 2048.
 
 On such a plan, set `PHP_WORKERS` and `TOKIO_WORKERS` explicitly, to what the plan actually provides. In Worker mode, check `PHP_WORKERS` × `WORKER_MAX_MEMORY_MIB` against the plan's memory as well: the threshold is a recycle trigger the worker checks in its loop, not a cap on what its PHP heap can allocate, so the pool can hold that much and more before any worker is recycled for it, with OPcache and the server itself on top — and with the default `0` there is no threshold at all. The same sandbox can hide the memory limit too — the App Platform container above saw none.
 

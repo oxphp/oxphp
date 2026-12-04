@@ -29,7 +29,7 @@ A fixed number of workers start at boot and remain running for the lifetime of t
 
 ```bash
 PHP_WORKERS=8    # exactly 8 workers
-PHP_WORKERS=0    # auto-detect (default): half of available CPU cores, minimum 1
+PHP_WORKERS=0    # auto-detect (default): twice the available CPU cores, minimum 1, maximum 32
 ```
 
 ### Dynamic Pool

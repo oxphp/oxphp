@@ -6,7 +6,7 @@ All notable changes to OxPHP are documented in this file.
 
 ### Migration from 0.17.0
 
-**With `PHP_WORKERS` unset or `0`, the pool now has twice as many workers as CPUs, at most 32, instead of half as many.** On 4 CPUs that is 8 workers instead of 2. Every worker can hold a database connection, and in Worker mode its own copy of the application, so check `max_connections` on the database and the memory limit of the container against the new count, or set `PHP_WORKERS` to keep the old one. The `QUEUE_CAPACITY` and `QUEUE_MAX_WAITING` defaults are sized from the pool and grow with it. `TOKIO_WORKERS` still defaults to half the CPUs.
+**With `PHP_WORKERS` unset or `0`, the pool now has twice as many workers as CPUs, at most 32, instead of half as many.** On 4 CPUs that is 8 workers instead of 2. Every worker can hold a database connection, and in Worker mode its own copy of the application, so check `max_connections` on the database and the memory limit of the container against the new count, or set `PHP_WORKERS` to keep the old one. The `QUEUE_CAPACITY` and `QUEUE_MAX_WAITING` defaults are sized from the pool and grow with it, and so does the `H2_MAX_CONCURRENT_STREAMS` default (`PHP_WORKERS` × 4, at least 32): from 32 to 64 streams per connection on 8 CPUs, and to 128 from 16 CPUs up. Above 64 CPUs the cap makes the pool smaller than before — 32 workers instead of 64 on 128 CPUs — so set `PHP_WORKERS` there to keep the larger pool. `TOKIO_WORKERS` still defaults to half the CPUs.
 
 ### Changed
 

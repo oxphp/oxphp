@@ -43,9 +43,9 @@ impl fmt::Display for WorkerMode {
     }
 }
 
-/// The most workers the static default gives: on a large host the queue and
-/// the database connections sized from the pool grow with it, and no
-/// measurement covered more than 32.
+/// The most workers the static default gives. What is sized from the pool —
+/// the queue and HTTP/2 stream defaults, the database connections — grows with
+/// it, and the largest host the default was measured on had 16 CPUs.
 pub const DEFAULT_WORKERS_CAP: usize = 32;
 
 /// Static pool size when `PHP_WORKERS` is unset or `0`: twice the CPUs, from 1

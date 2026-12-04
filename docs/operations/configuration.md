@@ -31,7 +31,7 @@ An unset variable or empty assignment (`FOO=`) falls back to the documented defa
 
 ### Sizing the async runtime
 
-`TOKIO_WORKERS` defaults to half the available cores, and the half it leaves is not idle — it belongs to the PHP worker pool. Those threads are not the runtime's, and the two sets compete for the same cores, so the runtime cannot be widened without taking cycles from the application.
+`TOKIO_WORKERS` defaults to half the available cores. The PHP worker pool's threads are not the runtime's, and the two sets compete for the same cores, so the runtime cannot be widened without taking cycles from the application. At half it was not what limited the rate in any measured pool size: on 16 vCPUs it kept 1.3–1.4 cores busy whatever its width.
 
 Raising it to the full core count is a loss wherever the pool is already sized near that count. Measured on a 4-core machine with a 4-worker pool, serving compressed responses: going from 2 runtime threads to 4 cost 13% of the rate on a 1.6 KB JSON body and 26% on a 5 KB one, and burned more CPU doing it. The threads were oversubscribed, and the scheduler paid for it.
 
