@@ -122,6 +122,9 @@ pub struct Config {
     /// Whether PHP superglobals ($_GET, $_POST, etc.) are populated.
     /// When false, only the object API (oxphp_http_request()) provides request data.
     pub superglobals_enabled: bool,
+    /// Whether `oxphp_register_decorator()` accepts a class (`DECORATORS_ENABLED`).
+    /// Off by default: the observer that runs PHP decorators slows every call.
+    pub decorators_enabled: bool,
     /// PHP worker pool mode (static count or dynamic min:max).
     pub worker_mode: WorkerMode,
     /// True if `worker_mode` was auto-derived (env var unset or empty).
@@ -668,6 +671,7 @@ impl Config {
 
         let trace_context = parse_env_bool("TRACE_CONTEXT", false)?;
         let superglobals_enabled = parse_env_bool("SUPERGLOBALS_ENABLED", true)?;
+        let decorators_enabled = parse_env_bool("DECORATORS_ENABLED", false)?;
 
         let cpu = cpu::detect();
         let default_workers = (cpu.cpus / 2).max(1);
@@ -731,6 +735,7 @@ impl Config {
             async_max_fibers,
             trace_context,
             superglobals_enabled,
+            decorators_enabled,
             worker_mode,
             worker_mode_auto,
             worker_idle_timeout_seconds,
@@ -791,6 +796,7 @@ impl Config {
             async_max_fibers: 256,
             trace_context: false,
             superglobals_enabled: true,
+            decorators_enabled: false,
             worker_mode: WorkerMode::Static(1),
             worker_mode_auto: false,
             worker_idle_timeout_seconds: 30,
@@ -898,6 +904,7 @@ impl Config {
             "async_in_flight_cap": self.async_max_fibers * self.async_workers,
             "trace_context": self.trace_context,
             "superglobals_enabled": self.superglobals_enabled,
+            "decorators_enabled": self.decorators_enabled,
             "trusted_proxies": self.trusted_proxies.is_some(),
         })
     }

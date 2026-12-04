@@ -74,6 +74,7 @@ start_container() {
 		-e DOCUMENT_ROOT=/var/www/html \
 		-e PHP_WORKERS=1 \
 		-e ASYNC_WORKERS=2 \
+		-e DECORATORS_ENABLED=true \
 		-e QUEUE_WAIT_TIMEOUT_MS=20000 \
 		-e LOG_LEVEL=info \
 		-p ${PORT}:80 \

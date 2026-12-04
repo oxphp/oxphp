@@ -27,6 +27,7 @@ services:
     environment:
       LOG_LEVEL: error
       INTERNAL_ADDR: 0.0.0.0:9090
+      DECORATORS_ENABLED: "true"
     volumes:
       - ../www:/var/www/html
       - ./php:/var/www/html/public/tests
