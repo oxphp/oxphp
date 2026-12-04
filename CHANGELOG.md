@@ -23,6 +23,8 @@ All notable changes to OxPHP are documented in this file.
 
 - **A worker that recycles is replaced at once, not up to half a second later.** The pool used to find an ended worker only on its next scan, every 500 ms, and replace every worker it found together. Below saturation, workers that recycle on a request count all reach it within milliseconds of each other, so the whole pool could be gone until the next scan: with 20 workers on a 2 ms handler at a fifth of their capacity and a recycle every 500 requests, the 99th percentile was 205–387 ms. A worker thread now wakes the pool as it ends, and the same load runs at 4.4 ms. A worker that dies, or is retired after consecutive errors, is still replaced on the next scan, so a bootstrap that fails every time is not restarted in a loop. A slow bootstrap still leaves the pool empty while the replacements run it, so [spread a request-count threshold](docs/php/worker-class.md#scheduleexit) across workers.
 
+- **A response compressed with Zstandard costs a fifth less CPU on the Alpine images.** The Zstandard library takes its memory from the C allocator rather than the server's own, and on musl every response mapped a fresh compression context and unmapped it again. A thread now keeps its context for the bodies it compresses itself: serving a 14 KB JSON body with `Accept-Encoding: zstd`, the CPU per response fell from 232 to 179 µs. Lowering `COMPRESSION_ZSTD_LEVEL` now saves what the level costs, which the mapping used to hide.
+
 ## [0.17.0] - 2026-12-04
 
 ### Migration from 0.16.0

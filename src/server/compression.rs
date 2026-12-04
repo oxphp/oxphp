@@ -273,7 +273,7 @@ pub async fn maybe_compress(
     // Small bodies: compress inline (spawn_blocking overhead > compression time).
     // Large bodies: offload to blocking thread to avoid stalling the runtime.
     let compressed = if body_bytes.len() <= blocking_threshold(coding, level) {
-        match compress(&body_bytes, coding, level) {
+        match compress_inline(&body_bytes, coding, level) {
             Some(c) => c,
             None => return Response::from_parts(parts, full_body(body_bytes)),
         }
@@ -570,6 +570,37 @@ fn compress(data: &[u8], coding: Coding, level: i32) -> Option<Vec<u8>> {
     }
 }
 
+thread_local! {
+    /// zstd's C code allocates through libc, not the Rust allocator, and musl
+    /// maps and unmaps a fresh context's workspace on every call: 64 µs for a
+    /// 14 KB body at level 6 against 25 µs with the context kept. Kept only on
+    /// the inline path: its bodies are small, so is the workspace, and the
+    /// runtime's threads are few and live as long as the server.
+    static INLINE_ZSTD: std::cell::RefCell<Option<zstd::bulk::Compressor<'static>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// [`compress`] for a body compressed on the calling runtime thread.
+fn compress_inline(data: &[u8], coding: Coding, level: i32) -> Option<Vec<u8>> {
+    if coding != Coding::Zstd {
+        return compress(data, coding, level);
+    }
+    INLINE_ZSTD.with_borrow_mut(|slot| {
+        if slot.is_none() {
+            *slot = zstd::bulk::Compressor::new(level)
+                .inspect_err(|e| tracing::debug!(error = %e, "Zstd context creation failed"))
+                .ok();
+        }
+        let compressor = slot.as_mut()?;
+        let output = compressor
+            .set_compression_level(level)
+            .and_then(|()| compressor.compress(data))
+            .inspect_err(|e| tracing::debug!(error = %e, "Zstd compression failed"))
+            .ok()?;
+        (output.len() < data.len()).then_some(output)
+    })
+}
+
 /// Compress data using zstd. Returns None if compression would not reduce size.
 fn compress_zstd(data: &[u8], level: i32) -> Option<Vec<u8>> {
     let output = zstd::bulk::compress(data, level)
@@ -630,6 +661,36 @@ mod tests {
     /// Everything on, at the shipped defaults.
     fn all() -> Levels {
         levels(5, 6, 6)
+    }
+
+    #[test]
+    fn inline_zstd_matches_a_fresh_context_whatever_level_came_before() {
+        // The inline path keeps one zstd context per thread and changes its
+        // level per call; what it produces must not depend on what the context
+        // compressed before.
+        let json: Vec<u8> = (0..400)
+            .flat_map(|i| {
+                format!("{{\"id\":{i},\"name\":\"order {i}\",\"total\":{}}},", i * 7).into_bytes()
+            })
+            .collect();
+        let html = "<li class=\"item\">entry</li>\n".repeat(300).into_bytes();
+        for (data, level) in [(&json, 6), (&html, 19), (&json, 1), (&html, 3), (&json, 6)] {
+            assert_eq!(
+                compress_inline(data, Coding::Zstd, level),
+                compress_zstd(data, level),
+                "level {level}"
+            );
+        }
+        let mut x = 0x9E37_79B9_7F4A_7C15_u64;
+        let incompressible: Vec<u8> = (0..4096)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect();
+        assert_eq!(compress_inline(&incompressible, Coding::Zstd, 6), None);
     }
 
     fn per_request(accept_encoding: &str, levels: Levels) -> Option<Coding> {
