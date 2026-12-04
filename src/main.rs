@@ -251,8 +251,11 @@ fn main() -> Result<(), types::BoxError> {
             // Tokio workers only do I/O + channel ops (PHP runs on OS threads),
             // so 512KB stack is sufficient. Reduces memory per worker from 2MB.
             .thread_stack_size(512 * 1024)
-            // Lower global_queue_interval improves fairness and tail latency
-            // under high concurrency (default is 61).
+            // A fixed interval turns off Tokio's own tuning, which checks the
+            // global queue about every 200 µs of task polling (tokio 1.53,
+            // runtime/scheduler/multi_thread/stats.rs). Against that tuning
+            // and against 8, the fixed 32 measured the same; 2 lost rate
+            // under saturation.
             .global_queue_interval(32)
             .enable_all()
             .build()?
