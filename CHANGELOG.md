@@ -4,6 +4,14 @@ All notable changes to OxPHP are documented in this file.
 
 ## [Unreleased]
 
+### Migration from 0.17.0
+
+**With `PHP_WORKERS` unset or `0`, the pool now has twice as many workers as CPUs, at most 32, instead of half as many.** On 4 CPUs that is 8 workers instead of 2. Every worker can hold a database connection, and in Worker mode its own copy of the application, so check `max_connections` on the database and the memory limit of the container against the new count, or set `PHP_WORKERS` to keep the old one. The `QUEUE_CAPACITY` and `QUEUE_MAX_WAITING` defaults are sized from the pool and grow with it. `TOKIO_WORKERS` still defaults to half the CPUs.
+
+### Changed
+
+- **The default PHP pool is twice the CPUs, at most 32.** Half the CPUs left capacity unused wherever a request waits for anything: measured on 16 vCPUs, a Yii3 application in Worker mode reached 19% less peak rate with the old default than with 20 workers, and 43% less on a page waiting for PostgreSQL. See [Why Twice the CPUs](docs/operations/sizing-workers.md#why-twice-the-cpus).
+
 ### Fixed
 
 - **A burst of new connections no longer waits a second or more on a server with cores to spare.** The main and internal listeners asked for an accept queue of 128 connections, the Rust standard library's fixed value. Once 128 connections waited to be accepted, Linux dropped every further SYN and the client sent it again a second later, then three seconds later: clients without keep-alive, a load balancer reconnecting after a deploy and the start of a load test saw latency in whole seconds. The queue is now as long as the kernel allows, `net.core.somaxconn`: 4096 by default on Linux 5.4 and later, 128 on older kernels. In a container the value is the container's own and does not follow the host's: set it with `docker run --sysctl net.core.somaxconn=…`.

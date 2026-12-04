@@ -55,7 +55,7 @@ Fiber multiplexing activates automatically when worker mode is enabled. There ar
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `WORKER_MODE_ENABLED` | `false` | Set to `true` and point `ENTRY_FILE` at a `.php` bootstrap to enable worker mode and fiber multiplexing |
-| `PHP_WORKERS` | CPU / 2 (min 1) | Number of worker threads. Each thread runs its own independent scheduler with up to 256 concurrent fibers |
+| `PHP_WORKERS` | CPU × 2 (min 1, max 32) | Number of worker threads. Each thread runs its own independent scheduler with up to 256 concurrent fibers |
 
 The maximum number of concurrent fibers per worker thread is 256. With 4 worker threads, OxPHP can handle up to 1,024 in-flight requests simultaneously.
 

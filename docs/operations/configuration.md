@@ -37,14 +37,14 @@ Raising it to the full core count is a loss wherever the pool is already sized n
 
 It is worth raising where the balance genuinely differs: a pool small relative to the machine, or work that is I/O-bound rather than PHP-bound — proxied upstreams, static files, streaming responses — where the runtime does the work and the pool mostly waits. Whenever you change it, watch the pool as well as the rate: `oxphp_busy_workers` against `oxphp_workers_current` tells you which side the cores went to. A rate that rises while the pool gets busier is a real gain; a rate that rises while the pool empties usually means the work moved, not that more of it got done.
 
-Both this and `PHP_WORKERS` default to half the machine, so their sum lands on the core count. Change one and the sum moves — which is what makes either one worth measuring rather than guessing.
+`PHP_WORKERS` defaults to twice the cores, so with every worker busy the pool alone asks for more cores than there are, and a wider runtime joins that contention rather than finding idle cores. That is what makes either one worth measuring rather than guessing.
 
 ## PHP Workers
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `EXECUTOR` | `sapi` | PHP executor backend. `sapi` for PHP execution, `stub` for benchmarking without PHP |
-| `PHP_WORKERS` | [CPU](sizing-workers.md#how-the-cpu-count-is-detected) / 2 (min 1) | Worker pool size. `N` = fixed pool, `MIN:MAX` = dynamic scaling, `0` = auto |
+| `PHP_WORKERS` | [CPU](sizing-workers.md#how-the-cpu-count-is-detected) × 2 (min 1, max 32) | Worker pool size. `N` = fixed pool, `MIN:MAX` = dynamic scaling, `0` = auto. See [Why Twice the CPUs](sizing-workers.md#why-twice-the-cpus) |
 | `PHP_WORKERS_IDLE_SECONDS` | `30` | Seconds a dynamic worker stays idle before being retired (dynamic mode only). A worker is retired at a moment when it has nothing in flight, so nothing it is serving is cut short — and a worker holding a request that never ends, such as an open stream, never reaches such a moment and is not retired at all |
 | `QUEUE_CAPACITY` | Initial workers × 128 | Maximum pending requests in the PHP queue. Requests arriving at a full queue wait for a slot (see `QUEUE_WAIT_TIMEOUT_MS`). For dynamic pools (`MIN:MAX`), initial workers = minimum count. `0` = auto |
 | `QUEUE_WAIT_TIMEOUT_MS` | `1000` | The longest a request may spend waiting for a PHP worker before it is rejected with 529 — a ceiling rather than a fixed value. One deadline, stamped on arrival, covering both waits a request can face: for a slot in the queue, and inside the queue for a worker. At most `QUEUE_MAX_WAITING` requests wait at once; past that, requests are rejected immediately. `0` = reject immediately whenever the queue is full — it removes the wait for a queue slot and leaves the wait inside the queue unbounded, so a request that finds a slot free is queued with no deadline at all ([`QUEUE_WAIT_TIMEOUT_MS=0` is not a shorter wait](overload.md#queue_wait_timeout_ms0-is-not-a-shorter-wait)). How the server shortens the budget and how the deadline is enforced: [The wait budget](overload.md#the-wait-budget); when to lower it: [When to lower `QUEUE_WAIT_TIMEOUT_MS`](overload.md#when-to-lower-queue_wait_timeout_ms) |
