@@ -280,6 +280,8 @@ pub struct SapiExecutor {
     workers: Arc<Mutex<Vec<ManagedWorker>>>,
     mode: WorkerMode,
     strategy: Arc<SpawnStrategy>,
+    /// Woken by every worker thread that ends; see [`pool::ExitSignal`].
+    worker_exit: Arc<tokio::sync::Notify>,
     global_shutdown: Arc<AtomicBool>,
     metrics: Arc<Metrics>,
     idle_timeout_seconds: u64,
@@ -299,7 +301,9 @@ impl SapiExecutor {
         let (request_tx, request_rx) = crossbeam_channel::bounded(queue_capacity);
 
         let strategy = Arc::new(build_spawn_strategy(config, &metrics));
-        let managed_workers = pool::spawn_initial(&strategy, &request_rx, initial_count);
+        let worker_exit = Arc::new(tokio::sync::Notify::new());
+        let managed_workers =
+            pool::spawn_initial(&strategy, &request_rx, initial_count, &worker_exit);
 
         pool::seed_metrics(&metrics, &mode, initial_count);
         log_startup(
@@ -348,6 +352,7 @@ impl SapiExecutor {
             workers: Arc::new(Mutex::new(managed_workers)),
             mode,
             strategy,
+            worker_exit,
             global_shutdown: Arc::new(AtomicBool::new(false)),
             metrics,
             idle_timeout_seconds,
@@ -603,10 +608,10 @@ impl ScriptExecutor for SapiExecutor {
     /// every worker on its way out. A worker that ends does leave the pool
     /// short until the monitor reaps and replaces it, and on a single-worker
     /// pool that window reads unhealthy here — which is literally true: until
-    /// the replacement lands there is nothing to serve on. What bounds the
-    /// window is the monitor's poll rather than the spawn: a finished thread
-    /// still in the list already answers `false`, and the monitor looks every
-    /// 500 ms.
+    /// the replacement lands there is nothing to serve on. A recycled worker's
+    /// exit wakes the monitor, so its window is the reap and the spawn, and the
+    /// replacement reads live while it still runs the bootstrap; a worker that
+    /// died is replaced on the monitor's next 500 ms scan.
     fn is_healthy(&self) -> bool {
         // Read through a poisoned lock rather than panicking: the `Vec` is
         // intact whatever panicked while holding it, and a probe that panics
@@ -634,6 +639,7 @@ impl ScriptExecutor for SapiExecutor {
         let global_shutdown = Arc::clone(&self.global_shutdown);
         let metrics = Arc::clone(&self.metrics);
         let strategy = Arc::clone(&self.strategy);
+        let worker_exit = Arc::clone(&self.worker_exit);
 
         // One controller for either pool model — what it reads is the queue and
         // the pool's own output, and neither depends on how the workers are
@@ -659,6 +665,7 @@ impl ScriptExecutor for SapiExecutor {
                         global_shutdown,
                         metrics,
                         strategy,
+                        worker_exit,
                     )
                     .await;
                 });
@@ -678,6 +685,7 @@ impl ScriptExecutor for SapiExecutor {
                         global_shutdown,
                         metrics,
                         strategy,
+                        worker_exit,
                     )
                     .await;
                 });
@@ -809,6 +817,7 @@ mod tests {
                 loop_mode: WorkerLoopMode::Static,
                 server_metrics: Arc::new(Metrics::new()),
             }),
+            worker_exit: Arc::new(tokio::sync::Notify::new()),
             global_shutdown: Arc::new(AtomicBool::new(false)),
             metrics: Arc::new(Metrics::new()),
             idle_timeout_seconds: 30,
@@ -1048,6 +1057,7 @@ mod tests {
             handle,
             shutdown,
             last_active: Arc::new(crate::executor::idle_clock::LastActive::now()),
+            exit: pool::ExitSignal::new(&Arc::new(tokio::sync::Notify::new())),
         }
     }
 
@@ -1144,6 +1154,7 @@ mod tests {
             handle,
             shutdown: Arc::new(AtomicBool::new(false)),
             last_active: Arc::new(crate::executor::idle_clock::LastActive::now()),
+            exit: pool::ExitSignal::new(&Arc::new(tokio::sync::Notify::new())),
         }
     }
 

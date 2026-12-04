@@ -76,7 +76,7 @@ The count goes up as a request starts, so if `bootstrap()` can suspend (`oxphp_s
 
 ### scheduleExit
 
-Application-driven worker recycling. The current request completes normally; the loop checks `isExitScheduled()` afterwards and breaks out. The supervisor brings a fresh worker up in its place, re-running the outer scope of the worker file — on the pool's next scan for a static pool, and on a dynamic one only while the pool is at or below its minimum; see [Recycling](../features/worker-recycling.md#recycling).
+Application-driven worker recycling. The current request completes normally; the loop checks `isExitScheduled()` afterwards and breaks out. The supervisor brings a fresh worker up in its place, re-running the outer scope of the worker file — as soon as the old worker's thread has ended for a static pool, and on a dynamic one only while the pool is at or below its minimum; see [Recycling](../features/worker-recycling.md#recycling).
 
 ```php
 <?php
@@ -102,6 +102,18 @@ if (getenv('OXPHP_DEV') === '1') {
   ```
 
 - **Coordinated rolling restarts** — gate the call on a sentinel file or signal so an external orchestrator can drain workers cleanly.
+- **Recycling after a number of requests** — the habit `pm.max_requests` taught under PHP-FPM. Spread the threshold per worker rather than using one number for all:
+
+  ```php
+  $limit = random_int(9_000, 11_000);   // in the outer scope, once per worker
+
+  // after each request:
+  if ($worker->requestCount() >= $limit) {
+      $worker->scheduleExit();
+  }
+  ```
+
+  Below saturation the pool hands requests to its workers in turn, so their counts rise together and a shared threshold recycles all of them within milliseconds of each other. Their replacements then run the bootstrap at the same time, and until the first of them finishes nothing serves: with a 2 ms handler at a fifth of the pool's capacity and a 200 ms bootstrap, that put the 99th percentile at 125 ms instead of 4 ms.
 
 ### Worker entry point
 

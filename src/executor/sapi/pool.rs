@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use tokio::sync::Notify;
+
 use crate::config::WorkerMode;
 use crate::executor::idle_clock::{now_millis, LastActive};
 use crate::metrics::{Metrics, WorkerMetrics};
@@ -47,6 +49,38 @@ pub(super) struct ManagedWorker {
     pub handle: std::thread::JoinHandle<WorkerExit>,
     pub shutdown: Arc<AtomicBool>,
     pub last_active: Arc<LastActive>,
+    pub exit: ExitSignal,
+}
+
+/// Raised by a worker thread at the end of its body, once its PHP thread has
+/// been released, so that the pool replaces a recycled worker at once rather
+/// than on its next scan: a pool whose workers recycle together otherwise stays
+/// empty until then.
+#[derive(Clone)]
+pub(super) struct ExitSignal {
+    exited: Arc<AtomicBool>,
+    wake: Arc<Notify>,
+}
+
+impl ExitSignal {
+    /// A signal for one worker, waking whoever waits on `wake`.
+    pub(super) fn new(wake: &Arc<Notify>) -> Self {
+        Self {
+            exited: Arc::new(AtomicBool::new(false)),
+            wake: Arc::clone(wake),
+        }
+    }
+
+    fn raise(&self) {
+        self.exited.store(true, Ordering::Release);
+        // A permit is kept when the pool is not waiting yet, so an exit during
+        // its scan is not lost.
+        self.wake.notify_one();
+    }
+
+    fn is_raised(&self) -> bool {
+        self.exited.load(Ordering::Acquire)
+    }
 }
 
 /// Whether this worker's registry slot has requests in flight.
@@ -110,15 +144,17 @@ pub(super) fn release_worker_thread(id: usize) {
 
 /// Runs [`release_worker_thread`] when a worker thread's body ends, whether it
 /// returns or a panic unwinds it, so a worker thread that panics outside a
-/// request is released instead of leaked. A panic with a request open never
+/// request is released instead of leaked, then raises the worker's
+/// [`ExitSignal`]. A panic with a request open never
 /// gets this far: `AbortOnUnwind` ends the process first. The guard is built
 /// before the body's `ts_resource_ex()`, and nothing the body runs ahead of
 /// that call can panic, so it never releases a thread without a TSRM entry.
-pub(super) struct ReleaseWorkerThread(pub(super) usize);
+pub(super) struct ReleaseWorkerThread(pub(super) usize, pub(super) ExitSignal);
 
 impl Drop for ReleaseWorkerThread {
     fn drop(&mut self) {
         release_worker_thread(self.0);
+        self.1.raise();
     }
 }
 
@@ -174,10 +210,11 @@ pub(super) struct Reaped {
 /// the static monitor and the dynamic scale manager, so the two read a finished
 /// thread the same way.
 ///
-/// The join does not wait: once `is_finished()` has said so, the standard
-/// library documents that `join` returns without blocking for any significant
-/// time. A thread that panicked past its own guard joins as an error and counts
-/// as dead.
+/// A worker counts as finished once it has raised its exit signal, which it
+/// does after its last use of PHP and of its slot. The join then waits for the
+/// rest of the thread's exit: its return, its thread-local destructors and the
+/// thread's own end, none of which waits on the pool or the runtime. A thread
+/// that panicked past its own guard joins as an error and counts as dead.
 pub(super) fn reap_finished(
     workers: &mut Vec<ManagedWorker>,
     free_ids: &mut VecDeque<usize>,
@@ -186,7 +223,7 @@ pub(super) fn reap_finished(
         dead: 0,
         recycled: 0,
     };
-    for w in workers.extract_if(.., |w| w.handle.is_finished()) {
+    for w in workers.extract_if(.., |w| w.exit.is_raised() || w.handle.is_finished()) {
         free_ids.push_back(w.id);
         clear_worker_slot(w.id);
         match w.handle.join() {
@@ -197,12 +234,25 @@ pub(super) fn reap_finished(
     reaped
 }
 
+/// How many of the `short` missing workers a pass spawns. A pass woken by an
+/// exit replaces only the workers that recycled; one that died waits for the
+/// tick, or a worker whose bootstrap always fails would be restarted as fast as
+/// it can fail.
+fn to_respawn(short: usize, recycled: usize, woke_on_exit: bool) -> usize {
+    if woke_on_exit {
+        short.min(recycled)
+    } else {
+        short
+    }
+}
+
 /// Bundles the parameters every spawn call needs, regardless of model.
 pub(super) struct SpawnArgs {
     pub id: usize,
     pub rx: crossbeam_channel::Receiver<WorkerRequest>,
     pub shutdown: Arc<AtomicBool>,
     pub last_active: Arc<LastActive>,
+    pub exit: ExitSignal,
 }
 
 /// How to spawn a worker thread. Built once in `SapiExecutor::new()` and
@@ -233,14 +283,7 @@ impl SpawnStrategy {
             Self::Traditional {
                 loop_mode,
                 server_metrics,
-            } => spawn_worker(
-                args.id,
-                args.rx,
-                args.shutdown,
-                args.last_active,
-                *loop_mode,
-                Arc::clone(server_metrics),
-            ),
+            } => spawn_worker(args, *loop_mode, Arc::clone(server_metrics)),
             Self::WorkerMode {
                 loop_mode,
                 config,
@@ -250,10 +293,7 @@ impl SpawnStrategy {
                 let slot = args.id % metrics.slots.len();
                 let stats = Arc::clone(&metrics.slots[slot]);
                 spawn_worker_mode(
-                    args.id,
-                    args.rx,
-                    args.shutdown,
-                    args.last_active,
+                    args,
                     *loop_mode,
                     config.clone(),
                     WorkerModeMetrics {
@@ -272,22 +312,26 @@ pub(super) fn spawn_initial(
     strategy: &SpawnStrategy,
     request_rx: &crossbeam_channel::Receiver<WorkerRequest>,
     count: usize,
+    worker_exit: &Arc<Notify>,
 ) -> Vec<ManagedWorker> {
     let mut managed = Vec::with_capacity(count);
     for id in 0..count {
         let shutdown = Arc::new(AtomicBool::new(false));
         let last_active = Arc::new(LastActive::now());
+        let exit = ExitSignal::new(worker_exit);
         let handle = strategy.spawn(SpawnArgs {
             id,
             rx: request_rx.clone(),
             shutdown: Arc::clone(&shutdown),
             last_active: Arc::clone(&last_active),
+            exit: exit.clone(),
         });
         managed.push(ManagedWorker {
             id,
             handle,
             shutdown,
             last_active,
+            exit,
         });
     }
     managed
@@ -319,6 +363,7 @@ pub(super) async fn run_worker_monitor(
     global_shutdown: Arc<AtomicBool>,
     metrics: Arc<Metrics>,
     strategy: Arc<SpawnStrategy>,
+    worker_exit: Arc<Notify>,
 ) {
     let mut interval = tokio::time::interval(Duration::from_millis(500));
     // IDs 0..target are taken by the initial pool; respawned workers
@@ -327,7 +372,10 @@ pub(super) async fn run_worker_monitor(
     let mut free_ids: VecDeque<usize> = VecDeque::new();
 
     loop {
-        interval.tick().await;
+        let woke_on_exit = tokio::select! {
+            _ = interval.tick() => false,
+            _ = worker_exit.notified() => true,
+        };
         if global_shutdown.load(Ordering::Relaxed) {
             break;
         }
@@ -354,31 +402,33 @@ pub(super) async fn run_worker_monitor(
 
         // Compute how many to spawn, then drop the Mutex — pthread_create
         // (~10-50μs per thread) must not run under the lock.
-        let to_spawn = target.saturating_sub(guard.len());
+        let to_spawn = to_respawn(target.saturating_sub(guard.len()), recycled, woke_on_exit);
         drop(guard);
 
         let mut new = Vec::with_capacity(to_spawn);
         for _ in 0..to_spawn {
             let shutdown = Arc::new(AtomicBool::new(false));
             let last_active = Arc::new(LastActive::now());
-            // Free-list invariant: every spawn matches a prior death or
-            // recycle, and the initial pool occupies 0..target — so on the
-            // first respawn iteration, free_ids holds exactly
-            // `dead + recycled` IDs.
+            // Free-list invariant: the initial pool occupies 0..target and
+            // every worker that ended gave its id back, so free_ids holds one
+            // id for each worker the pool is short of `target`.
             let id = free_ids
                 .pop_front()
                 .expect("free-id underflow: spawning more workers than have ended");
+            let exit = ExitSignal::new(&worker_exit);
             let handle = strategy.spawn(SpawnArgs {
                 id,
                 rx: request_rx.clone(),
                 shutdown: Arc::clone(&shutdown),
                 last_active: Arc::clone(&last_active),
+                exit: exit.clone(),
             });
             new.push(ManagedWorker {
                 id,
                 handle,
                 shutdown,
                 last_active,
+                exit,
             });
             metrics.worker_spawned();
         }
@@ -399,6 +449,7 @@ pub(super) async fn run_scale_manager(
     global_shutdown: Arc<AtomicBool>,
     metrics: Arc<Metrics>,
     strategy: Arc<SpawnStrategy>,
+    worker_exit: Arc<Notify>,
 ) {
     let mut interval = tokio::time::interval(Duration::from_millis(500));
     let mut last_scale_up = Instant::now();
@@ -412,7 +463,12 @@ pub(super) async fn run_scale_manager(
     let mut free_ids: VecDeque<usize> = (min..max).collect();
 
     loop {
-        interval.tick().await;
+        // A retired worker wakes this too; the early pass finds nothing to
+        // reap, and scaling keeps its own pace.
+        let woke_on_exit = tokio::select! {
+            _ = interval.tick() => false,
+            _ = worker_exit.notified() => true,
+        };
         if global_shutdown.load(Ordering::Relaxed) {
             break;
         }
@@ -430,11 +486,14 @@ pub(super) async fn run_scale_manager(
             tracing::info!(recycled, remaining = total, "Recycled workers detected");
         }
 
-        // Respawn to maintain minimum (unconditional — recovery from dead and
-        // recycled workers).
+        // Respawn to maintain minimum, after dead and recycled workers alike.
         // Compute the count, drop the Mutex, spawn OS threads outside the lock,
         // then re-acquire — pthread_create must not run under `workers`.
-        let to_spawn_min = min.saturating_sub(workers_guard.len());
+        let to_spawn_min = to_respawn(
+            min.saturating_sub(workers_guard.len()),
+            recycled,
+            woke_on_exit,
+        );
         drop(workers_guard);
 
         let mut new = Vec::with_capacity(to_spawn_min);
@@ -444,17 +503,20 @@ pub(super) async fn run_scale_manager(
             let id = free_ids
                 .pop_front()
                 .expect("free-id underflow in scale-manager respawn");
+            let exit = ExitSignal::new(&worker_exit);
             let handle = strategy.spawn(SpawnArgs {
                 id,
                 rx: request_rx.clone(),
                 shutdown: Arc::clone(&shutdown),
                 last_active: Arc::clone(&last_active),
+                exit: exit.clone(),
             });
             new.push(ManagedWorker {
                 id,
                 handle,
                 shutdown,
                 last_active,
+                exit,
             });
             metrics.worker_spawned();
         }
@@ -482,11 +544,13 @@ pub(super) async fn run_scale_manager(
             let spawn_id = free_ids.pop_front().expect("free-id underflow in scale-up");
             drop(workers_guard);
 
+            let exit = ExitSignal::new(&worker_exit);
             let handle = strategy.spawn(SpawnArgs {
                 id: spawn_id,
                 rx: request_rx.clone(),
                 shutdown: Arc::clone(&shutdown),
                 last_active: Arc::clone(&last_active),
+                exit: exit.clone(),
             });
 
             let mut g = workers.lock().unwrap();
@@ -495,6 +559,7 @@ pub(super) async fn run_scale_manager(
                 handle,
                 shutdown,
                 last_active,
+                exit,
             });
             total = g.len();
             last_scale_up = Instant::now();
@@ -539,5 +604,72 @@ pub(super) async fn run_scale_manager(
 
         // Single gauge publish per tick — scale-up/down/no-op all funnel here.
         metrics.set_workers_current(total);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::FutureExt;
+
+    #[test]
+    fn a_worker_is_reaped_once_it_raises_its_exit_signal() {
+        // The guard raises the signal a moment before the thread returns, and
+        // the pool is woken by it then: a scan that waited for `is_finished()`
+        // would find nothing and leave the slot empty until its next tick.
+        // Id past the end of the worker registry, so the slot wipe is a no-op.
+        let wake = Arc::new(Notify::new());
+        let exit = ExitSignal::new(&wake);
+        let signal = exit.clone();
+        let (raised_tx, raised_rx) = std::sync::mpsc::channel();
+        let (return_tx, return_rx) = std::sync::mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            signal.raise();
+            raised_tx.send(()).unwrap();
+            let _ = return_rx.recv();
+            WorkerExit::Recycled
+        });
+        raised_rx.recv().unwrap();
+        assert!(
+            wake.notified().now_or_never().is_some(),
+            "raising the signal wakes the pool"
+        );
+        assert!(!handle.is_finished(), "the thread has not returned yet");
+
+        // Let the thread return only once the scan is under way, so the join
+        // inside it has something to wait for.
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            let _ = return_tx.send(());
+        });
+        let mut workers = vec![ManagedWorker {
+            id: 1000,
+            handle,
+            shutdown: Arc::new(AtomicBool::new(false)),
+            last_active: Arc::new(LastActive::now()),
+            exit,
+        }];
+        let mut free_ids = VecDeque::new();
+
+        let reaped = reap_finished(&mut workers, &mut free_ids);
+
+        assert_eq!(
+            reaped,
+            Reaped {
+                dead: 0,
+                recycled: 1
+            }
+        );
+        assert!(workers.is_empty());
+        assert_eq!(free_ids, [1000]);
+        releaser.join().unwrap();
+    }
+
+    #[test]
+    fn a_pass_woken_by_an_exit_replaces_only_recycled_workers() {
+        assert_eq!(to_respawn(3, 1, true), 1, "the recycled one is replaced");
+        assert_eq!(to_respawn(3, 0, true), 0, "a death waits for the tick");
+        assert_eq!(to_respawn(3, 1, false), 3, "a tick refills the pool");
+        assert_eq!(to_respawn(0, 2, true), 0, "never past the shortfall");
     }
 }
