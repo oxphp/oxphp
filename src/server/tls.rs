@@ -51,6 +51,15 @@ pub fn load_tls_config(
         .map_err(|e| format!("TLS_CERT/TLS_KEY: invalid certificate or key: {e}"))?;
 
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    // Without a ticketer rustls resumes only from its in-memory cache of 256
+    // sessions (rustls 0.23 `ServerConfig` defaults), so once more clients than
+    // that connect between two visits of one, its reconnect is a full handshake
+    // with a certificate signature. Tickets are encrypted under keys rustls
+    // generates and rotates itself; the keys never leave the process. A TLS 1.2
+    // ticket carries the master secret, which costs forward secrecy while its
+    // key lives; rustls 0.23 has one ticketer for both versions.
+    config.ticketer = rustls::crypto::ring::Ticketer::new()
+        .map_err(|e| format!("TLS: cannot create the session ticket key: {e}"))?;
 
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
