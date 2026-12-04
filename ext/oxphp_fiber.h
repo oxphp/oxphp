@@ -294,9 +294,10 @@ typedef struct {
      *
      * Three things read this slot per request, and the difference between them
      * is WHEN. $_SERVER['REQUEST_TIME'] and REQUEST_TIME_FLOAT are stamped from
-     * it once, at the very start of the request — on the Rust side while the
-     * server vars are built, and again in oxphp_reset_request_context_globals()
-     * for the worker path — and then live in the superglobals, which travel with
+     * it once, at the very start of the request — by PHP, through the
+     * get_request_time hook below, when it builds $_SERVER, and again in
+     * oxphp_reset_request_context_globals() for the worker path, where that hook
+     * answers from boot — and then live in the superglobals, which travel with
      * the fiber on their own. That single early read is the only reason they
      * stayed correct while the other two lied; it is not an independent source,
      * so anything that moves that stamp later in request setup (past a point
@@ -306,7 +307,7 @@ typedef struct {
      * the slot itself rather than the per-request data parked on the Rust side,
      * which is why the slot has to travel with the fiber to reach them both.
      *
-     * (The SAPI's get_request_time hook reads the slot too, but the engine
+     * (The SAPI's get_request_time hook reads the slot, but the engine
      * memoizes what it answers in SG(global_request_time) and clears that only
      * in sapi_activate(), which a worker runs once, at boot — so that one is
      * answered from the boot reading either way.) */

@@ -13155,6 +13155,8 @@ static zend_observer_fcall_handlers oxphp_uncaught_exception_observer_init(zend_
  * compile-time optimization of function_exists('literal') can see them. */
 PHP_MINIT_FUNCTION(oxphp_sapi)
 {
+    oxphp_bridge_env_intern();
+
     /* Register plugin functions (populated by Rust before php_module_startup) */
     int count = oxphp_bridge_get_plugin_fn_count();
     if (count > 0) {

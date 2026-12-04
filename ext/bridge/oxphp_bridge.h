@@ -1091,6 +1091,28 @@ void oxphp_bridge_set_superglobals_enabled(bool enabled);
 /** Check if superglobals are enabled. */
 bool oxphp_bridge_get_superglobals_enabled(void);
 
+/**
+ * Hand over the process environment $_SERVER starts from: `count` NUL-ended
+ * names and values, which must stay valid and unchanged for the life of the
+ * process. Call once, before php_module_startup().
+ */
+void oxphp_bridge_set_env(const char *const *keys, const char *const *vals,
+                          const size_t *val_lens, size_t count);
+
+/**
+ * Make each environment variable's name and value a permanent interned
+ * string. Call from MINIT: strings interned after module startup are freed
+ * with the request.
+ */
+void oxphp_bridge_env_intern(void);
+
+/**
+ * Add the environment to `track_vars_array` (a zval *) as
+ * php_register_variable_safe() would, one variable at a time, in order.
+ * Without oxphp_bridge_env_intern() it copies each variable through it.
+ */
+void oxphp_bridge_register_env(void *track_vars_array);
+
 /* ─── Input Limits ────────────────────────────────────────── */
 
 /** PHP's max_input_vars as the engine parsed it. Call after php_module_startup(),
