@@ -22,7 +22,7 @@ An unset variable or empty assignment (`FOO=`) falls back to the documented defa
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `LISTEN_ADDR` | `0.0.0.0:80` | Address and port for the main HTTP server |
+| `LISTEN_ADDR` | `0.0.0.0:80` | Address and port for the main HTTP server. Its accept queue is `net.core.somaxconn` connections long: 4096 by default on Linux 5.4 and later, 128 on older kernels. In a container the value is the container's own and does not follow the host's: set it with `docker run --sysctl net.core.somaxconn=…` |
 | `DOCUMENT_ROOT` | `/var/www/html/public` | Root directory for serving files and PHP scripts. `false` (or `off`, `0`, `no`) switches it off: every request goes to `ENTRY_FILE`, with no static files served. See [No Document Root](../features/routing.md#no-document-root) |
 | `ENTRY_FILE` | *(unset)* | Single canonical entry script. Unset, or a file name without an extension = direct file mapping. `*.php` = front controller. Any other extension = static fallback (SPA). With `WORKER_MODE_ENABLED=true` = worker bootstrap. Resolved against `DOCUMENT_ROOT` (relative paths and `..` allowed; absolute paths used as-is, and required with `DOCUMENT_ROOT` switched off). See [Routing](../features/routing.md) |
 | `WORKER_MODE_ENABLED` | `false` | Enable persistent worker mode. Requires `ENTRY_FILE` to point at a `.php` script. Boolean — see [Boolean values](#boolean-values) |
@@ -183,7 +183,7 @@ A coding is offered when `COMPRESSION_ENCODINGS` lists it **and** its level is n
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `INTERNAL_ADDR` | *(unset)* | Address for the internal server (`/health`, `/metrics`, `/config`). Internal server is not started when unset. A port-only value (`:9090` or `9090`) binds `127.0.0.1`; bind an explicit `0.0.0.0:9090` to expose it off-host |
+| `INTERNAL_ADDR` | *(unset)* | Address for the internal server (`/health`, `/metrics`, `/config`). Internal server is not started when unset. A port-only value (`:9090` or `9090`) binds `127.0.0.1`; bind an explicit `0.0.0.0:9090` to expose it off-host. Its accept queue is as long as `LISTEN_ADDR`'s |
 | `INTERNAL_ALLOW_IPS` | *(unset)* | Comma-separated CIDR/IP allow-list for the internal server. A peer outside the list receives `403` on `/metrics`, `/config`, and plugin paths; health probes (`/health`, `/healthz`, `/readyz`, `/startupz` and their long forms) stay reachable. Unset/empty = allow all. Loopback is **not** implicit — list `127.0.0.1/32` to keep localhost access. A malformed list aborts startup |
 | `ERROR_PAGES_DIR` | *(unset)* | Directory containing custom error pages named `{status}.html` (e.g., `404.html`, `503.html`) |
 | `MAX_QUERY_BODY` | `524288` | Maximum request body size in bytes for internal query endpoints (512 KiB) |

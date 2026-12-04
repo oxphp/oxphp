@@ -4,6 +4,10 @@ All notable changes to OxPHP are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A burst of new connections no longer waits a second or more on a server with cores to spare.** The main and internal listeners asked for an accept queue of 128 connections, the Rust standard library's fixed value. Once 128 connections waited to be accepted, Linux dropped every further SYN and the client sent it again a second later, then three seconds later: clients without keep-alive, a load balancer reconnecting after a deploy and the start of a load test saw latency in whole seconds. The queue is now as long as the kernel allows, `net.core.somaxconn`: 4096 by default on Linux 5.4 and later, 128 on older kernels. In a container the value is the container's own and does not follow the host's: set it with `docker run --sysctl net.core.somaxconn=…`.
+
 ## [0.17.0] - 2026-12-04
 
 ### Migration from 0.16.0
