@@ -457,6 +457,9 @@ extern "C" {
         content_length: c_long,
     );
 
+    // ─── Server SAPI module ─────────────────────────────
+    pub fn oxphp_bridge_server_ini_defaults(configuration_hash: *mut c_void);
+
     // ─── CLI one-shot (oxphp run) ───────────────────────
     pub fn oxphp_bridge_set_cli_args(argc: c_int, argv: *mut *mut c_char);
     pub fn oxphp_bridge_cli_ini_defaults(configuration_hash: *mut c_void);

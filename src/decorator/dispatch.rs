@@ -28,6 +28,7 @@ pub fn install_bridge_callbacks(registry: Arc<DecoratorRegistry>) {
     #[cfg(feature = "php")]
     unsafe {
         crate::bridge::ffi::oxphp_bridge_set_decorator_resolve(Some(resolve_callback));
+        crate::bridge::ffi::oxphp_bridge_set_decorator_fn_id(Some(fn_id_callback));
         crate::bridge::ffi::oxphp_bridge_set_decorator_begin(Some(begin_callback));
         crate::bridge::ffi::oxphp_bridge_set_decorator_end(Some(end_callback));
         crate::bridge::ffi::oxphp_bridge_set_php_decorator_count(Some(
@@ -36,9 +37,7 @@ pub fn install_bridge_callbacks(registry: Arc<DecoratorRegistry>) {
         crate::bridge::ffi::oxphp_bridge_set_php_decorator_class(Some(
             php_decorator_class_callback,
         ));
-        crate::bridge::ffi::oxphp_bridge_set_php_decorator_cache_key(Some(
-            php_decorator_cache_key_callback,
-        ));
+        crate::bridge::ffi::oxphp_bridge_set_php_decorator_attr(Some(php_decorator_attr_callback));
         crate::bridge::ffi::oxphp_bridge_set_decorator_register_php(Some(
             register_php_decorator_callback,
         ));
@@ -66,8 +65,9 @@ unsafe fn collect_names(names: *const *const c_char, count: u32) -> Vec<String> 
     out
 }
 
-/// Called by observer init — resolve which decorators apply to this function.
-/// Returns 1 if decorators found, 0 otherwise.
+/// Called by observer init — resolve which decorators apply to the function
+/// with this `code` and `scope`. Returns its id, 0 when it has none; see
+/// [`DecoratorRegistry::resolve`].
 ///
 /// Function/method and class attribute names arrive in separate arrays so the
 /// registry can count occurrences independently per scope. `attr_ctx` is the
@@ -76,21 +76,25 @@ unsafe fn collect_names(names: *const *const c_char, count: u32) -> Vec<String> 
 /// constructor arguments.
 #[allow(dead_code)]
 unsafe extern "C" fn resolve_callback(
-    fn_id: usize,
+    code: usize,
+    scope: usize,
     fn_attr_names: *const *const c_char,
     fn_attr_count: u32,
     class_attr_names: *const *const c_char,
     class_attr_count: u32,
     attr_ctx: *mut std::os::raw::c_void,
-) -> c_int {
+) -> usize {
     let registry = get_registry();
     let fn_names = collect_names(fn_attr_names, fn_attr_count);
     let class_names = collect_names(class_attr_names, class_attr_count);
-    if registry.resolve(fn_id, &fn_names, &class_names, attr_ctx) {
-        1
-    } else {
-        0
-    }
+    registry.resolve(code, scope, &fn_names, &class_names, attr_ctx)
+}
+
+/// Called by observer begin — the id `resolve_callback` gave this `code` and
+/// `scope`, 0 if none.
+#[allow(dead_code)]
+extern "C" fn fn_id_callback(code: usize, scope: usize) -> usize {
+    get_registry().fn_id(code, scope)
 }
 
 /// Called by observer begin — dispatch on_begin to Rust decorators (in attribute order).
@@ -226,11 +230,15 @@ unsafe extern "C" fn php_decorator_class_callback(fn_id: usize, php_index: u32) 
     }
 }
 
-/// Returns the cache key for the PHP decorator at php_index.
+/// Returns the attribute the PHP decorator at php_index was resolved from:
+/// scope in the high 32 bits (1 = class), occurrence in the low 32;
+/// `u64::MAX` when there is no such decorator.
 #[allow(dead_code)]
-unsafe extern "C" fn php_decorator_cache_key_callback(fn_id: usize, php_index: u32) -> u64 {
+extern "C" fn php_decorator_attr_callback(fn_id: usize, php_index: u32) -> u64 {
     match get_registry().php_decorator_at(fn_id, php_index as usize) {
-        Some((_, key)) => key,
+        Some((_, (is_class_scope, occurrence))) => {
+            (u64::from(is_class_scope != 0) << 32) | u64::from(occurrence)
+        }
         None => u64::MAX,
     }
 }
@@ -288,9 +296,10 @@ mod tests {
         registry.register_rust(dec);
 
         let attrs = vec!["Test\\Counter".to_string()];
-        assert!(registry.resolve(0x1, &attrs, &[], std::ptr::null_mut()));
+        let fn_id = registry.resolve(0x1, 0, &attrs, &[], std::ptr::null_mut());
+        assert_ne!(fn_id, 0);
 
-        let resolved = registry.get_resolved(0x1).unwrap();
+        let resolved = registry.get_resolved(fn_id).unwrap();
         let ctx = DecoratorCallContext {
             target: Arc::from("test_fn"),
             class: None,

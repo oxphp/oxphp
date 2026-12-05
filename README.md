@@ -108,7 +108,7 @@ Most PHP applications move from nginx + PHP-FPM without code changes: the defaul
 - **Shared OPcache** across all workers — one worker compiles a file, every worker uses the cached bytecode — see [OPcache and JIT](docs/php/opcache.md)
 - **PHP extension functions** — `oxphp_*()` helpers for streaming, early response, async, tracing, and request access — see [PHP functions reference](docs/php/functions.md)
 - **Plugin system** with typed event dispatch, priority ordering, and PHP function registration
-- **Attribute-based decorators** — intercept function/method calls via PHP 8+ attributes with zero overhead on undecorated code; supports `TARGET_FUNCTION`, `TARGET_METHOD`, `TARGET_CLASS` — see [Decorators](docs/features/decorators.md)
+- **Attribute-based decorators** — intercept function/method calls via PHP 8+ attributes; supports `TARGET_FUNCTION`, `TARGET_METHOD`, `TARGET_CLASS` — see [Decorators](docs/features/decorators.md)
 - **Fatal-error isolation** — a fatal error in one request does not take down the server. The exception is PHP's hard memory limit, on PHP 8.4.27 / 8.5.12 and later: an allocation past it ends the whole process — see [Memory limits](docs/getting-started/docker.md#memory-limits). A native crash, such as a segmentation fault in PHP or in an extension, is not a fatal error and ends the whole process as well
 
 ### Worker Model

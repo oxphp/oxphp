@@ -1643,6 +1643,7 @@ oxphp_native_dispatch_fn_t oxphp_bridge_get_native_dispatch(void)    { return na
 /* ── Decorator system — global callbacks (set once before worker threads) ── */
 static void *decorator_registry_ptr = NULL;
 static oxphp_decorator_resolve_fn_t decorator_resolve_fn = NULL;
+static oxphp_decorator_fn_id_fn_t decorator_fn_id_fn = NULL;
 static oxphp_decorator_begin_fn_t decorator_begin_fn = NULL;
 static oxphp_decorator_end_fn_t decorator_end_fn = NULL;
 static oxphp_decorator_register_php_fn_t decorator_register_php_fn = NULL;
@@ -1652,6 +1653,9 @@ void *oxphp_bridge_get_decorator_registry(void) { return decorator_registry_ptr;
 
 void oxphp_bridge_set_decorator_resolve(oxphp_decorator_resolve_fn_t fn) { decorator_resolve_fn = fn; }
 oxphp_decorator_resolve_fn_t oxphp_bridge_get_decorator_resolve(void) { return decorator_resolve_fn; }
+
+void oxphp_bridge_set_decorator_fn_id(oxphp_decorator_fn_id_fn_t fn) { decorator_fn_id_fn = fn; }
+oxphp_decorator_fn_id_fn_t oxphp_bridge_get_decorator_fn_id(void) { return decorator_fn_id_fn; }
 
 void oxphp_bridge_set_decorator_begin(oxphp_decorator_begin_fn_t fn) { decorator_begin_fn = fn; }
 oxphp_decorator_begin_fn_t oxphp_bridge_get_decorator_begin(void) { return decorator_begin_fn; }
@@ -1686,7 +1690,7 @@ void oxphp_bridge_clear_decorator_reject_reason(void) {
 /* ── PHP decorator query callbacks ── */
 static oxphp_php_dec_count_fn_t php_dec_count_fn = NULL;
 static oxphp_php_dec_class_fn_t php_dec_class_fn = NULL;
-static oxphp_php_dec_cache_key_fn_t php_dec_cache_key_fn = NULL;
+static oxphp_php_dec_attr_fn_t php_dec_attr_fn = NULL;
 
 void oxphp_bridge_set_php_decorator_count(oxphp_php_dec_count_fn_t fn) { php_dec_count_fn = fn; }
 oxphp_php_dec_count_fn_t oxphp_bridge_get_php_decorator_count(void) { return php_dec_count_fn; }
@@ -1694,8 +1698,8 @@ oxphp_php_dec_count_fn_t oxphp_bridge_get_php_decorator_count(void) { return php
 void oxphp_bridge_set_php_decorator_class(oxphp_php_dec_class_fn_t fn) { php_dec_class_fn = fn; }
 oxphp_php_dec_class_fn_t oxphp_bridge_get_php_decorator_class(void) { return php_dec_class_fn; }
 
-void oxphp_bridge_set_php_decorator_cache_key(oxphp_php_dec_cache_key_fn_t fn) { php_dec_cache_key_fn = fn; }
-oxphp_php_dec_cache_key_fn_t oxphp_bridge_get_php_decorator_cache_key(void) { return php_dec_cache_key_fn; }
+void oxphp_bridge_set_php_decorator_attr(oxphp_php_dec_attr_fn_t fn) { php_dec_attr_fn = fn; }
+oxphp_php_dec_attr_fn_t oxphp_bridge_get_php_decorator_attr(void) { return php_dec_attr_fn; }
 
 /* TLS buffer for passing class name strings from Rust to C */
 static __thread char decorator_class_buf[256];
@@ -1896,6 +1900,24 @@ void oxphp_bridge_set_cli_args(int argc, char **argv) {
     SG(request_info).argv = argv;
 }
 
+/* PHP's default optimization level, 0x7FFEBFFF, without bit 0x8000. That bit
+ * lets OPcache replace a call to a function whose body is one `return` of a
+ * constant with the constant (zend_try_inline_call, Zend/Optimizer/
+ * optimize_func_calls.c, PHP 8.4-8.6); the call is then gone, and a decorator's
+ * observer never sees it. A level set in php.ini or conf.d replaces this one.
+ * The string is persistent: the configuration hash frees it with
+ * config_zval_dtor. */
+static void oxphp_ini_default_no_call_inlining(HashTable *configuration_hash) {
+    zval tmp;
+    ZVAL_NEW_STR(&tmp, zend_string_init("0x7FFE3FFF", sizeof("0x7FFE3FFF") - 1, 1));
+    zend_hash_str_update(configuration_hash, "opcache.optimization_level",
+                         sizeof("opcache.optimization_level") - 1, &tmp);
+}
+
+void oxphp_bridge_server_ini_defaults(void *configuration_hash) {
+    oxphp_ini_default_no_call_inlining((HashTable *)configuration_hash);
+}
+
 void oxphp_bridge_cli_ini_defaults(void *configuration_hash) {
     /* php-cli's INI_DEFAULT (sapi/cli/php_cli.c). The string is persistent:
      * the configuration hash frees it with config_zval_dtor. */
@@ -1903,6 +1925,7 @@ void oxphp_bridge_cli_ini_defaults(void *configuration_hash) {
     ZVAL_NEW_STR(&tmp, zend_string_init("stderr", sizeof("stderr") - 1, 1));
     zend_hash_str_update((HashTable *)configuration_hash, "display_errors",
                          sizeof("display_errors") - 1, &tmp);
+    oxphp_ini_default_no_call_inlining((HashTable *)configuration_hash);
 }
 
 int oxphp_bridge_get_exit_status(void) {
@@ -7357,10 +7380,8 @@ int64_t oxphp_bridge_get_memory_usage_bytes(void) {
 /* `ox_attr_resolver_ctx_t` is declared in oxphp_bridge.h so the SAPI
  * translation unit can build it for the decorator resolve path. */
 
-/* Look up the `idx`-th attribute named `attr_name` in `attrs`.
- * Repeated attributes are addressed via idx (idx=0 = first occurrence). */
-static zend_attribute *
-oxphp_lookup_nth_attribute(HashTable *attrs, const char *attr_name, uint32_t idx) {
+zend_attribute *
+oxphp_bridge_lookup_nth_attribute(HashTable *attrs, const char *attr_name, uint32_t idx) {
     if (!attrs) return NULL;
     uint32_t seen = 0;
     zend_attribute *a;
@@ -7383,7 +7404,7 @@ size_t oxphp_bridge_read_attr_arg_name(
 {
     ox_attr_resolver_ctx_t *ctx = (ox_attr_resolver_ctx_t *)attr_resolver_ctx;
     HashTable *attrs = is_class_scope ? ctx->class_attrs : ctx->fn_attrs;
-    zend_attribute *attr = oxphp_lookup_nth_attribute(attrs, attr_name, attr_idx);
+    zend_attribute *attr = oxphp_bridge_lookup_nth_attribute(attrs, attr_name, attr_idx);
     if (!attr || arg_idx >= attr->argc || out_cap == 0) return 0;
 
     /* Positional arguments carry a NULL name; only `name:`-style
@@ -7406,7 +7427,7 @@ int oxphp_bridge_attr_arg_count(
 {
     ox_attr_resolver_ctx_t *ctx = (ox_attr_resolver_ctx_t *)attr_resolver_ctx;
     HashTable *attrs = is_class_scope ? ctx->class_attrs : ctx->fn_attrs;
-    zend_attribute *attr = oxphp_lookup_nth_attribute(attrs, attr_name, attr_idx);
+    zend_attribute *attr = oxphp_bridge_lookup_nth_attribute(attrs, attr_name, attr_idx);
     if (!attr) return -1;
     return (int)attr->argc;
 }
@@ -7424,7 +7445,7 @@ int oxphp_bridge_read_attr_arg_variant(
 {
     ox_attr_resolver_ctx_t *ctx = (ox_attr_resolver_ctx_t *)attr_resolver_ctx;
     HashTable *attrs = is_class_scope ? ctx->class_attrs : ctx->fn_attrs;
-    zend_attribute *attr = oxphp_lookup_nth_attribute(attrs, attr_name, attr_idx);
+    zend_attribute *attr = oxphp_bridge_lookup_nth_attribute(attrs, attr_name, attr_idx);
     if (!attr || arg_idx >= attr->argc) return 0;
 
     zval val;

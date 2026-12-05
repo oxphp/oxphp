@@ -136,7 +136,7 @@ Only one of `-f` and `-r` may be given, once. `-n` and `-c` need a script, as `-
 
 ### Default ini for `run`
 
-The `run` role applies these CLI-oriented defaults. As under `php`, `php.ini` and the files in `conf.d` do not change them, except `display_errors`; [`-d`](#-d-ini-overrides) overrides any of them:
+The `run` role applies these CLI-oriented defaults. As under `php`, `php.ini` and the files in `conf.d` do not change them, except `display_errors` and `opcache.optimization_level`; [`-d`](#-d-ini-overrides) overrides any of them:
 
 | Directive | Default | Why |
 |---|---|---|
@@ -146,6 +146,7 @@ The `run` role applies these CLI-oriented defaults. As under `php`, `php.ini` an
 | `html_errors` | `0` | Plain-text errors for a terminal. |
 | `output_buffering` | `0` | Output is written as it is produced. |
 | `implicit_flush` | `1` | Each write is flushed immediately. |
+| `opcache.optimization_level` | `0x7FFE3FFF` | The server's default, which keeps every call of a [decorated](../features/decorators.md#limitations) function; it only matters with `opcache.enable_cli=1`, as OPcache does not run for the `cli` SAPI otherwise. A level in `php.ini` or `conf.d` replaces it. |
 | `register_argc_argv` | `1` on PHP 8.4, not set on 8.5 | `$argv` / `$argc` are available. PHP 8.5 provides them without this directive, as its own `php` binary does; turning it on there, with `-d` or in `php.ini`, makes each async worker thread (`ASYNC_WORKERS` greater than `0`) raise a deprecation notice as it starts, which goes to stderr with these defaults unless your `php.ini` hides it, as `php.ini-production` does. |
 
 `run` honours [`SUPERGLOBALS_ENABLED`](../php/request-api.md#superglobals_enabled). On this path its only effect on the superglobals is whether the process environment is folded into `$_SERVER`. With the default (`true`) the environment, secrets included, is copied there; with `false` it is not. Either way `$_SERVER` keeps the script's own keys — `PHP_SELF`, `SCRIPT_NAME`, `SCRIPT_FILENAME`, `PATH_TRANSLATED` and an empty `DOCUMENT_ROOT` — and `$argv` / `$argc` are unaffected. There is no document root here, so `oxphp_server_info()['document_root']` is `null`. `oxphp_superglobals_enabled()` reports the setting here as it does under `serve`. `$_ENV` does not depend on this setting: PHP fills it from the environment when `variables_order` contains `E`, and leaves it empty otherwise.
