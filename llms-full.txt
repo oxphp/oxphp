@@ -138,7 +138,7 @@ Only one of `-f` and `-r` may be given, once. `-n` and `-c` need a script, as `-
 
 ### Default ini for `run`
 
-The `run` role applies these CLI-oriented defaults. As under `php`, `php.ini` and the files in `conf.d` do not change them, except `display_errors`; [`-d`](#-d-ini-overrides) overrides any of them:
+The `run` role applies these CLI-oriented defaults. As under `php`, `php.ini` and the files in `conf.d` do not change them, except `display_errors` and `opcache.optimization_level`; [`-d`](#-d-ini-overrides) overrides any of them:
 
 | Directive | Default | Why |
 |---|---|---|
@@ -148,6 +148,7 @@ The `run` role applies these CLI-oriented defaults. As under `php`, `php.ini` an
 | `html_errors` | `0` | Plain-text errors for a terminal. |
 | `output_buffering` | `0` | Output is written as it is produced. |
 | `implicit_flush` | `1` | Each write is flushed immediately. |
+| `opcache.optimization_level` | `0x7FFE3FFF` | The server's default, which keeps every call of a [decorated](../features/decorators.md#limitations) function; it only matters with `opcache.enable_cli=1`, as OPcache does not run for the `cli` SAPI otherwise. A level in `php.ini` or `conf.d` replaces it. |
 | `register_argc_argv` | `1` on PHP 8.4, not set on 8.5 | `$argv` / `$argc` are available. PHP 8.5 provides them without this directive, as its own `php` binary does; turning it on there, with `-d` or in `php.ini`, makes each async worker thread (`ASYNC_WORKERS` greater than `0`) raise a deprecation notice as it starts, which goes to stderr with these defaults unless your `php.ini` hides it, as `php.ini-production` does. |
 
 `run` honours [`SUPERGLOBALS_ENABLED`](../php/request-api.md#superglobals_enabled). On this path its only effect on the superglobals is whether the process environment is folded into `$_SERVER`. With the default (`true`) the environment, secrets included, is copied there; with `false` it is not. Either way `$_SERVER` keeps the script's own keys — `PHP_SELF`, `SCRIPT_NAME`, `SCRIPT_FILENAME`, `PATH_TRANSLATED` and an empty `DOCUMENT_ROOT` — and `$argv` / `$argc` are unaffected. There is no document root here, so `oxphp_server_info()['document_root']` is `null`. `oxphp_superglobals_enabled()` reports the setting here as it does under `serve`. `$_ENV` does not depend on this setting: PHP fills it from the environment when `variables_order` contains `E`, and leaves it empty otherwise.
@@ -3898,6 +3899,8 @@ class PaymentService
 }
 ```
 
+The attribute's arguments reach the decorator's constructor as `ReflectionAttribute::newInstance()` passes them: named arguments by name, and `self::` in an argument means the decorated method's class, as it does in the method's body.
+
 ### Class-Level Decorators
 
 Apply an attribute to a class to decorate all its methods:
@@ -4111,6 +4114,7 @@ For more on APM tracing, see [Distributed Tracing & APM](distributed-tracing.md)
 
 - **User functions only** — built-in PHP functions cannot be decorated. Only functions and methods defined in PHP code are interceptable
 - **Registration before first call** — decorators must be registered before the first invocation of any function they target. Register during bootstrap
+- **OPcache inlining** — OPcache can replace a call to a function whose body is a single `return` of a constant, or empty, with the value; no decorator sees that call. OxPHP's default `opcache.optimization_level` turns this off. An `opcache.optimization_level` set in `php.ini` or `conf.d` replaces that default: keep bit `0x8000` clear in it, or decorators on such functions are skipped where PHP can inline the call. See [OPcache optimization level](../php/opcache.md#optimization-level)
 - **Scalar constructor arguments** — attribute constructor arguments are evaluated once at first call. Complex expressions or runtime values in attributes are not supported
 - **Max 256 nesting levels** — the decorator context stack supports up to 256 levels of nested decorated function calls. Beyond that, the call throws `OxPHP\Decorator\StackOverflowException` instead of silently corrupting decorator context
 
@@ -14082,7 +14086,7 @@ OxPHP registers itself as a named SAPI, and OPcache treats it identically to oth
 
 - **Shared cache across workers**: all PHP worker threads use the same compiled opcode cache. One worker compiles a file; all workers benefit.
 - **No per-request compilation**: after the first request for each script, subsequent requests skip the parse and compile step entirely.
-- `opcache.enable_cli` does not affect OxPHP — that setting applies only to SAPIs named `cli` and `phpdbg`. OxPHP registers with the SAPI name `cli-server`, so OPcache is controlled solely via `opcache.enable`. The `opcache.enable_cli` setting is useful if you run PHP CLI in the same container (e.g., for migrations or Artisan commands). The official OxPHP image ships PHP CLI alongside the server binary, so you can set `opcache.enable_cli=1` if your CLI scripts benefit from caching.
+- `opcache.enable_cli` does not affect the OxPHP server — that setting applies only to SAPIs named `cli` and `phpdbg`. The server registers with the SAPI name `cli-server`, so OPcache is controlled solely via `opcache.enable`. [`oxphp run`](../getting-started/cli.md) registers as `cli`, so a script run that way is cached only with `opcache.enable_cli=1`. The `opcache.enable_cli` setting is useful if you run PHP CLI in the same container (e.g., for migrations or Artisan commands). The official OxPHP image ships PHP CLI alongside the server binary, so you can set `opcache.enable_cli=1` if your CLI scripts benefit from caching.
 
 To enable OPcache, at minimum:
 
@@ -14118,6 +14122,12 @@ opcache.jit=tracing
 | `validate_timestamps` | `0` | When `0`, OPcache never checks the filesystem for changes. Restart the container to pick up code changes. `opcache_reset()` picks them up too, at the cost described in [OPcache Restarts](#opcache-restarts). |
 | `revalidate_freq` | `0` | Seconds between filesystem checks. Has no effect when `validate_timestamps=0`. |
 | `file_update_protection` | `0` | Seconds after file modification before the file is eligible for caching. Set to `0` to cache immediately at startup. |
+
+### Optimization Level
+
+OxPHP's default `opcache.optimization_level` is `0x7FFE3FFF`: PHP's own default, `0x7FFEBFFF`, without bit `0x8000`. That bit lets the optimizer replace a call to a function whose body is a single `return` of a constant, or empty, with the value, and a replaced call never reaches a [decorator](../features/decorators.md#limitations). PHP does this only where it knows at compile time which function a call reaches — a function or a static method declared in the same file as the call or preloaded, and a private or final method, or a method of a final class, called through `$this` — and never for a function with a typed parameter, so leaving the bit out costs one function call in those places.
+
+The default is set before `php.ini` is read: an `opcache.optimization_level` in `php.ini` or `conf.d` replaces it. Keep bit `0x8000` clear in your own level if you use decorators. A script already compiled into an `opcache.file_cache` directory keeps the calls it had inlined until that directory is cleared: the file cache does not record the level a script was compiled at.
 
 ### File Checks Answered From the Cache
 

@@ -118,16 +118,15 @@ static zend_object_handlers oxphp_http_attributes_handlers;
 static zend_object_handlers oxphp_decorator_context_handlers;
 
 /* Decorator instance cache (TLS).
- * HashTable keyed by a composite (fn_id, attr_index) key so that decorator
- * instances never collide across functions. Cleared in RSHUTDOWN. */
+ * HashTable keyed by (fn_id, attr_index), fn_id being the registry's id for a
+ * function's code and scope: every copy of a function that shares its run-time
+ * cache shares its decorator instances. Cleared in RSHUTDOWN. */
 static __thread HashTable decorator_instance_cache_ht;
 static __thread int decorator_instance_cache_initialized = 0;
 
-static inline zend_ulong oxphp_dec_cache_key(const void *fn_id, uint32_t attr_index) {
-    /* Pack fn pointer with attr index into a single hash key.
-     * Shift pointer by 8 (functions are 8-byte aligned, discard low zeros)
-     * and store attr_index in the low bits (cap 255 decorators per function). */
-    return ((zend_ulong)(uintptr_t)fn_id << 8) | (attr_index & 0xFFu);
+static inline zend_ulong oxphp_dec_cache_key(uintptr_t fn_id, uint32_t attr_index) {
+    /* attr_index takes the low byte (cap 255 decorators per function). */
+    return ((zend_ulong)fn_id << 8) | (attr_index & 0xFFu);
 }
 
 static inline void oxphp_dec_cache_ensure_init(void) {
@@ -11149,15 +11148,15 @@ static void oxphp_create_decorator_context(zval *ctx_zval, oxphp_decorator_ctx_t
     }
 }
 
-/* Get or create a cached PHP decorator instance.
- * The cache is keyed by (decorated_func, attr_index) — globally unique
- * within a request, so decorators never collide across functions.
- * Returns a pointer to the cached zval (valid for the request lifetime). */
-static zval *oxphp_get_cached_decorator(const char *class_name,
+/* Get or create the cached instance of the `attr_index`-th PHP decorator of
+ * `fn_id`, constructed with the arguments of the attribute it was resolved
+ * from. Returns a pointer into the cache, which a decorated call made by any
+ * PHP code can grow: copy the zval before calling into PHP. */
+static zval *oxphp_get_cached_decorator(const char *class_name, uintptr_t fn_id,
                                          zend_function *decorated_func, uint32_t attr_index)
 {
     oxphp_dec_cache_ensure_init();
-    zend_ulong key = oxphp_dec_cache_key(decorated_func, attr_index);
+    zend_ulong key = oxphp_dec_cache_key(fn_id, attr_index);
 
     /* Check if already cached — must match the expected class to defend
      * against any hypothetical key collision. */
@@ -11184,48 +11183,42 @@ static zval *oxphp_get_cached_decorator(const char *class_name,
     zval *cached = &scratch;
     object_init_ex(cached, ce);
 
-    /* Find the matching attribute to get constructor args */
+    /* attr_index is the decorator's place among this function's PHP
+     * decorators; its attribute is addressed by scope and occurrence. */
     zend_attribute *attr = NULL;
-    if (decorated_func->common.attributes) {
-        uint32_t i = 0;
-        zend_attribute *a;
-        ZEND_HASH_FOREACH_PTR(decorated_func->common.attributes, a) {
-            if (strcmp(ZSTR_VAL(a->name), class_name) == 0) {
-                if (i == attr_index) {
-                    attr = a;
-                    break;
-                }
-                i++;
-            }
-        } ZEND_HASH_FOREACH_END();
-
-        /* Also check class-level attributes */
-        if (!attr && decorated_func->common.scope && decorated_func->common.scope->attributes) {
-            ZEND_HASH_FOREACH_PTR(decorated_func->common.scope->attributes, a) {
-                if (strcmp(ZSTR_VAL(a->name), class_name) == 0) {
-                    if (i == attr_index) {
-                        attr = a;
-                        break;
-                    }
-                    i++;
-                }
-            } ZEND_HASH_FOREACH_END();
-        }
+    oxphp_php_dec_attr_fn_t attr_fn = oxphp_bridge_get_php_decorator_attr();
+    uint64_t attr_ref = attr_fn ? attr_fn(fn_id, attr_index) : UINT64_MAX;
+    if (attr_ref != UINT64_MAX) {
+        zend_class_entry *scope = decorated_func->common.scope;
+        HashTable *attrs = (attr_ref >> 32)
+            ? (scope ? scope->attributes : NULL)
+            : decorated_func->common.attributes;
+        attr = oxphp_bridge_lookup_nth_attribute(attrs, class_name, (uint32_t)attr_ref);
     }
 
     /* Call constructor with attribute args if any */
     if (attr && attr->argc > 0) {
         zend_function *ctor = ce->constructor;
         if (ctor) {
-            /* Evaluate attribute arguments and pass to constructor */
+            /* As ReflectionAttribute::newInstance() passes them: positional
+             * arguments in order, named ones by name, each evaluated in the
+             * decorated function's scope (`self::` is the method's class). */
+            zend_class_entry *attr_scope = decorated_func->common.scope;
             zval *args = safe_emalloc(attr->argc, sizeof(zval), 0);
-            uint32_t valid_argc = 0;
+            uint32_t argc = 0;
+            HashTable *named_params = NULL;
             for (uint32_t i = 0; i < attr->argc; i++) {
-                if (SUCCESS == zend_get_attribute_value(&args[i], attr, i, ce)) {
-                    valid_argc++;
+                zval val;
+                if (SUCCESS != zend_get_attribute_value(&val, attr, i, attr_scope)) {
+                    ZVAL_NULL(&val);
+                }
+                if (attr->args[i].name) {
+                    if (!named_params) {
+                        named_params = zend_new_array(0);
+                    }
+                    zend_hash_add_new(named_params, attr->args[i].name, &val);
                 } else {
-                    ZVAL_NULL(&args[i]);
-                    valid_argc++;
+                    ZVAL_COPY_VALUE(&args[argc++], &val);
                 }
             }
 
@@ -11233,13 +11226,16 @@ static zval *oxphp_get_cached_decorator(const char *class_name,
             zval retval;
             ZVAL_UNDEF(&retval);
             zend_call_known_function(ctor, Z_OBJ_P(cached), ce, &retval,
-                                     valid_argc, args, NULL);
+                                     argc, args, named_params);
             zval_ptr_dtor(&retval);
 
-            for (uint32_t i = 0; i < valid_argc; i++) {
+            for (uint32_t i = 0; i < argc; i++) {
                 zval_ptr_dtor(&args[i]);
             }
             efree(args);
+            if (named_params) {
+                zend_array_release(named_params);
+            }
 
             if (EG(exception)) {
                 zval_ptr_dtor(cached);
@@ -11322,12 +11318,11 @@ static zend_observer_fcall_handlers oxphp_decorator_observer_init(
         .class_attrs = func->common.scope ? func->common.scope->attributes : NULL,
     };
 
-    uintptr_t fn_id = (uintptr_t)func;
-    int found = resolve(fn_id,
-                        fn_attr_count > 0 ? fn_attr_names : NULL, fn_attr_count,
-                        class_attr_count > 0 ? class_attr_names : NULL, class_attr_count,
-                        &actx);
-    if (!found) {
+    uintptr_t fn_id = resolve((uintptr_t)func->op_array.opcodes, (uintptr_t)func->common.scope,
+                              fn_attr_count > 0 ? fn_attr_names : NULL, fn_attr_count,
+                              class_attr_count > 0 ? class_attr_names : NULL, class_attr_count,
+                              &actx);
+    if (!fn_id) {
         return (zend_observer_fcall_handlers){NULL, NULL};
     }
 
@@ -11352,7 +11347,13 @@ static void oxphp_decorator_begin(zend_execute_data *execute_data) {
     }
     zend_function *func = execute_data->func;
 
-    dctx->fn_id = (uintptr_t)func;
+    /* func may be any copy of the function init resolved (`f(...)`, another
+     * closure object of the same declaration): they share the run-time cache
+     * these handlers live in, and the code and scope, but not the address. */
+    oxphp_decorator_fn_id_fn_t fn_id_fn = oxphp_bridge_get_decorator_fn_id();
+    dctx->fn_id = fn_id_fn
+        ? fn_id_fn((uintptr_t)func->op_array.opcodes, (uintptr_t)func->common.scope)
+        : 0;
     dctx->target = func->common.function_name ? ZSTR_VAL(func->common.function_name) : "";
     dctx->class_name = func->common.scope ? ZSTR_VAL(func->common.scope->name) : NULL;
     dctx->object_id = (Z_TYPE(execute_data->This) == IS_OBJECT)
@@ -11392,7 +11393,7 @@ static void oxphp_decorator_begin(zend_execute_data *execute_data) {
                 const char *cls = class_fn(dctx->fn_id, i);
                 if (!cls) continue;
 
-                zval *dec_instance = oxphp_get_cached_decorator(cls, func, i);
+                zval *dec_instance = oxphp_get_cached_decorator(cls, dctx->fn_id, func, i);
                 if (!dec_instance) continue;
 
                 /* before() below runs arbitrary PHP that may instantiate more
@@ -11424,7 +11425,7 @@ static void oxphp_decorator_begin(zend_execute_data *execute_data) {
                     for (int j = (int)dctx->decorator_count - 1; j >= 0; j--) {
                         const char *prev_cls = class_fn(dctx->fn_id, (uint32_t)j);
                         if (!prev_cls) continue;
-                        zend_ulong prev_key = oxphp_dec_cache_key(func, (uint32_t)j);
+                        zend_ulong prev_key = oxphp_dec_cache_key(dctx->fn_id, (uint32_t)j);
                         zval *prev_cached = zend_hash_index_find(
                             &decorator_instance_cache_ht, prev_key);
                         if (!prev_cached || Z_TYPE_P(prev_cached) != IS_OBJECT) continue;
@@ -11518,12 +11519,11 @@ static void oxphp_decorator_end(zend_execute_data *execute_data, zval *retval) {
             int has_result = success && retval && Z_TYPE_P(retval) != IS_UNDEF;
             oxphp_create_decorator_context(&ctx_zval, dctx, has_result, retval);
 
-            zend_function *func = execute_data->func;
             for (int i = (int)dctx->decorator_count - 1; i >= 0; i--) {
                 const char *cls = class_fn(dctx->fn_id, (uint32_t)i);
                 if (!cls) continue;
 
-                zend_ulong key = oxphp_dec_cache_key(func, (uint32_t)i);
+                zend_ulong key = oxphp_dec_cache_key(dctx->fn_id, (uint32_t)i);
                 zval *cached = zend_hash_index_find(
                     &decorator_instance_cache_ht, key);
                 if (!cached || Z_TYPE_P(cached) != IS_OBJECT) continue;

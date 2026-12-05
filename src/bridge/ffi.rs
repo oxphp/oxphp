@@ -110,14 +110,19 @@ extern "C" {
     pub fn oxphp_bridge_set_decorator_resolve(
         f: Option<
             unsafe extern "C" fn(
-                fn_id: usize,
+                code: usize,
+                scope: usize,
                 fn_attr_names: *const *const c_char,
                 fn_attr_count: u32,
                 class_attr_names: *const *const c_char,
                 class_attr_count: u32,
                 attr_ctx: *mut c_void,
-            ) -> c_int,
+            ) -> usize,
         >,
+    );
+
+    pub fn oxphp_bridge_set_decorator_fn_id(
+        f: Option<extern "C" fn(code: usize, scope: usize) -> usize>,
     );
 
     pub fn oxphp_bridge_set_decorator_begin(
@@ -167,8 +172,8 @@ extern "C" {
     pub fn oxphp_bridge_set_php_decorator_class(
         f: Option<unsafe extern "C" fn(fn_id: usize, index: u32) -> *const c_char>,
     );
-    pub fn oxphp_bridge_set_php_decorator_cache_key(
-        f: Option<unsafe extern "C" fn(fn_id: usize, index: u32) -> u64>,
+    pub fn oxphp_bridge_set_php_decorator_attr(
+        f: Option<extern "C" fn(fn_id: usize, index: u32) -> u64>,
     );
     pub fn oxphp_bridge_set_decorator_class_buf(s: *const c_char, len: usize);
     pub fn oxphp_bridge_get_decorator_class_buf() -> *const c_char;

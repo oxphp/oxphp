@@ -13,7 +13,7 @@ OxPHP registers itself as a named SAPI, and OPcache treats it identically to oth
 
 - **Shared cache across workers**: all PHP worker threads use the same compiled opcode cache. One worker compiles a file; all workers benefit.
 - **No per-request compilation**: after the first request for each script, subsequent requests skip the parse and compile step entirely.
-- `opcache.enable_cli` does not affect OxPHP — that setting applies only to SAPIs named `cli` and `phpdbg`. OxPHP registers with the SAPI name `cli-server`, so OPcache is controlled solely via `opcache.enable`. The `opcache.enable_cli` setting is useful if you run PHP CLI in the same container (e.g., for migrations or Artisan commands). The official OxPHP image ships PHP CLI alongside the server binary, so you can set `opcache.enable_cli=1` if your CLI scripts benefit from caching.
+- `opcache.enable_cli` does not affect the OxPHP server — that setting applies only to SAPIs named `cli` and `phpdbg`. The server registers with the SAPI name `cli-server`, so OPcache is controlled solely via `opcache.enable`. [`oxphp run`](../getting-started/cli.md) registers as `cli`, so a script run that way is cached only with `opcache.enable_cli=1`. The `opcache.enable_cli` setting is useful if you run PHP CLI in the same container (e.g., for migrations or Artisan commands). The official OxPHP image ships PHP CLI alongside the server binary, so you can set `opcache.enable_cli=1` if your CLI scripts benefit from caching.
 
 To enable OPcache, at minimum:
 
@@ -49,6 +49,12 @@ opcache.jit=tracing
 | `validate_timestamps` | `0` | When `0`, OPcache never checks the filesystem for changes. Restart the container to pick up code changes. `opcache_reset()` picks them up too, at the cost described in [OPcache Restarts](#opcache-restarts). |
 | `revalidate_freq` | `0` | Seconds between filesystem checks. Has no effect when `validate_timestamps=0`. |
 | `file_update_protection` | `0` | Seconds after file modification before the file is eligible for caching. Set to `0` to cache immediately at startup. |
+
+### Optimization Level
+
+OxPHP's default `opcache.optimization_level` is `0x7FFE3FFF`: PHP's own default, `0x7FFEBFFF`, without bit `0x8000`. That bit lets the optimizer replace a call to a function whose body is a single `return` of a constant, or empty, with the value, and a replaced call never reaches a [decorator](../features/decorators.md#limitations). PHP does this only where it knows at compile time which function a call reaches — a function or a static method declared in the same file as the call or preloaded, and a private or final method, or a method of a final class, called through `$this` — and never for a function with a typed parameter, so leaving the bit out costs one function call in those places.
+
+The default is set before `php.ini` is read: an `opcache.optimization_level` in `php.ini` or `conf.d` replaces it. Keep bit `0x8000` clear in your own level if you use decorators. A script already compiled into an `opcache.file_cache` directory keeps the calls it had inlined until that directory is cleared: the file cache does not record the level a script was compiled at.
 
 ### File Checks Answered From the Cache
 

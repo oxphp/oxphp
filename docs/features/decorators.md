@@ -84,6 +84,8 @@ class PaymentService
 }
 ```
 
+The attribute's arguments reach the decorator's constructor as `ReflectionAttribute::newInstance()` passes them: named arguments by name, and `self::` in an argument means the decorated method's class, as it does in the method's body.
+
 ### Class-Level Decorators
 
 Apply an attribute to a class to decorate all its methods:
@@ -297,6 +299,7 @@ For more on APM tracing, see [Distributed Tracing & APM](distributed-tracing.md)
 
 - **User functions only** — built-in PHP functions cannot be decorated. Only functions and methods defined in PHP code are interceptable
 - **Registration before first call** — decorators must be registered before the first invocation of any function they target. Register during bootstrap
+- **OPcache inlining** — OPcache can replace a call to a function whose body is a single `return` of a constant, or empty, with the value; no decorator sees that call. OxPHP's default `opcache.optimization_level` turns this off. An `opcache.optimization_level` set in `php.ini` or `conf.d` replaces that default: keep bit `0x8000` clear in it, or decorators on such functions are skipped where PHP can inline the call. See [OPcache optimization level](../php/opcache.md#optimization-level)
 - **Scalar constructor arguments** — attribute constructor arguments are evaluated once at first call. Complex expressions or runtime values in attributes are not supported
 - **Max 256 nesting levels** — the decorator context stack supports up to 256 levels of nested decorated function calls. Beyond that, the call throws `OxPHP\Decorator\StackOverflowException` instead of silently corrupting decorator context
 

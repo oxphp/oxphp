@@ -1641,7 +1641,7 @@ pub fn build_sapi_module() -> sapi_module_struct {
         get_target_uid: None,
         get_target_gid: None,
         input_filter: None,
-        ini_defaults: None,
+        ini_defaults: Some(bindings::oxphp_bridge_server_ini_defaults),
         phpinfo_as_text: 0,
 
         ini_entries: std::ptr::null(),
@@ -1666,10 +1666,10 @@ pub fn build_sapi_module() -> sapi_module_struct {
 /// `SG(request_info).argc/argv` (see [`bindings::oxphp_bridge_set_cli_args`]).
 ///
 /// `ini_entries` is a newline-separated `key=value` block (the CLI defaults
-/// other than `display_errors`, plus any `-d` overrides); the pointer must
-/// remain valid for the process lifetime. `executable_location` is the path
-/// PHP resolves `PHP_BINARY` from during module startup (null leaves it
-/// `''`); it must stay valid for the process lifetime too, since `sapi_module`
+/// other than the ones `ini_defaults` sets, plus any `-d` overrides); the
+/// pointer must remain valid for the process lifetime. `executable_location`
+/// is the path PHP resolves `PHP_BINARY` from during module startup (null
+/// leaves it `''`); it must stay valid for the process lifetime too, since `sapi_module`
 /// keeps it. Output bypasses the web module's per-request buffer: the bridge's
 /// CLI ub_write writes it to fd 1 and, when a write fails anywhere but on an
 /// async pool thread, handles the failure as php-cli does.

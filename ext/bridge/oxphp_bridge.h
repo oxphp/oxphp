@@ -745,14 +745,24 @@ oxphp_native_dispatch_fn_t oxphp_bridge_get_native_dispatch(void);
 
 /* ── Decorator system ── */
 
-typedef int (*oxphp_decorator_resolve_fn_t)(
-    uintptr_t fn_id,
+/* `fn_id` in the callbacks below is the id the resolve callback returned for
+ * a function's code (`op_array.opcodes`) and scope, 0 when it has no
+ * decorators. The engine keeps a function's observer handlers in its run-time
+ * cache, which copies of the function can share (a closure made with `f(...)`,
+ * closure objects of one declaration); copies that share it have the same
+ * code and scope but not the same address. */
+typedef uintptr_t (*oxphp_decorator_resolve_fn_t)(
+    uintptr_t code,
+    uintptr_t scope,
     const char *const *fn_attr_names,
     uint32_t fn_attr_count,
     const char *const *class_attr_names,
     uint32_t class_attr_count,
     void *attr_ctx
 );
+
+/* The id resolve gave this code and scope, 0 if it never gave one. */
+typedef uintptr_t (*oxphp_decorator_fn_id_fn_t)(uintptr_t code, uintptr_t scope);
 
 typedef int (*oxphp_decorator_begin_fn_t)(
     uintptr_t fn_id,
@@ -853,6 +863,9 @@ void *oxphp_bridge_get_decorator_registry(void);
 void oxphp_bridge_set_decorator_resolve(oxphp_decorator_resolve_fn_t fn);
 oxphp_decorator_resolve_fn_t oxphp_bridge_get_decorator_resolve(void);
 
+void oxphp_bridge_set_decorator_fn_id(oxphp_decorator_fn_id_fn_t fn);
+oxphp_decorator_fn_id_fn_t oxphp_bridge_get_decorator_fn_id(void);
+
 void oxphp_bridge_set_decorator_begin(oxphp_decorator_begin_fn_t fn);
 oxphp_decorator_begin_fn_t oxphp_bridge_get_decorator_begin(void);
 
@@ -871,7 +884,11 @@ void oxphp_bridge_register_php_decorator(const char *class_name, uint32_t target
 /* ── PHP decorator query callbacks ── */
 typedef uint32_t (*oxphp_php_dec_count_fn_t)(uintptr_t fn_id);
 typedef const char * (*oxphp_php_dec_class_fn_t)(uintptr_t fn_id, uint32_t index);
-typedef uint64_t (*oxphp_php_dec_cache_key_fn_t)(uintptr_t fn_id, uint32_t index);
+/* The attribute the `index`-th PHP decorator was resolved from: its scope in
+ * the high 32 bits (0 the function, 1 its class) and, in the low 32, its
+ * occurrence among the attributes of that name in that scope. UINT64_MAX when
+ * there is no such decorator. */
+typedef uint64_t (*oxphp_php_dec_attr_fn_t)(uintptr_t fn_id, uint32_t index);
 
 void oxphp_bridge_set_php_decorator_count(oxphp_php_dec_count_fn_t fn);
 oxphp_php_dec_count_fn_t oxphp_bridge_get_php_decorator_count(void);
@@ -879,8 +896,8 @@ oxphp_php_dec_count_fn_t oxphp_bridge_get_php_decorator_count(void);
 void oxphp_bridge_set_php_decorator_class(oxphp_php_dec_class_fn_t fn);
 oxphp_php_dec_class_fn_t oxphp_bridge_get_php_decorator_class(void);
 
-void oxphp_bridge_set_php_decorator_cache_key(oxphp_php_dec_cache_key_fn_t fn);
-oxphp_php_dec_cache_key_fn_t oxphp_bridge_get_php_decorator_cache_key(void);
+void oxphp_bridge_set_php_decorator_attr(oxphp_php_dec_attr_fn_t fn);
+oxphp_php_dec_attr_fn_t oxphp_bridge_get_php_decorator_attr(void);
 
 void oxphp_bridge_set_decorator_class_buf(const char *s, size_t len);
 const char *oxphp_bridge_get_decorator_class_buf(void);
@@ -969,11 +986,18 @@ int oxphp_bridge_get_response_code(void);
  *  array and its strings must outlive php_request_startup(). */
 void oxphp_bridge_set_cli_args(int argc, char **argv);
 
-/** The CLI module's `ini_defaults` callback: `display_errors=stderr`, put in
- *  the configuration hash before php.ini is read, so php.ini overrides it as
- *  it overrides php-cli's `display_errors=1`. `configuration_hash` is a
+/** The CLI module's `ini_defaults` callback: `display_errors=stderr` and the
+ *  server's `opcache.optimization_level` (see oxphp_bridge_server_ini_defaults),
+ *  put in the configuration hash before php.ini is read, so php.ini overrides
+ *  them as it overrides php-cli's `display_errors=1`. `configuration_hash` is a
  *  `HashTable *`. */
 void oxphp_bridge_cli_ini_defaults(void *configuration_hash);
+
+/** The server module's `ini_defaults` callback: `opcache.optimization_level`
+ *  without OPcache's inlining of functions that return a constant, so every
+ *  call of a decorated function reaches the decorator. php.ini overrides it.
+ *  `configuration_hash` is a `HashTable *`. */
+void oxphp_bridge_server_ini_defaults(void *configuration_hash);
 
 /** Return EG(exit_status) — the script's exit code (set by exit()/die(),
  *  255 after a fatal error, 0 on normal completion). Read it after
@@ -2326,6 +2350,12 @@ typedef struct {
     struct _zend_array       *fn_attrs;    /* func->common.attributes — may be NULL */
     struct _zend_array       *class_attrs; /* scope ? scope->attributes : NULL */
 } ox_attr_resolver_ctx_t;
+
+/* The `idx`-th attribute named `attr_name` in `attrs` (idx 0 is the first
+ * occurrence), or NULL. `attrs` may be NULL. */
+struct _zend_attribute;
+struct _zend_attribute *oxphp_bridge_lookup_nth_attribute(
+    struct _zend_array *attrs, const char *attr_name, uint32_t idx);
 
 /* Read the parameter name of the `arg_idx`-th constructor argument
  * (the `name:` in `#[Attr(name: value)]`) as a UTF-8 string. NUL-

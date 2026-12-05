@@ -1,4 +1,5 @@
 use std::os::raw::c_void;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use dashmap::DashMap;
@@ -18,10 +19,12 @@ pub struct PhpDecoratorMeta {
 #[derive(Clone)]
 pub enum ResolvedDecorator {
     Rust(Arc<dyn Decorator>),
-    /// cache_key is an opaque index into the per-thread C-side instance cache.
+    /// `attr` is the attribute the decorator was resolved from, as
+    /// `(is_class_scope, occurrence)`: the C side constructs the decorator
+    /// with that attribute's arguments.
     Php {
         class_name: String,
-        cache_key: u64,
+        attr: (i32, u32),
     },
 }
 
@@ -30,6 +33,9 @@ pub enum ResolvedDecorator {
 pub struct DecoratorRegistry {
     rust_decorators: DashMap<String, Arc<dyn Decorator>>,
     php_decorators: DashMap<String, PhpDecoratorMeta>,
+    /// Id of each decorated function by its `(code, scope)`; see [`Self::resolve`].
+    fn_ids: DashMap<(usize, usize), usize>,
+    next_fn_id: AtomicUsize,
     resolved: DashMap<usize, Vec<ResolvedDecorator>>,
 }
 
@@ -38,6 +44,9 @@ impl DecoratorRegistry {
         Self {
             rust_decorators: DashMap::new(),
             php_decorators: DashMap::new(),
+            fn_ids: DashMap::new(),
+            // 0 means "no decorators" to the C side.
+            next_fn_id: AtomicUsize::new(1),
             resolved: DashMap::new(),
         }
     }
@@ -65,8 +74,18 @@ impl DecoratorRegistry {
             || self.php_decorators.contains_key(attribute_name)
     }
 
-    /// Resolve decorators for a function ID. Returns true if decorators were found.
-    /// Called by observer init — caches the result for subsequent calls.
+    /// Resolve the decorators of a function and return its id, or 0 when it
+    /// has none. Called by observer init, once per run-time cache.
+    ///
+    /// The function is identified by its `code` (`op_array.opcodes`) and
+    /// `scope` (class entry, 0 for none), not by its address: every copy of a
+    /// function that shares its run-time cache, and with it the observer
+    /// handlers (such as a closure made with `f(...)` or another closure object
+    /// of the same declaration), has the same code and scope, while a trait
+    /// method copied into two classes has the same code and two scopes. The id stays the same
+    /// for the same pair, so resolving the function again in a later request
+    /// replaces its entry instead of adding one.
+    ///
     /// `fn_attr_names` / `class_attr_names` are the attribute class names found
     /// on the function/method and on its declaring class respectively; they are
     /// kept separate so each attribute's constructor arguments are read from the
@@ -74,11 +93,12 @@ impl DecoratorRegistry {
     /// resolver context used to read those arguments (null in host builds).
     pub fn resolve(
         &self,
-        fn_id: usize,
+        code: usize,
+        scope: usize,
         fn_attr_names: &[String],
         class_attr_names: &[String],
         attr_ctx: *mut c_void,
-    ) -> bool {
+    ) -> usize {
         #[cfg(not(feature = "php"))]
         let _ = attr_ctx;
         let mut decorators = Vec::new();
@@ -89,8 +109,7 @@ impl DecoratorRegistry {
         let plan = scope_occurrence_plan(fn_attr_names, class_attr_names);
         let names = fn_attr_names.iter().chain(class_attr_names.iter());
 
-        for (flat_index, (name, &(is_class_scope, attr_idx))) in names.zip(plan.iter()).enumerate()
-        {
+        for (name, &(is_class_scope, attr_idx)) in names.zip(plan.iter()) {
             if let Some(dec) = self.rust_decorators.get(name) {
                 let template = Arc::clone(dec.value());
                 // Decode this attribute's constructor args once, from its own
@@ -109,17 +128,26 @@ impl DecoratorRegistry {
             } else if self.php_decorators.contains_key(name) {
                 decorators.push(ResolvedDecorator::Php {
                     class_name: name.clone(),
-                    cache_key: flat_index as u64,
+                    attr: (is_class_scope, attr_idx),
                 });
             }
             // Unknown attributes (built-in PHP, unregistered) — silently skip.
         }
 
-        let found = !decorators.is_empty();
-        if found {
-            self.resolved.insert(fn_id, decorators);
+        if decorators.is_empty() {
+            return 0;
         }
-        found
+        let fn_id = *self
+            .fn_ids
+            .entry((code, scope))
+            .or_insert_with(|| self.next_fn_id.fetch_add(1, Ordering::Relaxed));
+        self.resolved.insert(fn_id, decorators);
+        fn_id
+    }
+
+    /// The id [`Self::resolve`] gave this `(code, scope)`, or 0 if none.
+    pub fn fn_id(&self, code: usize, scope: usize) -> usize {
+        self.fn_ids.get(&(code, scope)).map_or(0, |id| *id)
     }
 
     /// Get resolved decorators for a function ID.
@@ -147,19 +175,15 @@ impl DecoratorRegistry {
     }
 
     /// Get PHP decorator info at a given index (only counting PHP decorators).
-    /// Returns (class_name, cache_key) or None.
-    pub fn php_decorator_at(&self, fn_id: usize, php_index: usize) -> Option<(String, u64)> {
+    /// Returns (class_name, attr) or None; `attr` as in [`ResolvedDecorator::Php`].
+    pub fn php_decorator_at(&self, fn_id: usize, php_index: usize) -> Option<(String, (i32, u32))> {
         match self.resolved.get(&fn_id) {
             Some(resolved) => {
                 let mut count = 0;
                 for dec in resolved.iter() {
-                    if let ResolvedDecorator::Php {
-                        class_name,
-                        cache_key,
-                    } = dec
-                    {
+                    if let ResolvedDecorator::Php { class_name, attr } = dec {
                         if count == php_index {
-                            return Some((class_name.clone(), *cache_key));
+                            return Some((class_name.clone(), *attr));
                         }
                         count += 1;
                     }
@@ -403,9 +427,10 @@ mod tests {
         }));
 
         let attrs = vec!["App\\Cfg".to_string()];
-        assert!(registry.resolve(0xc0, &attrs, &[], std::ptr::null_mut()));
+        let id = registry.resolve(0xc0, 0, &attrs, &[], std::ptr::null_mut());
+        assert_ne!(id, 0);
 
-        let resolved = registry.get_resolved(0xc0).unwrap();
+        let resolved = registry.get_resolved(id).unwrap();
         let ctx = DecoratorCallContext {
             target: Arc::from("f"),
             class: None,
@@ -466,9 +491,10 @@ mod tests {
 
         let fn_names = vec!["App\\Dual".to_string()];
         let class_names = vec!["App\\Dual".to_string()];
-        assert!(registry.resolve(0xd0, &fn_names, &class_names, std::ptr::null_mut()));
+        let id = registry.resolve(0xd0, 0, &fn_names, &class_names, std::ptr::null_mut());
+        assert_ne!(id, 0);
 
-        let resolved = registry.get_resolved(0xd0).unwrap();
+        let resolved = registry.get_resolved(id).unwrap();
         assert_eq!(resolved.len(), 2);
         assert!(matches!(resolved[0], ResolvedDecorator::Rust(_)));
         assert!(matches!(resolved[1], ResolvedDecorator::Rust(_)));
@@ -510,10 +536,10 @@ mod tests {
             "App\\Cache".to_string(),
             "App\\Unknown".to_string(),
         ];
-        let found = registry.resolve(42, &attrs, &[], std::ptr::null_mut());
-        assert!(found);
+        let id = registry.resolve(42, 0, &attrs, &[], std::ptr::null_mut());
+        assert_ne!(id, 0);
 
-        let resolved = registry.get_resolved(42).unwrap();
+        let resolved = registry.get_resolved(id).unwrap();
         assert_eq!(resolved.len(), 2);
 
         assert!(matches!(resolved[0], ResolvedDecorator::Rust(_)));
@@ -524,12 +550,15 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_no_decorators_returns_false() {
+    fn test_resolve_no_decorators_returns_zero() {
         let registry = DecoratorRegistry::new();
         let attrs = vec!["PHP\\Attribute".to_string(), "App\\Unknown".to_string()];
-        let found = registry.resolve(99, &attrs, &[], std::ptr::null_mut());
-        assert!(!found);
-        assert!(registry.get_resolved(99).is_none());
+        assert_eq!(
+            registry.resolve(99, 0, &attrs, &[], std::ptr::null_mut()),
+            0
+        );
+        assert_eq!(registry.fn_id(99, 0), 0);
+        assert!(registry.get_resolved(0).is_none());
     }
 
     #[test]
@@ -542,9 +571,9 @@ mod tests {
         registry.register_rust(dec);
 
         let attrs = vec!["App\\Profiler".to_string()];
-        registry.resolve(7, &attrs, &[], std::ptr::null_mut());
+        let id = registry.resolve(7, 0, &attrs, &[], std::ptr::null_mut());
 
-        let cached = registry.get_resolved(7);
+        let cached = registry.get_resolved(id);
         assert!(cached.is_some());
         assert_eq!(cached.unwrap().len(), 1);
     }
@@ -560,13 +589,13 @@ mod tests {
         registry.register_php("App\\Cache".to_string(), AttributeTargets::METHOD);
 
         let attrs = vec!["App\\Timer".to_string()];
-        registry.resolve(1, &attrs, &[], std::ptr::null_mut());
-        assert!(registry.get_resolved(1).is_some());
+        let id = registry.resolve(1, 0, &attrs, &[], std::ptr::null_mut());
+        assert!(registry.get_resolved(id).is_some());
 
         registry.clear_cache();
 
         // Cache entry is gone.
-        assert!(registry.get_resolved(1).is_none());
+        assert!(registry.get_resolved(id).is_none());
         // Registrations are still present.
         assert!(registry.is_registered("App\\Timer"));
         assert!(registry.is_registered("App\\Cache"));
@@ -588,10 +617,10 @@ mod tests {
             "App\\Cache".to_string(),
             "App\\Log".to_string(),
         ];
-        registry.resolve(10, &attrs, &[], std::ptr::null_mut());
+        let id = registry.resolve(10, 0, &attrs, &[], std::ptr::null_mut());
 
         // Only PHP decorators counted (App\\Cache and App\\Log)
-        assert_eq!(registry.php_decorator_count(10), 2);
+        assert_eq!(registry.php_decorator_count(id), 2);
         // Non-existent fn_id returns 0
         assert_eq!(registry.php_decorator_count(999), 0);
     }
@@ -612,18 +641,18 @@ mod tests {
             "App\\Cache".to_string(),
             "App\\Log".to_string(),
         ];
-        registry.resolve(20, &attrs, &[], std::ptr::null_mut());
+        let id = registry.resolve(20, 0, &attrs, &[], std::ptr::null_mut());
 
         // Index 0 = first PHP decorator (App\\Cache)
-        let (name, _key) = registry.php_decorator_at(20, 0).unwrap();
+        let (name, _attr) = registry.php_decorator_at(id, 0).unwrap();
         assert_eq!(name, "App\\Cache");
 
         // Index 1 = second PHP decorator (App\\Log)
-        let (name, _key) = registry.php_decorator_at(20, 1).unwrap();
+        let (name, _attr) = registry.php_decorator_at(id, 1).unwrap();
         assert_eq!(name, "App\\Log");
 
         // Index 2 = out of bounds
-        assert!(registry.php_decorator_at(20, 2).is_none());
+        assert!(registry.php_decorator_at(id, 2).is_none());
 
         // Non-existent fn_id
         assert!(registry.php_decorator_at(999, 0).is_none());
@@ -639,9 +668,76 @@ mod tests {
         registry.register_rust(rust_dec);
 
         let attrs = vec!["App\\Timer".to_string()];
-        registry.resolve(30, &attrs, &[], std::ptr::null_mut());
+        let id = registry.resolve(30, 0, &attrs, &[], std::ptr::null_mut());
 
-        assert_eq!(registry.php_decorator_count(30), 0);
-        assert!(registry.php_decorator_at(30, 0).is_none());
+        assert_eq!(registry.php_decorator_count(id), 0);
+        assert!(registry.php_decorator_at(id, 0).is_none());
+    }
+
+    #[test]
+    fn php_decorator_at_names_each_attribute_by_scope_and_occurrence() {
+        // Mixed classes in both scopes: the attribute of each PHP decorator is
+        // the n-th of its own class in its own scope, not its place in the chain.
+        let registry = DecoratorRegistry::new();
+        registry.register_php("A".to_string(), AttributeTargets::ALL);
+        registry.register_php("B".to_string(), AttributeTargets::ALL);
+
+        let fn_names = vec!["A".to_string(), "B".to_string(), "A".to_string()];
+        let class_names = vec!["B".to_string(), "A".to_string()];
+        let id = registry.resolve(0x40, 0x80, &fn_names, &class_names, std::ptr::null_mut());
+
+        let chain: Vec<_> = (0..5)
+            .map(|i| registry.php_decorator_at(id, i).unwrap())
+            .collect();
+        assert_eq!(
+            chain,
+            vec![
+                ("A".to_string(), (0, 0)),
+                ("B".to_string(), (0, 0)),
+                ("A".to_string(), (0, 1)),
+                ("B".to_string(), (1, 0)),
+                ("A".to_string(), (1, 0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_gives_one_id_per_code_and_scope() {
+        let registry = DecoratorRegistry::new();
+        registry.register_php("A".to_string(), AttributeTargets::ALL);
+        let attrs = vec!["A".to_string()];
+
+        let id = registry.resolve(0x100, 0, &attrs, &[], std::ptr::null_mut());
+        assert_ne!(id, 0);
+        // Another copy of the same function (same code and scope) resolves
+        // again on its first call: same id.
+        assert_eq!(
+            registry.resolve(0x100, 0, &attrs, &[], std::ptr::null_mut()),
+            id
+        );
+        assert_eq!(registry.fn_id(0x100, 0), id);
+
+        // The same code in another class (a trait method) is another function.
+        let other = registry.resolve(0x100, 0x200, &[], &attrs, std::ptr::null_mut());
+        assert_ne!(other, 0);
+        assert_ne!(other, id);
+        assert_eq!(registry.fn_id(0x100, 0x200), other);
+
+        assert_eq!(registry.fn_id(0x300, 0), 0);
+    }
+
+    #[test]
+    fn resolve_again_replaces_the_decorators_of_the_id() {
+        // Code freed and reallocated at the same address for another function
+        // resolves again: the id stays, its decorators are the new function's.
+        let registry = DecoratorRegistry::new();
+        registry.register_php("A".to_string(), AttributeTargets::ALL);
+        registry.register_php("B".to_string(), AttributeTargets::ALL);
+
+        let id = registry.resolve(0x100, 0, &["A".to_string()], &[], std::ptr::null_mut());
+        let again = registry.resolve(0x100, 0, &["B".to_string()], &[], std::ptr::null_mut());
+        assert_eq!(again, id);
+        assert_eq!(registry.php_decorator_count(id), 1);
+        assert_eq!(registry.php_decorator_at(id, 0).unwrap().0, "B");
     }
 }

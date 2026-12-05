@@ -160,16 +160,19 @@ pub unsafe fn oxphp_bridge_set_decorator_registry(_ptr: *const c_void) {}
 pub unsafe fn oxphp_bridge_set_decorator_resolve(
     _f: Option<
         unsafe extern "C" fn(
-            fn_id: usize,
+            code: usize,
+            scope: usize,
             fn_attr_names: *const *const c_char,
             fn_attr_count: u32,
             class_attr_names: *const *const c_char,
             class_attr_count: u32,
             attr_ctx: *mut c_void,
-        ) -> c_int,
+        ) -> usize,
     >,
 ) {
 }
+
+pub unsafe fn oxphp_bridge_set_decorator_fn_id(_f: Option<extern "C" fn(usize, usize) -> usize>) {}
 
 pub unsafe fn oxphp_bridge_set_decorator_begin(
     _f: Option<
@@ -223,10 +226,7 @@ pub unsafe fn oxphp_bridge_set_php_decorator_class(
     _f: Option<unsafe extern "C" fn(usize, u32) -> *const c_char>,
 ) {
 }
-pub unsafe fn oxphp_bridge_set_php_decorator_cache_key(
-    _f: Option<unsafe extern "C" fn(usize, u32) -> u64>,
-) {
-}
+pub unsafe fn oxphp_bridge_set_php_decorator_attr(_f: Option<extern "C" fn(usize, u32) -> u64>) {}
 pub unsafe fn oxphp_bridge_set_decorator_class_buf(_s: *const c_char, _len: usize) {}
 pub unsafe fn oxphp_bridge_get_decorator_class_buf() -> *const c_char {
     std::ptr::null()
