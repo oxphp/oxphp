@@ -571,10 +571,11 @@ fn compress(data: &[u8], coding: Coding, level: i32) -> Option<Vec<u8>> {
 }
 
 thread_local! {
-    /// zstd's C code allocates through libc, not the Rust allocator, and musl
-    /// maps and unmaps a fresh context's workspace on every call: 64 µs for a
-    /// 14 KB body at level 6 against 25 µs with the context kept. Kept only on
-    /// the inline path: its bodies are small, so is the workspace, and the
+    /// zstd 1.5.7's C code (zstd-sys 2.1.2) allocates through libc, not the
+    /// Rust allocator, and musl's mallocng (Alpine 3.24) maps a workspace above
+    /// its mmap threshold afresh and unmaps it on free: a context per call cost
+    /// 64 µs for a 14 KB body at level 6 against 25 µs kept. Kept only on the
+    /// inline path: its bodies are small, so is the workspace, and the
     /// runtime's threads are few and live as long as the server.
     static INLINE_ZSTD: std::cell::RefCell<Option<zstd::bulk::Compressor<'static>>> =
         const { std::cell::RefCell::new(None) };
