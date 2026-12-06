@@ -10,7 +10,10 @@
 //!   V4 raw_ptr      — pre-resolved `&Entry`, no DashMap on the hot path
 //!
 //! Each variant is measured single-thread (criterion bench_function)
-//! and multi-thread at N=4, N=8 (iter_custom + Barrier).
+//! and multi-thread at N=4, N=8 (iter_custom + Barrier). The threads do nothing
+//! else between two operations, where a PHP thread runs its script. A cache line
+//! they write is contended harder than that many PHP threads would contend it; one
+//! they only read never leaves the core's cache, so those rows are the good case.
 
 use criterion::BenchmarkId;
 use criterion::Criterion;
@@ -32,6 +35,9 @@ use oxphp::plugins::ox_shared::types::once::{
 };
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicI64, Ordering};
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// Send/Sync wrapper for a `*const Entry` so closures that capture
 /// it (via Rust 2021 disjoint capture, which captures a field rather

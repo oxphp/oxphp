@@ -6,9 +6,16 @@
 //! Target: p50 ≤ 20μs, p99 ≤ 50μs on commodity 8-core x86-64.
 //! Failure would require pivoting to a native `fiber_suspend_on(waker)`
 //! primitive before committing.
+//!
+//! Neither a floor nor a ceiling for the server. There the sending PHP thread
+//! resolves the promise itself, without the spawned task this bench hands it to,
+//! and the receiver then resumes a PHP fiber, which this bench has none of.
 
 use criterion::{criterion_group, criterion_main, Criterion};
 use oxphp::plugins::ox_async::synthetic::{alloc, resolve, PromisePayload};
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn bench_roundtrip(c: &mut Criterion) {
     let rt = tokio::runtime::Builder::new_multi_thread()
