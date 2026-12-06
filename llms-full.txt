@@ -4087,6 +4087,8 @@ class RequestTimer implements AttributeInterface
 }
 ```
 
+`after()` is not called for a call that `exit()` or a fatal error ends, so the start time of such a call stays in `$starts` for as long as the instance lives. The calls that follow are still timed correctly, but in a worker each call ended that way adds one more entry. Do not use this pattern on code that regularly ends in `exit()`, or to hold anything larger than a number.
+
 ## Built-in Decorators
 
 ### #[OxPHP\Apm\Trace]

@@ -29,6 +29,7 @@ decorators/test_instances_of_live_code_survive_freed_code
 decorators/test_after_backtrace_after_a_dropped_exception
 decorators/test_class_mismatch_copies_the_class_name
 decorators/test_exit_in_the_destructor_of_a_dropped_instance
+decorators/test_exit_in_the_destructor_of_what_after_left_in_the_context
 decorators/test_context_params_from_a_fiber
 
 # The first two lines leave decorated calls to the end of their requests, the

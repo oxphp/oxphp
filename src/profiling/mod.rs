@@ -215,6 +215,8 @@ pub struct ProfilingContext {
     spans: Vec<PendingSpan>,
     finished: Vec<FinishedSpan>,
     next_id: SpanLocalId,
+    /// Unlike any other context of this thread: local ids start over in each.
+    number: u32,
     trace_id: Arc<str>,
     root_span_id: Arc<str>,
     /// Map from C-side BEGIN seq to the Rust SpanLocalId returned
@@ -255,6 +257,7 @@ impl ProfilingContext {
             spans: Vec::with_capacity(8),
             finished: Vec::with_capacity(256),
             next_id: 1,
+            number: next_context_number(),
             trace_id: Arc::default(),
             root_span_id: Arc::default(),
             seq_to_local: smallvec::SmallVec::new(),
@@ -279,6 +282,7 @@ impl ProfilingContext {
             spans: Vec::new(),
             finished: Vec::new(),
             next_id: 1,
+            number: next_context_number(),
             trace_id: Arc::default(),
             root_span_id: Arc::default(),
             seq_to_local: smallvec::SmallVec::new(),
@@ -295,6 +299,7 @@ impl ProfilingContext {
         self.finished.clear();
         self.seq_to_local.clear();
         self.next_id = 1;
+        self.number = next_context_number();
         self.trace_id = trace_id;
         self.root_span_id = root_span_id;
         self.max_depth = max_span_depth();
@@ -443,6 +448,18 @@ impl ProfilingContext {
     /// Returns a read-only reference to the topmost open span.
     pub fn current(&self) -> Option<&PendingSpan> {
         self.spans.last()
+    }
+
+    /// `local_id` with the context it belongs to, for a holder that can outlive
+    /// the request; see [`Self::local_id_of`].
+    pub fn span_token(&self, local_id: SpanLocalId) -> u64 {
+        u64::from(self.number) << 32 | u64::from(local_id)
+    }
+
+    /// The local id a [`Self::span_token`] was made from, or `None` when that
+    /// was in another context.
+    pub fn local_id_of(&self, token: u64) -> Option<SpanLocalId> {
+        (token >> 32 == u64::from(self.number)).then_some(token as u32)
     }
 
     /// Find a specific open span by local ID.
@@ -806,6 +823,17 @@ fn generate_span_id() -> Arc<str> {
     // UTF-8. Going through `from_utf8_unchecked` avoids a redundant
     // validation pass in `Arc::<str>::from`.
     Arc::from(unsafe { std::str::from_utf8_unchecked(&buf) })
+}
+
+/// A context never leaves its thread, so counting per thread is enough.
+fn next_context_number() -> u32 {
+    thread_local! {
+        static LAST: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    LAST.with(|last| {
+        last.set(last.get().wrapping_add(1));
+        last.get()
+    })
 }
 
 thread_local! {
