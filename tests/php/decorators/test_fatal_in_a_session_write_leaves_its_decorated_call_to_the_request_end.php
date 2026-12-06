@@ -51,6 +51,18 @@ final class FatalSessionWriteHandler implements \SessionHandlerInterface
     {
         return 0;
     }
+
+    // PHP 8.6 warns once for each of these a handler class lacks, and TestCase
+    // turns a warning into an error.
+    public function create_sid(): string
+    {
+        return bin2hex(random_bytes(16));
+    }
+
+    public function validateId(string $id): bool
+    {
+        return true;
+    }
 }
 
 // Without a shutdown function of its own, so that the session is written in the
