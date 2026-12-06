@@ -37,9 +37,13 @@ fn dummy_ctx(target: &str) -> DecoratorCallContext {
 }
 
 fn dummy_result_ok() -> DecoratorCallResult {
+    result_after_ms(0)
+}
+
+fn result_after_ms(ms: u64) -> DecoratorCallResult {
     DecoratorCallResult {
         success: true,
-        elapsed_ns: 0,
+        elapsed_ns: ms * 1_000_000,
         exception_class: None,
         exception_message: None,
         exception_stacktrace: None,
@@ -54,7 +58,7 @@ fn mark_decorator_attaches_to_current_open_span() {
         let id = ctx.push("App\\Repo::find".into(), vec![]);
         drop(ctx);
 
-        let action = MarkDecorator { label: None }.on_begin(&dummy_ctx("App\\Repo::find"));
+        let action = MarkDecorator { label: None }.on_begin(&dummy_ctx("App\\Repo::find"), &mut 0);
         assert_eq!(action, DecoratorAction::Continue);
 
         let mut ctx = cell.borrow_mut();
@@ -74,9 +78,8 @@ fn slow_decorator_emits_slow_event_with_elapsed_attribute() {
         drop(ctx);
 
         let dec = SlowThresholdDecorator { ms: 0 };
-        dec.on_begin(&dummy_ctx("expensive"));
-        std::thread::sleep(std::time::Duration::from_millis(2));
-        dec.on_end(&dummy_ctx("expensive"), &dummy_result_ok());
+        dec.on_begin(&dummy_ctx("expensive"), &mut 0);
+        dec.on_end(&dummy_ctx("expensive"), &result_after_ms(2), 0);
 
         let mut ctx = cell.borrow_mut();
         let span = ctx.get_mut(id).expect("open");
@@ -103,8 +106,8 @@ fn slow_decorator_emits_nothing_under_threshold() {
         drop(ctx);
 
         let dec = SlowThresholdDecorator { ms: 1_000_000 };
-        dec.on_begin(&dummy_ctx("fast"));
-        dec.on_end(&dummy_ctx("fast"), &dummy_result_ok());
+        dec.on_begin(&dummy_ctx("fast"), &mut 0);
+        dec.on_end(&dummy_ctx("fast"), &dummy_result_ok(), 0);
 
         let mut ctx = cell.borrow_mut();
         let span = ctx.get_mut(id).expect("open");
@@ -128,11 +131,12 @@ fn memory_decorator_does_not_false_positive_in_host_build() {
         drop(ctx);
 
         let dec = MemoryThresholdDecorator { kb: 1 };
-        dec.on_begin(&dummy_ctx("alloc"));
+        let mut call = 0;
+        dec.on_begin(&dummy_ctx("alloc"), &mut call);
         // Allocate something on the Rust side — does NOT count toward
         // PHP's zend_memory_usage, so still no event.
         let _vec: Vec<u8> = vec![0u8; 4 * 1024 * 1024];
-        dec.on_end(&dummy_ctx("alloc"), &dummy_result_ok());
+        dec.on_end(&dummy_ctx("alloc"), &dummy_result_ok(), call);
 
         let mut ctx = cell.borrow_mut();
         let span = ctx.get_mut(id).expect("open");
@@ -180,9 +184,8 @@ fn slow_threshold_honours_per_attribute_ms() {
         cell.borrow_mut()
             .reset(ProfilingMode::ProfileAll, "t".into(), "r".into());
         let id = cell.borrow_mut().push("op".into(), vec![]);
-        strict.on_begin(&dummy_ctx("op"));
-        std::thread::sleep(std::time::Duration::from_millis(2));
-        strict.on_end(&dummy_ctx("op"), &dummy_result_ok());
+        strict.on_begin(&dummy_ctx("op"), &mut 0);
+        strict.on_end(&dummy_ctx("op"), &result_after_ms(2), 0);
 
         let mut ctx = cell.borrow_mut();
         let span = ctx.get_mut(id).expect("open");
@@ -212,9 +215,8 @@ fn slow_threshold_honours_per_attribute_ms() {
         cell.borrow_mut()
             .reset(ProfilingMode::ProfileAll, "t".into(), "r".into());
         let id = cell.borrow_mut().push("op".into(), vec![]);
-        lenient.on_begin(&dummy_ctx("op"));
-        std::thread::sleep(std::time::Duration::from_millis(2));
-        lenient.on_end(&dummy_ctx("op"), &dummy_result_ok());
+        lenient.on_begin(&dummy_ctx("op"), &mut 0);
+        lenient.on_end(&dummy_ctx("op"), &result_after_ms(2), 0);
 
         let mut ctx = cell.borrow_mut();
         let span = ctx.get_mut(id).expect("open");
@@ -239,7 +241,7 @@ fn mark_honours_per_attribute_label() {
         cell.borrow_mut()
             .reset(ProfilingMode::ProfileAll, "t".into(), "r".into());
         let id = cell.borrow_mut().push("App\\Order::pay".into(), vec![]);
-        labelled.on_begin(&dummy_ctx("App\\Order::pay"));
+        labelled.on_begin(&dummy_ctx("App\\Order::pay"), &mut 0);
         let mut ctx = cell.borrow_mut();
         let span = ctx.get_mut(id).expect("open");
         assert_eq!(span.events.len(), 1);

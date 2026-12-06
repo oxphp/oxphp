@@ -313,7 +313,7 @@ class ProfileDb implements AttributeInterface
 
     public function after(Context $ctx): void
     {
-        $result = $ctx->returnValue;
+        $result = $ctx->getResult();
         if (is_array($result)) {
             metric('db.rows', (float) count($result));
         } elseif ($result instanceof PDOStatement) {

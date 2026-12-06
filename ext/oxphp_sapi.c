@@ -117,12 +117,50 @@ static zend_object_handlers oxphp_http_uploaded_file_handlers;
 static zend_object_handlers oxphp_http_attributes_handlers;
 static zend_object_handlers oxphp_decorator_context_handlers;
 
+/* A Context knows the call it was made for by its stack and its number there:
+ * the frame's address alone is taken by the next call made at the same depth. */
+typedef struct {
+    uint64_t stack_id;
+    uint64_t call;
+    zend_object std;
+} oxphp_dec_ctx_object;
+
+static inline oxphp_dec_ctx_object *oxphp_dec_ctx_from(zend_object *obj)
+{
+    return (oxphp_dec_ctx_object *)((char *)obj - XtOffsetOf(oxphp_dec_ctx_object, std));
+}
+
+static zend_object *oxphp_dec_ctx_create(zend_class_entry *ce)
+{
+    oxphp_dec_ctx_object *ctx = zend_object_alloc(sizeof(oxphp_dec_ctx_object), ce);
+    ctx->stack_id = 0;
+    ctx->call = 0;
+    zend_object_std_init(&ctx->std, ce);
+    object_properties_init(&ctx->std, ce);
+    return &ctx->std;
+}
+
 /* Decorator instance cache (TLS).
  * HashTable keyed by (fn_id, attr_index), fn_id being the registry's id for a
  * function's code and scope: every copy of a function that shares its run-time
- * cache shares its decorator instances. Cleared in RSHUTDOWN. */
+ * cache shares its decorator instances. Emptied in RSHUTDOWN, while the object
+ * store is alive, and forgotten in post-deactivate: its arData is in the
+ * request heap, and a decorated call can come before this module's RINIT (an
+ * object an auto-started session wakes up) or after its RSHUTDOWN (a session
+ * save handler). */
 static __thread HashTable decorator_instance_cache_ht;
 static __thread int decorator_instance_cache_initialized = 0;
+
+/* Counts the ids the registry has forgotten, on every thread: code one thread
+ * frees can have instances in the cache of another (an oxphp_async() task runs
+ * a closure whose code the dispatching request owns). A thread that finds the
+ * count moved drops its instances of forgotten ids the next time it creates
+ * one, not when the code is freed: that happens inside the engine's own
+ * teardown, a garbage collection among others, where a decorator's destructor
+ * must not run. The registry never hands an id out again, so until then those
+ * instances are only unreachable. */
+static uint32_t oxphp_dec_forgotten = 0;
+static __thread uint32_t oxphp_dec_forgotten_seen = 0;
 
 static inline zend_ulong oxphp_dec_cache_key(uintptr_t fn_id, uint32_t attr_index) {
     /* attr_index takes the low byte (cap 255 decorators per function). */
@@ -136,19 +174,309 @@ static inline void oxphp_dec_cache_ensure_init(void) {
     }
 }
 
-/* Force the VM to dispatch the exception handler on the NEXT opcode of the
- * currently-active frame instead of executing its body. zend_throw_exception()
- * only patches the frame that was active when it was called — when we throw
- * from inside an observer's before() dispatch, that frame is the before()
- * call, NOT the frame we're about to enter. Replicate the opline swap here
- * for the correct frame so RejectedException actually aborts dispatch. */
-static inline void oxphp_force_exception_on_current_frame(void) {
-    if (EG(current_execute_data) &&
-        EG(current_execute_data)->opline &&
-        EG(current_execute_data)->opline != EG(exception_op)) {
-        EG(opline_before_exception) = EG(current_execute_data)->opline;
-        EG(current_execute_data)->opline = EG(exception_op);
+/* Called by the registry for each id it forgets, after it has. */
+static void oxphp_dec_retire(uintptr_t fn_id)
+{
+    (void)fn_id;
+    __atomic_fetch_add(&oxphp_dec_forgotten, 1, __ATOMIC_RELEASE);
+}
+
+/* ── Decorated calls in flight ──
+ * One record per decorated call, from its begin to its end, on a stack of the
+ * fiber context the call runs on. The engine keeps its chain of observed frames
+ * per context as well (zend_observer_fiber_switch_notify(), 8.4.28, 8.5.13): a
+ * call suspended inside a Fiber ends after calls begun on another stack, and its
+ * end has to find its own record, not the newest one on the thread.
+ *
+ * Records are written in chunks that never move, because begin and end hold a
+ * record across calls into PHP that can begin more decorated calls. */
+#define OXPHP_DEC_FRAMES_MAX 256
+#define OXPHP_DEC_CHUNK 8
+
+typedef struct {
+    zend_execute_data *execute_data;
+    /* Which stack and which of its calls; see oxphp_dec_ctx_object. */
+    uint64_t stack_id;
+    uint64_t call;
+    uintptr_t fn_id;
+    const char *target;
+    const char *class_name;
+    uint64_t object_id;
+    uint64_t timestamp_ns;
+    /* PHP decorators [0, php_done) are dealt with: before() ran, or the class was
+     * not found and its bit in php_skipped is set. */
+    uint32_t php_done;
+    uint64_t php_skipped[2];
+    /* Rust decorators whose on_begin ran, and what each of them returned for its
+     * on_end. */
+    uint32_t rust_begun;
+    uint64_t rust_tokens[OXPHP_DECORATOR_RUST_MAX];
+    /* The call was refused in begin: its PHP decorators already had their
+     * after() as cleanup there. */
+    bool refused;
+    /* The call's exception while its after() calls run; see
+     * oxphp_decorator_dispatch_after(). */
+    zend_object *set_aside;
+} oxphp_dec_frame;
+
+typedef struct oxphp_dec_stack {
+    uint32_t depth;
+    /* Unique in the process, unlike the stack's address. */
+    uint64_t id;
+    uint64_t calls;
+    oxphp_dec_frame *chunks[OXPHP_DEC_FRAMES_MAX / OXPHP_DEC_CHUNK];
+    /* Every stack of the thread, for the request's shutdown to end the calls a
+     * context never will. */
+    struct oxphp_dec_stack *prev, *next;
+} oxphp_dec_stack;
+
+/* Each context's stack lives in the context, in this slot, the main context's
+ * included. Thread-local storage of this extension is dynamic (PHP loads it
+ * with dlopen()) and each read goes through libc's resolver, too slow for every
+ * decorated call; the slot is one load away from EG(). */
+static int oxphp_dec_fiber_slot = -1;
+/* Where no slot was left (ZEND_MAX_RESERVED_RESOURCES, 8.4.28, 8.5.13): each
+ * context's stack by its address, slower but still one per context. */
+static __thread HashTable *oxphp_dec_stacks_by_context;
+/* Head of the list the stacks are on. The main context's is freed from here:
+ * the engine frees that context in the executor's shutdown and tells no
+ * observer (zend_fiber_shutdown(), 8.4.28, 8.5.13). */
+static __thread oxphp_dec_stack *oxphp_dec_stacks;
+
+/* Built without a static TSRM cache, this extension reads each EG() through a
+ * call into libphp (tsrm_get_ls_cache(), 8.4.28, 8.5.13), which the compiler
+ * cannot merge. Begin and end run on every decorated call, so they take the
+ * globals once. */
+#ifdef ZTS
+# define OXPHP_DEC_EG() TSRMG_FAST_BULK(executor_globals_offset, zend_executor_globals *)
+#else
+# define OXPHP_DEC_EG() (&executor_globals)
+#endif
+
+static zend_always_inline oxphp_dec_stack *oxphp_dec_stack_of(zend_fiber_context *context)
+{
+    if (EXPECTED(oxphp_dec_fiber_slot >= 0)) {
+        return context->reserved[oxphp_dec_fiber_slot];
     }
+    return oxphp_dec_stacks_by_context
+        ? zend_hash_index_find_ptr(oxphp_dec_stacks_by_context, (zend_ulong)(uintptr_t)context)
+        : NULL;
+}
+
+/* NULL without an executor, which runs no decorated call. */
+static oxphp_dec_stack *oxphp_dec_stack_current(zend_executor_globals *eg, bool create)
+{
+    zend_fiber_context *context = eg->current_fiber_context;
+    if (UNEXPECTED(context == NULL)) {
+        return NULL;
+    }
+    oxphp_dec_stack *stack = oxphp_dec_stack_of(context);
+    if (stack == NULL && create) {
+        static uint64_t stacks_made = 0;
+        stack = ecalloc(1, sizeof(*stack));
+        stack->id = __atomic_add_fetch(&stacks_made, 1, __ATOMIC_RELAXED);
+        if (EXPECTED(oxphp_dec_fiber_slot >= 0)) {
+            context->reserved[oxphp_dec_fiber_slot] = stack;
+        } else {
+            if (oxphp_dec_stacks_by_context == NULL) {
+                ALLOC_HASHTABLE(oxphp_dec_stacks_by_context);
+                zend_hash_init(oxphp_dec_stacks_by_context, 8, NULL, NULL, 0);
+            }
+            zend_hash_index_add_new_ptr(oxphp_dec_stacks_by_context,
+                                        (zend_ulong)(uintptr_t)context, stack);
+        }
+        stack->next = oxphp_dec_stacks;
+        if (stack->next != NULL) {
+            stack->next->prev = stack;
+        }
+        oxphp_dec_stacks = stack;
+    }
+    return stack;
+}
+
+static inline oxphp_dec_frame *oxphp_dec_frame_at(oxphp_dec_stack *stack, uint32_t index)
+{
+    return &stack->chunks[index / OXPHP_DEC_CHUNK][index % OXPHP_DEC_CHUNK];
+}
+
+static oxphp_dec_frame *oxphp_dec_push(oxphp_dec_stack *stack)
+{
+    ZEND_ASSERT(stack->depth < OXPHP_DEC_FRAMES_MAX);
+    oxphp_dec_frame **chunk = &stack->chunks[stack->depth / OXPHP_DEC_CHUNK];
+    if (*chunk == NULL) {
+        *chunk = emalloc(sizeof(oxphp_dec_frame) * OXPHP_DEC_CHUNK);
+    }
+    return &(*chunk)[stack->depth++ % OXPHP_DEC_CHUNK];
+}
+
+static void oxphp_dec_stack_free(oxphp_dec_stack *stack)
+{
+    if (stack->prev != NULL) {
+        stack->prev->next = stack->next;
+    } else {
+        oxphp_dec_stacks = stack->next;
+    }
+    if (stack->next != NULL) {
+        stack->next->prev = stack->prev;
+    }
+    for (uint32_t i = 0; i < OXPHP_DEC_FRAMES_MAX / OXPHP_DEC_CHUNK; i++) {
+        if (stack->chunks[i] != NULL) {
+            efree(stack->chunks[i]);
+        }
+    }
+    efree(stack);
+}
+
+static void oxphp_dec_drop_above(oxphp_dec_stack *stack, uint32_t depth);
+
+/* The engine does not promise to zero the memory a context is made in. */
+static void oxphp_dec_fiber_init(zend_fiber_context *context)
+{
+    context->reserved[oxphp_dec_fiber_slot] = NULL;
+}
+
+/* Records still here are of calls the context will never end. */
+static void oxphp_dec_fiber_destroy(zend_fiber_context *context)
+{
+    oxphp_dec_stack *stack = oxphp_dec_stack_of(context);
+    if (stack == NULL) {
+        return;
+    }
+    if (EXPECTED(oxphp_dec_fiber_slot >= 0)) {
+        context->reserved[oxphp_dec_fiber_slot] = NULL;
+    } else {
+        zend_hash_index_del(oxphp_dec_stacks_by_context, (zend_ulong)(uintptr_t)context);
+    }
+    oxphp_dec_drop_above(stack, 0);
+    oxphp_dec_stack_free(stack);
+}
+
+/* Rust decorators end a call they began, as failed, when the call will not end:
+ * the engine has dropped it. PHP decorators are not called for it. */
+static void oxphp_dec_end_rust(oxphp_dec_frame *rec, uint64_t elapsed_ns, int success,
+                               zend_object *ex)
+{
+    oxphp_decorator_end_fn_t end_fn = oxphp_bridge_get_decorator_end();
+    if (!end_fn || rec->rust_begun == 0) {
+        return;
+    }
+    const char *exc_class = NULL;
+    char *exc_msg = NULL, *exc_trace = NULL;
+    size_t exc_class_len = 0, exc_msg_len = 0, exc_trace_len = 0;
+    if (!success && ex) {
+        oxphp_exception_capture(ex, &exc_class, &exc_class_len,
+                                &exc_msg, &exc_msg_len, &exc_trace, &exc_trace_len);
+    }
+    end_fn(rec->fn_id, elapsed_ns, success, exc_class, exc_class_len,
+           exc_msg, exc_msg_len, exc_trace, exc_trace_len,
+           rec->rust_tokens, rec->rust_begun);
+    free(exc_msg);   /* free(NULL) is safe */
+    free(exc_trace);
+}
+
+static uint64_t oxphp_dec_now_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+/* Exceptions that a bailout out of after() left set aside in a record. A record
+ * is dropped where releasing one could run a destructor with no bailout address
+ * under it (the engine's walk of abandoned calls in the request's shutdown), so
+ * they wait here: the recovery of a worker releases them, a request that ends
+ * leaves them to the end of its heap. The list is outside the request heap,
+ * which can be past its limit when a record is dropped. */
+static __thread zend_object **oxphp_dec_orphans;
+static __thread uint32_t oxphp_dec_orphan_count;
+static __thread uint32_t oxphp_dec_orphan_cap;
+
+static void oxphp_dec_orphan(oxphp_dec_frame *rec)
+{
+    if (rec->set_aside == NULL) {
+        return;
+    }
+    if (oxphp_dec_orphan_count == oxphp_dec_orphan_cap) {
+        oxphp_dec_orphan_cap = oxphp_dec_orphan_cap ? oxphp_dec_orphan_cap * 2 : 4;
+        oxphp_dec_orphans = perealloc(oxphp_dec_orphans,
+            sizeof(*oxphp_dec_orphans) * oxphp_dec_orphan_cap, 1);
+    }
+    oxphp_dec_orphans[oxphp_dec_orphan_count++] = rec->set_aside;
+    rec->set_aside = NULL;
+}
+
+void oxphp_decorator_release_orphans(void)
+{
+    while (oxphp_dec_orphan_count > 0) {
+        zend_object *ex = oxphp_dec_orphans[--oxphp_dec_orphan_count];
+        OBJ_RELEASE(ex);
+    }
+}
+
+/* Drops the records above `depth` in `stack`, newest first. Every end calls
+ * this, and almost always with nothing to drop: the clock is read only then. */
+static void oxphp_dec_drop_above(oxphp_dec_stack *stack, uint32_t depth)
+{
+    if (stack->depth <= depth) {
+        return;
+    }
+    uint64_t now_ns = oxphp_dec_now_ns();
+    while (stack->depth > depth) {
+        oxphp_dec_frame *rec = oxphp_dec_frame_at(stack, stack->depth - 1);
+        stack->depth--;
+        oxphp_dec_end_rust(rec, now_ns - rec->timestamp_ns, 0, NULL);
+        oxphp_dec_orphan(rec);
+    }
+}
+
+/* Ends, as failed, the calls still recorded on the thread's stacks at the end of
+ * a request: those of a Fiber a fatal error left suspended, which the engine
+ * then never destroys (the destructors it skipped would have), and those a
+ * fatal in a shutdown function or a destructor abandoned, after the engine's own
+ * walk of abandoned calls (php_request_shutdown(), 8.4.28, 8.5.13). */
+static void oxphp_dec_stacks_end(void)
+{
+    for (oxphp_dec_stack *stack = oxphp_dec_stacks; stack != NULL; stack = stack->next) {
+        oxphp_dec_drop_above(stack, 0);
+    }
+}
+
+/* For a recovery that empties the engine's chain of observed frames: the calls on
+ * this context's stack will get no end. */
+void oxphp_decorator_frames_abandon(void)
+{
+    oxphp_dec_stack *stack = oxphp_dec_stack_current(OXPHP_DEC_EG(), false);
+    if (stack != NULL) {
+        oxphp_dec_drop_above(stack, 0);
+    }
+}
+
+/* Unwinds the frame begin refused, with the exception already thrown. Throwing
+ * from begin rewrites EX(opline), and cleanup's after() calls can rewrite it
+ * again, so the frame is first given back the opline it entered with.
+ *
+ * A call that has not started is unwound before its first opcode: the
+ * VM checks vm_interrupt right after begin (ZEND_VM_ENTER_EX in the call
+ * handlers, the prologue of execute_ex(); 8.4.28, 8.5.13), and
+ * oxphp_zend_interrupt_handler() unwinds a frame that has run no opcode past
+ * its own try, catch and finally. Writing EX(opline) alone is not enough where
+ * the VM keeps the opline in a register (GCC builds, the official images among
+ * them): the call handlers load it before begin.
+ *
+ * A generator is resumed at the op after the yield it stopped at, through
+ * zend_execute_ex(), whose prologue reads EX(opline): it is refused as
+ * Generator::throw() delivers an exception, at that yield
+ * (zend_generator_throw_exception(), 8.4.28, 8.5.13). The first resume stops at
+ * ZEND_GENERATOR_CREATE, outside any try of the body. */
+static void oxphp_decorator_refuse(zend_execute_data *execute_data, const zend_op *entry_opline)
+{
+    if (execute_data->func->op_array.fn_flags & ZEND_ACC_GENERATOR) {
+        EG(opline_before_exception) = entry_opline - 1;
+        execute_data->opline = EG(exception_op);
+        return;
+    }
+    execute_data->opline = entry_opline;
+    zend_atomic_bool_store_ex(&EG(vm_interrupt), true);
 }
 
 /* Forward declarations for observer functions */
@@ -10977,16 +11305,46 @@ static const zend_function_entry oxphp_decorator_interface_methods[] = {
 /* }}} */
 
 /* {{{ Context class methods */
+static oxphp_dec_frame *oxphp_dec_stack_find(oxphp_dec_stack *stack, uint64_t call)
+{
+    for (uint32_t i = stack->depth; i-- > 0; ) {
+        oxphp_dec_frame *rec = oxphp_dec_frame_at(stack, i);
+        if (rec->call == call) {
+            return rec;
+        }
+    }
+    return NULL;
+}
+
 ZEND_METHOD(OxPHP_Decorator_Context, getParams) {
     ZEND_PARSE_PARAMETERS_NONE();
 
-    /* Get execute_data from decorator context stack */
-    oxphp_decorator_ctx_t *dctx = oxphp_decorator_ctx_peek();
-    if (!dctx || !dctx->execute_data) {
-        RETURN_EMPTY_ARRAY();
+    /* The frame is read only while its call is recorded on the running context
+     * or on one that resumed it, which waits in that resume until this one
+     * suspends (zend_fiber_resume(), 8.4.28, 8.5.13): a Fiber before() starts
+     * finds the call. Anywhere else — another thread, a Context kept past its
+     * call — the frame can be gone. */
+    const oxphp_dec_ctx_object *ctx = oxphp_dec_ctx_from(Z_OBJ_P(ZEND_THIS));
+    zend_fiber_context *context = OXPHP_DEC_EG()->current_fiber_context;
+    oxphp_dec_frame *rec = NULL;
+    while (rec == NULL) {
+        if (context == NULL) {
+            RETURN_EMPTY_ARRAY();
+        }
+        oxphp_dec_stack *stack = oxphp_dec_stack_of(context);
+        if (stack != NULL && stack->id == ctx->stack_id) {
+            rec = oxphp_dec_stack_find(stack, ctx->call);
+            if (rec == NULL) {
+                RETURN_EMPTY_ARRAY();
+            }
+        } else if (context->kind != zend_ce_fiber) {
+            RETURN_EMPTY_ARRAY();
+        } else {
+            context = zend_fiber_from_context(context)->caller;
+        }
     }
 
-    zend_execute_data *ex = (zend_execute_data *)dctx->execute_data;
+    zend_execute_data *ex = rec->execute_data;
     uint32_t argc = ZEND_CALL_NUM_ARGS(ex);
 
     array_init_size(return_value, argc);
@@ -11064,6 +11422,13 @@ PHP_FUNCTION(oxphp_register_decorator) {
         RETURN_FALSE;
     }
 
+    if (ce->ce_flags & ZEND_ACC_UNINSTANTIABLE) {
+        php_error_docref(NULL, E_WARNING,
+            "Class '%s' cannot be instantiated: a decorator must be a concrete class",
+            ZSTR_VAL(class_name));
+        RETURN_FALSE;
+    }
+
     /* Register with Rust registry via bridge */
     uint32_t targets = 0x07; /* ALL by default */
 
@@ -11101,8 +11466,11 @@ PHP_FUNCTION(oxphp_register_decorator) {
 /* {{{ Observer implementation */
 
 /* Helper: create and populate a Context object for PHP decorators */
-static void oxphp_create_decorator_context(zval *ctx_zval, oxphp_decorator_ctx_t *dctx, int for_after, zval *retval) {
+static void oxphp_create_decorator_context(zval *ctx_zval, oxphp_dec_frame *dctx, int for_after, zval *retval) {
     object_init_ex(ctx_zval, oxphp_decorator_context_ce);
+    oxphp_dec_ctx_object *ctx = oxphp_dec_ctx_from(Z_OBJ_P(ctx_zval));
+    ctx->stack_id = dctx->stack_id;
+    ctx->call = dctx->call;
 
     /* Build full target name */
     char target_buf[512];
@@ -11148,40 +11516,119 @@ static void oxphp_create_decorator_context(zval *ctx_zval, oxphp_decorator_ctx_t
     }
 }
 
+static inline bool oxphp_dec_is_exit(zend_object *ex)
+{
+    return zend_is_unwind_exit(ex) || zend_is_graceful_exit(ex);
+}
+
+/* Drops what user code left in EG(exception) while an exception of the call is
+ * set aside. EG(prev_exception) belongs to whoever saved an exception around
+ * this call (an autoload, zend_lookup_class_ex(), 8.4.28, 8.5.13), and
+ * zend_clear_exception() would release it. */
+static void oxphp_dec_drop_raised(void)
+{
+    zend_object *prev = EG(prev_exception);
+    EG(prev_exception) = NULL;
+    oxphp_discard_pending_exception();
+    EG(prev_exception) = prev;
+}
+
+/* Deletes a cached instance. Its destructor is user code, and what it throws has
+ * no call to go to: it is dropped. An exit() stands, and false says so. */
+static bool oxphp_dec_cache_del(zend_ulong key)
+{
+    zend_hash_index_del(&decorator_instance_cache_ht, key);
+    if (EG(exception)) {
+        if (oxphp_dec_is_exit(EG(exception))) {
+            return false;
+        }
+        oxphp_dec_drop_raised();
+    }
+    return true;
+}
+
+/* Drops the cached instances of ids forgotten since this thread last looked:
+ * the registry has no decorators left for them. False when a destructor called
+ * exit(). */
+static bool oxphp_dec_cache_sweep(void)
+{
+    uint32_t forgotten = __atomic_load_n(&oxphp_dec_forgotten, __ATOMIC_ACQUIRE);
+    if (forgotten == oxphp_dec_forgotten_seen) {
+        return true;
+    }
+    /* Before the destructors, which can come back here. */
+    oxphp_dec_forgotten_seen = forgotten;
+    oxphp_php_dec_count_fn_t count_fn = oxphp_bridge_get_php_decorator_count();
+    if (!count_fn) {
+        return true;
+    }
+    zend_ulong *keys = NULL;
+    uint32_t nkeys = 0;
+    zend_ulong key;
+    ZEND_HASH_FOREACH_NUM_KEY(&decorator_instance_cache_ht, key) {
+        if (count_fn((uintptr_t)(key >> 8)) == 0) {
+            keys = erealloc(keys, sizeof(*keys) * (nkeys + 1));
+            keys[nkeys++] = key;
+        }
+    } ZEND_HASH_FOREACH_END();
+    bool ok = true;
+    for (uint32_t i = 0; i < nkeys && ok; i++) {
+        ok = oxphp_dec_cache_del(keys[i]);
+    }
+    if (keys) {
+        efree(keys);
+    }
+    return ok;
+}
+
 /* Get or create the cached instance of the `attr_index`-th PHP decorator of
  * `fn_id`, constructed with the arguments of the attribute it was resolved
  * from. Returns a pointer into the cache, which a decorated call made by any
- * PHP code can grow: copy the zval before calling into PHP. */
+ * PHP code can grow: copy the zval before calling into PHP. NULL when the class
+ * is not found, and when its constructor threw, with the exception standing. */
 static zval *oxphp_get_cached_decorator(const char *class_name, uintptr_t fn_id,
                                          zend_function *decorated_func, uint32_t attr_index)
 {
     oxphp_dec_cache_ensure_init();
     zend_ulong key = oxphp_dec_cache_key(fn_id, attr_index);
+    size_t class_name_len = strlen(class_name);
 
-    /* Check if already cached — must match the expected class to defend
-     * against any hypothetical key collision. */
+    /* The class is checked because a later resolve of the same code and scope
+     * can put another decorator at this index (oxphp_register_decorator() run
+     * in between). */
     zval *existing = zend_hash_index_find(&decorator_instance_cache_ht, key);
     if (existing && Z_TYPE_P(existing) == IS_OBJECT) {
         zend_class_entry *existing_ce = Z_OBJCE_P(existing);
-        if (existing_ce && ZSTR_LEN(existing_ce->name) == strlen(class_name) &&
-            memcmp(ZSTR_VAL(existing_ce->name), class_name, strlen(class_name)) == 0) {
+        if (existing_ce && ZSTR_LEN(existing_ce->name) == class_name_len &&
+            memcmp(ZSTR_VAL(existing_ce->name), class_name, class_name_len) == 0) {
             return existing;
         }
-        /* Class mismatch — discard and recreate. */
-        zend_hash_index_del(&decorator_instance_cache_ht, key);
     }
 
-    /* Look up the decorator class */
-    zend_string *cls = zend_string_init(class_name, strlen(class_name), 0);
+    /* class_name is a thread-local buffer that the decorated calls a destructor,
+     * an autoloader or a constant expression below can make write over: read it
+     * from this copy until the attribute is found. */
+    zend_string *cls = zend_string_init(class_name, class_name_len, 0);
+
+    if ((existing && !oxphp_dec_cache_del(key)) || !oxphp_dec_cache_sweep()) {
+        zend_string_release(cls);
+        return NULL;
+    }
+
     zend_class_entry *ce = zend_lookup_class(cls);
-    zend_string_release(cls);
-    if (!ce) return NULL;
+    if (!ce) {
+        zend_string_release(cls);
+        return NULL;
+    }
 
     /* Create instance in a scratch zval, then insert into the HT. */
     zval scratch;
     ZVAL_UNDEF(&scratch);
     zval *cached = &scratch;
-    object_init_ex(cached, ce);
+    if (object_init_ex(cached, ce) != SUCCESS) {
+        zend_string_release(cls);
+        return NULL;
+    }
 
     /* attr_index is the decorator's place among this function's PHP
      * decorators; its attribute is addressed by scope and occurrence. */
@@ -11193,8 +11640,9 @@ static zval *oxphp_get_cached_decorator(const char *class_name, uintptr_t fn_id,
         HashTable *attrs = (attr_ref >> 32)
             ? (scope ? scope->attributes : NULL)
             : decorated_func->common.attributes;
-        attr = oxphp_bridge_lookup_nth_attribute(attrs, class_name, (uint32_t)attr_ref);
+        attr = oxphp_bridge_lookup_nth_attribute(attrs, ZSTR_VAL(cls), (uint32_t)attr_ref);
     }
+    zend_string_release(cls);
 
     /* Call constructor with attribute args if any */
     if (attr && attr->argc > 0) {
@@ -11268,11 +11716,19 @@ static zval *oxphp_get_cached_decorator(const char *class_name, uintptr_t fn_id,
     return zend_hash_index_update(&decorator_instance_cache_ht, key, cached);
 }
 
+/* Set once a function is found to have decorators: until then no code is worth
+ * telling the registry about when it is freed. */
+static zend_atomic_bool oxphp_dec_any_resolved;
+
 static zend_observer_fcall_handlers oxphp_decorator_observer_init(
     zend_execute_data *execute_data
 ) {
     zend_function *func = execute_data->func;
-    if (!func || func->type != ZEND_USER_FUNCTION) {
+    /* Not the top-level code of a file or of eval(), which has no name: the
+     * engine gives it the scope of the method that includes it
+     * (ZEND_INCLUDE_OR_EVAL, 8.4.28, 8.5.13), and that class's decorators are
+     * for its methods. */
+    if (!func || func->type != ZEND_USER_FUNCTION || !func->common.function_name) {
         return (zend_observer_fcall_handlers){NULL, NULL};
     }
 
@@ -11328,6 +11784,7 @@ static zend_observer_fcall_handlers oxphp_decorator_observer_init(
     if (!fn_id) {
         return (zend_observer_fcall_handlers){NULL, NULL};
     }
+    zend_atomic_bool_store(&oxphp_dec_any_resolved, true);
 
     return (zend_observer_fcall_handlers){
         oxphp_decorator_begin,
@@ -11335,226 +11792,288 @@ static zend_observer_fcall_handlers oxphp_decorator_observer_init(
     };
 }
 
-static void oxphp_decorator_begin(zend_execute_data *execute_data) {
-    oxphp_decorator_ctx_t *dctx = oxphp_decorator_ctx_push();
-    if (!dctx) {
-        /* Stack overflow: more than OXPHP_DECORATOR_CTX_STACK_MAX levels of
-         * nested decorated calls. Fail loud instead of silently reusing the
-         * top slot and corrupting outer frames' context. The matching end()
-         * (always called — see oxphp_decorator_end) unwinds the depth. */
-        zend_throw_exception_ex(oxphp_decorator_stack_overflow_ce, 0,
-            "Decorator context stack overflow: more than %d levels of "
-            "nested decorated calls", OXPHP_DECORATOR_CTX_STACK_MAX);
-        oxphp_force_exception_on_current_frame();
+/* The registry forgets the ids of code once the engine frees it, so that new
+ * code given the same address is resolved afresh rather than handed the freed
+ * code's decorators and instances. Called once per op_array, when the last
+ * reference to its code goes (destroy_op_array(), 8.4.28, 8.5.13); code in
+ * OPcache's shared memory is never freed. */
+static void oxphp_decorator_op_array_dtor(zend_op_array *op_array)
+{
+    if (!zend_atomic_bool_load(&oxphp_dec_any_resolved)) {
         return;
     }
-    zend_function *func = execute_data->func;
+    oxphp_decorator_forget_fn_t forget = oxphp_bridge_get_decorator_forget();
+    if (forget) {
+        forget((uintptr_t)op_array->opcodes, oxphp_dec_retire);
+    }
+}
 
+/* Calls after() on the PHP decorators of `rec` whose before() ran, innermost
+ * first. `retval` is the call's result, NULL when it has none. None for a call
+ * that exit() or a fiber's destruction unwinds.
+ *
+ * With an exception in flight — the call threw, or it was refused — each after()
+ * runs with it set aside in the record, where a recovery from a fatal error in
+ * after() finds it, and what an after() throws is dropped: the caller is owed
+ * the exception it was going to get. Dropping one moves the frame's opline to
+ * where that one was thrown, in after()'s code (zend_clear_exception(), 8.4.28,
+ * 8.5.13), and a backtrace the next after() takes would show that line for this
+ * call: the frame gets its opline back. An exit() in after() is not dropped: it
+ * replaces the exception. On a normal return, an exception from after() is the
+ * call's: it propagates, and the decorators outside skip their after(). */
+static void oxphp_decorator_dispatch_after(oxphp_dec_frame *rec, zval *retval)
+{
+    if (rec->php_done == 0) {
+        return;
+    }
+    zend_object *in_flight = EG(exception);
+    if (in_flight && oxphp_dec_is_exit(in_flight)) {
+        return;
+    }
+
+    zend_execute_data *frame = EG(current_execute_data);
+    const zend_op *frame_opline = NULL;
+    const zend_op *frame_throw_opline = NULL;
+    if (in_flight) {
+        frame_opline = frame->opline;
+        frame_throw_opline = EG(opline_before_exception);
+        rec->set_aside = in_flight;
+        EG(exception) = NULL;
+    }
+
+    zval ctx_zval;
+    oxphp_create_decorator_context(&ctx_zval, rec, 1, retval);
+
+    for (uint32_t i = rec->php_done; i-- > 0; ) {
+        if (rec->php_skipped[i / 64] & (UINT64_C(1) << (i % 64))) {
+            continue;
+        }
+        zval *cached = zend_hash_index_find(&decorator_instance_cache_ht,
+                                            oxphp_dec_cache_key(rec->fn_id, i));
+        if (!cached || Z_TYPE_P(cached) != IS_OBJECT) {
+            continue;
+        }
+
+        /* Own a copy — after() may resize the cache and invalidate this bucket
+         * pointer. */
+        zval instance;
+        ZVAL_COPY(&instance, cached);
+        zval after_ret;
+        ZVAL_UNDEF(&after_ret);
+        zend_call_method_with_1_params(Z_OBJ(instance), Z_OBJCE(instance),
+                                       NULL, "after", &after_ret, &ctx_zval);
+        zval_ptr_dtor(&after_ret);
+        zval_ptr_dtor(&instance);
+
+        if (EG(exception)) {
+            if (!in_flight) {
+                break;
+            }
+            if (oxphp_dec_is_exit(EG(exception))) {
+                rec->set_aside = NULL;
+                OBJ_RELEASE(in_flight);
+                in_flight = NULL;
+                break;
+            }
+            oxphp_dec_drop_raised();
+            frame->opline = frame_opline;
+            EG(opline_before_exception) = frame_throw_opline;
+        }
+    }
+
+    zval_ptr_dtor(&ctx_zval);
+
+    if (in_flight) {
+        /* The context's release above is user code too (a destructor of what
+         * getResult() handed out). */
+        if (EG(exception)) {
+            oxphp_dec_drop_raised();
+            frame->opline = frame_opline;
+            EG(opline_before_exception) = frame_throw_opline;
+        }
+        rec->set_aside = NULL;
+        EG(exception) = in_flight;
+    }
+}
+
+static void oxphp_decorator_begin(zend_execute_data *execute_data) {
+    const zend_op *entry_opline = execute_data->opline;
+    /* A call entered with an exception in flight — a generator resumed by
+     * Generator::throw(), a callable zend_call_function() pushes although
+     * resolving it threw — is already unwinding: nothing to run before() for or
+     * to refuse. */
+    zend_executor_globals *eg = OXPHP_DEC_EG();
+    bool unwinding = eg->exception != NULL;
+
+    oxphp_dec_stack *stack = oxphp_dec_stack_current(eg, true);
+    if (UNEXPECTED(stack == NULL)) {
+        return;
+    }
+    if (stack->depth >= OXPHP_DEC_FRAMES_MAX) {
+        if (!unwinding) {
+            zend_throw_exception_ex(oxphp_decorator_stack_overflow_ce, 0,
+                "Decorator context stack overflow: more than %d levels of "
+                "nested decorated calls", OXPHP_DEC_FRAMES_MAX);
+            oxphp_decorator_refuse(execute_data, entry_opline);
+        }
+        return;
+    }
+
+    zend_function *func = execute_data->func;
+    oxphp_dec_frame *rec = oxphp_dec_push(stack);
+    rec->execute_data = execute_data;
+    rec->stack_id = stack->id;
+    rec->call = ++stack->calls;
     /* func may be any copy of the function init resolved (`f(...)`, another
      * closure object of the same declaration): they share the run-time cache
      * these handlers live in, and the code and scope, but not the address
      * (zend_create_closure_ex, PHP 8.4-8.6). */
     oxphp_decorator_fn_id_fn_t fn_id_fn = oxphp_bridge_get_decorator_fn_id();
-    dctx->fn_id = fn_id_fn
+    rec->fn_id = fn_id_fn
         ? fn_id_fn((uintptr_t)func->op_array.opcodes, (uintptr_t)func->common.scope)
         : 0;
-    dctx->target = func->common.function_name ? ZSTR_VAL(func->common.function_name) : "";
-    dctx->class_name = func->common.scope ? ZSTR_VAL(func->common.scope->name) : NULL;
-    dctx->object_id = (Z_TYPE(execute_data->This) == IS_OBJECT)
+    rec->target = func->common.function_name ? ZSTR_VAL(func->common.function_name) : "";
+    rec->class_name = func->common.scope ? ZSTR_VAL(func->common.scope->name) : NULL;
+    rec->object_id = (Z_TYPE(execute_data->This) == IS_OBJECT)
         ? Z_OBJ(execute_data->This)->handle : 0;
-    dctx->execute_data = execute_data;
-    dctx->decorator_count = 0;
+    rec->php_done = 0;
+    rec->php_skipped[0] = 0;
+    rec->php_skipped[1] = 0;
+    rec->rust_begun = 0;
+    rec->refused = false;
+    rec->set_aside = NULL;
+    rec->timestamp_ns = oxphp_dec_now_ns();
 
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    dctx->timestamp_ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
-
-    /* Dispatch to Rust decorators */
     oxphp_decorator_begin_fn_t begin_fn = oxphp_bridge_get_decorator_begin();
     if (begin_fn) {
-        int action = begin_fn(dctx->fn_id, dctx->target, dctx->class_name,
-                              dctx->object_id, dctx->timestamp_ns);
+        int action = begin_fn(rec->fn_id, rec->target, rec->class_name,
+                              rec->object_id, rec->timestamp_ns,
+                              rec->rust_tokens, OXPHP_DECORATOR_RUST_MAX, &rec->rust_begun);
         if (action != 0) {
-            size_t reason_len;
-            const char *reason = oxphp_bridge_get_decorator_reject_reason(&reason_len);
-            zend_throw_exception(oxphp_decorator_rejected_ce,
-                reason_len > 0 ? reason : "Decorator rejected", 0);
+            rec->refused = true;
+            if (!unwinding) {
+                size_t reason_len;
+                const char *reason = oxphp_bridge_get_decorator_reject_reason(&reason_len);
+                zend_throw_exception(oxphp_decorator_rejected_ce,
+                    reason_len > 0 ? reason : "Decorator rejected", 0);
+                oxphp_decorator_refuse(execute_data, entry_opline);
+            }
             oxphp_bridge_clear_decorator_reject_reason();
-            oxphp_force_exception_on_current_frame();
             return;
         }
     }
+    if (unwinding) {
+        return;
+    }
 
-    /* Dispatch to PHP decorators: call before() on cached instances */
-    {
-        oxphp_php_dec_count_fn_t count_fn = oxphp_bridge_get_php_decorator_count();
-        oxphp_php_dec_class_fn_t class_fn = oxphp_bridge_get_php_decorator_class();
-
-        if (count_fn && class_fn) {
-            uint32_t php_count = count_fn(dctx->fn_id);
-
-            for (uint32_t i = 0; i < php_count; i++) {
-                const char *cls = class_fn(dctx->fn_id, i);
-                if (!cls) continue;
-
-                zval *dec_instance = oxphp_get_cached_decorator(cls, dctx->fn_id, func, i);
-                if (!dec_instance) continue;
-
-                /* before() below runs arbitrary PHP that may instantiate more
-                 * decorators and resize decorator_instance_cache_ht, which
-                 * reallocates its arData and invalidates this bucket pointer.
-                 * Hold an owned copy (refcount-bumped) so the instance survives
-                 * a resize for the duration of the call. */
-                zval dec_local;
-                ZVAL_COPY(&dec_local, dec_instance);
-
-                /* Create context for before() */
-                zval ctx_zval;
-                oxphp_create_decorator_context(&ctx_zval, dctx, 0, NULL);
-
-                /* Call $dec->before($ctx) */
-                zval retval;
-                ZVAL_UNDEF(&retval);
-                zend_call_method_with_1_params(
-                    Z_OBJ_P(&dec_local), Z_OBJCE_P(&dec_local),
-                    NULL, "before", &retval, &ctx_zval);
-                zval_ptr_dtor(&retval);
-                zval_ptr_dtor(&ctx_zval);
-                zval_ptr_dtor(&dec_local);
-
-                if (EG(exception)) {
-                    /* Cleanup: call after() on previously-succeeded decorators in reverse */
-                    zval cleanup_ctx;
-                    oxphp_create_decorator_context(&cleanup_ctx, dctx, 0, NULL);
-                    for (int j = (int)dctx->decorator_count - 1; j >= 0; j--) {
-                        const char *prev_cls = class_fn(dctx->fn_id, (uint32_t)j);
-                        if (!prev_cls) continue;
-                        zend_ulong prev_key = oxphp_dec_cache_key(dctx->fn_id, (uint32_t)j);
-                        zval *prev_cached = zend_hash_index_find(
-                            &decorator_instance_cache_ht, prev_key);
-                        if (!prev_cached || Z_TYPE_P(prev_cached) != IS_OBJECT) continue;
-
-                        /* Own a copy — after() may resize the cache and
-                         * invalidate this bucket pointer (see before()). */
-                        zval prev_local;
-                        ZVAL_COPY(&prev_local, prev_cached);
-
-                        zval cleanup_ret;
-                        ZVAL_UNDEF(&cleanup_ret);
-                        /* Save and clear exception to allow after() to run */
-                        zend_object *saved_exception = EG(exception);
-                        EG(exception) = NULL;
-                        zend_call_method_with_1_params(
-                            Z_OBJ_P(&prev_local),
-                            Z_OBJCE_P(&prev_local),
-                            NULL, "after", &cleanup_ret, &cleanup_ctx);
-                        zval_ptr_dtor(&cleanup_ret);
-                        zval_ptr_dtor(&prev_local);
-                        /* Restore original exception */
-                        if (EG(exception) && saved_exception) {
-                            /* Discard cleanup exception, keep original. Drained:
-                             * its destructor can throw in its turn, and one left
-                             * standing would take the original's place. */
-                            oxphp_discard_pending_exception();
-                        }
-                        if (!EG(exception)) {
-                            EG(exception) = saved_exception;
-                        }
-                    }
-                    zval_ptr_dtor(&cleanup_ctx);
-                    oxphp_force_exception_on_current_frame();
-                    return;
-                }
-
-                dctx->decorator_count++;
+    oxphp_php_dec_count_fn_t count_fn = oxphp_bridge_get_php_decorator_count();
+    oxphp_php_dec_class_fn_t class_fn = oxphp_bridge_get_php_decorator_class();
+    if (!count_fn || !class_fn) {
+        return;
+    }
+    uint32_t php_count = count_fn(rec->fn_id);
+    for (uint32_t i = 0; i < php_count; i++) {
+        const char *cls = class_fn(rec->fn_id, i);
+        zval *dec_instance = cls ? oxphp_get_cached_decorator(cls, rec->fn_id, func, i) : NULL;
+        if (!dec_instance) {
+            if (EG(exception)) {
+                /* Creating it threw (an autoloader, the constructor) or exited:
+                 * this decorator never ran before(). */
+                break;
             }
+            rec->php_skipped[i / 64] |= UINT64_C(1) << (i % 64);
+            rec->php_done = i + 1;
+            continue;
         }
+
+        /* before() below runs arbitrary PHP that may instantiate more
+         * decorators and resize decorator_instance_cache_ht, which
+         * reallocates its arData and invalidates this bucket pointer.
+         * Hold an owned copy (refcount-bumped) so the instance survives
+         * a resize for the duration of the call. */
+        zval dec_local;
+        ZVAL_COPY(&dec_local, dec_instance);
+
+        zval ctx_zval;
+        oxphp_create_decorator_context(&ctx_zval, rec, 0, NULL);
+
+        zval retval;
+        ZVAL_UNDEF(&retval);
+        zend_call_method_with_1_params(
+            Z_OBJ_P(&dec_local), Z_OBJCE_P(&dec_local),
+            NULL, "before", &retval, &ctx_zval);
+        zval_ptr_dtor(&retval);
+        zval_ptr_dtor(&ctx_zval);
+        zval_ptr_dtor(&dec_local);
+
+        if (EG(exception)) {
+            break;
+        }
+        rec->php_done = i + 1;
+    }
+
+    if (eg->exception) {
+        /* Refused by a before() that threw or by creating a decorator: the
+         * decorators whose before() ran get after() as cleanup. */
+        rec->refused = true;
+        oxphp_decorator_dispatch_after(rec, NULL);
+        oxphp_decorator_refuse(execute_data, entry_opline);
     }
 }
 
 static void oxphp_decorator_end(zend_execute_data *execute_data, zval *retval) {
-    oxphp_decorator_ctx_t *dctx = oxphp_decorator_ctx_peek();
-    if (!dctx) {
-        /* peek() is NULL either at depth underflow (no-op pop) or for an
-         * overflow frame whose begin() threw StackOverflowException without
-         * pushing — unwind the depth counter so begin/end stay balanced. */
-        oxphp_decorator_ctx_pop();
+    zend_executor_globals *eg = OXPHP_DEC_EG();
+    oxphp_dec_stack *stack = oxphp_dec_stack_current(eg, false);
+    if (stack == NULL) {
         return;
     }
+    /* Newest first. Records above this call's are of calls that get no end of
+     * their own: a bailout went past them. None for a call whose begin did not
+     * record it (nesting past the limit). */
+    uint32_t index = stack->depth;
+    oxphp_dec_frame *rec = NULL;
+    while (index > 0) {
+        oxphp_dec_frame *candidate = oxphp_dec_frame_at(stack, index - 1);
+        if (candidate->execute_data == execute_data) {
+            rec = candidate;
+            break;
+        }
+        index--;
+    }
+    if (rec == NULL) {
+        return;
+    }
+    oxphp_dec_drop_above(stack, index);
 
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    uint64_t now_ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
-    uint64_t elapsed_ns = now_ns - dctx->timestamp_ns;
+    /* The engine empties its chain of observed frames before it walks it to end
+     * the calls a bailout abandoned (zend_observer_fcall_end_all(), 8.4.28,
+     * 8.5.13): on a return or a throw this call is the chain's head. An
+     * abandoned call has no result and no exception; it failed, and no PHP
+     * code runs for it — the walk runs on a dying fiber or in a shutdown that
+     * has no bailout address. */
+    bool abandoned = eg->current_observed_frame == NULL;
+    uint64_t elapsed_ns = oxphp_dec_now_ns() - rec->timestamp_ns;
     /* exit() and a fiber ended while suspended unwind the frame with an engine
      * object that is not a Throwable (UnwindExit, GracefulExit), and the call
      * counts as finished. A memory_limit overrun unwinds it with UnwindExit too,
      * and ZEND_HAS_OOM() tells the two apart. That state belongs to the thread,
      * not to the call: while it is set, any such unwind counts as failed.
      * SYNC: php-src/Zend/zend_alloc.c zend_handle_delayed_oom() */
-    zend_object *ex = EG(exception);
-    int success = !ex
-        || ((zend_is_unwind_exit(ex) || zend_is_graceful_exit(ex)) && !ZEND_HAS_OOM());
+    zend_object *ex = abandoned ? NULL : eg->exception;
+    int success = !abandoned && (!ex || (oxphp_dec_is_exit(ex) && !ZEND_HAS_OOM()));
 
-    /* Dispatch to Rust decorators (reverse order handled in Rust) */
-    oxphp_decorator_end_fn_t end_fn = oxphp_bridge_get_decorator_end();
-    if (end_fn) {
-        const char *exc_class = NULL;
-        char *exc_msg = NULL, *exc_trace = NULL;
-        size_t exc_class_len = 0, exc_msg_len = 0, exc_trace_len = 0;
-        if (!success && EG(exception)) {
-            oxphp_exception_capture(EG(exception), &exc_class, &exc_class_len,
-                                    &exc_msg, &exc_msg_len, &exc_trace, &exc_trace_len);
-        }
-        end_fn(dctx->fn_id, elapsed_ns, success, exc_class, exc_class_len,
-               exc_msg, exc_msg_len, exc_trace, exc_trace_len);
-        free(exc_msg);   /* free(NULL) is safe */
-        free(exc_trace);
+    oxphp_dec_end_rust(rec, elapsed_ns, success, ex);
+    /* A fatal in after() leaves this record in place, and the engine then ends
+     * the call again, as abandoned. */
+    rec->rust_begun = 0;
+
+    if (!abandoned && !rec->refused) {
+        oxphp_decorator_dispatch_after(rec,
+            !ex && retval && Z_TYPE_P(retval) != IS_UNDEF ? retval : NULL);
     }
 
-    /* Dispatch to PHP decorators in reverse order: call after() */
-    {
-        oxphp_php_dec_count_fn_t count_fn = oxphp_bridge_get_php_decorator_count();
-        oxphp_php_dec_class_fn_t class_fn = oxphp_bridge_get_php_decorator_class();
-
-        if (count_fn && class_fn && dctx->decorator_count > 0) {
-            /* Create context with result for after() */
-            zval ctx_zval;
-            int has_result = success && retval && Z_TYPE_P(retval) != IS_UNDEF;
-            oxphp_create_decorator_context(&ctx_zval, dctx, has_result, retval);
-
-            for (int i = (int)dctx->decorator_count - 1; i >= 0; i--) {
-                const char *cls = class_fn(dctx->fn_id, (uint32_t)i);
-                if (!cls) continue;
-
-                zend_ulong key = oxphp_dec_cache_key(dctx->fn_id, (uint32_t)i);
-                zval *cached = zend_hash_index_find(
-                    &decorator_instance_cache_ht, key);
-                if (!cached || Z_TYPE_P(cached) != IS_OBJECT) continue;
-
-                /* Own a copy — after() may resize the cache and invalidate
-                 * this bucket pointer (see before()). */
-                zval cached_local;
-                ZVAL_COPY(&cached_local, cached);
-
-                zval after_ret;
-                ZVAL_UNDEF(&after_ret);
-                zend_call_method_with_1_params(
-                    Z_OBJ_P(&cached_local),
-                    Z_OBJCE_P(&cached_local),
-                    NULL, "after", &after_ret, &ctx_zval);
-                zval_ptr_dtor(&after_ret);
-                zval_ptr_dtor(&cached_local);
-
-                /* If after() throws, stop dispatching remaining decorators */
-                if (EG(exception)) break;
-            }
-
-            zval_ptr_dtor(&ctx_zval);
-        }
-    }
-
-    oxphp_decorator_ctx_pop();
+    oxphp_dec_orphan(rec);
+    stack->depth = index - 1;
 }
 /* }}} */
 
@@ -12562,6 +13081,7 @@ static zend_extension oxphp_entry_check_extension = {
     .URL = "https://github.com/oxphp/oxphp",
     .copyright = "Copyright (c) OxPHP",
     .startup = oxphp_entry_check_startup,
+    .op_array_dtor = oxphp_decorator_op_array_dtor,
     .resource_number = -1,
 };
 
@@ -13857,7 +14377,9 @@ PHP_MINIT_FUNCTION(oxphp_sapi)
         oxphp_decorator_context_ce = zend_register_internal_class(&tmp_ce);
         oxphp_decorator_context_ce->ce_flags |= ZEND_ACC_FINAL | ZEND_ACC_NOT_SERIALIZABLE;
         memcpy(&oxphp_decorator_context_handlers, &std_object_handlers, sizeof(zend_object_handlers));
+        oxphp_decorator_context_handlers.offset = XtOffsetOf(oxphp_dec_ctx_object, std);
         oxphp_decorator_context_handlers.clone_obj = NULL;
+        oxphp_decorator_context_ce->create_object = oxphp_dec_ctx_create;
         oxphp_decorator_context_ce->default_object_handlers = &oxphp_decorator_context_handlers;
 
         /* Declare public properties with string defaults */
@@ -13890,6 +14412,11 @@ PHP_MINIT_FUNCTION(oxphp_sapi)
 
     /* Register decorator observer */
     zend_observer_fcall_register(oxphp_decorator_observer_init);
+    oxphp_dec_fiber_slot = zend_get_resource_handle("oxphp decorators");
+    if (oxphp_dec_fiber_slot >= 0) {
+        zend_observer_fiber_init_register(oxphp_dec_fiber_init);
+    }
+    zend_observer_fiber_destroy_register(oxphp_dec_fiber_destroy);
 
     zend_observer_fcall_register(oxphp_uncaught_exception_observer_init);
 
@@ -14053,18 +14580,6 @@ PHP_RINIT_FUNCTION(oxphp_sapi)
 
     oxphp_cancel_delivered_outside_fiber = OXPHP_UNWOUND_NONE;
 
-    /* Mark the decorator instance cache uninitialized so the first decorator
-     * of this request re-creates it in fresh request-scoped memory.
-     * The HashTable is allocated non-persistent (its arData lives in the Zend
-     * MM request arena), so php_request_shutdown of the *previous* request
-     * freed arData — but the __thread `initialized` flag persists across
-     * requests. Without this reset, ensure_init() would skip re-init and
-     * zend_hash_index_find() would dereference the freed arData (a
-     * use-after-free that crashes under amd64 heap reuse, stays latent on
-     * arm64). RSHUTDOWN still runs zend_hash_clean() to dtor cached instances
-     * while they are valid; this only forces a fresh table next request. */
-    decorator_instance_cache_initialized = 0;
-
     oxphp_pool_statics_activate();
 
     return SUCCESS;
@@ -14085,6 +14600,10 @@ PHP_RSHUTDOWN_FUNCTION(oxphp_sapi)
 
     oxphp_curl_members_destroy();
     oxphp_redis_binds_destroy();
+
+    /* Before the executor's shutdown frees the code that the decorators of
+     * those calls are found by. */
+    oxphp_dec_stacks_end();
 
     /* Clear decorator instance cache — zvals are dtor'd by the HT's
      * registered destructor, we just need to empty the table. */
@@ -14129,6 +14648,26 @@ ZEND_MODULE_POST_ZEND_DEACTIVATE_D(oxphp_sapi)
      * one — PHP holds a reference of its own to each object it left in the
      * store, so that they show up as leaks — see oxphp_worker_singleton. */
     ZVAL_UNDEF(&oxphp_worker_singleton);
+
+    /* Forget, never destroy: the instances were released in RSHUTDOWN, or are
+     * ones a decorated call made after it created (a session save handler), and
+     * the table's memory goes with the heap reset. So do the set-aside
+     * exceptions the executor's shutdown has freed with every other object. */
+    decorator_instance_cache_initialized = 0;
+    /* Calls a fatal error abandoned after RSHUTDOWN (a session save handler)
+     * are ended too, without Rust decorators of code the executor has freed.
+     * Before the orphans are forgotten: this walk adds the exceptions of those
+     * calls to them. */
+    oxphp_dec_stacks_end();
+    oxphp_dec_orphan_count = 0;
+    while (oxphp_dec_stacks != NULL) {
+        oxphp_dec_stack_free(oxphp_dec_stacks);
+    }
+    if (oxphp_dec_stacks_by_context != NULL) {
+        zend_hash_destroy(oxphp_dec_stacks_by_context);
+        FREE_HASHTABLE(oxphp_dec_stacks_by_context);
+        oxphp_dec_stacks_by_context = NULL;
+    }
 
     /* Again, for a setlocale() from PHP code that ran after RSHUTDOWN reset the
      * locale — a session save handler — so that it ends with the request. */

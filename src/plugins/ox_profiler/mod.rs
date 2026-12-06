@@ -400,6 +400,13 @@ impl Plugin for ProfilerPlugin {
                     call.ret_str(&labels);
                     Ok(())
                 })?;
+            ctx.function("OxPHP\\Test\\decorator_outcomes")
+                .returns(PhpType::String)
+                .handler(|call: &mut crate::bridge::call::NativeCall| {
+                    let outcomes = crate::profiling::decorators::drain_test_decorator_outcomes();
+                    call.ret_str(&outcomes);
+                    Ok(())
+                })?;
         }
 
         if !self.enabled {

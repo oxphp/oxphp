@@ -67,8 +67,9 @@ pub fn pop_frame() -> Option<HookFrame> {
 /// with a suspended fiber — so the frames have to travel with it too. Left
 /// behind, the stack would hold two requests' frames in one LIFO, and the
 /// `after_callback` of a request admitted into the suspension window would
-/// close its own DB span against an id the parked request minted — see
-/// `take_decorator_span_ids` for why the two numberings collide.
+/// close its own DB span against an id the parked request minted: both
+/// contexts number their spans from 1, and `pop` closes whichever span wears
+/// the number it is given.
 pub fn take_hook_frames() -> Vec<HookFrame> {
     HOOK_FRAMES.with(|frames| std::mem::take(&mut *frames.borrow_mut()))
 }

@@ -228,15 +228,6 @@ struct FiberTlsSlot {
     /// overwritten by every request the worker admits in between.
     #[cfg(feature = "php")]
     profiling_was_active: bool,
-    /// This request's open `#[SlowThreshold]` and `#[MemoryThreshold]` start
-    /// marks (`SLOW_STARTS`, `MEM_STARTS`). LIFOs again, and paired with calls
-    /// that are still on this request's PHP stack — a neighbour popping one
-    /// would measure the whole suspension as the duration, or the whole
-    /// suspension's allocations as the growth, of a call it never made.
-    #[cfg(feature = "php")]
-    slow_starts: Vec<std::time::Instant>,
-    #[cfg(feature = "php")]
-    mem_starts: Vec<i64>,
 }
 
 thread_local! {
@@ -262,8 +253,6 @@ pub fn save_fiber_tls(fiber_id: u64) {
         let request_data = super::sapi::take_request_data();
         let profiling = crate::profiling::take_profiling_context();
         let profiling_was_active = super::sapi::take_profiling_was_active();
-        let slow_starts = crate::profiling::decorators::take_slow_starts();
-        let mem_starts = crate::profiling::decorators::take_mem_starts();
         FIBER_TLS_SLOTS.with(|slots| {
             slots.borrow_mut().insert(
                 fiber_id,
@@ -277,8 +266,6 @@ pub fn save_fiber_tls(fiber_id: u64) {
                     request_data,
                     profiling,
                     profiling_was_active,
-                    slow_starts,
-                    mem_starts,
                 },
             );
         });
@@ -310,8 +297,6 @@ pub fn restore_fiber_tls(fiber_id: u64) {
             super::sapi::restore_request_data(slot.request_data);
             crate::profiling::restore_profiling_context(slot.profiling);
             super::sapi::restore_profiling_was_active(slot.profiling_was_active);
-            crate::profiling::decorators::restore_slow_starts(slot.slow_starts);
-            crate::profiling::decorators::restore_mem_starts(slot.mem_starts);
         }
     }
     crate::plugin::php_thread::installed().fiber_resumed(fiber_id);
@@ -529,10 +514,6 @@ mod tests {
             profiling: None,
             #[cfg(feature = "php")]
             profiling_was_active: false,
-            #[cfg(feature = "php")]
-            slow_starts: Vec::new(),
-            #[cfg(feature = "php")]
-            mem_starts: Vec::new(),
         };
         FIBER_TLS_SLOTS.with(|slots| {
             slots.borrow_mut().insert(1, slot1);
@@ -562,10 +543,6 @@ mod tests {
             profiling: None,
             #[cfg(feature = "php")]
             profiling_was_active: false,
-            #[cfg(feature = "php")]
-            slow_starts: Vec::new(),
-            #[cfg(feature = "php")]
-            mem_starts: Vec::new(),
         };
         FIBER_TLS_SLOTS.with(|slots| {
             slots.borrow_mut().insert(2, slot2);
@@ -627,10 +604,6 @@ mod tests {
             profiling: None,
             #[cfg(feature = "php")]
             profiling_was_active: false,
-            #[cfg(feature = "php")]
-            slow_starts: Vec::new(),
-            #[cfg(feature = "php")]
-            mem_starts: Vec::new(),
         };
         FIBER_TLS_SLOTS.with(|slots| {
             slots.borrow_mut().insert(42, slot);

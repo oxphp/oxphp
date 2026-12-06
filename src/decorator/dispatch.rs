@@ -36,6 +36,7 @@ pub fn install_bridge_callbacks(registry: Arc<DecoratorRegistry>) {
         crate::bridge::ffi::oxphp_bridge_set_decorator_fn_id(Some(fn_id_callback));
         crate::bridge::ffi::oxphp_bridge_set_decorator_begin(Some(begin_callback));
         crate::bridge::ffi::oxphp_bridge_set_decorator_end(Some(end_callback));
+        crate::bridge::ffi::oxphp_bridge_set_decorator_forget(Some(forget_callback));
         crate::bridge::ffi::oxphp_bridge_set_php_decorator_count(Some(
             php_decorator_count_callback,
         ));
@@ -102,21 +103,51 @@ extern "C" fn fn_id_callback(code: usize, scope: usize) -> usize {
     get_registry().fn_id(code, scope)
 }
 
-/// Called by observer begin — dispatch on_begin to Rust decorators (in attribute order).
-/// Returns 0=Continue, 1=Reject.
+/// Called when the engine frees `code`: forgets its ids and hands each to
+/// `retired`, on the calling thread, with no registry lock held.
 #[allow(dead_code)]
+extern "C" fn forget_callback(code: usize, retired: Option<extern "C" fn(fn_id: usize)>) {
+    let ids = get_registry().forget_code(code);
+    if let Some(retired) = retired {
+        for id in ids {
+            retired(id);
+        }
+    }
+}
+
+/// Called by observer begin — dispatch on_begin to Rust decorators in
+/// attribute order, until one rejects the call. Writes each one's per-call
+/// value into `tokens` and how many began, the rejecting one included, into
+/// `*begun`; decorators past `tokens_cap` take no part. Returns 0=Continue,
+/// 1=Reject.
+///
+/// # Safety
+/// `target` is a valid C string, `class_name` one or null, `tokens` points to
+/// `tokens_cap` writable values and `begun` to one.
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
 unsafe extern "C" fn begin_callback(
     fn_id: usize,
     target: *const c_char,
     class_name: *const c_char,
     object_id: u64,
     timestamp_ns: u64,
+    tokens: *mut u64,
+    tokens_cap: u32,
+    begun: *mut u32,
 ) -> c_int {
+    *begun = 0;
     let registry = get_registry();
     let resolved = match registry.get_resolved(fn_id) {
         Some(r) => r,
         None => return 0,
     };
+    if !resolved
+        .iter()
+        .any(|d| matches!(d, ResolvedDecorator::Rust(_)))
+    {
+        return 0;
+    }
 
     let target_str: Arc<str> = Arc::from(CStr::from_ptr(target).to_str().unwrap_or(""));
     let class_str = if class_name.is_null() {
@@ -146,26 +177,35 @@ unsafe extern "C" fn begin_callback(
         timestamp_ns,
     };
 
-    for dec in resolved.iter() {
-        if let ResolvedDecorator::Rust(ref decorator) = dec {
-            match decorator.on_begin(&ctx) {
-                DecoratorAction::Continue => {}
-                DecoratorAction::Reject(reason) => {
-                    let bytes = reason.as_bytes();
-                    crate::bridge::ffi::oxphp_bridge_set_decorator_reject_reason(
-                        bytes.as_ptr() as *const c_char,
-                        bytes.len(),
-                    );
-                    return 1;
-                }
-            }
+    let tokens = std::slice::from_raw_parts_mut(tokens, tokens_cap as usize);
+    let rust = resolved.iter().filter_map(|d| match d {
+        ResolvedDecorator::Rust(decorator) => Some(decorator),
+        ResolvedDecorator::Php { .. } => None,
+    });
+    for (slot, decorator) in tokens.iter_mut().zip(rust) {
+        *slot = 0;
+        let action = decorator.on_begin(&ctx, slot);
+        *begun += 1;
+        if let DecoratorAction::Reject(reason) = action {
+            let bytes = reason.as_bytes();
+            crate::bridge::ffi::oxphp_bridge_set_decorator_reject_reason(
+                bytes.as_ptr() as *const c_char,
+                bytes.len(),
+            );
+            return 1;
         }
     }
     0
 }
 
-/// Called by observer end — dispatch on_end to Rust decorators (in reverse order).
+/// Called by observer end — dispatch on_end, in reverse order, to the first
+/// `begun` Rust decorators, each with the value its on_begin wrote.
+///
+/// # Safety
+/// The exception strings are null or valid for their lengths, and `tokens`
+/// points to `begun` values.
 #[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
 unsafe extern "C" fn end_callback(
     fn_id: usize,
     elapsed_ns: u64,
@@ -176,7 +216,12 @@ unsafe extern "C" fn end_callback(
     exception_message_len: usize,
     exception_stacktrace: *const c_char,
     exception_stacktrace_len: usize,
+    tokens: *const u64,
+    begun: u32,
 ) {
+    if begun == 0 {
+        return;
+    }
     let registry = get_registry();
     let resolved = match registry.get_resolved(fn_id) {
         Some(r) => r,
@@ -205,10 +250,17 @@ unsafe extern "C" fn end_callback(
         timestamp_ns: 0,
     };
 
-    // Reverse order — stack semantics
+    let tokens = std::slice::from_raw_parts(tokens, begun as usize);
+    let mut index = resolved
+        .iter()
+        .filter(|d| matches!(d, ResolvedDecorator::Rust(_)))
+        .count();
     for dec in resolved.iter().rev() {
-        if let ResolvedDecorator::Rust(ref decorator) = dec {
-            decorator.on_end(&ctx, &result);
+        if let ResolvedDecorator::Rust(decorator) = dec {
+            index -= 1;
+            if let Some(&call) = tokens.get(index) {
+                decorator.on_end(&ctx, &result, call);
+            }
         }
     }
 }
@@ -281,11 +333,11 @@ mod tests {
         fn targets(&self) -> AttributeTargets {
             AttributeTargets::ALL
         }
-        fn on_begin(&self, _ctx: &DecoratorCallContext) -> DecoratorAction {
+        fn on_begin(&self, _ctx: &DecoratorCallContext, _call: &mut u64) -> DecoratorAction {
             self.begin_count.fetch_add(1, Ordering::Relaxed);
             DecoratorAction::Continue
         }
-        fn on_end(&self, _ctx: &DecoratorCallContext, _result: &DecoratorCallResult) {
+        fn on_end(&self, _ctx: &DecoratorCallContext, _result: &DecoratorCallResult, _call: u64) {
             self.end_count.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -319,7 +371,7 @@ mod tests {
         // Simulate begin dispatch
         for d in resolved.iter() {
             if let ResolvedDecorator::Rust(ref decorator) = d {
-                assert_eq!(decorator.on_begin(&ctx), DecoratorAction::Continue);
+                assert_eq!(decorator.on_begin(&ctx, &mut 0), DecoratorAction::Continue);
             }
         }
         assert_eq!(dec_ref.begin_count.load(Ordering::Relaxed), 1);
@@ -334,9 +386,136 @@ mod tests {
         };
         for d in resolved.iter().rev() {
             if let ResolvedDecorator::Rust(ref decorator) = d {
-                decorator.on_end(&ctx, &result);
+                decorator.on_end(&ctx, &result, 0);
             }
         }
         assert_eq!(dec_ref.end_count.load(Ordering::Relaxed), 1);
+    }
+
+    /// Writes `token` for its call and logs what it is called with.
+    struct TokenProbe {
+        name: String,
+        token: u64,
+        reject: bool,
+        log: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl Decorator for TokenProbe {
+        fn attribute_name(&self) -> &str {
+            &self.name
+        }
+        fn targets(&self) -> AttributeTargets {
+            AttributeTargets::ALL
+        }
+        fn on_begin(&self, _ctx: &DecoratorCallContext, call: &mut u64) -> DecoratorAction {
+            *call = self.token;
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("begin:{}", self.name));
+            if self.reject {
+                DecoratorAction::Reject(self.name.clone())
+            } else {
+                DecoratorAction::Continue
+            }
+        }
+        fn on_end(&self, _ctx: &DecoratorCallContext, _result: &DecoratorCallResult, call: u64) {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("end:{}:{call}", self.name));
+        }
+    }
+
+    /// Resolves a function with Rust decorators `a`, `b`, `c` (`b` rejecting
+    /// when asked) in the registry the callbacks read, and runs one call
+    /// through them with room for `cap` tokens. Returns what begin returned,
+    /// how many began, and the log.
+    fn call_through_callbacks(
+        code: usize,
+        b_rejects: bool,
+        cap: usize,
+    ) -> (c_int, u32, Vec<String>) {
+        let registry = REGISTRY.get_or_init(|| Arc::new(DecoratorRegistry::new()));
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut names = Vec::new();
+        for (i, tag) in ["a", "b", "c"].into_iter().enumerate() {
+            let name = format!("Test\\Dispatch{code:x}{tag}");
+            registry.register_rust(Arc::new(TokenProbe {
+                name: name.clone(),
+                token: 10 + i as u64,
+                reject: b_rejects && tag == "b",
+                log: Arc::clone(&log),
+            }));
+            names.push(name);
+        }
+        let fn_id = registry.resolve(code, 0, &names, &[], std::ptr::null_mut());
+        assert_ne!(fn_id, 0);
+
+        let target = std::ffi::CString::new("f").unwrap();
+        let mut tokens = vec![0u64; cap];
+        let mut begun = 0u32;
+        // SAFETY: `target` is a C string, `tokens` holds `cap` values and
+        // `begun` is one; end reads the `begun` tokens begin wrote.
+        let action = unsafe {
+            let action = begin_callback(
+                fn_id,
+                target.as_ptr(),
+                std::ptr::null(),
+                0,
+                0,
+                tokens.as_mut_ptr(),
+                cap as u32,
+                &mut begun,
+            );
+            end_callback(
+                fn_id,
+                1,
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                tokens.as_ptr(),
+                begun,
+            );
+            action
+        };
+        let log = log
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|l| l.replace(&format!("Test\\Dispatch{code:x}"), ""))
+            .collect();
+        (action, begun, log)
+    }
+
+    #[test]
+    fn rust_decorators_end_in_reverse_order_each_with_its_own_token() {
+        let (action, begun, log) = call_through_callbacks(0xd15_0001, false, 8);
+        assert_eq!(action, 0);
+        assert_eq!(begun, 3);
+        assert_eq!(
+            log,
+            ["begin:a", "begin:b", "begin:c", "end:c:12", "end:b:11", "end:a:10"]
+        );
+    }
+
+    #[test]
+    fn a_rejected_call_ends_only_the_rust_decorators_that_began_it() {
+        let (action, begun, log) = call_through_callbacks(0xd15_0002, true, 8);
+        assert_eq!(action, 1);
+        assert_eq!(begun, 2, "the rejecting decorator began the call too");
+        assert_eq!(log, ["begin:a", "begin:b", "end:b:11", "end:a:10"]);
+    }
+
+    #[test]
+    fn rust_decorators_past_the_token_room_take_no_part() {
+        let (action, begun, log) = call_through_callbacks(0xd15_0003, false, 2);
+        assert_eq!(action, 0);
+        assert_eq!(begun, 2);
+        assert_eq!(log, ["begin:a", "begin:b", "end:b:11", "end:a:10"]);
     }
 }

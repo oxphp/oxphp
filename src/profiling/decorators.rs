@@ -15,9 +15,9 @@
 //! default. `on_begin`/`on_end` read the configured `self` — no
 //! per-call argument lookup on the hot path.
 
+#[cfg(feature = "decorator-test")]
 use std::cell::RefCell;
 use std::sync::Arc;
-use std::time::Instant;
 
 use crate::decorator::{
     AttrArgs, AttributeTargets, Decorator, DecoratorAction, DecoratorCallContext,
@@ -47,7 +47,7 @@ impl Decorator for MarkDecorator {
         AttributeTargets::FUNCTION | AttributeTargets::METHOD
     }
 
-    fn on_begin(&self, ctx: &DecoratorCallContext) -> DecoratorAction {
+    fn on_begin(&self, ctx: &DecoratorCallContext, _call: &mut u64) -> DecoratorAction {
         let label = match &self.label {
             Some(l) => l.to_string(),
             None => ctx.target.to_string(),
@@ -58,7 +58,7 @@ impl Decorator for MarkDecorator {
         DecoratorAction::Continue
     }
 
-    fn on_end(&self, _ctx: &DecoratorCallContext, _result: &DecoratorCallResult) {}
+    fn on_end(&self, _ctx: &DecoratorCallContext, _result: &DecoratorCallResult, _call: u64) {}
 
     fn configure(&self, args: &AttrArgs) -> Option<Arc<dyn Decorator>> {
         // `#[Mark(label: "x")]` (named) or `#[Mark("x")]` (positional).
@@ -71,31 +71,6 @@ impl Decorator for MarkDecorator {
 }
 
 // ─── #[OxPHP\Profile\SlowThreshold(ms)] ────────────────────────
-
-thread_local! {
-    /// Per-thread stack of begin Instants — paired LIFO with on_end.
-    /// Same pattern as ox_apm::DECORATOR_SPAN_IDS.
-    static SLOW_STARTS: RefCell<Vec<Instant>> = const { RefCell::new(Vec::new()) };
-}
-
-/// Take this request's open `#[SlowThreshold]` start marks off the thread,
-/// leaving it empty.
-///
-/// The marks are a LIFO paired with the call nesting, and `on_end` stamps the
-/// event on whatever `PROFILING_CONTEXT` currently holds — a context that
-/// travels with a suspended fiber. Left behind, a request admitted into the
-/// suspension window would pop this request's `Instant` instead of its own and
-/// measure the suspension with it: a call reported as slow on the strength of
-/// a clock somebody else started.
-pub fn take_slow_starts() -> Vec<Instant> {
-    SLOW_STARTS.with(|stack| std::mem::take(&mut *stack.borrow_mut()))
-}
-
-/// Give a fiber its `#[SlowThreshold]` start marks back (counterpart of
-/// [`take_slow_starts`]).
-pub fn restore_slow_starts(starts: Vec<Instant>) {
-    SLOW_STARTS.with(|cell| *cell.borrow_mut() = starts);
-}
 
 pub struct SlowThresholdDecorator {
     /// Threshold in milliseconds. The registered instance holds the
@@ -113,30 +88,27 @@ impl Decorator for SlowThresholdDecorator {
         AttributeTargets::FUNCTION | AttributeTargets::METHOD
     }
 
-    fn on_begin(&self, _ctx: &DecoratorCallContext) -> DecoratorAction {
-        SLOW_STARTS.with(|stack| stack.borrow_mut().push(Instant::now()));
+    fn on_begin(&self, _ctx: &DecoratorCallContext, _call: &mut u64) -> DecoratorAction {
         DecoratorAction::Continue
     }
 
-    fn on_end(&self, _ctx: &DecoratorCallContext, _result: &DecoratorCallResult) {
-        let started = SLOW_STARTS.with(|stack| stack.borrow_mut().pop());
-        if let Some(t0) = started {
-            let elapsed_ms = t0.elapsed().as_millis() as u64;
-            if elapsed_ms > self.ms {
-                PROFILING_CONTEXT.with(|cell| {
-                    if let Some(span) = cell.borrow_mut().current_mut() {
-                        span.events.push(SpanEvent {
-                            name: "slow".into(),
-                            attributes: vec![
-                                (Arc::from("threshold_ms"), Arc::from(self.ms.to_string())),
-                                (Arc::from("elapsed_ms"), Arc::from(elapsed_ms.to_string())),
-                            ],
-                            timestamp_ns: now_ns(),
-                            kind: SpanEventKind::Slow,
-                        });
-                    }
-                });
-            }
+    /// The call's duration is the one the server measured for it.
+    fn on_end(&self, _ctx: &DecoratorCallContext, result: &DecoratorCallResult, _call: u64) {
+        let elapsed_ms = result.elapsed_ns / 1_000_000;
+        if elapsed_ms > self.ms {
+            PROFILING_CONTEXT.with(|cell| {
+                if let Some(span) = cell.borrow_mut().current_mut() {
+                    span.events.push(SpanEvent {
+                        name: "slow".into(),
+                        attributes: vec![
+                            (Arc::from("threshold_ms"), Arc::from(self.ms.to_string())),
+                            (Arc::from("elapsed_ms"), Arc::from(elapsed_ms.to_string())),
+                        ],
+                        timestamp_ns: now_ns(),
+                        kind: SpanEventKind::Slow,
+                    });
+                }
+            });
         }
     }
 
@@ -152,24 +124,6 @@ impl Decorator for SlowThresholdDecorator {
 }
 
 // ─── #[OxPHP\Profile\MemoryThreshold(kb)] ──────────────────────
-
-thread_local! {
-    static MEM_STARTS: RefCell<Vec<i64>> = const { RefCell::new(Vec::new()) };
-}
-
-/// Take this request's open `#[MemoryThreshold]` start marks off the thread,
-/// leaving it empty (same reasoning as [`take_slow_starts`]; here the mark a
-/// neighbour would pop is a byte count, and the growth it reports is whatever
-/// this thread allocated while this request was away).
-pub fn take_mem_starts() -> Vec<i64> {
-    MEM_STARTS.with(|stack| std::mem::take(&mut *stack.borrow_mut()))
-}
-
-/// Give a fiber its `#[MemoryThreshold]` start marks back (counterpart of
-/// [`take_mem_starts`]).
-pub fn restore_mem_starts(starts: Vec<i64>) {
-    MEM_STARTS.with(|cell| *cell.borrow_mut() = starts);
-}
 
 pub struct MemoryThresholdDecorator {
     /// Threshold in kibibytes. The registered instance holds the global
@@ -187,32 +141,30 @@ impl Decorator for MemoryThresholdDecorator {
         AttributeTargets::FUNCTION | AttributeTargets::METHOD
     }
 
-    fn on_begin(&self, _ctx: &DecoratorCallContext) -> DecoratorAction {
-        let mem = current_memory_usage_bytes();
-        MEM_STARTS.with(|stack| stack.borrow_mut().push(mem));
+    /// The call's value is the memory in use as it began.
+    fn on_begin(&self, _ctx: &DecoratorCallContext, call: &mut u64) -> DecoratorAction {
+        *call = current_memory_usage_bytes() as u64;
         DecoratorAction::Continue
     }
 
-    fn on_end(&self, _ctx: &DecoratorCallContext, _result: &DecoratorCallResult) {
-        let started = MEM_STARTS.with(|stack| stack.borrow_mut().pop());
-        if let Some(m0) = started {
-            let now = current_memory_usage_bytes();
-            let delta = (now - m0).max(0);
-            if (delta as u64) > self.kb.saturating_mul(1024) {
-                PROFILING_CONTEXT.with(|cell| {
-                    if let Some(span) = cell.borrow_mut().current_mut() {
-                        span.events.push(SpanEvent {
-                            name: "memory_spike".into(),
-                            attributes: vec![
-                                (Arc::from("threshold_kb"), Arc::from(self.kb.to_string())),
-                                (Arc::from("delta_bytes"), Arc::from(delta.to_string())),
-                            ],
-                            timestamp_ns: now_ns(),
-                            kind: SpanEventKind::MemorySpike,
-                        });
-                    }
-                });
-            }
+    fn on_end(&self, _ctx: &DecoratorCallContext, _result: &DecoratorCallResult, call: u64) {
+        let m0 = call as i64;
+        let now = current_memory_usage_bytes();
+        let delta = (now - m0).max(0);
+        if (delta as u64) > self.kb.saturating_mul(1024) {
+            PROFILING_CONTEXT.with(|cell| {
+                if let Some(span) = cell.borrow_mut().current_mut() {
+                    span.events.push(SpanEvent {
+                        name: "memory_spike".into(),
+                        attributes: vec![
+                            (Arc::from("threshold_kb"), Arc::from(self.kb.to_string())),
+                            (Arc::from("delta_bytes"), Arc::from(delta.to_string())),
+                        ],
+                        timestamp_ns: now_ns(),
+                        kind: SpanEventKind::MemorySpike,
+                    });
+                }
+            });
         }
     }
 
@@ -258,6 +210,12 @@ thread_local! {
     static TEST_DECORATOR_LABELS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Process-wide, unlike the labels: a request reads what `on_end` was told for
+/// calls an earlier request left to its shutdown, which may have run on
+/// another thread.
+#[cfg(feature = "decorator-test")]
+static TEST_DECORATOR_OUTCOMES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 /// Drain the per-thread observation list, joining labels with `,`. Backs the
 /// `OxPHP\Test\decorator_labels` PHP function.
 #[cfg(feature = "decorator-test")]
@@ -270,12 +228,34 @@ pub fn drain_test_decorator_labels() -> String {
     })
 }
 
+/// Drain the `label:ok` / `label:fail` outcomes `on_end` recorded, joined
+/// with `,`. Backs the `OxPHP\Test\decorator_outcomes` PHP function.
+#[cfg(feature = "decorator-test")]
+pub fn drain_test_decorator_outcomes() -> String {
+    let mut outcomes = TEST_DECORATOR_OUTCOMES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let joined = outcomes.join(",");
+    outcomes.clear();
+    joined
+}
+
 #[cfg(feature = "decorator-test")]
 pub struct TestMarkDecorator {
     /// Label from `#[OxPHP\Test\Mark("x")]` / `#[...Mark(label: "x")]`;
     /// `None` on the registered template and for a bare attribute (falls
     /// back to the function target).
     pub label: Option<Arc<str>>,
+}
+
+#[cfg(feature = "decorator-test")]
+impl TestMarkDecorator {
+    fn label_for(&self, ctx: &DecoratorCallContext) -> String {
+        match &self.label {
+            Some(l) => l.to_string(),
+            None => ctx.target.to_string(),
+        }
+    }
 }
 
 #[cfg(feature = "decorator-test")]
@@ -288,16 +268,26 @@ impl Decorator for TestMarkDecorator {
         AttributeTargets::ALL
     }
 
-    fn on_begin(&self, ctx: &DecoratorCallContext) -> DecoratorAction {
-        let label = match &self.label {
-            Some(l) => l.to_string(),
-            None => ctx.target.to_string(),
-        };
-        TEST_DECORATOR_LABELS.with(|cell| cell.borrow_mut().push(label));
+    /// A label starting with `reject` refuses the call, to exercise a Rust
+    /// decorator's veto.
+    fn on_begin(&self, ctx: &DecoratorCallContext, _call: &mut u64) -> DecoratorAction {
+        let label = self.label_for(ctx);
+        let reject = label.starts_with("reject");
+        TEST_DECORATOR_LABELS.with(|cell| cell.borrow_mut().push(label.clone()));
+        if reject {
+            return DecoratorAction::Reject(label);
+        }
         DecoratorAction::Continue
     }
 
-    fn on_end(&self, _ctx: &DecoratorCallContext, _result: &DecoratorCallResult) {}
+    fn on_end(&self, ctx: &DecoratorCallContext, result: &DecoratorCallResult, _call: u64) {
+        let outcome = if result.success { "ok" } else { "fail" };
+        let entry = format!("{}:{outcome}", self.label_for(ctx));
+        TEST_DECORATOR_OUTCOMES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(entry);
+    }
 
     fn configure(&self, args: &AttrArgs) -> Option<Arc<dyn Decorator>> {
         let label = args
@@ -313,29 +303,6 @@ mod tests {
     use super::*;
     use crate::decorator::AttrArg;
 
-    #[test]
-    fn taking_the_threshold_marks_hands_the_thread_over_empty() {
-        SLOW_STARTS.with(|s| s.borrow_mut().clear());
-        MEM_STARTS.with(|s| s.borrow_mut().clear());
-
-        SLOW_STARTS.with(|s| s.borrow_mut().push(Instant::now()));
-        MEM_STARTS.with(|s| s.borrow_mut().push(4096));
-
-        let slow = take_slow_starts();
-        let mem = take_mem_starts();
-        assert_eq!(slow.len(), 1);
-        assert_eq!(mem, vec![4096]);
-        // What a request admitted into the suspension window finds: nothing to
-        // pop, so its own `on_end` cannot measure this request's stay.
-        SLOW_STARTS.with(|s| assert!(s.borrow().is_empty()));
-        MEM_STARTS.with(|s| assert!(s.borrow().is_empty()));
-
-        restore_slow_starts(slow);
-        restore_mem_starts(mem);
-        SLOW_STARTS.with(|s| assert_eq!(s.borrow().len(), 1));
-        MEM_STARTS.with(|s| assert_eq!(*s.borrow(), vec![4096]));
-    }
-
     fn dummy_ctx(target: &str) -> DecoratorCallContext {
         DecoratorCallContext {
             target: Arc::from(target),
@@ -350,9 +317,13 @@ mod tests {
     }
 
     fn dummy_result() -> DecoratorCallResult {
+        result_after_ms(0)
+    }
+
+    fn result_after_ms(ms: u64) -> DecoratorCallResult {
         DecoratorCallResult {
             success: true,
-            elapsed_ns: 0,
+            elapsed_ns: ms * 1_000_000,
             exception_class: None,
             exception_message: None,
             exception_stacktrace: None,
@@ -371,7 +342,7 @@ mod tests {
             let id = ctx.push("App\\Svc::run".into(), vec![]);
             drop(ctx);
 
-            MarkDecorator { label: None }.on_begin(&dummy_ctx("App\\Svc::run"));
+            MarkDecorator { label: None }.on_begin(&dummy_ctx("App\\Svc::run"), &mut 0);
 
             let mut ctx = cell.borrow_mut();
             let span = ctx.get_mut(id).expect("open");
@@ -394,9 +365,8 @@ mod tests {
             drop(ctx);
 
             let dec = SlowThresholdDecorator { ms: 0 };
-            dec.on_begin(&dummy_ctx("slow_op"));
-            std::thread::sleep(std::time::Duration::from_millis(2));
-            dec.on_end(&dummy_ctx("slow_op"), &dummy_result());
+            dec.on_begin(&dummy_ctx("slow_op"), &mut 0);
+            dec.on_end(&dummy_ctx("slow_op"), &result_after_ms(2), 0);
 
             let mut ctx = cell.borrow_mut();
             let span = ctx.get_mut(id).expect("open");
@@ -424,8 +394,8 @@ mod tests {
 
             // Threshold huge — never triggers.
             let dec = SlowThresholdDecorator { ms: 1_000_000 };
-            dec.on_begin(&dummy_ctx("fast_op"));
-            dec.on_end(&dummy_ctx("fast_op"), &dummy_result());
+            dec.on_begin(&dummy_ctx("fast_op"), &mut 0);
+            dec.on_end(&dummy_ctx("fast_op"), &dummy_result(), 0);
 
             let mut ctx = cell.borrow_mut();
             let span = ctx.get_mut(id).expect("open");
@@ -453,8 +423,9 @@ mod tests {
             drop(ctx);
 
             let dec = MemoryThresholdDecorator { kb: 1 };
-            dec.on_begin(&dummy_ctx("alloc_heavy"));
-            dec.on_end(&dummy_ctx("alloc_heavy"), &dummy_result());
+            let mut call = 0;
+            dec.on_begin(&dummy_ctx("alloc_heavy"), &mut call);
+            dec.on_end(&dummy_ctx("alloc_heavy"), &dummy_result(), call);
 
             let mut ctx = cell.borrow_mut();
             let span = ctx.get_mut(id).expect("open");
@@ -463,8 +434,9 @@ mod tests {
         });
     }
 
+    /// The duration reported is the call's own, as the server measured it.
     #[test]
-    fn slow_decorator_pairs_lifo_across_nested_calls() {
+    fn slow_decorator_reports_the_duration_of_its_call() {
         PROFILING_CONTEXT.with(|cell| {
             let mut ctx = cell.borrow_mut();
             ctx.reset(
@@ -472,31 +444,22 @@ mod tests {
                 "t".into(),
                 "r".into(),
             );
-            let outer = ctx.push("outer".into(), vec![]);
-            let inner = ctx.push("inner".into(), vec![]);
+            let id = ctx.push("op".into(), vec![]);
             drop(ctx);
 
-            let dec = SlowThresholdDecorator { ms: 0 };
-            // Outer begins
-            dec.on_begin(&dummy_ctx("outer"));
-            std::thread::sleep(std::time::Duration::from_millis(2));
-            // Inner begins
-            dec.on_begin(&dummy_ctx("inner"));
-            std::thread::sleep(std::time::Duration::from_millis(2));
-            // Inner ends — pops most recent start
-            dec.on_end(&dummy_ctx("inner"), &dummy_result());
-            // Outer ends
-            dec.on_end(&dummy_ctx("outer"), &dummy_result());
+            let dec = SlowThresholdDecorator { ms: 3 };
+            dec.on_end(&dummy_ctx("op"), &result_after_ms(2), 0);
+            dec.on_end(&dummy_ctx("op"), &result_after_ms(7), 0);
 
             let mut ctx = cell.borrow_mut();
-            // The current span at on_end time is the topmost OPEN span.
-            // For both ends here the topmost open is `inner` (still
-            // open — Decorator on_end runs before pop). Assertion is
-            // about LIFO of the timing stack, not the span attachment.
-            let _outer_span = ctx.get_mut(outer);
-            let _inner_span = ctx.get_mut(inner);
-            // SLOW_STARTS should be empty after balanced begins/ends.
-            SLOW_STARTS.with(|s| assert!(s.borrow().is_empty()));
+            let span = ctx.get_mut(id).expect("open");
+            assert_eq!(span.events.len(), 1);
+            let elapsed = span.events[0]
+                .attributes
+                .iter()
+                .find(|(k, _)| k.as_ref() == "elapsed_ms")
+                .map(|(_, v)| v.as_ref());
+            assert_eq!(elapsed, Some("7"));
         });
     }
 
@@ -522,9 +485,8 @@ mod tests {
             );
             let id = cell.borrow_mut().push("op".into(), vec![]);
 
-            configured.on_begin(&dummy_ctx("op"));
-            std::thread::sleep(std::time::Duration::from_millis(2));
-            configured.on_end(&dummy_ctx("op"), &dummy_result());
+            configured.on_begin(&dummy_ctx("op"), &mut 0);
+            configured.on_end(&dummy_ctx("op"), &result_after_ms(2), 0);
 
             let mut ctx = cell.borrow_mut();
             let span = ctx.get_mut(id).expect("open");
@@ -547,9 +509,8 @@ mod tests {
             let fast = template
                 .configure(&AttrArgs::positional(vec![AttrArg::Int(0)]))
                 .expect("configure yields an instance");
-            fast.on_begin(&dummy_ctx("op"));
-            std::thread::sleep(std::time::Duration::from_millis(2));
-            fast.on_end(&dummy_ctx("op"), &dummy_result());
+            fast.on_begin(&dummy_ctx("op"), &mut 0);
+            fast.on_end(&dummy_ctx("op"), &result_after_ms(2), 0);
 
             let mut ctx = cell.borrow_mut();
             let span = ctx.get_mut(id).expect("open");
@@ -579,9 +540,8 @@ mod tests {
                 "r".into(),
             );
             let id = cell.borrow_mut().push("op".into(), vec![]);
-            configured.on_begin(&dummy_ctx("op"));
-            std::thread::sleep(std::time::Duration::from_millis(2));
-            configured.on_end(&dummy_ctx("op"), &dummy_result());
+            configured.on_begin(&dummy_ctx("op"), &mut 0);
+            configured.on_end(&dummy_ctx("op"), &result_after_ms(2), 0);
 
             let mut ctx = cell.borrow_mut();
             let span = ctx.get_mut(id).expect("open");
@@ -619,7 +579,7 @@ mod tests {
                 "r".into(),
             );
             let id = cell.borrow_mut().push("App\\Order::pay".into(), vec![]);
-            labelled.on_begin(&dummy_ctx("App\\Order::pay"));
+            labelled.on_begin(&dummy_ctx("App\\Order::pay"), &mut 0);
             let mut ctx = cell.borrow_mut();
             let span = ctx.get_mut(id).expect("open");
             assert_eq!(span.events.len(), 1);
@@ -637,7 +597,7 @@ mod tests {
                 "r".into(),
             );
             let id = cell.borrow_mut().push("App\\Order::pay".into(), vec![]);
-            bare.on_begin(&dummy_ctx("App\\Order::pay"));
+            bare.on_begin(&dummy_ctx("App\\Order::pay"), &mut 0);
             let mut ctx = cell.borrow_mut();
             let span = ctx.get_mut(id).expect("open");
             assert_eq!(span.events.len(), 1);
@@ -664,7 +624,7 @@ mod tests {
                 "r".into(),
             );
             let id = cell.borrow_mut().push("App\\Order::pay".into(), vec![]);
-            labelled.on_begin(&dummy_ctx("App\\Order::pay"));
+            labelled.on_begin(&dummy_ctx("App\\Order::pay"), &mut 0);
             let mut ctx = cell.borrow_mut();
             let span = ctx.get_mut(id).expect("open");
             assert_eq!(span.events[0].name, "checkout");
@@ -683,9 +643,8 @@ mod tests {
                 "r".into(),
             );
             let id = cell.borrow_mut().push("op".into(), vec![]);
-            fast.on_begin(&dummy_ctx("op"));
-            std::thread::sleep(std::time::Duration::from_millis(2));
-            fast.on_end(&dummy_ctx("op"), &dummy_result());
+            fast.on_begin(&dummy_ctx("op"), &mut 0);
+            fast.on_end(&dummy_ctx("op"), &result_after_ms(2), 0);
             let mut ctx = cell.borrow_mut();
             let span = ctx.get_mut(id).expect("open");
             // Named ms:0 gates, not the 1_000_000 default → slow event.

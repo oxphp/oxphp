@@ -9,3 +9,7 @@ worker_trad/test_current_during_request_startup
 # A request whose session cannot be decoded fails to start, and the thread it
 # ran on is replaced rather than serving on what that startup left behind.
 worker_trad/test_thread_retires_after_a_failed_request_startup
+
+# A decorated call made while the request starts up, from an object the
+# auto-started session wakes, gets the instance the rest of the request uses.
+worker_trad/test_decorator_instance_during_request_startup

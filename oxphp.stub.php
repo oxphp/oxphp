@@ -488,8 +488,9 @@ function oxphp_async_await_any(array $promise_ids, float $timeout = 0.0): array 
 /**
  * Register a PHP class as an attribute-based decorator.
  *
- * The class must implement OxPHP\Decorator\AttributeInterface and be
- * marked with #[Attribute(...)]. Once registered, any function, method,
+ * The class must be a concrete class (not abstract, not an enum), implement
+ * OxPHP\Decorator\AttributeInterface and be marked with #[Attribute(...)].
+ * Once registered, any function, method,
  * or class annotated with this attribute will have before()/after()
  * called around each invocation.
  *
@@ -1218,6 +1219,13 @@ namespace OxPHP\Decorator {
      * Implement this interface and register with oxphp_register_decorator()
      * to intercept function/method calls via PHP 8+ attributes.
      *
+     * An exception thrown by before() refuses the call: the function does not
+     * run, and the caller receives that exception. after() is called once the
+     * call returns or throws, on each decorator whose before() completed, and
+     * not for a call that exit() or a fatal error ends. When the call returned,
+     * an exception from after() reaches the caller, and the decorators
+     * declared before the one that threw get no after().
+     *
      * @example
      * #[Attribute(Attribute::TARGET_FUNCTION | Attribute::TARGET_METHOD)]
      * class Timer implements AttributeInterface {
@@ -1225,7 +1233,7 @@ namespace OxPHP\Decorator {
      *         // called before the decorated function
      *     }
      *     public function after(Context $ctx): void {
-     *         // called after the decorated function
+     *         // called after the decorated function returns or throws
      *     }
      * }
      */
@@ -1266,6 +1274,9 @@ namespace OxPHP\Decorator {
          * Get the arguments passed to the decorated function.
          *
          * Lazy: the array is built from zvals on demand. Zero cost if not called.
+         * Read in before() or after(), or in a Fiber they start or resume;
+         * read anywhere else (after the call has ended, on another thread, in
+         * another Fiber) the array is empty.
          *
          * @return array Indexed array of argument values
          */
@@ -1298,9 +1309,8 @@ namespace OxPHP\Decorator {
     class RejectedException extends \Exception {}
 
     /**
-     * Thrown when nested decorated calls exceed the decorator context
-     * stack depth (256 levels). Fails loud instead of silently corrupting
-     * decorator context for the overflowing frame.
+     * Refuses a decorated call made while 256 decorated calls are already
+     * open on the same stack (the request's, or a Fiber's).
      */
     class StackOverflowException extends \Exception {}
 }

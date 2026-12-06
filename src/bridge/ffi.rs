@@ -133,6 +133,9 @@ extern "C" {
                 class_name: *const c_char,
                 object_id: u64,
                 timestamp_ns: u64,
+                tokens: *mut u64,
+                tokens_cap: u32,
+                begun: *mut u32,
             ) -> c_int,
         >,
     );
@@ -149,8 +152,14 @@ extern "C" {
                 exception_message_len: usize,
                 exception_stacktrace: *const c_char,
                 exception_stacktrace_len: usize,
+                tokens: *const u64,
+                begun: u32,
             ),
         >,
+    );
+
+    pub fn oxphp_bridge_set_decorator_forget(
+        f: Option<extern "C" fn(code: usize, retired: Option<extern "C" fn(fn_id: usize)>)>,
     );
 
     pub fn oxphp_bridge_get_decorator_reject_reason(out_len: *mut usize) -> *const c_char;

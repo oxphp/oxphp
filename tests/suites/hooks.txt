@@ -531,3 +531,7 @@ hooks/test_runtime_hooks_published
 # the second line's reading meaningful.
 worker/test_opcache_enable_stays_off >> ?phase=off
 worker/test_opcache_enable_stays_off >> ?phase=check
+
+# Decorated calls of two requests on one worker end out of order: each gets
+# its own after().
+hooks/test_decorated_calls_of_two_requests_interleave

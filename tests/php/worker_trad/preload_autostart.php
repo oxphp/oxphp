@@ -25,3 +25,41 @@ final class WorkerTradThrowOnWake
         throw new \RuntimeException('this session cannot be woken up');
     }
 }
+
+// A decorator and a class whose wake-up makes a decorated call: the call runs
+// while the request starts up, before OxPHP's own module has started it.
+#[\Attribute(\Attribute::TARGET_METHOD)]
+final class WorkerTradDecoratorProbe implements \OxPHP\Decorator\AttributeInterface
+{
+    public static int $constructed = 0;
+    public static array $log = [];
+
+    public function __construct()
+    {
+        self::$constructed++;
+    }
+
+    public function before(\OxPHP\Decorator\Context $ctx): void
+    {
+        self::$log[] = 'before';
+    }
+
+    public function after(\OxPHP\Decorator\Context $ctx): void
+    {
+        self::$log[] = 'after';
+    }
+}
+
+final class WorkerTradDecoratedWake
+{
+    public function __wakeup(): void
+    {
+        $this->touch(1);
+    }
+
+    #[WorkerTradDecoratorProbe]
+    public function touch(int $x): int
+    {
+        return $x;
+    }
+}

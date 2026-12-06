@@ -197,10 +197,18 @@ pub trait Decorator: Send + Sync {
     fn targets(&self) -> AttributeTargets;
 
     /// Called before the decorated function executes.
-    fn on_begin(&self, ctx: &DecoratorCallContext) -> DecoratorAction;
+    ///
+    /// `call` is this decorator's value for this one call, 0 on entry: what
+    /// it writes here is handed to the `on_end` of the same call. Calls do
+    /// not end in the order they began — a call suspended in a `Fiber` ends
+    /// after calls that began later — so state kept on `self` or on the
+    /// thread cannot be matched to its call.
+    fn on_begin(&self, ctx: &DecoratorCallContext, call: &mut u64) -> DecoratorAction;
 
-    /// Called after the decorated function executes.
-    fn on_end(&self, ctx: &DecoratorCallContext, result: &DecoratorCallResult);
+    /// Called after the decorated function executes, with the `call` value
+    /// its `on_begin` wrote. Called for every call whose `on_begin` ran, the
+    /// one that rejected it included, and for no other.
+    fn on_end(&self, ctx: &DecoratorCallContext, result: &DecoratorCallResult, call: u64);
 
     /// Build a configured instance for one attribute occurrence.
     ///
@@ -399,10 +407,10 @@ mod tests {
             fn targets(&self) -> AttributeTargets {
                 AttributeTargets::ALL
             }
-            fn on_begin(&self, _: &DecoratorCallContext) -> DecoratorAction {
+            fn on_begin(&self, _: &DecoratorCallContext, _: &mut u64) -> DecoratorAction {
                 DecoratorAction::Continue
             }
-            fn on_end(&self, _: &DecoratorCallContext, _: &DecoratorCallResult) {}
+            fn on_end(&self, _: &DecoratorCallContext, _: &DecoratorCallResult, _: u64) {}
         }
         // Default impl ignores args and opts out of per-attribute config.
         assert!(Bare

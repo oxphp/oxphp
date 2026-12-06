@@ -690,10 +690,10 @@ mod tests {
             fn targets(&self) -> AttributeTargets {
                 AttributeTargets::ALL
             }
-            fn on_begin(&self, _: &DecoratorCallContext) -> DecoratorAction {
+            fn on_begin(&self, _: &DecoratorCallContext, _: &mut u64) -> DecoratorAction {
                 DecoratorAction::Continue
             }
-            fn on_end(&self, _: &DecoratorCallContext, _: &DecoratorCallResult) {}
+            fn on_end(&self, _: &DecoratorCallContext, _: &DecoratorCallResult, _: u64) {}
         }
 
         let mut dispatcher = EventDispatcher::new();

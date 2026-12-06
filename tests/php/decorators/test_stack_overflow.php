@@ -6,20 +6,18 @@ require_once __DIR__ . '/../test_helper.php';
 
 $t = new TestCase('stack_overflow', 'decorators');
 
-// The decorator context stack is a fixed-size per-thread buffer
-// (OXPHP_DECORATOR_CTX_STACK_MAX = 256). Beyond that depth, OxPHP must fail
-// loud — throw OxPHP\Decorator\StackOverflowException — instead of silently
-// reusing the top slot and corrupting outer frames' context.
-//
-// The thrown exception propagates out of the deepest decorated call and is
-// catchable by the caller with a normal try/catch, exactly like
-// RejectedException.
+// At most 256 decorated calls can be open at once on one stack (the request's,
+// or a Fiber's). A call past that is refused with
+// OxPHP\Decorator\StackOverflowException, which propagates out of the deepest
+// decorated call and is catchable by the caller with a normal try/catch,
+// exactly like RejectedException.
 
 #[\Attribute(\Attribute::TARGET_FUNCTION)]
 class CountingDecorator implements \OxPHP\Decorator\AttributeInterface
 {
     public static int $beforeCalls = 0;
     public static int $afterCalls = 0;
+    public static array $log = [];
 
     public function before(\OxPHP\Decorator\Context $ctx): void
     {
@@ -29,6 +27,7 @@ class CountingDecorator implements \OxPHP\Decorator\AttributeInterface
     public function after(\OxPHP\Decorator\Context $ctx): void
     {
         self::$afterCalls++;
+        self::$log[] = 'after:' . $ctx->getParams()[0];
     }
 }
 
@@ -37,10 +36,14 @@ oxphp_register_decorator(CountingDecorator::class);
 #[CountingDecorator]
 function ox_recurse_decorated(int $depth): int
 {
-    if ($depth <= 0) {
-        return 0;
+    try {
+        if ($depth <= 0) {
+            return 0;
+        }
+        return ox_recurse_decorated($depth - 1) + 1;
+    } finally {
+        CountingDecorator::$log[] = "finally:{$depth}";
     }
-    return ox_recurse_decorated($depth - 1) + 1;
 }
 
 // Sanity: a safe nesting depth (well under 256) returns normally and never
@@ -68,6 +71,7 @@ $t->assertSame(
 // caught here by the top-level caller.
 CountingDecorator::$beforeCalls = 0;
 CountingDecorator::$afterCalls = 0;
+CountingDecorator::$log = [];
 $caught = null;
 try {
     ox_recurse_decorated(300);
@@ -88,14 +92,23 @@ $t->assertContains(
 );
 
 // before() ran for every frame that fit under the limit (proving the overflow
-// path executed deep, not a spurious early throw). after() is suppressed while
-// the StackOverflowException unwinds — same contract as RejectedException,
-// where after() is not dispatched on a frame with a pending exception.
-$t->assertGreaterThan('before() ran for many frames before the overflow', CountingDecorator::$beforeCalls, 200);
+// path executed deep, not a spurious early throw), and each of those frames
+// gets its after() as the exception unwinds it. The refused call ran no
+// before(), and gets no after().
+$t->assertSame('before() ran for every frame under the limit', CountingDecorator::$beforeCalls, 256);
 $t->assertSame(
-    'after() not dispatched while the overflow exception is pending',
+    'after() runs for every frame the overflow unwinds',
     CountingDecorator::$afterCalls,
-    0
+    CountingDecorator::$beforeCalls
 );
+
+// Each frame's after() comes after its own finally: the refused call, which
+// has no record, does not end the call below it.
+$expected = [];
+for ($depth = 45; $depth <= 300; $depth++) {
+    $expected[] = "finally:{$depth}";
+    $expected[] = "after:{$depth}";
+}
+$t->assertSame('each frame unwinds through its finally, then its own after()', CountingDecorator::$log, $expected);
 
 $t->done();
