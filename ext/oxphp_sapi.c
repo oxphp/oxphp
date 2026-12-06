@@ -351,8 +351,9 @@ static void oxphp_dec_fiber_destroy(zend_fiber_context *context)
     oxphp_dec_stack_free(stack);
 }
 
-/* Rust decorators end a call they began, as failed, when the call will not end:
- * the engine has dropped it. PHP decorators are not called for it. */
+/* Ends the call for the Rust decorators that began it. `success` is 0 for a call
+ * that threw, with its exception in `ex`, and for one the engine dropped, with
+ * none. */
 static void oxphp_dec_end_rust(oxphp_dec_frame *rec, uint64_t elapsed_ns, int success,
                                zend_object *ex)
 {
@@ -11884,9 +11885,14 @@ static void oxphp_decorator_dispatch_after(oxphp_dec_frame *rec, zval *retval)
     zval_ptr_dtor(&ctx_zval);
 
     if (in_flight) {
-        /* The context's release above is user code too (a destructor of what
-         * getResult() handed out). */
+        /* The context's release above is user code too: the destructor of an
+         * object an after() put into one of its properties. */
         if (EG(exception)) {
+            if (oxphp_dec_is_exit(EG(exception))) {
+                rec->set_aside = NULL;
+                OBJ_RELEASE(in_flight);
+                return;
+            }
             oxphp_dec_drop_raised();
             frame->opline = frame_opline;
             EG(opline_before_exception) = frame_throw_opline;

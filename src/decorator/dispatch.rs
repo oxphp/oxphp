@@ -149,28 +149,26 @@ unsafe extern "C" fn begin_callback(
         return 0;
     }
 
-    let target_str: Arc<str> = Arc::from(CStr::from_ptr(target).to_str().unwrap_or(""));
-    let class_str = if class_name.is_null() {
+    let target: Arc<str> = Arc::from(CStr::from_ptr(target).to_str().unwrap_or(""));
+    let class = if class_name.is_null() {
         None
     } else {
         Some(Arc::<str>::from(
             CStr::from_ptr(class_name).to_str().unwrap_or(""),
         ))
     };
+    let name = Some(Arc::clone(&target));
+    let (method, function) = if class.is_some() {
+        (name, None)
+    } else {
+        (None, name)
+    };
 
     let ctx = DecoratorCallContext {
-        target: Arc::clone(&target_str),
-        class: class_str.clone(),
-        method: if class_str.is_some() {
-            Some(Arc::clone(&target_str))
-        } else {
-            None
-        },
-        function: if class_str.is_none() {
-            Some(Arc::clone(&target_str))
-        } else {
-            None
-        },
+        target,
+        class,
+        method,
+        function,
         object_id,
         request_id: String::new(),
         trace_id: String::new(),

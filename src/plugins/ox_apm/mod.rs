@@ -91,44 +91,45 @@ impl crate::decorator::Decorator for TraceDecorator {
         AttributeTargets::FUNCTION | AttributeTargets::METHOD
     }
 
-    /// The call's value is the local id of the span it opened.
+    /// The call's value is the token of the span it opened: a call suspended in
+    /// a fiber that outlives the request ends in another request's context.
     fn on_begin(&self, ctx: &DecoratorCallContext, call: &mut u64) -> DecoratorAction {
-        let local_id = PROFILING_CONTEXT.with(|stack| {
-            stack
-                .borrow_mut()
-                .push(Arc::from(ctx.target.as_ref()), vec![])
+        PROFILING_CONTEXT.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            let local_id = stack.push(Arc::from(ctx.target.as_ref()), vec![]);
+            *call = stack.span_token(local_id);
         });
-        *call = u64::from(local_id);
 
         DecoratorAction::Continue
     }
 
     fn on_end(&self, _ctx: &DecoratorCallContext, result: &DecoratorCallResult, call: u64) {
-        if let Ok(local_id) = u32::try_from(call) {
-            PROFILING_CONTEXT.with(|stack| {
-                let mut stack = stack.borrow_mut();
+        PROFILING_CONTEXT.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            let Some(local_id) = stack.local_id_of(call) else {
+                return;
+            };
 
-                // If the decorated function threw, mark the span as error before closing.
-                if !result.success {
-                    if let Some(span) = stack.get_mut(local_id) {
-                        span.status_code = 2; // Error
-                        if let Some(exc_class) = result.exception_class.as_deref() {
-                            push_exception_event(
-                                span,
-                                exc_class,
-                                result.exception_message.as_deref(),
-                                result.exception_stacktrace.as_deref(),
-                                MESSAGE_MAX_BYTES.load(Ordering::Relaxed),
-                                STACKTRACE_MAX_BYTES.load(Ordering::Relaxed),
-                            );
-                        }
+            // If the decorated function threw, mark the span as error before closing.
+            if !result.success {
+                if let Some(span) = stack.get_mut(local_id) {
+                    span.status_code = 2; // Error
+                    if let Some(exc_class) = result.exception_class.as_deref() {
+                        push_exception_event(
+                            span,
+                            exc_class,
+                            result.exception_message.as_deref(),
+                            result.exception_stacktrace.as_deref(),
+                            MESSAGE_MAX_BYTES.load(Ordering::Relaxed),
+                            STACKTRACE_MAX_BYTES.load(Ordering::Relaxed),
+                        );
                     }
                 }
+            }
 
-                // Close the span (moves it from open to finished).
-                stack.pop(local_id);
-            });
-        }
+            // Close the span (moves it from open to finished).
+            stack.pop(local_id);
+        });
     }
 }
 
@@ -719,6 +720,41 @@ mod tests {
         assert_eq!(&*finished[0].name, "a", "a's end closes a's span");
     }
 
+    /// A call suspended in a fiber that outlives its request, as one kept in a
+    /// static property does in worker mode, ends in a later request. Its span
+    /// closed with the first one, and span ids start over in the second.
+    #[test]
+    fn a_trace_call_ending_in_a_later_request_leaves_its_spans_alone() {
+        let next_request = || {
+            PROFILING_CONTEXT.with(|c| {
+                c.borrow_mut().reset(
+                    crate::profiling::ProfilingMode::ApmOnly,
+                    "t".into(),
+                    "r".into(),
+                )
+            })
+        };
+        let trace = TraceDecorator;
+        let (mut kept, mut own) = (0, 0);
+
+        next_request();
+        trace.on_begin(&trace_ctx("kept"), &mut kept);
+        next_request();
+        trace.on_begin(&trace_ctx("own"), &mut own);
+        trace.on_end(&trace_ctx("kept"), &trace_result(false), kept);
+        assert_eq!(
+            PROFILING_CONTEXT.with(|c| c.borrow().open_count()),
+            1,
+            "the second request's span is still open"
+        );
+
+        trace.on_end(&trace_ctx("own"), &trace_result(true), own);
+        let finished = PROFILING_CONTEXT.with(|c| c.borrow_mut().take_finished());
+        assert_eq!(finished.len(), 1);
+        assert_eq!(&*finished[0].name, "own");
+        assert_eq!(finished[0].status_code, 0);
+    }
+
     fn frame(span_local_id: u32) -> hooks::HookFrame {
         hooks::HookFrame {
             span_local_id,
@@ -1219,9 +1255,11 @@ mod tests {
             assert_eq!(current.name.as_ref(), "App\\Service::findById");
         });
 
-        // The call carries the id of the span it opened.
+        // The call carries the token of the span it opened.
         PROFILING_CONTEXT.with(|s| {
-            assert_eq!(u64::from(s.borrow().current().unwrap().local_id), call);
+            let stack = s.borrow();
+            let opened = stack.current().unwrap().local_id;
+            assert_eq!(stack.local_id_of(call), Some(opened));
         });
     }
 

@@ -33,10 +33,12 @@ pub enum ResolvedDecorator {
 pub struct DecoratorRegistry {
     rust_decorators: DashMap<String, Arc<dyn Decorator>>,
     php_decorators: DashMap<String, PhpDecoratorMeta>,
-    /// Id of each decorated function by its code, then scope; see
-    /// [`Self::resolve`]. Keyed by code alone so that [`Self::forget_code`]
-    /// finds every scope of freed code.
-    fn_ids: DashMap<usize, Vec<(usize, usize)>>,
+    /// Id of each decorated function by its `(code, scope)`; see
+    /// [`Self::resolve`]. Read on every decorated call.
+    fn_ids: DashMap<(usize, usize), usize>,
+    /// The scopes `fn_ids` has for a code, for [`Self::forget_code`]: a trait
+    /// method has one per class that uses the trait.
+    scopes: DashMap<usize, Vec<usize>>,
     next_fn_id: AtomicUsize,
     resolved: DashMap<usize, Vec<ResolvedDecorator>>,
 }
@@ -47,6 +49,7 @@ impl DecoratorRegistry {
             rust_decorators: DashMap::new(),
             php_decorators: DashMap::new(),
             fn_ids: DashMap::new(),
+            scopes: DashMap::new(),
             // 0 means "no decorators" to the C side.
             next_fn_id: AtomicUsize::new(1),
             resolved: DashMap::new(),
@@ -140,43 +143,34 @@ impl DecoratorRegistry {
         if decorators.is_empty() {
             return 0;
         }
-        let fn_id = {
-            let mut scopes = self.fn_ids.entry(code).or_default();
-            match scopes.iter().find(|(s, _)| *s == scope) {
-                Some(&(_, id)) => id,
-                None => {
-                    let id = self.next_fn_id.fetch_add(1, Ordering::Relaxed);
-                    scopes.push((scope, id));
-                    id
-                }
-            }
-        };
+        let fn_id = *self.fn_ids.entry((code, scope)).or_insert_with(|| {
+            self.scopes.entry(code).or_default().push(scope);
+            self.next_fn_id.fetch_add(1, Ordering::Relaxed)
+        });
         self.resolved.insert(fn_id, decorators);
         fn_id
     }
 
     /// The id [`Self::resolve`] gave this `(code, scope)`, or 0 if none.
     pub fn fn_id(&self, code: usize, scope: usize) -> usize {
-        self.fn_ids.get(&code).map_or(0, |scopes| {
-            scopes
-                .iter()
-                .find(|(s, _)| *s == scope)
-                .map_or(0, |&(_, id)| id)
-        })
+        self.fn_ids.get(&(code, scope)).map_or(0, |id| *id)
     }
 
     /// Forget every id given to `code`, which the engine has freed, and
     /// return them. New code at the same address then resolves to new ids:
     /// an id is never given out twice.
     pub fn forget_code(&self, code: usize) -> Vec<usize> {
-        let Some((_, scopes)) = self.fn_ids.remove(&code) else {
+        // Taken out first: `resolve` locks `scopes` while it holds `fn_ids`, so
+        // no guard on `scopes` may be held here.
+        let Some((_, scopes)) = self.scopes.remove(&code) else {
             return Vec::new();
         };
         scopes
             .into_iter()
-            .map(|(_, id)| {
+            .filter_map(|scope| {
+                let (_, id) = self.fn_ids.remove(&(code, scope))?;
                 self.resolved.remove(&id);
-                id
+                Some(id)
             })
             .collect()
     }
