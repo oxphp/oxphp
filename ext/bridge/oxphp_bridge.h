@@ -748,9 +748,10 @@ oxphp_native_dispatch_fn_t oxphp_bridge_get_native_dispatch(void);
 /* `fn_id` in the callbacks below is the id the resolve callback returned for
  * a function's code (`op_array.opcodes`) and scope, 0 when it has no
  * decorators. The engine keeps a function's observer handlers in its run-time
- * cache, which copies of the function can share (a closure made with `f(...)`,
- * closure objects of one declaration); copies that share it have the same
- * code and scope but not the same address. */
+ * cache (ZEND_OBSERVER_DATA), which copies of the function can share (a
+ * closure made with `f(...)`, closure objects of one declaration:
+ * zend_create_closure_ex); copies that share it have the same code and scope
+ * but not the same address. Read from PHP 8.4-8.6. */
 typedef uintptr_t (*oxphp_decorator_resolve_fn_t)(
     uintptr_t code,
     uintptr_t scope,

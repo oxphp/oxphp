@@ -11200,9 +11200,12 @@ static zval *oxphp_get_cached_decorator(const char *class_name, uintptr_t fn_id,
     if (attr && attr->argc > 0) {
         zend_function *ctor = ce->constructor;
         if (ctor) {
-            /* As ReflectionAttribute::newInstance() passes them: positional
-             * arguments in order, named ones by name, each evaluated in the
-             * decorated function's scope (`self::` is the method's class). */
+            /* As ReflectionAttribute::newInstance() passes them
+             * (zend_get_attribute_object, with the scope
+             * ReflectionFunctionAbstract::getAttributes gives it; PHP
+             * 8.4-8.6): positional arguments in order, named ones by name,
+             * each evaluated in the decorated function's scope (`self::` is
+             * the method's class). */
             zend_class_entry *attr_scope = decorated_func->common.scope;
             zval *args = safe_emalloc(attr->argc, sizeof(zval), 0);
             uint32_t argc = 0;
@@ -11349,7 +11352,8 @@ static void oxphp_decorator_begin(zend_execute_data *execute_data) {
 
     /* func may be any copy of the function init resolved (`f(...)`, another
      * closure object of the same declaration): they share the run-time cache
-     * these handlers live in, and the code and scope, but not the address. */
+     * these handlers live in, and the code and scope, but not the address
+     * (zend_create_closure_ex, PHP 8.4-8.6). */
     oxphp_decorator_fn_id_fn_t fn_id_fn = oxphp_bridge_get_decorator_fn_id();
     dctx->fn_id = fn_id_fn
         ? fn_id_fn((uintptr_t)func->op_array.opcodes, (uintptr_t)func->common.scope)
