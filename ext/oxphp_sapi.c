@@ -127,7 +127,7 @@ typedef struct {
 
 static inline oxphp_dec_ctx_object *oxphp_dec_ctx_from(zend_object *obj)
 {
-    return (oxphp_dec_ctx_object *)((char *)obj - XtOffsetOf(oxphp_dec_ctx_object, std));
+    return (oxphp_dec_ctx_object *)((char *)obj - offsetof(oxphp_dec_ctx_object, std));
 }
 
 static zend_object *oxphp_dec_ctx_create(zend_class_entry *ce)
@@ -11523,15 +11523,19 @@ static inline bool oxphp_dec_is_exit(zend_object *ex)
 }
 
 /* Drops what user code left in EG(exception) while an exception of the call is
- * set aside. EG(prev_exception) belongs to whoever saved an exception around
- * this call (an autoload, zend_lookup_class_ex(), 8.4.28, 8.5.13), and
- * zend_clear_exception() would release it. */
+ * set aside. Before 8.6, EG(prev_exception) belongs to whoever saved an exception
+ * around this call (an autoload, zend_lookup_class_ex(), 8.4.28, 8.5.13), and
+ * zend_clear_exception() would release it; 8.6 has no such slot. */
 static void oxphp_dec_drop_raised(void)
 {
+#if PHP_VERSION_ID < 80600
     zend_object *prev = EG(prev_exception);
     EG(prev_exception) = NULL;
+#endif
     oxphp_discard_pending_exception();
+#if PHP_VERSION_ID < 80600
     EG(prev_exception) = prev;
+#endif
 }
 
 /* Deletes a cached instance. Its destructor is user code, and what it throws has
@@ -14383,7 +14387,7 @@ PHP_MINIT_FUNCTION(oxphp_sapi)
         oxphp_decorator_context_ce = zend_register_internal_class(&tmp_ce);
         oxphp_decorator_context_ce->ce_flags |= ZEND_ACC_FINAL | ZEND_ACC_NOT_SERIALIZABLE;
         memcpy(&oxphp_decorator_context_handlers, &std_object_handlers, sizeof(zend_object_handlers));
-        oxphp_decorator_context_handlers.offset = XtOffsetOf(oxphp_dec_ctx_object, std);
+        oxphp_decorator_context_handlers.offset = offsetof(oxphp_dec_ctx_object, std);
         oxphp_decorator_context_handlers.clone_obj = NULL;
         oxphp_decorator_context_ce->create_object = oxphp_dec_ctx_create;
         oxphp_decorator_context_ce->default_object_handlers = &oxphp_decorator_context_handlers;
