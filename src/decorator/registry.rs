@@ -78,13 +78,14 @@ impl DecoratorRegistry {
     /// has none. Called by observer init, once per run-time cache.
     ///
     /// The function is identified by its `code` (`op_array.opcodes`) and
-    /// `scope` (class entry, 0 for none), not by its address: every copy of a
-    /// function that shares its run-time cache, and with it the observer
-    /// handlers (such as a closure made with `f(...)` or another closure object
-    /// of the same declaration), has the same code and scope, while a trait
-    /// method copied into two classes has the same code and two scopes. The id stays the same
-    /// for the same pair, so resolving the function again in a later request
-    /// replaces its entry instead of adding one.
+    /// `scope` (class entry, 0 for none), not by its address. In PHP 8.4-8.6
+    /// every copy of a function that shares its run-time cache, and with it the
+    /// observer handlers (such as a closure made with `f(...)` or another
+    /// closure object of the same declaration: `zend_create_closure_ex`), has
+    /// the same code and scope, while a trait method copied into two classes
+    /// (`zend_add_trait_method`) has the same code and two scopes. The id stays
+    /// the same for the same pair, so resolving the function again in a later
+    /// request replaces its entry instead of adding one.
     ///
     /// `fn_attr_names` / `class_attr_names` are the attribute class names found
     /// on the function/method and on its declaring class respectively; they are

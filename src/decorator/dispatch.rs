@@ -26,6 +26,11 @@ pub fn install_bridge_callbacks(registry: Arc<DecoratorRegistry>) {
         panic!("decorator registry already initialized");
     }
     #[cfg(feature = "php")]
+    // SAFETY: each setter stores a function pointer in a plain C global. This
+    // runs once (the `REGISTRY.set` check above), at bootstrap before any PHP
+    // thread starts, so no thread reads those globals while they are written.
+    // Each callback has the signature of its typedef in `oxphp_bridge.h`, which
+    // the `ffi` declarations mirror.
     unsafe {
         crate::bridge::ffi::oxphp_bridge_set_decorator_resolve(Some(resolve_callback));
         crate::bridge::ffi::oxphp_bridge_set_decorator_fn_id(Some(fn_id_callback));
