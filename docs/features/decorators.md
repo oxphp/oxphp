@@ -9,11 +9,11 @@ OxPHP decorators intercept PHP function and method calls using PHP 8 attributes.
 
 ## How It Works
 
-1. **Define** a decorator class that implements `OxPHP\Decorator\AttributeInterface` and is annotated with `#[Attribute]`
+1. **Define** a concrete decorator class (not abstract, not an enum) that implements `OxPHP\Decorator\AttributeInterface` and is annotated with `#[Attribute]`
 2. **Register** it once at bootstrap with `oxphp_register_decorator(ClassName::class)`
 3. **Apply** the attribute to any function, method, or class
 4. On the first call to a decorated function, OxPHP detects the attribute and installs interception hooks
-5. On every subsequent call, `before()` runs before the function and `after()` runs after it returns
+5. On every subsequent call, `before()` runs before the function and `after()` runs after it returns or throws, with the exceptions listed under [Multiple Decorators](#multiple-decorators)
 
 ## Writing a Decorator
 
@@ -140,7 +140,7 @@ Both `before()` and `after()` receive an `OxPHP\Decorator\Context` object with i
 
 | Method | Available in | Description |
 |--------|-------------|-------------|
-| `getParams(): array` | `before()` and `after()` | Arguments passed to the decorated function |
+| `getParams(): array` | `before()` and `after()`, and a `Fiber` they start or resume | Arguments passed to the decorated function. Read anywhere else — after the call has ended, on another thread, in another `Fiber` — returns an empty array |
 | `getResult(): mixed` | `after()` only | Return value of the decorated function. Returns `null` in `before()` or after an exception |
 | `hasResult(): bool` | `after()` only | `true` if the function returned successfully without throwing |
 
@@ -193,15 +193,19 @@ function getProduct(int $id): array
 }
 ```
 
-If `before()` throws an exception, OxPHP records the exception and invokes `after()` in reverse order on all decorators that already completed their `before()`. The caller will observe the exception via normal PHP `try`/`catch`, and `after()` is **not** called on the decorator whose `before()` threw.
+`after()` runs when the decorated function throws as well as when it returns, with `hasResult()` returning `false`, and the caller then receives the function's exception. An exception thrown by `after()` while the function's exception is on its way to the caller is discarded, and the remaining `after()` calls still run. When the function returned, an exception from `after()` reaches the caller instead of the result, and the decorators declared before the one that threw get no `after()`.
+
+If `before()` throws an exception, the call is refused: none of the decorated function's body runs — not its first statement, not its own `try`, `catch` or `finally` — and the caller receives the exception. `after()` runs in reverse order on the decorators that completed their `before()`, and **not** on the decorator whose `before()` threw; an exception one of them throws is discarded. A decorator whose constructor throws refuses the call the same way, with the constructor's exception — for example `ArgumentCountError`, or the `Error` an attribute argument naming a parameter the constructor does not have raises. A decorator class that cannot be found takes no part in the call; an exception an autoloader throws while looking for it refuses the call.
+
+For a generator each resume is a call. A refused resume receives the exception where the generator is paused: before its first statement on the first resume, and at the `yield` it stopped at after that, as `Generator::throw()` delivers one, so a `try` around that `yield` can catch it.
+
+A call that a fatal error ends — `max_execution_time` running out, a compile error in a file it includes — does not return, and `after()` is not called for it. Neither is it for a call that a stream's flush ends when the stream's client has gone (see [Detecting client disconnects](sse.md#detecting-client-disconnects)). In worker mode, a decorated call in the script around `oxphp_worker()` that is still running when the worker recovers from a fatal error raised between requests, in a destructor the garbage collector runs there for example, counts as ended by that error: it gets no `after()` when it later returns.
 
 A call that `exit()` or `die()` ends inside the decorated function, nested calls included, or that a `Fiber` suspended inside it ends by being destroyed, does not return, and `after()` is not called for it. The request ends as `exit()` ends any request: its shutdown functions run and the response is sent. A script that destroys such a fiber carries on from there. Unlike `exit()`, destroying the fiber runs the `finally` blocks it was suspended in. A `finally` block of the decorated function itself that returns makes the call return as usual, and `after()` is called. One that throws ends the call with that exception. A `finally` block that returns from a function the decorated one called returns from that function only: the decorated function goes on running in the fiber being destroyed, and its next `Fiber::suspend()` throws a `FiberError`.
 
-> **Important caveat about stopping execution.** PHP's `zend_observer_fcall_begin` API — which OxPHP uses to invoke `before()` — does not expose a way to cancel the call itself. When `before()` throws, the decorated function body may still execute a handful of opcodes before the VM unwinds to the nearest exception handler. **Do not rely on `RejectedException` to skip side effects inside the function body.** Treat decorator rejection as "the caller sees an exception" and implement any hard authorization gate inside the function body (or in front of it), not in the decorator.
-
 ## Stopping Execution
 
-A decorator can signal rejection by throwing `OxPHP\Decorator\RejectedException` from `before()`. The exception propagates to the caller, but (as noted above) it is not a pre-call veto:
+A decorator can refuse a call by throwing `OxPHP\Decorator\RejectedException` from `before()`. The exception propagates to the caller, and the decorated function does not run:
 
 ```php
 <?php
@@ -228,13 +232,13 @@ class RequireRole implements AttributeInterface
 
 ## Worker Mode Behavior
 
-In worker mode a decorator instance lives as long as the worker. The instance cache is kept per worker and cleared only when the worker itself stops or is replaced, not between the requests it serves. In the other modes every request starts with fresh instances. In worker mode this means:
+In worker mode a decorator instance lives as long as the worker. The instance cache is kept per worker and is not cleared between the requests it serves: an instance goes when the worker stops or is replaced, or, once the code it decorates is freed, as `eval()` code can be, the next time the worker creates a decorator instance. In the other modes every request starts with fresh instances. In worker mode this means:
 
 - Constructor logic runs once per decorated function per worker — at that function's first call on the worker — and the attribute arguments are evaluated then
 - Instance state in properties carries over from one request to the next, and those requests can come from different clients: keep nothing that belongs to one request in a property past the call that set it
 - Do not call `oxphp_http_request()` in the constructor. That object belongs to the request the constructor ran in, so in every later request its methods throw `NoActiveRequestException`. Call it in `before()` or `after()`, which run in the request of the call they wrap
 
-Design decorators to be stateless between calls. If you need per-call state, set it in `before()` and read it in `after()`:
+Design decorators to be stateless between calls. One instance serves every call of the function it decorates, and those calls can overlap: a recursive call, a call suspended in a `Fiber` while another one runs, and calls from the requests a worker serves at the same time while one of them waits (see [Fiber Multiplexing](fiber-multiplexing.md)). A single property set in `before()` and read in `after()` is overwritten by the call that began next. To carry state from `before()` to `after()` of the same call, keep one stack per `Fiber`: a call's `before()` and `after()` run on the same fiber, and the calls on one fiber end in the reverse order they began.
 
 ```php
 <?php
@@ -242,18 +246,28 @@ Design decorators to be stateless between calls. If you need per-call state, set
 #[Attribute(Attribute::TARGET_METHOD)]
 class RequestTimer implements AttributeInterface
 {
-    // Per-call state: set in before(), read in after()
-    private float $start;
+    /** @var array<int, list<int>> start times of the open calls, per fiber */
+    private array $starts = [];
 
     public function before(Context $ctx): void
     {
-        $this->start = hrtime(true);
+        $this->starts[self::fiber()][] = hrtime(true);
     }
 
     public function after(Context $ctx): void
     {
-        $elapsed = (hrtime(true) - $this->start) / 1e6;
-        // Safe: $this->start is always set fresh in before()
+        $fiber = self::fiber();
+        $elapsedMs = (hrtime(true) - array_pop($this->starts[$fiber])) / 1e6;
+        if ($this->starts[$fiber] === []) {
+            unset($this->starts[$fiber]);
+        }
+        // ...
+    }
+
+    private static function fiber(): int
+    {
+        $fiber = \Fiber::getCurrent();
+        return $fiber === null ? 0 : spl_object_id($fiber);
     }
 }
 ```
@@ -300,9 +314,9 @@ For more on APM tracing, see [Distributed Tracing & APM](distributed-tracing.md)
 - **User functions only** — built-in PHP functions cannot be decorated. Only functions and methods defined in PHP code are interceptable
 - **Registration before first call** — decorators must be registered before the first invocation of any function they target. Register during bootstrap
 - **OPcache inlining** — OPcache can replace a call to a function whose body is a single `return` of a constant, or empty, with the value; no decorator sees that call. OxPHP's default `opcache.optimization_level` turns this off. An `opcache.optimization_level` set in `php.ini` or `conf.d` replaces that default: keep bit `0x8000` clear in it, or decorators on such functions are skipped where PHP can inline the call. See [OPcache optimization level](../php/opcache.md#optimization-level)
-- **Closures from code OPcache does not keep** — such as code run by `eval()`. That code is freed with the last closure made from it, and a closure whose code is compiled into the same memory later can get the freed closure's decorator instance, constructed with the freed closure's attribute arguments, when both have the same decorator class at the same place in their chains
 - **Scalar constructor arguments** — attribute constructor arguments are evaluated once at first call. Complex expressions or runtime values in attributes are not supported
-- **Max 256 nesting levels** — the decorator context stack supports up to 256 levels of nested decorated function calls. Beyond that, the call throws `OxPHP\Decorator\StackOverflowException` instead of silently corrupting decorator context
+- **Max 256 nesting levels** — up to 256 decorated calls can be open at once on one stack: the request's, or a `Fiber`'s. A call past that is refused with `OxPHP\Decorator\StackOverflowException`
+- **Up to 8 built-in decorators per call** — of the server's own decorators (`OxPHP\Profile\Mark`, `SlowThreshold`, `MemoryThreshold`, `OxPHP\Apm\Trace`), the first 8 on a function take part in each call; the ones past the eighth are not run
 
 ## Troubleshooting
 
@@ -328,7 +342,7 @@ oxphp_register_decorator(Timer::class);
 
 ### Constructor arguments not updating between requests
 
-Attribute arguments are source-level literals, evaluated when the decorator instance is constructed (the first call in each request). They are not runtime values, so mutating application data cannot change them — they only change when you edit the attribute in code.
+Attribute arguments are source-level literals, evaluated when the decorator instance is constructed: at the decorated function's first call in each request, or in worker mode its first call on each worker. They are not runtime values, so mutating application data cannot change them — they only change when you edit the attribute in code.
 
 **Fix:** Use `before()` for per-request initialization, not the constructor. The constructor should only accept the static configuration declared in the attribute.
 

@@ -33,8 +33,10 @@ pub enum ResolvedDecorator {
 pub struct DecoratorRegistry {
     rust_decorators: DashMap<String, Arc<dyn Decorator>>,
     php_decorators: DashMap<String, PhpDecoratorMeta>,
-    /// Id of each decorated function by its `(code, scope)`; see [`Self::resolve`].
-    fn_ids: DashMap<(usize, usize), usize>,
+    /// Id of each decorated function by its code, then scope; see
+    /// [`Self::resolve`]. Keyed by code alone so that [`Self::forget_code`]
+    /// finds every scope of freed code.
+    fn_ids: DashMap<usize, Vec<(usize, usize)>>,
     next_fn_id: AtomicUsize,
     resolved: DashMap<usize, Vec<ResolvedDecorator>>,
 }
@@ -138,17 +140,45 @@ impl DecoratorRegistry {
         if decorators.is_empty() {
             return 0;
         }
-        let fn_id = *self
-            .fn_ids
-            .entry((code, scope))
-            .or_insert_with(|| self.next_fn_id.fetch_add(1, Ordering::Relaxed));
+        let fn_id = {
+            let mut scopes = self.fn_ids.entry(code).or_default();
+            match scopes.iter().find(|(s, _)| *s == scope) {
+                Some(&(_, id)) => id,
+                None => {
+                    let id = self.next_fn_id.fetch_add(1, Ordering::Relaxed);
+                    scopes.push((scope, id));
+                    id
+                }
+            }
+        };
         self.resolved.insert(fn_id, decorators);
         fn_id
     }
 
     /// The id [`Self::resolve`] gave this `(code, scope)`, or 0 if none.
     pub fn fn_id(&self, code: usize, scope: usize) -> usize {
-        self.fn_ids.get(&(code, scope)).map_or(0, |id| *id)
+        self.fn_ids.get(&code).map_or(0, |scopes| {
+            scopes
+                .iter()
+                .find(|(s, _)| *s == scope)
+                .map_or(0, |&(_, id)| id)
+        })
+    }
+
+    /// Forget every id given to `code`, which the engine has freed, and
+    /// return them. New code at the same address then resolves to new ids:
+    /// an id is never given out twice.
+    pub fn forget_code(&self, code: usize) -> Vec<usize> {
+        let Some((_, scopes)) = self.fn_ids.remove(&code) else {
+            return Vec::new();
+        };
+        scopes
+            .into_iter()
+            .map(|(_, id)| {
+                self.resolved.remove(&id);
+                id
+            })
+            .collect()
     }
 
     /// Get resolved decorators for a function ID.
@@ -375,10 +405,10 @@ mod tests {
         fn targets(&self) -> AttributeTargets {
             self.targets
         }
-        fn on_begin(&self, _: &DecoratorCallContext) -> DecoratorAction {
+        fn on_begin(&self, _: &DecoratorCallContext, _: &mut u64) -> DecoratorAction {
             DecoratorAction::Continue
         }
-        fn on_end(&self, _: &DecoratorCallContext, _: &DecoratorCallResult) {}
+        fn on_end(&self, _: &DecoratorCallContext, _: &DecoratorCallResult, _: u64) {}
     }
 
     /// Decorator whose `configure` returns a distinct instance. `on_begin`
@@ -398,7 +428,7 @@ mod tests {
         fn targets(&self) -> AttributeTargets {
             AttributeTargets::ALL
         }
-        fn on_begin(&self, _: &DecoratorCallContext) -> DecoratorAction {
+        fn on_begin(&self, _: &DecoratorCallContext, _: &mut u64) -> DecoratorAction {
             if self.configured {
                 self.configured_begins.fetch_add(1, Ordering::Relaxed);
             } else {
@@ -406,7 +436,7 @@ mod tests {
             }
             DecoratorAction::Continue
         }
-        fn on_end(&self, _: &DecoratorCallContext, _: &DecoratorCallResult) {}
+        fn on_end(&self, _: &DecoratorCallContext, _: &DecoratorCallResult, _: u64) {}
         fn configure(&self, _args: &AttrArgs) -> Option<Arc<dyn Decorator>> {
             Some(Arc::new(ConfigurableMock {
                 configured: true,
@@ -444,7 +474,7 @@ mod tests {
         };
         for d in resolved.iter() {
             if let ResolvedDecorator::Rust(dec) = d {
-                dec.on_begin(&ctx);
+                dec.on_begin(&ctx, &mut 0);
             }
         }
         // The configured instance ran, not the registered template.
@@ -600,6 +630,31 @@ mod tests {
         // Registrations are still present.
         assert!(registry.is_registered("App\\Timer"));
         assert!(registry.is_registered("App\\Cache"));
+    }
+
+    /// Freed code takes every scope's id with it, and new code at the same
+    /// address resolves to an id never given before.
+    #[test]
+    fn forgetting_code_retires_its_ids_for_every_scope() {
+        let registry = DecoratorRegistry::new();
+        registry.register_php("App\\Cache".to_string(), AttributeTargets::ALL);
+        let attrs = vec!["App\\Cache".to_string()];
+        let in_a = registry.resolve(0x10, 0xA, &attrs, &[], std::ptr::null_mut());
+        let in_b = registry.resolve(0x10, 0xB, &attrs, &[], std::ptr::null_mut());
+        let other = registry.resolve(0x20, 0xA, &attrs, &[], std::ptr::null_mut());
+
+        let mut retired = registry.forget_code(0x10);
+        retired.sort_unstable();
+        assert_eq!(retired, vec![in_a, in_b]);
+        assert_eq!(registry.fn_id(0x10, 0xA), 0);
+        assert!(registry.get_resolved(in_a).is_none());
+        assert!(registry.get_resolved(in_b).is_none());
+        assert_eq!(registry.fn_id(0x20, 0xA), other, "other code keeps its id");
+        assert!(registry.forget_code(0x10).is_empty());
+
+        let again = registry.resolve(0x10, 0xA, &attrs, &[], std::ptr::null_mut());
+        assert!(![in_a, in_b, other].contains(&again));
+        assert_eq!(registry.fn_id(0x10, 0xA), again);
     }
 
     #[test]

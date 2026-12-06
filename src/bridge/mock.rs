@@ -182,6 +182,9 @@ pub unsafe fn oxphp_bridge_set_decorator_begin(
             class_name: *const c_char,
             object_id: u64,
             timestamp_ns: u64,
+            tokens: *mut u64,
+            tokens_cap: u32,
+            begun: *mut u32,
         ) -> c_int,
     >,
 ) {
@@ -199,8 +202,15 @@ pub unsafe fn oxphp_bridge_set_decorator_end(
             exception_message_len: usize,
             exception_stacktrace: *const c_char,
             exception_stacktrace_len: usize,
+            tokens: *const u64,
+            begun: u32,
         ),
     >,
+) {
+}
+
+pub unsafe fn oxphp_bridge_set_decorator_forget(
+    _f: Option<extern "C" fn(usize, Option<extern "C" fn(usize)>)>,
 ) {
 }
 

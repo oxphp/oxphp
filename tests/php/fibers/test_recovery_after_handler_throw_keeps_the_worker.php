@@ -7,18 +7,12 @@ declare(strict_types=1);
 require_once __DIR__ . '/../test_helper.php';
 require_once __DIR__ . '/recovery_probe.php';
 
-// A decorator's after() that throws while the worker recovers from a fatal
-// costs the request that fataled, not the worker — even when dropping what it
-// threw raises a fatal of its own.
-//
-// The exception after() leaves standing is dropped by the recovery, and
-// dropping it runs its __destruct: the engine's "already destructed" mark is
-// put on the objects that existed when the request fataled, and this one was
-// built after. A fatal raised there, outside every guard the recovery holds,
-// takes the bailout target of whatever called it — past the rest of the
-// recovery and out of the loop that serves requests. This request is parked on
-// the same worker while the inner one runs, so getting to its assertions on
-// the worker it started on is what says the worker kept serving.
+// A decorated call that a fatal ends gets no after() when the worker recovers
+// from the fatal: a decorator's after() that would throw an exception whose
+// __destruct fatals runs no application code inside the recovery, and the fatal
+// costs the request that raised it, not the worker. This request is parked on
+// the same worker while the inner one runs, so getting to its assertions on the
+// worker it started on is what says the worker kept serving.
 
 $t = new TestCase('recovery_after_handler_throw_keeps_the_worker', 'fibers');
 
@@ -35,12 +29,10 @@ if ($sock !== false) {
     $t->meta('response', $resp);
 
     $t->assertContains('the inner request fataled', $resp, ' 500 ');
-    // The premise: the exception after() threw was dropped and its destructor
-    // ran, which is where the second fatal comes from.
     $t->assertSame(
-        'the destructor of what after() threw ran',
+        "the decorator's after() is not called in the recovery",
         OxphpRecoveryProbe::$stage,
-        'exception-destructing'
+        'calling'
     );
 }
 

@@ -69,29 +69,22 @@ declare(strict_types=1);
 //
 // ?in=stream-decorated makes the ?in=stream-fiber write from inside a decorated
 // function. The ending leaves that call open, and the worker closes it before it
-// gives anything back, which calls the decorator's after(). after() records the
-// fiber it runs in, then fatals inside a Fiber of its own — a write there would
-// be dropped rather than end it, being the end of a request that is already
-// over — and that ending clears the engine's record of the current fiber again
-// on its way out of that fiber. The object the request held, given back after
-// it, records the fiber its destructor runs in.
+// gives anything back; an abandoned call gets no after(), so the after() below,
+// which would record its fiber and fatal inside a Fiber of its own, does not
+// run. The object the request held, given back after it, records the fiber its
+// destructor runs in.
 //
 // ?in=stream-decorated-oom makes the ?in=stream write from inside a function
-// whose decorator's after() runs out of memory. The worker closes that call
-// first, as above, and the engine reports the error inside after(). The object
-// the request held is given back after it; it holds a stream with a userland
-// filter, and closing the stream calls the filter's onClose(), which records
-// that it ran. Not a destructor: whether one may still run turns on whether the
-// report got as far as flagging every object as destructed before its display,
-// a write to the gone client, cut it short. A method the engine is asked to call
-// does not depend on that flag.
+// whose decorator's after() would run out of memory. The worker closes that
+// call first, as above, without after(). The object the request held is given
+// back after it; it holds a stream with a userland filter, and closing the
+// stream calls the filter's onClose(), which records that it ran.
 //
 // ?in=stream-decorated-destructor holds an object whose decorated destructor
 // lets go of a Fiber suspended in a try whose finally fatals. The give-back runs
 // that destructor, the fatal ends it from inside that fiber, and the worker
-// closes the destructor's call after the give-back, which calls the same after():
-// it records the fiber it runs in and ends itself with a write. The request's
-// shutdown function, after it, records the fiber it runs in.
+// closes the destructor's call after the give-back, without after(). The
+// request's shutdown function, after it, records the fiber it runs in.
 //
 // ?in=stream-writing-destructor holds an object whose properties are two
 // objects with destructors. The worker gives them back in order: the first

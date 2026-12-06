@@ -1982,7 +1982,7 @@ static void oxphp_recover(const oxphp_vm_stack_mark *mark, bool discard_pending)
      * raise that bailout itself, and the next step would run without it. Parking
      * is held off below, but the engine still resumes a suspended fiber the
      * release destroys (zend_fiber_object_destroy, PHP 8.4.27 / 8.5.12), and the
-     * collector's, and a decorator's after() may drive a fiber of its own.
+     * collector's, and the user code a step runs may drive a fiber of its own.
      *
      * The call cells go back with it, at the same points: the fatal ended every
      * serialize(), unserialize(), sort and autoload call made above the mark,
@@ -2001,20 +2001,20 @@ static void oxphp_recover(const oxphp_vm_stack_mark *mark, bool discard_pending)
         oxphp_fiber_forget_io_names(oxphp_current_fiber);
     }
 
-    /* Every step from here to the rewind can run application code — a
-     * decorator's after(), a filter's onclose(), the destructor of what a frame
-     * or an exception held — and all of it runs with the thread still marked by
-     * the bailout: CG(unclean_shutdown) and the collector's guard are lowered only
-     * at the end. Those marks are the thread's, not the request's, and so is
-     * everything else held off below. Each step runs under a zend_try, so the
-     * end is reached however a step leaves.
+    /* Every step from here to the rewind can run application code — an
+     * observer's end handler, a filter's onclose(), the destructor of what a
+     * frame or an exception held — and all of it runs with the thread still
+     * marked by the bailout: CG(unclean_shutdown) and the collector's guard are
+     * lowered only at the end. Those marks are the thread's, not the request's,
+     * and so is everything else held off below. Each step runs under a zend_try,
+     * so the end is reached however a step leaves.
      *
      * No parking. None of our suspend points parks while this is up, so code
      * that sleeps or reads a socket here does it without leaving this frame. A
      * park would hand the thread to another request with the marks still up, and
      * that request would read this one's unclean shutdown as a bailout of its own
      * and be recovered and counted for it. Not the engine's switch block, which
-     * would also make Fiber::start() throw in an after() whose client runs on
+     * would also make Fiber::start() throw in user code whose client runs on
      * fibers; a suspend of the request's own fiber is refused by the scheduler.
      *
      * No exception handler. The slot and the stack set_exception_handler() pushes
@@ -2093,8 +2093,8 @@ static void oxphp_recover(const oxphp_vm_stack_mark *mark, bool discard_pending)
      * own, and get their end here rather than when the worker finally returns
      * from them.
      *
-     * Guarded because an end handler reaches ordinary application code: a
-     * decorator's is a call to the attribute class's after(). A fatal raised in
+     * Guarded because an end handler can reach application code: that of an
+     * observer another extension registers. A fatal raised in
      * there arrives at a point where nothing has been put back yet — the frames
      * are still held, the stack is still where the fatal left it, both flags are
      * still up — and the bailout target it would take is the caller's, past
@@ -2103,7 +2103,7 @@ static void oxphp_recover(const oxphp_vm_stack_mark *mark, bool discard_pending)
      * exist to prevent. Caught here instead, and the rest of the recovery runs.
      * The chain is safe to abandon mid-walk: the engine empties the head before
      * walking, so what a fatal drops is the ends still owed, not the loop.
-     * An after() is allowed to throw, and what it leaves standing is dropped.
+     * What an end handler leaves standing is dropped.
      * SYNC: php-src/main/main.c php_request_shutdown() step 0 */
     if (ZEND_OBSERVER_ENABLED) {
         /* The frame the request fataled on, held across the walk. The walk sets
@@ -2119,6 +2119,9 @@ static void oxphp_recover(const oxphp_vm_stack_mark *mark, bool discard_pending)
         zend_try {
             zend_observer_fcall_end_all();
         } zend_end_try();
+        /* For the calls a fatal in the walk kept it from: the release below
+         * frees code their Rust decorators are found by. */
+        oxphp_decorator_frames_abandon();
         oxphp_recovery_drop_raised(mark, ex_on_entry);
         oxphp_bailout_frame = bailout_frame;
     }
@@ -2172,6 +2175,9 @@ static void oxphp_recover(const oxphp_vm_stack_mark *mark, bool discard_pending)
     zend_try {
         oxphp_release_abandoned_frames(mark);
     } zend_end_try();
+    zend_try {
+        oxphp_decorator_release_orphans();
+    } zend_end_try();
     if (collects_on_its_own) {
         gc_enable(true);
     }
@@ -2207,6 +2213,7 @@ static void oxphp_recover(const oxphp_vm_stack_mark *mark, bool discard_pending)
             zend_observer_fcall_end_all();
         } zend_end_try();
         EG(current_observed_frame) = NULL;
+        oxphp_decorator_frames_abandon();
         oxphp_recovery_drop_raised(mark, ex_on_entry);
     }
 
@@ -2252,6 +2259,7 @@ static void oxphp_recover(const oxphp_vm_stack_mark *mark, bool discard_pending)
      * that round leaves. */
     if (ZEND_OBSERVER_ENABLED) {
         EG(current_observed_frame) = NULL;
+        oxphp_decorator_frames_abandon();
     }
 
     if (fiber != NULL && !oxphp_fatal_bailed) {
@@ -2261,7 +2269,7 @@ static void oxphp_recover(const oxphp_vm_stack_mark *mark, bool discard_pending)
     oxphp_fatal_bailed = outer_fatal_bailed || oxphp_fatal_bailed;
 
     /* And the note again, for user code above that ran out of memory in its
-     * turn — an end handler's after(), a filter's onclose(). A fatal raised in
+     * turn — an end handler, a filter's onclose(). A fatal raised in
      * there is caught and the recovery carries on past it; running out of
      * memory in there leaves the note behind as well, and carried out of here it
      * would refuse the caller's next call — a request's shutdown functions — or

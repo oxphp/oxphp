@@ -30,6 +30,9 @@ if (!class_exists('OxphpRecoveryProbe', false)) {
         /** The fiber the inner request ran in, by id. */
         public static ?int $requestFiber = null;
 
+        /** The exception a decorated call threw while its after() fataled. */
+        public static ?\WeakReference $setAside = null;
+
         /**
          * Whether the session module refused to call a save handler it took for
          * one already running, and the fiber the error handler that warning
@@ -45,6 +48,7 @@ if (!class_exists('OxphpRecoveryProbe', false)) {
             self::$closeRan = false;
             self::$foreignHandlerRan = false;
             self::$requestFiber = null;
+            self::$setAside = null;
             self::$warned = false;
             self::$fiberAtWarning = null;
         }

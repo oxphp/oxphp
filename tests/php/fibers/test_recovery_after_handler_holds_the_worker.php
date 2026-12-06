@@ -7,15 +7,15 @@ declare(strict_types=1);
 require_once __DIR__ . '/../test_helper.php';
 require_once __DIR__ . '/recovery_probe.php';
 
-// A decorator's after() that sleeps while the worker recovers from a fatal
-// sleeps on the worker's thread, and no other request runs until it is done.
+// A decorated call that a fatal ends gets no after() when the worker recovers
+// from the fatal, so a decorator's after() that would sleep runs no application
+// code inside the recovery, and the worker serves the next request.
 //
 // The recovery runs with the fatal's marks still on the thread — the engine's
-// note that the shutdown is unclean, the cycle collector held off — and lowers
-// them only at its end. They are the thread's, not the request's: a request
-// handed the thread meanwhile reads them as a fatal of its own. So the sleep
-// must not park. This request polls while the inner one sleeps, and seeing the
-// inner one mid-sleep is the thread having been handed over.
+// note that the shutdown is unclean, the cycle collector held off — and a
+// request handed the thread meanwhile would read them as a fatal of its own.
+// This request polls while the inner one recovers, and seeing after() mid-sleep
+// would be the thread having been handed over.
 
 $t = new TestCase('recovery_after_handler_holds_the_worker', 'fibers');
 
@@ -40,13 +40,11 @@ if ($sock !== false) {
     $resp = recovery_inner_read($sock);
     $t->meta('response', $resp);
 
-    // Without these the last assertion proves nothing: an after() that never
-    // ran, or never got to its sleep, has no window to be seen in.
     $t->assertContains('the inner request fataled', $resp, ' 500 ');
     $t->assertSame(
-        "the decorator's after() ran in the recovery and slept to its end",
+        "the decorator's after() is not called in the recovery",
         OxphpRecoveryProbe::$stage,
-        'after-slept'
+        'calling'
     );
     $t->assertFalse('no other request ran while it slept', $sawWindow);
 }

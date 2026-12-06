@@ -7,12 +7,11 @@ declare(strict_types=1);
 // (?case=throw).
 //
 // A decorated function fatals. The fatal leaves the decorated call open, and
-// the worker closes it as it recovers from the fatal, which calls the
-// decorator's after(): application code, run while the thread still carries
-// the fatal. ?case=sleep sleeps there on a hooked usleep(), which is a point a
-// request can park at. ?case=throw throws an exception whose class fatals in
-// __destruct, so dropping that exception raises a second fatal inside the
-// recovery.
+// the worker closes it as it recovers from the fatal, without calling the
+// decorator's after(). If it did, after() would be application code run while
+// the thread still carries the fatal: ?case=sleep would sleep there on a hooked
+// usleep(), a point a request can park at, and ?case=throw would throw an
+// exception whose class fatals in __destruct.
 
 require_once __DIR__ . '/recovery_probe.php';
 require_once __DIR__ . '/../engine_fatal.php';

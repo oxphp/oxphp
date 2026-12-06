@@ -35,57 +35,19 @@ use crate::profiling::{now_ns, SpanEvent, SpanEventKind, PROFILING_CONTEXT};
 // share one implementation and cannot drift apart.
 use crate::plugins::ox_otel::{strip_nul, truncate_attr};
 
-// ---------------------------------------------------------------------------
-// Thread-local to pass span local IDs between on_begin and on_end.
-// The Decorator trait does not allow passing state directly, so we use a
-// thread-local stack that mirrors the call nesting order.
-// ---------------------------------------------------------------------------
-
 thread_local! {
-    static DECORATOR_SPAN_IDS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
-}
-
-/// Take this request's open `#[Trace]` span ids off the thread, leaving it
-/// empty.
-///
-/// The ids index into `PROFILING_CONTEXT`, which travels with a suspended
-/// fiber — so this stack has to travel with it too. Left behind, it would hold
-/// the ids of two requests at once in one LIFO, and the `on_end` of a request
-/// admitted into the suspension window would pop an id minted in the parked
-/// request's context and apply it to its own. Overlap is the rule rather than
-/// the exception: both contexts number their spans from 1, and `pop` closes
-/// whichever span wears the number it is given — so an outer frame gets
-/// stamped with an inner frame's end time, or, where nothing wears it, the
-/// call closes nothing and its own span is left to leak.
-pub fn take_decorator_span_ids() -> Vec<u32> {
-    DECORATOR_SPAN_IDS.with(|ids| std::mem::take(&mut *ids.borrow_mut()))
-}
-
-/// Give a fiber its `#[Trace]` span ids back (counterpart of
-/// [`take_decorator_span_ids`]).
-pub fn restore_decorator_span_ids(ids: Vec<u32>) {
-    DECORATOR_SPAN_IDS.with(|cell| *cell.borrow_mut() = ids);
-}
-
-/// A parked request fiber's open `#[Trace]` span ids and hook frames.
-struct ParkedStacks {
-    span_ids: Vec<u32>,
-    hook_frames: Vec<hooks::HookFrame>,
-}
-
-thread_local! {
-    /// The stacks of each request fiber parked on this thread, by fiber id.
-    static PARKED: RefCell<std::collections::HashMap<u64, ParkedStacks>> =
+    /// The hook frames of each request fiber parked on this thread, by fiber id.
+    static PARKED: RefCell<std::collections::HashMap<u64, Vec<hooks::HookFrame>>> =
         RefCell::new(std::collections::HashMap::new());
 }
 
 /// What APM keeps per PHP request on a thread, kept with the request.
 ///
-/// The open `#[Trace]` span ids and hook frames are LIFOs of ids minted in
-/// the request's profiling context, which the server parks with a suspended
-/// request fiber, so they are parked with it: left on the thread they would
-/// interleave two requests' entries in one stack, and either request would
-/// close a span of its own that happens to wear an id the other pushed.
+/// The open hook frames are a LIFO of ids minted in the request's profiling
+/// context, which the server parks with a suspended request fiber, so they are
+/// parked with it: left on the thread they would interleave two requests'
+/// entries in one stack, and either request would close a span of its own that
+/// happens to wear an id the other pushed.
 struct ApmThreadHooks;
 
 impl PluginPhpThreadHandler for ApmThreadHooks {
@@ -96,19 +58,15 @@ impl PluginPhpThreadHandler for ApmThreadHooks {
     }
 
     fn fiber_parked(&self, fiber_id: u64) {
-        let parked = ParkedStacks {
-            span_ids: take_decorator_span_ids(),
-            hook_frames: hooks::take_hook_frames(),
-        };
+        let parked = hooks::take_hook_frames();
         PARKED.with(|p| p.borrow_mut().insert(fiber_id, parked));
     }
 
     fn fiber_resumed(&self, fiber_id: u64) {
         // Only what was parked is put back: a resume with nothing parked
-        // leaves the thread's stacks alone, as the core does with its own.
+        // leaves the thread's stack alone, as the core does with its own.
         if let Some(parked) = PARKED.with(|p| p.borrow_mut().remove(&fiber_id)) {
-            restore_decorator_span_ids(parked.span_ids);
-            hooks::restore_hook_frames(parked.hook_frames);
+            hooks::restore_hook_frames(parked);
         }
     }
 
@@ -133,22 +91,20 @@ impl crate::decorator::Decorator for TraceDecorator {
         AttributeTargets::FUNCTION | AttributeTargets::METHOD
     }
 
-    fn on_begin(&self, ctx: &DecoratorCallContext) -> DecoratorAction {
+    /// The call's value is the local id of the span it opened.
+    fn on_begin(&self, ctx: &DecoratorCallContext, call: &mut u64) -> DecoratorAction {
         let local_id = PROFILING_CONTEXT.with(|stack| {
             stack
                 .borrow_mut()
                 .push(Arc::from(ctx.target.as_ref()), vec![])
         });
-
-        DECORATOR_SPAN_IDS.with(|ids| ids.borrow_mut().push(local_id));
+        *call = u64::from(local_id);
 
         DecoratorAction::Continue
     }
 
-    fn on_end(&self, _ctx: &DecoratorCallContext, result: &DecoratorCallResult) {
-        let local_id = DECORATOR_SPAN_IDS.with(|ids| ids.borrow_mut().pop());
-
-        if let Some(local_id) = local_id {
+    fn on_end(&self, _ctx: &DecoratorCallContext, result: &DecoratorCallResult, call: u64) {
+        if let Ok(local_id) = u32::try_from(call) {
             PROFILING_CONTEXT.with(|stack| {
                 let mut stack = stack.borrow_mut();
 
@@ -703,19 +659,64 @@ mod tests {
     use crate::plugin::php::PluginNativeFunctionDef;
     use std::collections::HashMap;
 
+    fn trace_ctx(target: &str) -> DecoratorCallContext {
+        DecoratorCallContext {
+            target: Arc::from(target),
+            class: None,
+            method: None,
+            function: Some(Arc::from(target)),
+            object_id: 0,
+            request_id: String::new(),
+            trace_id: String::new(),
+            timestamp_ns: 0,
+        }
+    }
+
+    fn trace_result(success: bool) -> DecoratorCallResult {
+        DecoratorCallResult {
+            success,
+            elapsed_ns: 0,
+            exception_class: None,
+            exception_message: None,
+            exception_stacktrace: None,
+        }
+    }
+
+    /// Two `#[Trace]` calls that end in the order they began, as a call
+    /// suspended in a fiber does when a call on another stack resumes it: each
+    /// end closes the span its own begin opened.
     #[test]
-    fn taking_the_trace_span_ids_hands_the_thread_over_empty() {
-        DECORATOR_SPAN_IDS.with(|ids| ids.borrow_mut().clear());
-        DECORATOR_SPAN_IDS.with(|ids| ids.borrow_mut().extend([3, 4]));
+    fn trace_calls_ending_in_the_order_they_began_close_their_own_spans() {
+        PROFILING_CONTEXT.with(|c| {
+            c.borrow_mut().reset(
+                crate::profiling::ProfilingMode::ApmOnly,
+                "t".into(),
+                "r".into(),
+            )
+        });
+        let trace = TraceDecorator;
 
-        let parked = take_decorator_span_ids();
-        assert_eq!(parked, vec![3, 4]);
-        // A request admitted into the suspension window finds nothing to pop,
-        // so its `on_end` cannot close a span it did not open.
-        DECORATOR_SPAN_IDS.with(|ids| assert!(ids.borrow().is_empty()));
+        let (mut a, mut b) = (0, 0);
+        trace.on_begin(&trace_ctx("a"), &mut a);
+        trace.on_begin(&trace_ctx("b"), &mut b);
+        trace.on_end(&trace_ctx("a"), &trace_result(false), a);
+        trace.on_end(&trace_ctx("b"), &trace_result(true), b);
 
-        restore_decorator_span_ids(parked);
-        DECORATOR_SPAN_IDS.with(|ids| assert_eq!(*ids.borrow(), vec![3, 4]));
+        let finished = PROFILING_CONTEXT.with(|c| c.borrow_mut().take_finished());
+        let status = |name: &str| {
+            finished
+                .iter()
+                .find(|s| &*s.name == name)
+                .map(|s| s.status_code)
+        };
+        assert_eq!(finished.len(), 2);
+        assert_eq!(
+            status("a"),
+            Some(2),
+            "the call that failed is the one marked"
+        );
+        assert_eq!(status("b"), Some(0));
+        assert_eq!(&*finished[0].name, "a", "a's end closes a's span");
     }
 
     fn frame(span_local_id: u32) -> hooks::HookFrame {
@@ -726,21 +727,20 @@ mod tests {
         }
     }
 
-    /// Both stacks of this thread, emptied, as `(span ids, frame ids)`.
-    fn take_stacks() -> (Vec<u32>, Vec<u32>) {
-        let frames = hooks::take_hook_frames();
-        (
-            take_decorator_span_ids(),
-            frames.iter().map(|f| f.span_local_id).collect(),
-        )
+    /// The hook frames of this thread, emptied, as their span ids.
+    fn take_frames() -> Vec<u32> {
+        hooks::take_hook_frames()
+            .iter()
+            .map(|f| f.span_local_id)
+            .collect()
     }
 
     /// The handler an enabled plugin subscribes is the one that carries a
-    /// request's open spans with its fiber: what it parks leaves the thread
-    /// empty for the request admitted in the meantime, and comes back only to
-    /// the fiber it was parked for.
+    /// request's open hook frames with its fiber: what it parks leaves the
+    /// thread empty for the request admitted in the meantime, and comes back
+    /// only to the fiber it was parked for.
     #[test]
-    fn enabled_apm_parks_the_trace_stacks_with_their_fiber() {
+    fn enabled_apm_parks_the_hook_frames_with_their_fiber() {
         let mut plugin = ApmPlugin::new();
         let (_, handlers) = init_apm_plugin(
             &mut plugin,
@@ -748,41 +748,38 @@ mod tests {
         );
         assert_eq!(handlers.len(), 1);
         let hooks = &handlers[0];
-        let _ = take_stacks();
+        let _ = take_frames();
 
-        restore_decorator_span_ids(vec![3, 4]);
         hooks::push_frame(frame(7));
         hooks.fiber_parked(1);
-        assert_eq!(take_stacks(), (vec![], vec![]));
+        assert_eq!(take_frames(), Vec::<u32>::new());
 
         // A neighbour parks its own, and the first fiber comes back to its own.
-        restore_decorator_span_ids(vec![1]);
         hooks::push_frame(frame(1));
         hooks.fiber_parked(2);
         hooks.fiber_resumed(1);
-        assert_eq!(take_stacks(), (vec![3, 4], vec![7]));
+        assert_eq!(take_frames(), vec![7]);
 
-        // A fiber destroyed while parked takes its stacks with it.
+        // A fiber destroyed while parked takes its frames with it.
         hooks.fiber_dropped(2);
         hooks.fiber_resumed(2);
-        assert_eq!(take_stacks(), (vec![], vec![]));
+        assert_eq!(take_frames(), Vec::<u32>::new());
     }
 
-    /// A resume with nothing parked for the fiber leaves the thread's stacks
+    /// A resume with nothing parked for the fiber leaves the thread's frames
     /// as they are.
     #[test]
-    fn resuming_a_fiber_never_parked_leaves_the_stacks_alone() {
+    fn resuming_a_fiber_never_parked_leaves_the_frames_alone() {
         let mut plugin = ApmPlugin::new();
         let (_, handlers) = init_apm_plugin(
             &mut plugin,
             &[("APM_ENABLED", None), ("OTEL_APM_ENABLED", Some("true"))],
         );
-        let _ = take_stacks();
+        let _ = take_frames();
 
-        restore_decorator_span_ids(vec![5]);
         hooks::push_frame(frame(6));
         handlers[0].fiber_resumed(42);
-        assert_eq!(take_stacks(), (vec![5], vec![6]));
+        assert_eq!(take_frames(), vec![6]);
     }
 
     /// Connection metadata is keyed by object handle, and the next request on
@@ -1198,7 +1195,7 @@ mod tests {
 
     #[test]
     fn test_trace_decorator_on_begin_creates_span() {
-        // Reset span stack and decorator span IDs
+        // Reset the span stack
         PROFILING_CONTEXT.with(|s| {
             s.borrow_mut().reset(
                 crate::profiling::ProfilingMode::ApmOnly,
@@ -1206,12 +1203,12 @@ mod tests {
                 "root-1".into(),
             )
         });
-        DECORATOR_SPAN_IDS.with(|ids| ids.borrow_mut().clear());
 
         let decorator = TraceDecorator;
         let ctx = make_call_context("App\\Service::findById");
 
-        let action = decorator.on_begin(&ctx);
+        let mut call = 0;
+        let action = decorator.on_begin(&ctx, &mut call);
         assert_eq!(action, DecoratorAction::Continue);
 
         // Verify a span was pushed onto the stack
@@ -1222,15 +1219,15 @@ mod tests {
             assert_eq!(current.name.as_ref(), "App\\Service::findById");
         });
 
-        // Verify local_id was saved in thread-local
-        DECORATOR_SPAN_IDS.with(|ids| {
-            assert_eq!(ids.borrow().len(), 1);
+        // The call carries the id of the span it opened.
+        PROFILING_CONTEXT.with(|s| {
+            assert_eq!(u64::from(s.borrow().current().unwrap().local_id), call);
         });
     }
 
     #[test]
     fn test_trace_decorator_on_end_closes_span() {
-        // Reset span stack and decorator span IDs
+        // Reset the span stack
         PROFILING_CONTEXT.with(|s| {
             s.borrow_mut().reset(
                 crate::profiling::ProfilingMode::ApmOnly,
@@ -1238,13 +1235,13 @@ mod tests {
                 "root-2".into(),
             )
         });
-        DECORATOR_SPAN_IDS.with(|ids| ids.borrow_mut().clear());
 
         let decorator = TraceDecorator;
         let ctx = make_call_context("my_function");
 
         // Begin
-        decorator.on_begin(&ctx);
+        let mut call = 0;
+        decorator.on_begin(&ctx, &mut call);
         assert_eq!(PROFILING_CONTEXT.with(|s| s.borrow().open_count()), 1);
 
         // End (success)
@@ -1255,7 +1252,7 @@ mod tests {
             exception_message: None,
             exception_stacktrace: None,
         };
-        decorator.on_end(&ctx, &result);
+        decorator.on_end(&ctx, &result, call);
 
         // Span should be closed (moved to finished)
         PROFILING_CONTEXT.with(|s| {
@@ -1274,16 +1271,11 @@ mod tests {
             assert!(finished[0].events.is_empty());
             assert!(!finished[0].leaked);
         });
-
-        // Decorator span IDs should be empty
-        DECORATOR_SPAN_IDS.with(|ids| {
-            assert!(ids.borrow().is_empty());
-        });
     }
 
     #[test]
     fn test_trace_decorator_on_end_records_exception() {
-        // Reset span stack and decorator span IDs
+        // Reset the span stack
         PROFILING_CONTEXT.with(|s| {
             s.borrow_mut().reset(
                 crate::profiling::ProfilingMode::ApmOnly,
@@ -1291,13 +1283,13 @@ mod tests {
                 "root-3".into(),
             )
         });
-        DECORATOR_SPAN_IDS.with(|ids| ids.borrow_mut().clear());
 
         let decorator = TraceDecorator;
         let ctx = make_call_context("App\\PaymentService::charge");
 
         // Begin
-        decorator.on_begin(&ctx);
+        let mut call = 0;
+        decorator.on_begin(&ctx, &mut call);
 
         // End with exception
         let result = DecoratorCallResult {
@@ -1307,7 +1299,7 @@ mod tests {
             exception_message: Some("connection refused".into()),
             exception_stacktrace: Some("#0 /app/Db.php(9): connect()\n#1 {main}".into()),
         };
-        decorator.on_end(&ctx, &result);
+        decorator.on_end(&ctx, &result, call);
 
         // Span should be closed with error status
         PROFILING_CONTEXT.with(|s| {

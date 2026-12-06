@@ -765,12 +765,28 @@ typedef uintptr_t (*oxphp_decorator_resolve_fn_t)(
 /* The id resolve gave this code and scope, 0 if it never gave one. */
 typedef uintptr_t (*oxphp_decorator_fn_id_fn_t)(uintptr_t code, uintptr_t scope);
 
+/* Forgets every id resolve gave this code, freed by the engine, then calls
+ * `retired` with each one on the calling thread. */
+typedef void (*oxphp_decorator_retired_fn_t)(uintptr_t fn_id);
+typedef void (*oxphp_decorator_forget_fn_t)(uintptr_t code, oxphp_decorator_retired_fn_t retired);
+
+/* Rust decorators of one function that take part in a call: begin runs the
+ * first ones up to this many. */
+#define OXPHP_DECORATOR_RUST_MAX 8
+
+/* Calls on_begin of the Rust decorators of `fn_id` in attribute order, until
+ * one rejects the call. Writes what each returned for its on_end into
+ * `tokens` (`tokens_cap` long) and how many began into `*begun`, the one that
+ * rejected included. Returns 0 to continue, 1 when rejected. */
 typedef int (*oxphp_decorator_begin_fn_t)(
     uintptr_t fn_id,
     const char *target,
     const char *class_name,
     uint64_t object_id,
-    uint64_t timestamp_ns
+    uint64_t timestamp_ns,
+    uint64_t *tokens,
+    uint32_t tokens_cap,
+    uint32_t *begun
 );
 
 /* `exception_class`, `exception_message` and `exception_stacktrace` are all
@@ -784,7 +800,9 @@ typedef void (*oxphp_decorator_end_fn_t)(
     int success,
     const char *exception_class, size_t exception_class_len,
     const char *exception_message, size_t exception_message_len,
-    const char *exception_stacktrace, size_t exception_stacktrace_len
+    const char *exception_stacktrace, size_t exception_stacktrace_len,
+    const uint64_t *tokens,
+    uint32_t begun
 );
 
 /* Extract exception data from a PHP Throwable `ex` (a zend_object*, passed as
@@ -873,6 +891,9 @@ oxphp_decorator_begin_fn_t oxphp_bridge_get_decorator_begin(void);
 void oxphp_bridge_set_decorator_end(oxphp_decorator_end_fn_t fn);
 oxphp_decorator_end_fn_t oxphp_bridge_get_decorator_end(void);
 
+void oxphp_bridge_set_decorator_forget(oxphp_decorator_forget_fn_t fn);
+oxphp_decorator_forget_fn_t oxphp_bridge_get_decorator_forget(void);
+
 void oxphp_bridge_set_decorator_register_php(oxphp_decorator_register_php_fn_t fn);
 oxphp_decorator_register_php_fn_t oxphp_bridge_get_decorator_register_php(void);
 
@@ -902,22 +923,6 @@ oxphp_php_dec_attr_fn_t oxphp_bridge_get_php_decorator_attr(void);
 
 void oxphp_bridge_set_decorator_class_buf(const char *s, size_t len);
 const char *oxphp_bridge_get_decorator_class_buf(void);
-
-#define OXPHP_DECORATOR_CTX_STACK_MAX 256
-
-typedef struct {
-    uintptr_t fn_id;
-    const char *target;
-    const char *class_name;
-    uint64_t object_id;
-    uint64_t timestamp_ns;
-    void *execute_data;
-    int decorator_count;
-} oxphp_decorator_ctx_t;
-
-oxphp_decorator_ctx_t *oxphp_decorator_ctx_push(void);
-oxphp_decorator_ctx_t *oxphp_decorator_ctx_peek(void);
-void oxphp_decorator_ctx_pop(void);
 
 /* ── Call PHP function from Rust (native, no serialization) ── */
 int oxphp_call_php_native(

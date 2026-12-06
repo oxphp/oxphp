@@ -6,15 +6,11 @@ require_once __DIR__ . '/../test_helper.php';
 
 $t = new TestCase('rejected_exception', 'decorators');
 
-// When `before()` throws a RejectedException, OxPHP records the
-// exception on EG(exception) before the decorated function body starts
-// executing. PHP's Zend observer API (zend_observer_fcall_begin) does
-// not expose a way to cancel the call itself, so the decorated function
-// may still run a handful of opcodes before the VM unwinds. The
-// contract we guarantee is:
+// The contract when `before()` throws a RejectedException:
 //   1. `before()` runs and may throw RejectedException.
 //   2. The exception propagates out of the decorated call and is
-//      catchable by the caller with a normal try/catch.
+//      catchable by the caller with a normal try/catch; no statement of
+//      the decorated function runs.
 //   3. `after()` is NOT invoked on a decorator whose `before()` threw.
 //
 // Tests below pin down those guarantees.
