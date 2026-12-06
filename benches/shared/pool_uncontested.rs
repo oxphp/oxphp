@@ -19,12 +19,15 @@
 //!
 //! | metric                      | budget | observed |
 //! |-----------------------------|--------|----------|
-//! | uncontested acquire+release | 5 μs   | ~0.8 μs  |
+//! | uncontested acquire+release | 5 μs   | ~0.11 μs |
 //!
 //! The 5μs budget in the spec is intentionally loose — it exists
 //! to catch accidental O(workers) or O(slots) regressions. The
 //! local-hit path is O(1) with half a dozen atomic ops, so the
 //! observed number is well below the gate.
+//!
+//! One thread and nothing beside it: in the server other PHP threads take the
+//! same locks and cache lines, so read the cost as a lower bound.
 
 use criterion::{criterion_group, criterion_main, Criterion};
 use oxphp::plugins::ox_shared::config::{LockDiagnosticsLevel, SharedConfig};
@@ -38,6 +41,9 @@ use oxphp::plugins::ox_shared::worker_liveness;
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::time::Duration;
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn ensure_registry() {
     init_registry(SharedConfig {

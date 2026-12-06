@@ -1,44 +1,31 @@
-//! Perf gate for Map batched ops.
-//!
-//! `setMany` with ≥ 10 elements must achieve ≥ 3× throughput vs N
-//! individual `set` calls.
+//! `Map::setMany()` against N individual `set()` calls.
 //!
 //! ### Rust FFI-level numbers (Apple M-series, release build)
 //!
 //! | N    | N×set    | setMany  | ratio |
 //! |------|----------|----------|-------|
-//! | 10   | ~ 730 ns | ~ 700 ns | ~1.0× |
-//! | 100  | ~ 5.9 µs | ~ 3.5 µs | ~1.7× |
-//! | 1000 | ~ 64 µs  | ~ 38 µs  | ~1.7× |
+//! | 10   | ~ 830 ns | ~ 1.3 µs | ~0.7× |
+//! | 100  | ~ 7.7 µs | ~ 11 µs  | ~0.7× |
+//! | 1000 | ~ 78 µs  | ~ 111 µs | ~0.7× |
 //!
-//! These are intentionally modest. At the Rust layer the dominant cost
-//! in both paths is the per-entry DashMap shard lock + insert, which is
-//! O(N) regardless. The batched wins come from folding N per-key cycle
-//! walks and `AtomicUsize::fetch_update` round-trips into one.
+//! At the Rust layer the batch is the slower path: the per-entry DashMap
+//! shard lock + insert is O(N) in both, and the batch also decodes a
+//! `[key, value]` list for every pair. What it saves is PHP's side of N
+//! method calls, which this bench does not run.
 //!
-//! ### PHP-level gate (authoritative)
+//! Grouping the batch by shard would take one lock per DashMap shard instead of
+//! one per key. It needs the `raw-api` feature of `dashmap`, which is off.
 //!
-//! The spec gate is a PHP-level target because that's where engine
-//! dispatch overhead dominates — each `$map->set($k, $v)` pays for
-//! arg parsing, method dispatch, RETVAL setup, per-call zval
-//! serialisation, and a user-visible stack unwind. The honest PHP
-//! measurement lives in `tests/php/shared/test_map_perf_set_many.php`;
-//! current numbers sit comfortably in the 3.5–4.5× range on the
-//! Docker test rig (best of 5 trials, warmup applied).
+//! Both columns also empty the map after each round, which pulls the ratio
+//! towards 1. One thread runs, where in the server others take the same shard
+//! locks.
 //!
-//! ### Batching optimisations
+//! ### From PHP
 //!
-//! - One cycle walk per batch instead of per key
-//!   (`MapInner::set_many_batch`).
-//! - Optimistic-reserve-then-refund `count` for unbounded maps:
-//!   `fetch_add(N)` up front, `fetch_sub(overwrites)` at the end
-//!   replaces N CAS loops.
-//! - `Arc<SharedArray>::try_unwrap` in the FFI layer avoids an
-//!   extra allocation when the decoder hands us a unique arc.
-//!
-//! Shard-aware grouping (one lock acquire per DashMap shard instead of
-//! per key) would shave a few more μs but needs the `raw-api` feature
-//! on `dashmap` — deferred as a follow-up optimisation.
+//! `tests/php/shared/test_map_perf_set_many.php` measures both through the PHP
+//! methods and asks for 3×, as each `set()` also pays for a method call and its
+//! arguments. It is in no suite, and does not pass: 100 keys in one `setMany()`
+//! take slightly longer than 100 `set()` calls (0.9×, arm64, PHP 8.5).
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use oxphp::plugins::ox_shared::config::{LockDiagnosticsLevel, SharedConfig};
@@ -49,6 +36,9 @@ use oxphp::plugins::ox_shared::types::map::{
 };
 use oxphp::plugins::ox_shared::value::{sv_to_portbuf, SharedArray, SharedValue};
 use std::sync::Arc;
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn ensure_registry() {
     init_registry(SharedConfig {
@@ -82,15 +72,24 @@ fn build_single_payloads(n: usize) -> Vec<(String, Vec<u8>)> {
         .collect()
 }
 
-/// Pre-encoded single portbuf array payload covering all N pairs —
-/// this is what reaches `oxphp_shared_map_set_many`.
+/// Pre-encoded single portbuf payload covering all N pairs, a list of
+/// `[key, value]` lists — this is what reaches `oxphp_shared_map_set_many`.
 fn build_batch_payload(n: usize) -> Vec<u8> {
-    let mut arr = SharedArray::default();
-    for i in 0..n {
-        arr.str_keyed
-            .push((Arc::from(format!("k{i:05}")), SharedValue::Long(i as i64)));
-    }
-    sv_to_portbuf(&SharedValue::Array(Arc::new(arr)))
+    let list = |int_keyed| {
+        SharedValue::Array(Arc::new(SharedArray {
+            int_keyed,
+            ..Default::default()
+        }))
+    };
+    let pairs = (0..n)
+        .map(|i| {
+            list(vec![
+                SharedValue::String(Arc::from(format!("k{i:05}"))),
+                SharedValue::Long(i as i64),
+            ])
+        })
+        .collect();
+    sv_to_portbuf(&list(pairs))
 }
 
 fn bench_map_set_many_vs_single(c: &mut Criterion) {

@@ -1,19 +1,27 @@
-//! Perf gate for Channel batched ops.
+//! `Channel` receive costs at the Rust level: `recv_many(10)` against ten
+//! `try_recv()` calls, and a send + receive baseline.
 //!
-//! The batched `recvMany(10)` path must be at least ~2x faster than 10
-//! individual `recv()` calls. The crossing point between "always faster"
-//! and "meaningful headroom" lives at the crossbeam poll-quantum (each
-//! `recv_blocking` acquires `rx` once), so this bench drives a
-//! pre-filled buffer and measures steady-state drain cost without any
-//! blocking waits.
+//! In `channel_recv_10` the batch is the slightly slower side, ~0.95× the speed
+//! (Apple M-series, release build): `recv_many` takes the messages one by one
+//! through `recv_blocking`, with the same locks as `try_recv`, and collects them
+//! in a `Vec`.
 //!
-//! The harness only produces numbers; the 2x gate is checked manually
-//! against `target/criterion/*` summaries.
+//! The batch pays off from PHP, where every `recv()` is also a method call that
+//! returns a result object: there `recvMany(10)` is about 2× as fast as ten
+//! `recv()` calls (arm64, PHP 8.4). This bench runs no PHP, so it cannot check
+//! the 2× target for `recvMany(10)`.
+//!
+//! `channel_recv_10` also sends the ten messages it drains, which pulls its ratio
+//! towards 1. One thread runs, where in the server others take the same locks and
+//! cache lines.
 
 use criterion::{criterion_group, criterion_main, Criterion};
 use oxphp::plugins::ox_shared::types::channel::{ChannelInner, Payload};
 use oxphp::plugins::ox_shared::types::timeout::Wait;
 use std::sync::Arc;
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn bench_recv_single_vs_batched(c: &mut Criterion) {
     let ch = Arc::new(ChannelInner::new(1_000));

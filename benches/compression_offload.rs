@@ -22,6 +22,11 @@
 //!   than as the compression alone. The scaffolding is identical on both sides,
 //!   so the inline-to-hand-off difference is still the cost of handing off.
 //!
+//! Against the server, **rate** and **single call** are the good case: nothing
+//! else runs on the runtime and no PHP thread competes for the cores.
+//! **neighbour** is the bad one: 64 tasks compress without a pause, where a
+//! server's connections wait for PHP and the network between two responses.
+//!
 //! Run: `cargo bench --no-default-features --bench compression_offload`
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,6 +37,9 @@ use bytes::Bytes;
 use http::{header, HeaderValue, Response};
 use oxphp::server::compression::{maybe_compress, Coding};
 use oxphp::types::full_body;
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// The size of a list endpoint's JSON response. It is the interesting size
 /// precisely because it is unremarkable: it sits under every hand-off
@@ -122,15 +130,15 @@ struct Run {
 }
 
 fn measure(width: usize, max_blocking: Option<usize>, body: Bytes) -> Run {
-    // No IO or time driver is enabled: nothing on this path needs one, and the
-    // measurement is about which threads run the compression.
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder
         .worker_threads(width)
         // Mirrors the server's own runtime so the shape being measured is the
-        // shape that ships.
+        // shape that ships. The drivers are part of it: with them one idle worker
+        // parks in epoll or kqueue, without them every one on a condvar.
         .thread_stack_size(512 * 1024)
-        .global_queue_interval(32);
+        .global_queue_interval(32)
+        .enable_all();
     if let Some(n) = max_blocking {
         builder.max_blocking_threads(n);
     }

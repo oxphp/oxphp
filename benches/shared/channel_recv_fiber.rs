@@ -7,15 +7,21 @@
 //! `register_recv_waiter`, then a producer on another tokio task fires
 //! `try_send`, which hands the payload straight to the parked waiter and
 //! resolves the promise. The cost measured here is the pure Rust half of
-//! the round trip — fiber wake-up on the PHP side is captured by the
-//! synthetic-promise bench.
+//! the round trip, without the fiber wake-up on the PHP side.
 //!
 //! Harness produces numbers; the 20us gate is checked manually against
 //! `target/criterion/*` summaries.
+//!
+//! Neither a floor nor a ceiling for the server. There the sending PHP thread
+//! resolves the promise itself, without the spawned task this bench hands it to,
+//! and the receiver then resumes a PHP fiber, which this bench has none of.
 
 use criterion::{criterion_group, criterion_main, Criterion};
 use oxphp::plugins::ox_shared::types::channel::{ChannelInner, Payload};
 use std::sync::Arc;
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn bench_recv_via_synthetic_roundtrip(c: &mut Criterion) {
     let rt = tokio::runtime::Builder::new_multi_thread()
