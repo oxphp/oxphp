@@ -8522,75 +8522,15 @@ static locale_t oxphp_locale_apply_all(locale_t loc, const char *name)
 }
 #endif
 
-/* setlocale(cat, name) applied to this thread's names. NULL when libc refuses
- * the change or the copy cannot be allocated. newlocale() and setlocale()
- * resolve a name through the same function — glibc's _nl_find_locale()
- * (locale/findlocale.c, 2.41), musl's __get_locale() (src/locale/locale_map.c,
- * 1.2.6) — and newlocale() puts the result into an object of its own, whose
- * names nl_langinfo_l() reads. */
-static oxphp_locale_names *oxphp_locale_change(int cat, const char *name)
+/* Puts this thread under loc, whose names are names, and takes ownership of
+ * both; with neither, or with the server's names, under oxphp_locale_base. */
+static void oxphp_locale_adopt(locale_t loc, oxphp_locale_names *names)
 {
-    const char *next[OXPHP_LOCALE_NCAT];
-    bool all = cat == LC_ALL;
-    int one = all ? -1 : oxphp_locale_index(cat);
-
-    if (!all && one < 0) {
-        return NULL;
-    }
-#ifdef __GLIBC__
-    /* For a single category glibc's newlocale() takes a name with ';' as a
-     * composite, which setlocale() does not: "LC_NUMERIC=C;LC_TIME=C" has to
-     * fail. A name with ';' that setlocale() resolves by dropping its territory,
-     * codeset or modifier ("C.UTF-8@a;b" to Debian's C.utf8, intl/l10nflist.c,
-     * 2.41) is refused too. */
-    if (!all && strchr(name, ';')) {
-        return NULL;
-    }
-#endif
-    /* Not from (locale_t) 0: musl would give the categories outside the mask
-     * the environment's names, one more getenv() a request's putenv() can race.
-     * libc reads the environment elsewhere too; this removes only that read. */
-    locale_t loc = newlocale(LC_ALL_MASK, "C", (locale_t) 0);
-    if (!loc) {
-        return NULL;
-    }
-#ifdef __GLIBC__
-    loc = oxphp_locale_apply(loc, all ? LC_ALL_MASK : oxphp_locale_mask[one], name);
-#else
-    loc = all ? oxphp_locale_apply_all(loc, name)
-              : oxphp_locale_apply(loc, oxphp_locale_mask[one], name);
-#endif
-    if (!loc) {
-        return NULL;
-    }
-
-    memcpy(next, oxphp_locale_current_names()->cat, sizeof(next));
-    for (size_t i = 0; i < OXPHP_LOCALE_NCAT; i++) {
-        if (all || (size_t) one == i) {
-            next[i] = nl_langinfo_l(_NL_LOCALE_NAME(oxphp_locale_cat[i]), loc);
-        }
-    }
-    /* Before the free: glibc keeps the names in the object. */
-    oxphp_locale_names *changed = oxphp_locale_names_compose(next);
-    freelocale(loc);
-    return changed;
-}
-
-/* Puts this thread under the locale names describes and takes ownership of
- * names; NULL, or the server's names, put it back under oxphp_locale_base.
- * False, with names freed and the thread left as it was, when libc cannot build
- * that locale. */
-static bool oxphp_locale_switch(oxphp_locale_names *names)
-{
-    locale_t loc = (locale_t) 0;
-
     if (names && strcmp(names->all, oxphp_locale_base_names->all) == 0) {
+        freelocale(loc);
         free(names);
+        loc = (locale_t) 0;
         names = NULL;
-    }
-    if (names && !(loc = oxphp_locale_build(names))) {
-        free(names);
-        return false;
     }
     /* Before the free: freeing the locale a thread is running under is
      * undefined. */
@@ -8601,6 +8541,79 @@ static bool oxphp_locale_switch(oxphp_locale_names *names)
     free(oxphp_locale_own_names);
     oxphp_locale_own = loc;
     oxphp_locale_own_names = names;
+}
+
+/* setlocale(cat, name) on this thread's locale. False, with the thread left as
+ * it was, when libc refuses the change or a copy cannot be allocated.
+ * newlocale() and setlocale() resolve a name through the same function —
+ * glibc's _nl_find_locale() (locale/findlocale.c, 2.41), musl's __get_locale()
+ * (src/locale/locale_map.c, 1.2.6) — and newlocale() puts the result into an
+ * object of its own, whose names nl_langinfo_l() reads. */
+static bool oxphp_locale_change(int cat, const char *name)
+{
+    const oxphp_locale_names *current = oxphp_locale_current_names();
+    const char *next[OXPHP_LOCALE_NCAT];
+    bool all = cat == LC_ALL;
+    int one = all ? -1 : oxphp_locale_index(cat);
+
+    if (!all && one < 0) {
+        return false;
+    }
+    bool split = false;
+#ifndef __GLIBC__
+    split = all && strchr(name, ';');
+#endif
+    /* glibc's setlocale() returns early for the name already set too
+     * (locale/setlocale.c, 2.41). Not for a name musl splits: one built from a
+     * category name that itself holds a ';' comes apart into other categories
+     * each time. */
+    if (!split && strcmp(name, all ? current->all : current->cat[one]) == 0) {
+        return true;
+    }
+#ifdef __GLIBC__
+    /* For a single category glibc's newlocale() takes a name with ';' as a
+     * composite, which setlocale() does not: "LC_NUMERIC=C;LC_TIME=C" has to
+     * fail. A name with ';' that setlocale() resolves by dropping its territory,
+     * codeset or modifier ("C.UTF-8@a;b" to Debian's C.utf8, intl/l10nflist.c,
+     * 2.41) is refused too. */
+    if (!all && strchr(name, ';')) {
+        return false;
+    }
+#endif
+    /* LC_ALL replaces every category, so it starts from "C", which libc keeps
+     * ready-made. Never from (locale_t) 0: musl would give the categories
+     * outside the mask the environment's names, one more getenv() a request's
+     * putenv() can race. libc reads the environment elsewhere too; this removes
+     * only that read. */
+    locale_t loc = all ? newlocale(LC_ALL_MASK, "C", (locale_t) 0)
+                       : duplocale(oxphp_locale_own ? oxphp_locale_own : oxphp_locale_base);
+    if (!loc) {
+        return false;
+    }
+#ifndef __GLIBC__
+    if (split) {
+        loc = oxphp_locale_apply_all(loc, name);
+    } else
+#endif
+    {
+        loc = oxphp_locale_apply(loc, all ? LC_ALL_MASK : oxphp_locale_mask[one], name);
+    }
+    if (!loc) {
+        return false;
+    }
+
+    memcpy(next, current->cat, sizeof(next));
+    for (size_t i = 0; i < OXPHP_LOCALE_NCAT; i++) {
+        if (all || (size_t) one == i) {
+            next[i] = nl_langinfo_l(_NL_LOCALE_NAME(oxphp_locale_cat[i]), loc);
+        }
+    }
+    oxphp_locale_names *changed = oxphp_locale_names_compose(next);
+    if (!changed) {
+        freelocale(loc);
+        return false;
+    }
+    oxphp_locale_adopt(loc, changed);
     return true;
 }
 
@@ -8619,6 +8632,15 @@ static void oxphp_locale_capture_base(void)
     }
     oxphp_locale_base_names = names;
     oxphp_locale_base = base;
+#ifdef __GLIBC__
+    /* Never freed, so that C.UTF-8's data stays loaded. glibc reads a locale
+     * that is not in its locale archive, as Debian's C.UTF-8 is not, from a file
+     * per category, and the last freelocale() unloads it (_nl_remove_locale(),
+     * locale/findlocale.c, 2.41): a request that sets it while no other thread
+     * has it would read the files again. setlocale() never unloads what it has
+     * loaded. */
+    (void) newlocale(LC_ALL_MASK, "C.UTF-8", (locale_t) 0);
+#endif
 }
 
 /* Before any PHP code runs on the thread: until then it runs under the process
@@ -8650,8 +8672,7 @@ static zend_string *oxphp_try_setlocale_str(zend_long cat, zend_string *loc)
     }
 
     if (loc) {
-        oxphp_locale_names *changed = oxphp_locale_change((int) cat, ZSTR_VAL(loc));
-        if (!changed || !oxphp_locale_switch(changed)) {
+        if (!oxphp_locale_change((int) cat, ZSTR_VAL(loc))) {
             return NULL;
         }
     }
@@ -8816,7 +8837,7 @@ static void oxphp_locale_request_end(void)
         return;
     }
     if (oxphp_locale_own_names) {
-        oxphp_locale_switch(NULL);
+        oxphp_locale_adopt((locale_t) 0, NULL);
     }
     if (BG(ctype_string)) {
         zend_string_release_ex(BG(ctype_string), 0);

@@ -49,6 +49,10 @@ return static function (): array {
         [LC_ALL, '@25'],
         [LC_ALL, 'no_SUCH.UTF-8'],
         [99, 'C'],
+        [LC_ALL, 'de_DE.UTF-8'],
+        [LC_ALL, 'de_DE.UTF-8'],
+        [LC_ALL, str_repeat('v', 30)],
+        [LC_TIME, '0'],
     ];
 
     $out = [];
