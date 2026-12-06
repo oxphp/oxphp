@@ -156,14 +156,6 @@ extern "C" {
     pub fn zend_stream_init_filename(handle: *mut zend_file_handle, filename: *const c_char);
     pub fn zend_destroy_file_handle(handle: *mut zend_file_handle);
 
-    // Server variable registration — populates $_SERVER entries
-    pub fn php_register_variable_safe(
-        var: *const c_char,
-        strval: *const c_char,
-        str_len: usize,
-        track_vars_array: *mut c_void,
-    );
-
     // ─── Plugin function bridge ─────────────────────────────
 
     pub fn oxphp_bridge_register_plugin_fn(name: *const c_char, required: c_int, total: c_int);
@@ -339,7 +331,14 @@ extern "C" {
         val_lens: *const usize,
         count: usize,
     );
-    pub fn oxphp_bridge_register_env(track_vars_array: *mut c_void);
+    pub fn oxphp_bridge_register_env(track_vars_array: *mut c_void, more: usize);
+    pub fn oxphp_bridge_register_server_var(
+        track_vars_array: *mut c_void,
+        name: *const c_char,
+        name_len: usize,
+        val: *const c_char,
+        val_len: usize,
+    );
 
     // ─── Async pool ─────────────────────────────────────
     /// Whether an async pool will run. Call before `php_module_startup()`.

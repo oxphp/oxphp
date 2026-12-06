@@ -1,10 +1,15 @@
 # profile: bailout
-# description: PHP fatal raised inside a SAPI callback walking the request state (up to PHP 8.4.26 / 8.5.11; later releases raise it once the callback has returned), and inside an extension's request shutdown
+# description: PHP fatal raised inside a SAPI callback walking the request state (up to PHP 8.4.26 / 8.5.11; later releases raise it once the callback has returned), while $_SERVER is built, and inside an extension's request shutdown
 
 # The padding header travels as a single curl argument, and Linux refuses any
 # one argument over 128 KiB before curl even starts — keep it below that.
 bailout/test_headers_bailout | GET | -H "X-Pad: $(printf %0120000d 0)" | 500 |
 bailout/test_worker_survives_bailout
+
+# A fatal error raised while the server builds $_SERVER, from the script's error
+# handler; on any PHP release it leaves the registration by longjmp.
+bailout/fixture_server_vars_fatal | GET | | 500 |
+bailout/test_worker_survives_server_vars_fatal
 
 # A fatal error inside an extension's request shutdown: PHP's own reproducer,
 # a stream that raises it when the session releases its data. The request

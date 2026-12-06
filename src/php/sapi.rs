@@ -1289,11 +1289,12 @@ fn fill_request_data(req: &ScriptRequest) {
                 if name == header::CONTENT_TYPE || name == header::CONTENT_LENGTH {
                     continue;
                 }
-                // PHP's registration turns `.` into `_` and keeps `_`, so
-                // `X.Forwarded.For` and `X_Forwarded_For` would both land on
-                // HTTP_X_FORWARDED_FOR, the key of the `X-Forwarded-For` a
-                // proxy in front may have set. Such a name is left out, as
-                // nginx does by default; the object API still returns it.
+                // `X_Forwarded_For` would land on HTTP_X_FORWARDED_FOR, the key of
+                // the `X-Forwarded-For` a proxy in front may have set. A name with
+                // a `.` would get a key no PHP setup makes: the registration below
+                // stores names as they are, and PHP's own puts `_` for the `.`.
+                // Both are left out, as nginx does by default; the object API
+                // still returns them.
                 if name.as_str().bytes().any(|b| b == b'_' || b == b'.') {
                     continue;
                 }
@@ -1801,36 +1802,37 @@ unsafe extern "C" fn cli_log_message(message: *const c_char, _syslog_type: c_int
 // ─── SAPI Callbacks: Superglobals ────────────────────────────
 
 /// Callback: register $_SERVER variables.
-/// Called by PHP during request startup to populate $_SERVER.
+/// Called by PHP to populate $_SERVER.
 ///
 /// Registers static env snapshot first (by reference — no per-request clone),
 /// then per-request CGI/HTTP vars which override any env duplicates.
 ///
 /// The `REQUEST_DATA` borrow is projected to the buffers' addresses and released
-/// before the first call into PHP. `php_register_variable_safe` allocates on the Zend
-/// heap, and up to PHP 8.4.26 / 8.5.11 an allocation that hits `memory_limit`
-/// raises a fatal on the spot. On any release it can also raise a warning,
-/// which runs the script's error handler, if it has set one, from inside this
-/// loop, and an `E_USER_ERROR` raised there is a fatal too. Either fatal
-/// unwinds by longjmp, straight out of this frame, running no Rust destructor
-/// on the way. A borrow guard still alive at that point would leave
-/// `REQUEST_DATA` borrowed for the rest of this thread's life, and the next
-/// `borrow_mut` would panic inside an `extern "C"` frame: a non-unwinding
-/// panic, which aborts the process rather than failing one request. PHP reads
-/// the unconsumed request body through that same state from
-/// `php_request_shutdown` on every request, so the abort is immediate.
+/// before the first call into PHP, which can run the script's own code. With
+/// `display_errors` off, an environment variable whose name nests deeper than
+/// `max_input_nesting_level` raises a warning, the script's error handler, if it
+/// has set one, runs from inside the registration, and an `E_USER_ERROR` raised
+/// there is a fatal: it unwinds by longjmp, straight out of this frame, running
+/// no Rust destructor on the way. A borrow guard still alive at that point would
+/// leave `REQUEST_DATA` borrowed for the rest of this thread's life, and the next
+/// `borrow_mut` would panic inside an `extern "C"` frame: a non-unwinding panic,
+/// which aborts the process rather than failing one request. PHP reads the
+/// unconsumed request body through that same state from `php_request_shutdown` on
+/// every request, so the abort is immediate.
 ///
 /// Dropping the guard is safe for the walk, which holds the buffers and not the
-/// slot. An error handler run from inside it can park the fiber, and the request
+/// slot. An error handler run before it can park the fiber, and the request
 /// the worker then admits fills the slot: `take_request_data` has by then moved
 /// this request's `RequestData` out of it, and moving it leaves the buffers where
 /// they are. Only filling or clearing the slot changes them, and neither happens
 /// to this request's data until its walk has ended.
 unsafe extern "C" fn oxphp_register_server_variables(track_vars_array: *mut c_void) {
-    let Some((sg_enabled, vars)) = REQUEST_DATA.with(|rd| {
+    let Some((sg_enabled, count, vars)) = REQUEST_DATA.with(|rd| {
         let data = rd.borrow();
-        data.active
-            .then(|| (data.sg_enabled, data.server_vars.as_raw()))
+        data.active.then(|| {
+            let vars = &data.server_vars;
+            (data.sg_enabled, vars.len(), vars.as_raw())
+        })
     }) else {
         return;
     };
@@ -1838,19 +1840,27 @@ unsafe extern "C" fn oxphp_register_server_variables(track_vars_array: *mut c_vo
     // Process environment first; per-request CGI vars below override any
     // matching keys.
     if sg_enabled {
-        bindings::oxphp_bridge_register_env(track_vars_array);
+        // SAFETY: PHP passes its own $_SERVER array, live for this callback.
+        unsafe { bindings::oxphp_bridge_register_env(track_vars_array, count) };
     }
 
-    // Register per-request CGI/HTTP variables (override env vars).
+    // Register per-request CGI/HTTP variables (override env vars). Their names
+    // go in as they are: each is one of the server's own, or HTTP_ and a header
+    // name, which has no space or '[' in it (RFC 9110 section 5.6.2) and is left
+    // out when it has a '.'.
     // SAFETY: the buffers are left alone for the length of the walk, as above.
-    // Pairs bound for C hold no NUL of their own, so the pointers are C strings.
-    for (key, value) in vars.iter() {
-        php_register_variable_safe(
-            key.as_ptr() as *const c_char,
-            value.as_ptr() as *const c_char,
-            value.len(),
-            track_vars_array,
-        );
+    for (key, value) in unsafe { vars.iter() } {
+        // SAFETY: the array is live as above, and the bridge copies both strings
+        // out by length.
+        unsafe {
+            bindings::oxphp_bridge_register_server_var(
+                track_vars_array,
+                key.as_ptr() as *const c_char,
+                key.len(),
+                value.as_ptr() as *const c_char,
+                value.len(),
+            );
+        }
     }
 }
 
