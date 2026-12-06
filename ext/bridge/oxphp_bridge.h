@@ -1140,8 +1140,18 @@ void oxphp_bridge_env_intern(void);
  * Add the environment to `track_vars_array` (a zval *) as
  * php_register_variable_safe() would, one variable at a time, in order.
  * Without oxphp_bridge_env_intern() it copies each variable through it.
+ * `more` is how many variables the caller adds next; room is made for them too.
  */
-void oxphp_bridge_register_env(void *track_vars_array);
+void oxphp_bridge_register_env(void *track_vars_array, size_t more);
+
+/**
+ * Add one variable to `track_vars_array` (a zval *), replacing an earlier one of
+ * that name. The name is stored as it is, so it must be one
+ * php_register_variable_safe() would not change: not empty, no space, '.', '['
+ * or NUL in it, and not a number.
+ */
+void oxphp_bridge_register_server_var(void *track_vars_array, const char *name, size_t name_len,
+                                      const char *val, size_t val_len);
 
 /** Whether an async pool will run (ASYNC_WORKERS above 0): PHP startup registers
  *  the entry check on its threads only then. Call before php_module_startup(). */

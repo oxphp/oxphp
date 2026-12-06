@@ -12,8 +12,14 @@
 # (php/bailout/fixture_rshutdown_fatal.php) and checks that the thread which
 # took it is retired rather than ending the process.
 #
-# The profile is otherwise ordinary traditional routing; bailout.ini only caps
-# memory_limit so the test's ballast loop stays small.
+# It also raises one while $_SERVER is being built
+# (php/bailout/fixture_server_vars_fatal.php): the environment holds a name
+# nested more deeply than bailout.ini allows, and the script's error handler
+# turns the warning for it into a fatal error.
+#
+# The profile is otherwise ordinary traditional routing. bailout.ini caps
+# memory_limit so the first test's ballast loop stays small, and switches
+# preloading off for the $_SERVER test.
 #
 # Standalone usage:
 #   docker compose -f compose.yml -f compose.bailout.yml up
@@ -25,6 +31,9 @@ services:
       args:
         PHP_VERSION:
         BASE_IMAGE:
+    # Not through docker-php-entrypoint: its shell drops an environment variable
+    # whose name is not one a shell variable can have.
+    entrypoint: ["oxphp"]
     ports:
       - "80"
     networks: [test-net]
@@ -47,6 +56,10 @@ services:
       # tick, up to half a second later; the request after it waits in the
       # queue for the replacement, with room to spare on a loaded runner.
       QUEUE_WAIT_TIMEOUT_MS: "10000"
+      # Nests deeper than bailout.ini's max_input_nesting_level: registering it in
+      # $_SERVER raises the warning php/bailout/fixture_server_vars_fatal.php
+      # turns into a fatal error.
+      "OXPHP_TEST_NESTED[a][b]": "1"
     volumes:
       - ../www:/var/www/html
       - ./php:/var/www/html/public/tests

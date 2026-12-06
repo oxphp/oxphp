@@ -2231,11 +2231,20 @@ void oxphp_bridge_env_intern(void) {
     g_env_values = values;
 }
 
-void oxphp_bridge_register_env(void *track_vars_array) {
+/* Room in $_SERVER for the keys PHP adds after the SAPI's: PHP_AUTH_USER,
+ * PHP_AUTH_PW, PHP_AUTH_DIGEST, REQUEST_TIME_FLOAT, REQUEST_TIME, argv, argc
+ * (main/php_variables.c, 8.4.28, 8.5.13, 8.6.0). */
+#define OXPHP_SERVER_KEYS_FROM_PHP 7
+
+void oxphp_bridge_register_env(void *track_vars_array, size_t more) {
     zval *arr = (zval *)track_vars_array;
     if (Z_TYPE_P(arr) != IS_ARRAY) {
         return;
     }
+    /* Left to grow, the table would be copied and rehashed on every request
+     * each time it is full, from 8 keys on. */
+    zend_hash_extend(Z_ARRVAL_P(arr),
+                     (uint32_t)(g_env_count + more + OXPHP_SERVER_KEYS_FROM_PHP), 0);
     for (size_t i = 0; i < g_env_count; i++) {
         if (g_env_names && g_env_names[i]) {
             zval value;
@@ -2245,6 +2254,17 @@ void oxphp_bridge_register_env(void *track_vars_array) {
             php_register_variable_safe(g_env_keys[i], g_env_vals[i], g_env_val_lens[i], arr);
         }
     }
+}
+
+void oxphp_bridge_register_server_var(void *track_vars_array, const char *name, size_t name_len,
+                                      const char *val, size_t val_len) {
+    zval *arr = (zval *)track_vars_array;
+    if (Z_TYPE_P(arr) != IS_ARRAY) {
+        return;
+    }
+    zval value;
+    ZVAL_STRINGL_FAST(&value, val, val_len);
+    php_register_known_variable(name, name_len, &value, arr);
 }
 
 /* ─── Async pool ─── */
