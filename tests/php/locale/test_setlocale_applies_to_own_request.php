@@ -16,9 +16,11 @@ $t->assertNotEqual('the server starts a request on an LC_CTYPE other than C', $b
 
 $t->assertSame('switching LC_CTYPE to C returns C', setlocale(LC_CTYPE, 'C'), 'C');
 $t->assertSame('a query returns the new name', setlocale(LC_CTYPE, '0'), 'C');
-$t->assertNotEqual('escapeshellarg() follows the change', bin2hex(escapeshellarg("a\xffb")), $baseEscaped);
-$t->assertSame('changing another category returns its name', setlocale(LC_NUMERIC, 'C'), 'C');
-$t->assertSame('and keeps the LC_CTYPE set before', setlocale(LC_CTYPE, '0'), 'C');
+$cEscaped = bin2hex(escapeshellarg("a\xffb"));
+$t->assertNotEqual('escapeshellarg() follows the change', $cEscaped, $baseEscaped);
+$t->assertSame('changing another category returns its name', setlocale(LC_NUMERIC, 'de_DE.UTF-8'), 'de_DE.UTF-8');
+$t->assertSame('and keeps the name of the LC_CTYPE set before', setlocale(LC_CTYPE, '0'), 'C');
+$t->assertSame('and its rules for escapeshellarg()', bin2hex(escapeshellarg("a\xffb")), $cEscaped);
 
 $mixed = setlocale(LC_ALL, '0');
 $t->assertNotEqual('LC_ALL changes with LC_CTYPE', $mixed, $baseAll);
