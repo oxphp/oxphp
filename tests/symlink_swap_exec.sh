@@ -634,7 +634,7 @@ done
 
 # ── open_basedir where the engine applies it ─────────────────
 # The engine checks open_basedir when it compiles the script: after
-# php_execute_script() has changed into the script's directory and run
+# oxphp_run_scripts() has changed into the script's directory and run
 # auto_prepend_file. The worker's own check is made at that moment too, so a
 # relative entry resolves against the same directory and a narrowed open_basedir
 # is the one that counts.

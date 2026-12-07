@@ -1931,7 +1931,7 @@ void oxphp_bridge_skip_shebang(void) {
 }
 
 /* Keep the working directory when executing the primary script, as php-cli
- * does (sapi/cli/php_cli.c). Without it php_execute_script() changes into the
+ * does (sapi/cli/php_cli.c). Without it oxphp_run_scripts() changes into the
  * script's directory and then resolves the relative name from there. */
 void oxphp_bridge_set_no_chdir(void) {
     SG(options) |= SAPI_OPTION_NO_CHDIR;
@@ -1963,7 +1963,7 @@ int oxphp_bridge_cli_open_script(void *file_handle, const char *path) {
  * run, while the bootstrap's STDIN constant holds `stdin` and closes it again
  * at request end. Once compiled, Zend's closer skips `stdin` (Zend/zend_stream.c,
  * PHP 8.4.27 and 8.5.12). The name is the one php-cli gives, which
- * php_execute_script does not resolve as a path. */
+ * oxphp_run_scripts() does not resolve as a path. */
 int oxphp_bridge_cli_open_stdin(void *file_handle) {
     int fd = dup(STDIN_FILENO);
     if (fd < 0) {
@@ -1983,7 +1983,7 @@ int oxphp_bridge_cli_open_stdin(void *file_handle) {
  * php-cli's own around do_cli: a fatal error bails out to here.
  *
  * php_request_startup() leaves PG(during_request_startup) set; for a file,
- * php_execute_script() clears it, and php-cli clears it itself before `-r`.
+ * oxphp_run_scripts() clears it, and php-cli clears it itself before `-r`.
  * While set, an internal function's warning names "PHP Request Startup"
  * instead of the function, and errors are displayed only under
  * display_startup_errors (main/main.c, PHP 8.4.27 and 8.5.12). */
@@ -2245,6 +2245,19 @@ void oxphp_bridge_register_env(void *track_vars_array) {
             php_register_variable_safe(g_env_keys[i], g_env_vals[i], g_env_val_lens[i], arr);
         }
     }
+}
+
+/* ─── Async pool ─── */
+/* Global, not __thread, like the superglobals flag above: set before
+ * php_module_startup(), which fixes the fcall observers, and only read after. */
+static bool g_async_pool = false;
+
+void oxphp_bridge_set_async_pool(bool enabled) {
+    g_async_pool = enabled;
+}
+
+bool oxphp_bridge_has_async_pool(void) {
+    return g_async_pool;
 }
 
 /* ─── Runtime Hooks Reporting ─── */
@@ -3136,16 +3149,154 @@ void oxphp_bridge_flush(void *server_context) {
     }
 }
 
-/* ── Safe script execution with zend_try ── */
+/* ── Running a request's scripts ──
+ *
+ * oxphp_run_scripts() and oxphp_run_script() are the engine's
+ * php_execute_script_ex() and zend_execute_script(), as they are in 8.4.28,
+ * 8.5.13 and 8.6.0, for a Linux build, with one step added:
+ * oxphp_fail_request_left_by_exception() between a script's frame returning and
+ * the handler set with set_exception_handler() being called. From outside, that
+ * moment can be seen only by replacing zend_execute_ex, and then the VM enters
+ * every user function through the replacement instead of in place, and OPcache
+ * switches its JIT off. An fcall observer's end handler runs too early: before
+ * the frame frees its temporaries, which can still send the headers.
+ * SYNC: php-src/main/main.c php_execute_script_ex();
+ *       php-src/Zend/zend.c zend_execute_script() */
 
-#include "main/php_main.h"  /* php_execute_script() */
+#include "main/php_main.h"
+
+/* An exception that leaves a script fails its request even when a handler set
+ * with set_exception_handler() then takes it: PHP counts that exception as
+ * handled and raises no error, so a stream would end as complete. It counts only
+ * once PHP has sent the headers: until then the handler still chooses the
+ * status, and its response is the request's answer. PHP sends them when output
+ * leaves its buffers, and a stream's flush has it send them first
+ * (oxphp_bridge_flush). Read once the frame has unwound, so headers that a
+ * destructor or a generator's finally block sends on the way out count too.
+ * exit() unwinds through an internal exception of its own, which PHP does not
+ * treat as uncaught either. */
+static void oxphp_fail_request_left_by_exception(void)
+{
+    zend_object *ex = EG(exception);
+    if (ex && !zend_is_unwind_exit(ex) && SG(headers_sent)) {
+        oxphp_bridge_mark_request_failed();
+    }
+}
+
+static zend_result oxphp_run_script(zend_file_handle *file_handle)
+{
+    zend_op_array *op_array = zend_compile_file(file_handle, ZEND_REQUIRE);
+    if (file_handle->opened_path) {
+        zend_hash_add_empty_element(&EG(included_files), file_handle->opened_path);
+    }
+
+    zend_result ret = SUCCESS;
+    if (op_array) {
+        zend_execute(op_array, NULL);
+        if (ZEND_HAS_OOM()) {
+            zend_handle_delayed_oom();
+        }
+#if PHP_VERSION_ID < 80600
+        zend_exception_restore();
+#endif
+        if (UNEXPECTED(EG(exception))) {
+            oxphp_fail_request_left_by_exception();
+            if (Z_TYPE(EG(user_exception_handler)) != IS_UNDEF) {
+                zend_user_exception_handler();
+            }
+            if (EG(exception)) {
+                ret = zend_exception_error(EG(exception), E_ERROR);
+            }
+        }
+        zend_destroy_static_vars(op_array);
+        destroy_op_array(op_array);
+        efree_size(op_array, sizeof(zend_op_array));
+    } else {
+        ret = FAILURE;
+    }
+    return ret;
+}
+
+static bool oxphp_run_scripts(zend_file_handle *primary_file)
+{
+    zend_file_handle *volatile prepend_file_p = NULL;
+    zend_file_handle *volatile append_file_p = NULL;
+    zend_file_handle prepend_file, append_file;
+    char old_cwd[4096];
+    volatile bool result = true;
+
+    old_cwd[0] = '\0';
+
+    zend_try {
+        char realfile[MAXPATHLEN];
+
+        PG(during_request_startup) = 0;
+
+        if (primary_file->filename && !(SG(options) & SAPI_OPTION_NO_CHDIR)) {
+            php_ignore_value(VCWD_GETCWD(old_cwd, sizeof(old_cwd) - 1));
+            VCWD_CHDIR_FILE(ZSTR_VAL(primary_file->filename));
+        }
+
+        if (primary_file->filename
+                && !zend_string_equals_literal(primary_file->filename, "Standard input code")
+                && primary_file->opened_path == NULL
+                && primary_file->type != ZEND_HANDLE_FILENAME) {
+            if (expand_filepath(ZSTR_VAL(primary_file->filename), realfile)) {
+                primary_file->opened_path = zend_string_init(realfile, strlen(realfile), 0);
+                zend_hash_add_empty_element(&EG(included_files), primary_file->opened_path);
+            }
+        }
+
+        if (PG(auto_prepend_file) && PG(auto_prepend_file)[0]) {
+            zend_stream_init_filename(&prepend_file, PG(auto_prepend_file));
+            prepend_file_p = &prepend_file;
+        }
+        if (PG(auto_append_file) && PG(auto_append_file)[0]) {
+            zend_stream_init_filename(&append_file, PG(auto_append_file));
+            append_file_p = &append_file;
+        }
+        if (PG(max_input_time) != -1) {
+            zend_set_timeout(zend_ini_long("max_execution_time", sizeof("max_execution_time") - 1, 0), false);
+        }
+
+        if (prepend_file_p && result) {
+            result = oxphp_run_script(prepend_file_p) == SUCCESS;
+        }
+        if (result) {
+            result = oxphp_run_script(primary_file) == SUCCESS;
+        }
+        if (append_file_p && result) {
+            result = oxphp_run_script(append_file_p) == SUCCESS;
+        }
+    } zend_catch {
+        result = false;
+    } zend_end_try();
+
+    if (prepend_file_p) {
+        zend_destroy_file_handle(prepend_file_p);
+    }
+    if (append_file_p) {
+        zend_destroy_file_handle(append_file_p);
+    }
+
+    if (EG(exception)) {
+        zend_try {
+            zend_exception_error(EG(exception), E_ERROR);
+        } zend_end_try();
+    }
+
+    if (old_cwd[0] != '\0') {
+        php_ignore_value(VCWD_CHDIR(old_cwd));
+    }
+    return result;
+}
 
 /* Takes void* to avoid exposing zend_file_handle in the Rust FFI bindings.
  * Caller is responsible for passing a valid zend_file_handle pointer. */
 int oxphp_execute_script_safe(void *file_handle) {
     int result = 0;
     zend_try {
-        php_execute_script((zend_file_handle *)file_handle);
+        oxphp_run_scripts((zend_file_handle *)file_handle);
         result = 1;  /* success */
     } zend_catch {
         result = 0;  /* bailout occurred */
@@ -3198,7 +3349,7 @@ static void oxphp_script_stream_closer(void *handle) {
  * everything the engine works out from the handle by name names the file that
  * was checked rather than whatever the requested path points at by the time it
  * looks: OPcache looks the script up by `filename` and by `opened_path`;
- * php_execute_script_ex() changes into the directory of `filename`; and when
+ * oxphp_run_scripts() changes into the directory of `filename`; and when
  * `opened_path` is unset it derives one from `filename` with expand_filepath(),
  * which resolves symlinks by name through the realpath cache — a different file
  * from the open one if the link has moved. `opened_path` is also what `__FILE__`
@@ -3240,7 +3391,7 @@ int oxphp_file_handle_init_fd(void *file_handle, int fd, const char *path) {
  *
  * The engine checks open_basedir where it opens a script by name, in the
  * plain-files wrapper, and does so inside zend_compile_file() — after
- * php_execute_script_ex() has changed into the script's directory and run
+ * oxphp_run_scripts() has changed into the script's directory and run
  * auto_prepend_file. A script handed over as an open file never goes through
  * that open, so it is checked here, at the same moment: relative open_basedir
  * entries such as "." resolve against the directory the engine changed into, and

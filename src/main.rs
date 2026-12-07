@@ -196,6 +196,7 @@ fn main() -> Result<(), types::BoxError> {
         let registry = oxphp::php::bootstrap::register_plugin_artifacts(
             &mut plugin_manager,
             config.superglobals_enabled,
+            config.async_workers > 0,
         );
         tracing::info!(
             rust_decorators = registry.rust_decorator_count(),

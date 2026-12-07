@@ -14,7 +14,7 @@ use crate::php::{bindings, sapi};
 use crate::plugin::PluginManager;
 
 /// Register all plugin-contributed PHP artifacts with Zend and set the
-/// superglobals flag — the full ordered sequence that MUST run after
+/// startup flags — the full ordered sequence that MUST run after
 /// `PluginManager::init_all` and before `php_module_startup` (MINIT).
 ///
 /// Drains `plugin_manager` of its native functions, PHP definitions
@@ -32,11 +32,16 @@ use crate::plugin::PluginManager;
 pub fn register_plugin_artifacts(
     plugin_manager: &mut PluginManager,
     superglobals_enabled: bool,
+    async_pool: bool,
 ) -> Arc<DecoratorRegistry> {
     // Set the superglobals flag before MINIT (read during MINIT and request
-    // handling). Both frontends pass the `SUPERGLOBALS_ENABLED` value they parsed.
+    // handling). Both frontends pass the `SUPERGLOBALS_ENABLED` value they parsed,
+    // and whether `ASYNC_WORKERS` gives them a pool.
+    // SAFETY: plain stores into bridge globals, on the startup thread, before any
+    // PHP thread exists.
     unsafe {
         bindings::oxphp_bridge_set_superglobals_enabled(superglobals_enabled);
+        bindings::oxphp_bridge_set_async_pool(async_pool);
     }
     sapi::install_env_snapshot();
 

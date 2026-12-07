@@ -341,6 +341,10 @@ extern "C" {
     );
     pub fn oxphp_bridge_register_env(track_vars_array: *mut c_void);
 
+    // ─── Async pool ─────────────────────────────────────
+    /// Whether an async pool will run. Call before `php_module_startup()`.
+    pub fn oxphp_bridge_set_async_pool(enabled: bool);
+
     // ─── Input limits ───────────────────────────────────
     /// PHP's `max_input_vars` as the engine parsed it. Call after
     /// `php_module_startup()`, on the thread that ran it.

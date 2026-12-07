@@ -1017,13 +1017,13 @@ int oxphp_bridge_eval(const char *code);
 
 /** Tell the Zend compiler to skip a leading `#!` shebang line when compiling
  *  the next script (php-cli parity; CG(skip_shebang)). Call after
- *  php_request_startup() and before php_execute_script(). */
+ *  php_request_startup() and before oxphp_execute_script_safe(). */
 void oxphp_bridge_skip_shebang(void);
 
-/** Keep the working directory when php_execute_script() runs the primary
- *  script, instead of changing into its directory (php-cli parity;
+/** Keep the working directory when oxphp_execute_script_safe() runs the
+ *  primary script, instead of changing into its directory (php-cli parity;
  *  SAPI_OPTION_NO_CHDIR). Applies to every later script on the calling thread:
- *  the engine never clears SG(options). Call before php_execute_script(). */
+ *  the engine never clears SG(options). Call before oxphp_execute_script_safe(). */
 void oxphp_bridge_set_no_chdir(void);
 
 /** Initialise a primary script's zend_file_handle from the file at `path`,
@@ -1142,6 +1142,11 @@ void oxphp_bridge_env_intern(void);
  * Without oxphp_bridge_env_intern() it copies each variable through it.
  */
 void oxphp_bridge_register_env(void *track_vars_array);
+
+/** Whether an async pool will run (ASYNC_WORKERS above 0): PHP startup registers
+ *  the entry check on its threads only then. Call before php_module_startup(). */
+void oxphp_bridge_set_async_pool(bool enabled);
+bool oxphp_bridge_has_async_pool(void);
 
 /* ─── Input Limits ────────────────────────────────────────── */
 

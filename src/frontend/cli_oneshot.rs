@@ -115,6 +115,14 @@ pub fn run(opts: RunOptions) -> i32 {
             return 1;
         }
     };
+    let (async_workers, async_queue, async_max_fibers) =
+        match crate::config::resolve_async_pool_env() {
+            Ok(triple) => triple,
+            Err(e) => {
+                eprintln!("oxphp: invalid configuration: {e}");
+                return 1;
+            }
+        };
 
     // ── Register plugin functions / classes / decorators BEFORE MINIT so the
     //    PHP module startup can expose them to the compiler (OPcache needs them
@@ -122,8 +130,11 @@ pub fn run(opts: RunOptions) -> i32 {
     //    kind can never reach only one frontend. This also stores the
     //    superglobals flag in the bridge (read during MINIT and request setup).
     //    The HTTP request accessors are intentionally omitted. ──
-    let _registry =
-        crate::php::bootstrap::register_plugin_artifacts(&mut plugin_manager, superglobals_enabled);
+    let _registry = crate::php::bootstrap::register_plugin_artifacts(
+        &mut plugin_manager,
+        superglobals_enabled,
+        async_workers > 0,
+    );
 
     // ── PHP engine startup with the CLI SAPI personality. ──
     // SAFETY: the only engine startup in this process, on the main thread, before
@@ -171,14 +182,6 @@ pub fn run(opts: RunOptions) -> i32 {
     //    thread independent of which pool thread is currently inside `block_on`.
     //    With `ASYNC_WORKERS=0` (the `oxphp run` default) no pool is created, so
     //    no runtime — and no extra OS thread — is spawned. ──
-    let (async_workers, async_queue, async_max_fibers) =
-        match crate::config::resolve_async_pool_env() {
-            Ok(triple) => triple,
-            Err(e) => {
-                eprintln!("oxphp: invalid configuration: {e}");
-                return 1;
-            }
-        };
     let mut async_pool =
         crate::executor::async_pool::AsyncWorkerPool::new(async_workers, async_queue, None);
 
@@ -296,7 +299,7 @@ defined('STDERR')||define('STDERR',fopen('php://stderr','wb'));";
     // script's output, breaking `#!/usr/bin/env oxphp` extensionless scripts.
     //
     // Also php-cli parity: keep the launch directory as the working directory.
-    // Otherwise php_execute_script changes into the script's directory first and
+    // Otherwise the script run changes into the script's directory first and
     // resolves the relative name for `__FILE__` from there: `bin/bin/x.php`.
     // SAFETY: on the main thread inside the request opened above; both calls
     // only set a flag in this thread's engine globals.
@@ -371,12 +374,13 @@ fn execute_primary_script(name: &str, open: impl FnOnce(*mut c_void) -> c_int) -
     file_handle.primary_script = true;
 
     if opened {
-        // oxphp_execute_script_safe wraps php_execute_script in zend_try only as a
+        // oxphp_execute_script_safe wraps the script run in zend_try only as a
         // last-resort guard against a stray bailout escaping FFI. In PHP 8.4+ that
         // is effectively unreachable: exit()/die() is an ordinary function that does
-        // a graceful unwind (zend_throw_unwind_exit, not zend_bailout), and
-        // php_execute_script_ex catches its own bailouts — including the uncaught-
-        // exception path — and returns normally. So the return value is ignored.
+        // a graceful unwind (zend_throw_unwind_exit, not zend_bailout), and the
+        // run, like php_execute_script_ex, catches its own bailouts — including
+        // the uncaught-exception path — and returns normally. So the return
+        // value is ignored.
         // SAFETY: inside the request, with a handle the bridge initialised from
         // an open file.
         unsafe {
