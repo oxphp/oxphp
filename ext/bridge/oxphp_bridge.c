@@ -3155,11 +3155,15 @@ void oxphp_bridge_flush(void *server_context) {
  * php_execute_script_ex() and zend_execute_script(), as they are in 8.4.28,
  * 8.5.13 and 8.6.0, for a Linux build, with one step added:
  * oxphp_fail_request_left_by_exception() between a script's frame returning and
- * the handler set with set_exception_handler() being called. From outside, that
- * moment can be seen only by replacing zend_execute_ex, and then the VM enters
- * every user function through the replacement instead of in place, and OPcache
- * switches its JIT off. An fcall observer's end handler runs too early: before
- * the frame frees its temporaries, which can still send the headers.
+ * the handler set with set_exception_handler() being called. The hooks that can
+ * see that moment from outside cost every user function. With zend_execute_ex
+ * replaced, the VM enters each one through the replacement instead of in place,
+ * and OPcache switches its JIT off. An fcall observer would need a begin handler
+ * on each one: the engine asks for it at a function's first call, when the
+ * function may not be the exception handler yet. An end handler on the script's
+ * own frame runs too early: before the frame frees its temporaries, which can
+ * still send the headers.
+ * scripts/check-engine-copy.sh fails when a PHP release changes either function.
  * SYNC: php-src/main/main.c php_execute_script_ex();
  *       php-src/Zend/zend.c zend_execute_script() */
 

@@ -178,6 +178,28 @@ jobs:
           restore-keys: test-php-8.4-${{ steps.rust.outputs.hash }}-
       - run: scripts/test-php-feature.sh
 
+  # The bridge runs a request's scripts with its own copy of two engine
+  # functions, and the images are built on floating php:<minor> tags, so a PHP
+  # patch release can change the originals with no commit here. One Alpine per
+  # minor is enough: the source tarball is the same in every image of a release.
+  engine-copy:
+    name: Engine copy
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Copied engine functions match the PHP base images
+        run: |
+          failed=0
+          for php in 8.4 8.5 8.6; do
+            image=$(scripts/php-base-image.sh "$php" alpine3.24)
+            docker run --rm -v "$PWD:/src:ro" -w /src "$image" \
+              scripts/check-engine-copy.sh || failed=1
+          done
+          if [ "$failed" -ne 0 ]; then
+            echo "::error::The bridge's copy of an engine function is out of date. What to compare and record is in the log above."
+            exit 1
+          fi
+
   # Always runs so the required status check is always reported, but the
   # expensive steps are gated on changes to license-relevant files. PRs that
   # don't touch them finish in seconds with a no-op message.
