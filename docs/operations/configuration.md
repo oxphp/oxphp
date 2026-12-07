@@ -28,6 +28,7 @@ An unset variable or empty assignment (`FOO=`) falls back to the documented defa
 | `WORKER_MODE_ENABLED` | `false` | Enable persistent worker mode. Requires `ENTRY_FILE` to point at a `.php` script. Boolean — see [Boolean values](#boolean-values) |
 | `MAX_CONNECTIONS` | `10000` | Maximum concurrent TCP connections. Also the ceiling for the default `QUEUE_MAX_WAITING` (half of it), so a malformed value is a startup error rather than a silent fallback. Lowering it does not move the `QUEUE_CAPACITY` default, which is sized from the worker count alone — keep it above `PHP_WORKERS` + `QUEUE_CAPACITY` + `QUEUE_MAX_WAITING`, see [Keeping Headroom for the Accept Loop](sizing-workers.md#keeping-headroom-for-the-accept-loop) |
 | `TOKIO_WORKERS` | [CPU](sizing-workers.md#how-the-cpu-count-is-detected) / 2 (min 1) | Async I/O threads. `1` = single-threaded, `N > 1` = fixed thread count, unset = auto (CPU / 2, min 1) |
+| `MIMALLOC_ALLOW_THP` | `0` on the Alpine images, `1` on Debian | Transparent huge pages for the whole server process and the programs PHP starts from it. With them on, the server's allocator, mimalloc, holds more memory. mimalloc reads the variable, not the server: an empty value turns huge pages **on**, and one it does not know keeps the default. See [Debian (glibc) Image](../getting-started/installation.md#debian-glibc-image) |
 
 ### Sizing the async runtime
 

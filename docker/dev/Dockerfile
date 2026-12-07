@@ -111,6 +111,7 @@ ARG CARGO_FEATURES="plugin-apm,plugin-async,plugin-shared"
 
 # Copy dependency files first (layer caching)
 COPY Cargo.toml Cargo.lock ./
+COPY .cargo ./.cargo
 
 # Create dummy source to cache dependencies
 RUN mkdir src benches && \

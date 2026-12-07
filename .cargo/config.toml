@@ -1,0 +1,9 @@
+# On musl mimalloc serves every C library in the process (Cargo.toml, `override`),
+# and with transparent huge pages it would hold several times the memory. This
+# makes off its compiled-in default; MIMALLOC_ALLOW_THP=1 turns them back on.
+# One line per target: Alpine's own Rust, then rustup's.
+[env]
+CFLAGS_x86_64_alpine_linux_musl = "-DMI_DEFAULT_ALLOW_THP=0"
+CFLAGS_aarch64_alpine_linux_musl = "-DMI_DEFAULT_ALLOW_THP=0"
+CFLAGS_x86_64_unknown_linux_musl = "-DMI_DEFAULT_ALLOW_THP=0"
+CFLAGS_aarch64_unknown_linux_musl = "-DMI_DEFAULT_ALLOW_THP=0"

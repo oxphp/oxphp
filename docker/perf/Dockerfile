@@ -69,6 +69,7 @@ ENV CARGO_PROFILE_RELEASE_DEBUG=2
 ENV RUSTFLAGS="-C force-frame-pointers=yes"
 
 COPY Cargo.toml Cargo.lock ./
+COPY .cargo ./.cargo
 RUN mkdir src benches && \
     echo "fn main() {}" > src/main.rs && touch src/lib.rs && \
     echo "fn main() {}" > benches/synthetic_promise.rs && \

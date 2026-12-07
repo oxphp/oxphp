@@ -6,10 +6,8 @@
 # differ. On musl, PHP's own build leaves the thread-local `_tsrm_ls_cache`
 # on the default TLS model (TSRM/TSRM.h opts musl out of `initial-exec`), so
 # EG()/CG() in libphp.so reach it through a call into the TLS runtime; on
-# glibc it is `initial-exec`, a load relative to the thread pointer. musl's
-# malloc, which libraries such as libpq use for every query result, costs
-# more as well. Together this makes the Alpine image spend more CPU per
-# request than this one.
+# glibc it is `initial-exec`, a load relative to the thread pointer. This is
+# one reason the Alpine image spends more CPU per request than this one.
 #
 # Differences a downstream Dockerfile sees against the Alpine image:
 #   - packages come from apt, not apk;
