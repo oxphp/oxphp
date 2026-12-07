@@ -16,7 +16,9 @@ declare(strict_types=1);
 // handler answers with 500 and an error page it flushes: rendered writes into
 // an output buffer, so the handler can still set the status; stuck writes
 // without one, so PHP has sent the headers and refuses it; early also flushes
-// the stream before writing, so the client has them.
+// the stream before writing, so the client has them. unwound writes into an
+// output buffer too, and has PHP send the headers only while the exception
+// unwinds the script: a generator's finally block flushes the stream.
 
 $mode = (string) ($_GET['mode'] ?? '');
 
@@ -25,8 +27,8 @@ $mode = (string) ($_GET['mode'] ?? '');
 ini_set('display_errors', '0');
 
 $rendering = in_array($mode, ['rendered', 'stuck', 'early'], true);
-$unsent = $mode === 'unsent' || $rendering;
-if ($mode === 'rendered' || $mode === 'early') {
+$unsent = $mode === 'unsent' || $mode === 'unwound' || $rendering;
+if ($mode === 'rendered' || $mode === 'early' || $mode === 'unwound') {
     ob_start();
 }
 while ($mode === 'stuck' && ob_get_level() > 0) {
@@ -75,11 +77,23 @@ if ($mode === 'handled') {
     set_exception_handler(static function (Throwable $e): void {
     });
 }
-if ($rendering) {
+if ($rendering || $mode === 'unwound') {
     set_exception_handler(static function (Throwable $e): void {
         http_response_code(500);
         echo "error page\n";
         oxphp_stream_flush();
     });
+}
+if ($mode === 'unwound') {
+    $flushing = static function (): Generator {
+        try {
+            yield 1;
+        } finally {
+            oxphp_stream_flush();
+        }
+    };
+    foreach ($flushing() as $_) {
+        throw new RuntimeException('the stream failed');
+    }
 }
 throw new RuntimeException('the stream failed');

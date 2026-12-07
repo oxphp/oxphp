@@ -13079,7 +13079,10 @@ static zend_observer_fcall_handlers oxphp_entry_check_observer_init(zend_execute
 static int oxphp_entry_check_startup(zend_extension *extension)
 {
     (void) extension;
-    zend_observer_fcall_register(oxphp_entry_check_observer_init);
+    /* Only async pool threads are checked, and there are none without a pool. */
+    if (oxphp_bridge_has_async_pool()) {
+        zend_observer_fcall_register(oxphp_entry_check_observer_init);
+    }
     return SUCCESS;
 }
 
@@ -13640,48 +13643,6 @@ static PHP_INI_MH(oxphp_OnUpdateTimeout)
         oxphp_async_drop_execution_timer();
     }
     return rc;
-}
-
-/* An exception that leaves the script fails its request even when a handler set
- * with set_exception_handler() then takes it: PHP counts that exception as
- * handled and raises no error, so a stream would end as complete.
- * zend_execute_script() calls the handler only after the script's frame has
- * unwound, and that frame's end observer runs during the unwind with the
- * exception still in EG(exception) (Zend/zend.c, Zend/zend_vm_def.h, 8.4.28,
- * 8.5.13, 8.6.0). It counts only once PHP has sent the headers: until then the
- * handler still chooses the status, and its response is the request's answer.
- * PHP sends them when output leaves its buffers, and a stream's flush has it
- * send them first (oxphp_bridge_flush). The observer runs before the frame's
- * live temporaries are destroyed, so headers that a destructor or a generator's
- * finally block sends during that cleanup come too late to count. exit()
- * unwinds through an internal exception of its own, which PHP does not treat
- * as uncaught either. */
-static void oxphp_uncaught_exception_end(zend_execute_data *execute_data, zval *retval)
-{
-    (void) retval;
-    zend_object *ex = EG(exception);
-    /* A file PHP runs on its own, the script or an auto_prepend_file or
-     * auto_append_file, has a frame without a caller. An included file's frame
-     * has its includer as caller, and the call-kind flags cannot tell the two
-     * apart: an extension that replaces zend_execute_ex makes an include's frame
-     * a top one too (ZEND_INCLUDE_OR_EVAL, Zend/zend_vm_def.h). */
-    if (ex && !execute_data->prev_execute_data && !zend_is_unwind_exit(ex)
-            && SG(headers_sent)) {
-        oxphp_bridge_mark_request_failed();
-    }
-}
-
-/* Only code outside any function can be a file's frame. eval()'d code carries a
- * type of its own, ZEND_EVAL_CODE (Zend/zend_compile.h), and is left out: it
- * runs inside a frame of the code that called it, or for `oxphp run -r`, where
- * no stream depends on it. */
-static zend_observer_fcall_handlers oxphp_uncaught_exception_observer_init(zend_execute_data *execute_data)
-{
-    zend_function *func = execute_data->func;
-    if (!func || func->type != ZEND_USER_FUNCTION || func->common.function_name) {
-        return (zend_observer_fcall_handlers){NULL, NULL};
-    }
-    return (zend_observer_fcall_handlers){NULL, oxphp_uncaught_exception_end};
 }
 
 /* {{{ MINIT — register plugin functions with native dispatch handler.
@@ -14428,8 +14389,6 @@ PHP_MINIT_FUNCTION(oxphp_sapi)
     }
     zend_observer_fiber_destroy_register(oxphp_dec_fiber_destroy);
 
-    zend_observer_fcall_register(oxphp_uncaught_exception_observer_init);
-
     oxphp_scope_callable_check_register();
 
     /* Register profiler observer. The init callback always returns
@@ -14453,8 +14412,8 @@ PHP_MINIT_FUNCTION(oxphp_sapi)
     }
 #endif
 
-    /* Its startup registers the entry check's observer, after those of the
-     * modules and of the zend_extensions php.ini loads. */
+    /* With an async pool, its startup registers the entry check's observer,
+     * after those of the modules and of the zend_extensions php.ini loads. */
     zend_register_extension(&oxphp_entry_check_extension, NULL);
 
     /* Register fiber-await callback so Rust can call it via the bridge. */
