@@ -72,7 +72,7 @@ OxPHP replaces nginx + PHP-FPM with a single container. The server works out of 
 - **Concurrency primitives built in.** [Async promises](docs/features/async-promises.md) for parallel work, and [`Shared\*`](docs/shared-state/shared-state.md) in-process counters, maps, channels and mutexes that cover single-host coordination without Redis or APCu.
 - **Defined behaviour under overload.** Requests wait in a bounded queue; one that waits longer than `QUEUE_WAIT_TIMEOUT_MS` is refused with `529` and `Retry-After` rather than queuing without limit.
 - **Observability without sidecars.** Prometheus `/metrics`, liveness/readiness/startup probes, JSON access logs, W3C Trace Context, OpenTelemetry export, APM auto-instrumentation of PDO, mysqli, cURL and Redis, and a per-request profiler all ship in the binary.
-- **Safe defaults.** Hidden files (`.env`, `.git/`) return 404, symlink escapes are blocked, a deny-list stops `.php` execution in upload directories, `X-Forwarded-*` is honoured only from trusted proxies, and the process drops from root to `www-data` before serving a request.
+- **Safe defaults.** Hidden files (`.env`, `.git/`) return 404, symlink escapes are blocked, a deny-list stops `.php` execution in upload directories, `X-Forwarded-*` is honoured only from trusted proxies, and a process started as root drops to `www-data` before serving a request, unless the kernel refuses the switch.
 - **Familiar routing.** Three of the four [routing modes](docs/features/routing.md) mirror an nginx `try_files` setup for a front-controller framework, a classic multi-entry app and a SPA.
 - **Rust where it matters.** The HTTP layer (Tokio, rustls) is Rust; PHP is the stock engine from the official `php:*-zts` images, so the extensions and OPcache are the ones you already know.
 
@@ -196,7 +196,7 @@ Full guide: [Profiling](docs/features/profiling.md).
 - **Path traversal protection** — symlink escape detection — see [Symlink allow paths](docs/security/symlink-allow-paths.md)
 - **Trusted proxy support** — real client IP extraction from `Forwarded` (RFC 7239), `X-Forwarded-*` and, behind Cloudflare, `CF-Connecting-IP` headers with CIDR-based trust — see [Trusted proxies](docs/security/trusted-proxies.md)
 - **Dot-path blocking** — returns 404 for hidden files (`.env`, `.git/`) with `.well-known` exception (RFC 8615) — see [Dot-path blocking](docs/security/dot-path-blocking.md)
-- **Privilege drop** — the container starts as root so it can bind port 80, and `oxphp` drops to `www-data` (UID 82; 33 in the [Debian image](docs/getting-started/installation.md#debian-glibc-image)) before handling any request; `--user` overrides the target
+- **Privilege drop** — the container starts as root so it can bind port 80, and `oxphp` drops to `www-data` (UID 82; 33 in the [Debian image](docs/getting-started/installation.md#debian-glibc-image)) before handling any request, or logs a warning and stays root where the kernel refuses the switch; `--user` overrides the target
 
 ---
 

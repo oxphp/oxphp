@@ -39,14 +39,20 @@ fn main() -> Result<(), types::BoxError> {
     let serve_opts = match cli::dispatch() {
         cli::Role::Serve(opts) => opts,
         cli::Role::Run(opts) => {
-            // Drop privileges before MINIT / script execution when `--user` was
-            // given (k8s Job as non-root). The one-shot path is single-threaded
-            // and binds no socket, so the drop is simpler than serve's. Logging
-            // is not initialised yet, so the drop's tracing line is silent — the
-            // run role uses plain stderr UX, not JSON logs.
-            if let Err(e) = privdrop::apply_drop(&opts.user) {
-                eprintln!("oxphp: {e}");
-                std::process::exit(1);
+            // Drop privileges before MINIT / script execution. The one-shot path
+            // is single-threaded and binds no socket, so the drop is simpler than
+            // serve's. Logging is not initialised — the run role uses plain stderr
+            // UX, not JSON logs — so a warning comes back as text.
+            match privdrop::apply_drop(&opts.user) {
+                // A direct child of a `run` does not warn: a library that starts
+                // PHP_BINARY can take any stderr output for a failure, as
+                // PHPUnit's process isolation does (11.5).
+                Ok(Some(warning)) if !cli::is_run_child() => eprintln!("oxphp: {warning}"),
+                Ok(_) => {}
+                Err(e) => {
+                    eprintln!("oxphp: {e}");
+                    std::process::exit(1);
+                }
             }
             std::process::exit(oxphp::frontend::run_cli(opts))
         }
@@ -87,7 +93,7 @@ fn main() -> Result<(), types::BoxError> {
     // the main thread (plus the logging writer) alive, the drop sidesteps the
     // cross-thread `setuid` broadcast. `serve --user` requires starting as
     // root; the drop is irreversible and happens before any request-handling
-    // thread exists, so nothing in the request path ever runs as root.
+    // thread exists, so after a drop nothing in the request path runs as root.
     let http_listener = oxphp::server::listen::bind_listener(&config.server.listen_addr)
         .map_err(|e| format!("failed to bind {}: {e}", config.server.listen_addr))?;
 
@@ -120,7 +126,14 @@ fn main() -> Result<(), types::BoxError> {
         }
     }
 
-    privdrop::apply_drop(&serve_opts.drop_to)?;
+    // Returned rather than exiting here: the log writer is flushed when `main`
+    // drops its guard.
+    let unlogged = privdrop::apply_drop(&serve_opts.drop_to).inspect_err(|error| {
+        tracing::error!(event = "privilege_drop_failed", %error, "privilege drop failed");
+    })?;
+    if let Some(warning) = unlogged {
+        eprintln!("WARN {warning}");
+    }
 
     // Report effective uid/gid + supplementary groups AFTER any privilege drop,
     // so the log reflects the post-drop identity and the "running as root"

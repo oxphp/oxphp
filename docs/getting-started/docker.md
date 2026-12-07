@@ -216,7 +216,7 @@ docker run --rm --user www-data \
 
 ### Security note
 
-The prod image has no `USER` directive, so the container **starts** as root (matching `nginx:alpine` / `php:*-fpm-alpine` / `frankenphp:alpine` conventions). Starting as root lets OxPHP bind privileged ports — but it no longer means traffic is *served* as root: **`oxphp serve` and `oxphp run` drop to `www-data` by default**, binding as root and then permanently dropping before any request is handled or any PHP worker runs. On the official image (which ships the `www-data` account) this happens out of the box, with no orchestrator configuration.
+The prod image has no `USER` directive, so the container **starts** as root (matching `nginx:alpine` / `php:*-fpm-alpine` / `frankenphp:alpine` conventions). Starting as root lets OxPHP bind privileged ports — but it no longer means traffic is *served* as root: **`oxphp serve` and `oxphp run` drop to `www-data` by default**, binding as root and then permanently dropping before any request is handled or any PHP worker runs. On the official image (which ships the `www-data` account) this happens out of the box, with no orchestrator configuration, unless the container's settings make the kernel refuse it, as `cap_drop: ALL` does (see [When the drop is refused](#when-the-drop-is-refused)).
 
 You can still pin the runtime identity explicitly at the orchestrator level — recommended when you want a specific uid, extra defense-in-depth, or a non-`www-data` user:
 
@@ -263,7 +263,7 @@ services:
       - LISTEN_ADDR=0.0.0.0:80
 ```
 
-`<spec>` accepts a user name, `name:group`, a numeric `uid`, or `uid:gid`. The drop runs `initgroups → setgid → setuid`, verifies that root cannot be regained, and is irreversible; on Linux it also sets `no_new_privs`. An **explicit** `--user` is fail-fast: if the process is **not** started as root, `serve --user` exits with an error rather than silently continuing as root. (The *default* drop is best-effort instead — started non-root it simply skips, since there is nothing to drop.)
+`<spec>` accepts a user name, `name:group`, a numeric `uid`, or `uid:gid`. The drop runs `initgroups → setgid → setuid`, verifies that root cannot be regained, and is irreversible; on Linux it also sets `no_new_privs`. An **explicit** `--user` is fail-fast: if the process is **not** started as root, `serve --user` exits with an error rather than silently continuing as root. It also exits with an error when the kernel refuses the switch. (The *default* drop is best-effort instead: started non-root it skips, since there is nothing to drop, and refused by the kernel it logs a warning and keeps root.)
 
 > Choose **one** model, not both. Use the orchestrator drop (`user:` / `runAsUser`) when a high port or an external load balancer terminates `:80`. Use `serve --user` when you want OxPHP itself to own the privileged bind. Setting `user:` **and** `serve --user` makes the bind fail — the container is no longer root.
 
@@ -278,6 +278,24 @@ services:
 | OPcache file cache (`opcache.file_cache`) | Writable, when a secondary file cache is enabled. |
 | File-based access log | Writable, when logging to a file rather than stdout. |
 | TLS private key (`TLS_KEY`) | **Readable by the dropped user** — group- or world-readable, not root-only `0600`. The key is read *after* the drop, so a root-only key makes TLS startup fail. |
+
+### When the drop is refused
+
+Switching to another user takes the `SETUID` and `SETGID` capabilities. Docker grants both by default, but `cap_drop: ALL` takes them away. A server started as root then cannot drop to `www-data`: it logs a `privilege_drop_refused` warning with the reason, or prints it on stderr when the log level leaves warnings out, and serves as root. To keep the drop, add the two back, with `NET_BIND_SERVICE` for a port below 1024:
+
+```yaml
+services:
+  oxphp:
+    image: ghcr.io/oxphp/oxphp:0.17.0
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE, SETUID, SETGID]
+```
+
+After the drop the process holds none of them. The alternative is to start the container as `www-data` (`user:` / `runAsUser`), which needs no capability to switch users.
+
+A user namespace that does not map `www-data`'s UID and GID, such as a rootless container with a single mapped ID, refuses the drop whatever the capabilities. There, either give the container a wider ID mapping or let the server run as the namespace's root.
+
+A server that stays root without `DAC_OVERRIDE` is bound by file permissions like any other user: it cannot read another user's `0600` file or write to a directory only `www-data` may write to. With [OPcache preloading](../php/opcache.md#preloading) it also needs `opcache.preload_user=root`, or PHP stops the start.
 
 ## Docker Compose
 

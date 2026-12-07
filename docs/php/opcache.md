@@ -126,6 +126,8 @@ opcache.preload=/var/www/html/preload.php
 opcache.preload_user=www-data
 ```
 
+Where the kernel refuses the server's own switch to `www-data`, as in a container started as root with `cap_drop: ALL`, the server stays root, PHP is refused the same switch for preloading, and the server does not start. Set `opcache.preload_user=root` there, or see [When the drop is refused](../getting-started/docker.md#when-the-drop-is-refused) for how to keep the drop.
+
 Create a `preload.php` script that loads your most frequently used files:
 
 ```php

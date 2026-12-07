@@ -106,8 +106,9 @@ impl std::str::FromStr for DropTarget {
 /// `Explicit` carries a target resolved at parse time from `--user`; it is
 /// fail-fast (must start as root, drops or aborts). `DefaultWwwData` is the
 /// no-flag default: a best-effort drop to `www-data` resolved at drop time —
-/// it never aborts startup (see `privdrop::apply_drop`). Pass `--user=root`
-/// to opt out and keep running as root.
+/// where the drop is impossible the process stays root instead of aborting (see
+/// `privdrop::apply_drop`). Pass `--user=root` to opt out and keep running as
+/// root.
 #[derive(Debug, PartialEq, Eq, Default)]
 pub enum DropIntent {
     Explicit(DropTarget),
@@ -336,11 +337,17 @@ pub fn dispatch() -> Role {
 /// bare `oxphp` stays the server.
 pub fn parse() -> Result<Command, BoxError> {
     use std::os::fd::AsFd;
-    let stdin_script = started_by_run(
+    let stdin_script = is_run_child() && is_script_source(std::io::stdin().as_fd());
+    parse_with(std::env::args_os().skip(1), stdin_script)
+}
+
+/// True when the parent process is an `oxphp run` whose environment this one
+/// inherited: one the run started, or an orphan it adopted as PID 1.
+pub fn is_run_child() -> bool {
+    started_by_run(
         std::env::var_os(RUN_PID_ENV).as_deref(),
         std::os::unix::process::parent_id(),
-    ) && is_script_source(std::io::stdin().as_fd());
-    parse_with(std::env::args_os().skip(1), stdin_script)
+    )
 }
 
 /// True when `marker` (the inherited [`RUN_PID_ENV`]) names `parent`, the pid of
