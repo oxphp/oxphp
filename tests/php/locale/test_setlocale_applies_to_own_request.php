@@ -18,7 +18,9 @@ $t->assertSame('switching LC_CTYPE to C returns C', setlocale(LC_CTYPE, 'C'), 'C
 $t->assertSame('a query returns the new name', setlocale(LC_CTYPE, '0'), 'C');
 $cEscaped = bin2hex(escapeshellarg("a\xffb"));
 $t->assertNotEqual('escapeshellarg() follows the change', $cEscaped, $baseEscaped);
-$t->assertSame('changing another category returns its name', setlocale(LC_NUMERIC, 'de_DE.UTF-8'), 'de_DE.UTF-8');
+// 'POSIX', not 'C': LC_NUMERIC is 'C' already, and naming the current locale again
+// changes nothing. Both libcs have it without any locale installed.
+$t->assertSame('changing another category returns its name', setlocale(LC_NUMERIC, 'POSIX'), 'C');
 $t->assertSame('and keeps the name of the LC_CTYPE set before', setlocale(LC_CTYPE, '0'), 'C');
 $t->assertSame('and its rules for escapeshellarg()', bin2hex(escapeshellarg("a\xffb")), $cEscaped);
 
