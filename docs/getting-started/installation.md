@@ -33,18 +33,16 @@ From 0.13.0 on, every release is also published as the same server built on Debi
 
 The nightly pipeline publishes the Debian build as well: `:nightly-trixie` (PHP 8.4), `:php8.4-nightly-trixie`, `:php8.5-nightly-trixie` and `:php8.6-nightly-trixie`. Nightly tags are built from `main` on nights when it has moved since the last fully successful run, and carry no stability promise. A night on which the Debian build fails leaves `:nightly-trixie` and `:php<minor>-nightly-trixie` at the last build that succeeded, so they can trail `:nightly`.
 
-The Debian image spends less CPU per request, for two reasons:
+The Debian image spends less CPU per request. One reason is thread-local storage: thread-safe PHP reaches the engine's per-thread state through a thread-local pointer. Built against musl, PHP leaves that pointer on the global-dynamic TLS model, so code in `libphp.so` reaches it through a call into the TLS runtime; against glibc it uses initial-exec, a load relative to the thread pointer.
 
-- **Thread-local storage.** Thread-safe PHP reaches the engine's per-thread state through a thread-local pointer. Built against musl, PHP leaves that pointer on the global-dynamic TLS model, so code in `libphp.so` reaches it through a call into the TLS runtime; against glibc it uses initial-exec, a load relative to the thread pointer.
-- **Allocator.** musl's allocator, which extensions and libraries such as libpq use beside PHP's own memory manager, maps fresh memory for libpq's query results and unmaps it when they are freed. On x86-64 that costs TLB shootdowns across the server's threads.
+On Alpine the server's own allocator, mimalloc, serves PHP's extensions and C libraries such as libpq as well, so an allocator preloaded into the container with `LD_PRELOAD` has no effect on the server, and code using the FFI extension has to take `free()` from `FFI::cdef()` without a library name: a handle opened on `libc.so.6` has musl's own `free()`, which crashes on memory that mimalloc allocated. The server also runs with transparent huge pages off, since mimalloc would hold several times the memory with them on, and programs started from PHP inherit that setting. `MIMALLOC_ALLOW_THP=1` in the server's environment turns them back on, for example for PHP's own `USE_ZEND_ALLOC_HUGE_PAGES=1`.
 
-CPU time of the OxPHP container per response, Debian image against Alpine image: same OxPHP revision and PHP 8.5 patch, a Yii3 application under `wrk -c64`, median of six alternating runs. Each row was measured on one host: x86-64 on a 16-vCPU cloud VM (AMD EPYC 9575F), arm64 under Docker Desktop on Apple silicon. Postgres' own CPU is not included.
+CPU time of the OxPHP container per response, Debian image against Alpine image: same OxPHP revision and PHP 8.5 patch, a Yii3 application at a fixed request rate, both containers running at the same time on separate CPUs of a 16-vCPU cloud VM (AMD EPYC 9575F), median of twenty paired runs. Postgres' own CPU is not included.
 
 | | Yii3 page | Page reading Postgres |
 |---|---|---|
-| x86-64, classic mode | −18.9% | −14.1% |
-| x86-64, worker mode | −18.1% | −18.6% |
-| arm64, classic mode | −8.5% | −9.0% |
+| x86-64, classic mode | −12% | −11% |
+| x86-64, worker mode | −9% | −8% |
 
 What changes for a Dockerfile built on it:
 

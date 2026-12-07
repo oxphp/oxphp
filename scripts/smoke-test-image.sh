@@ -129,6 +129,31 @@ else
     fail "check #5: docker-php-ext-install is missing — users cannot install PHP extensions"
 fi
 
+# Check 6: on Alpine the binary defines malloc() for the whole process (Cargo.toml,
+# mimalloc's `override`). Should the linker drop the symbol, everything still
+# works, on musl's slower allocator, so no other check would notice.
+ALPINE_EXIT=0
+docker run --rm "$IMG" test -f /etc/alpine-release || ALPINE_EXIT=$?
+if [[ "$ALPINE_EXIT" -eq 0 ]]; then
+    # scanelf lists the symbols in the order of the binary's table, not as asked.
+    SYMBOLS=$(docker run --rm "$IMG" scanelf -qBs +malloc,+free /usr/local/bin/oxphp || true)
+    if [[ "$SYMBOLS" == *malloc* && "$SYMBOLS" == *free* ]]; then
+        ok "check #6: oxphp exports malloc and free"
+    else
+        fail "check #6: oxphp does not export malloc and free — C code falls back to musl's allocator"
+    fi
+    # With huge pages on, the same allocator takes several times the memory.
+    THP=$(docker exec "$CID" awk '/^THP_enabled:/ {print $2}' /proc/1/status || true)
+    case "$THP" in
+        0) ok "check #6: oxphp runs with huge pages off" ;;
+        1) fail "check #6: oxphp runs with huge pages on" ;;
+        *) fail "check #6: could not read THP_enabled of the server from check #4" ;;
+    esac
+elif [[ "$ALPINE_EXIT" -ne 1 ]]; then
+    # `test` exits with 1 for a missing file; anything else is docker's own failure.
+    fail "check #6: could not tell whether the image is Alpine (docker run exited with $ALPINE_EXIT)"
+fi
+
 if [[ "$FAIL" -ne 0 ]]; then
     echo "SMOKE TEST FAILED" >&2
     exit 1

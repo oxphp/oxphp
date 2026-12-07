@@ -164,6 +164,13 @@ lto = "fat"
 codegen-units = 1
 strip = "symbols"
 
+# On musl the binary also exports malloc() and free(), so libphp, libpq and every
+# other C library in the process allocate from mimalloc. musl's own allocator
+# maps and unmaps memory for each PostgreSQL query result, and on x86-64 every
+# unmap interrupts the CPUs that other threads of the process run on.
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = { version = "0.1", features = ["override"] }
+
 [dev-dependencies]
 bytes = "1"
 # Decodes the gzip responses the compression suite asserts on. Same backend

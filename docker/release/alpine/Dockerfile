@@ -98,6 +98,7 @@ COPY --from=bridge-builder /usr/local/include/oxphp_bridge.h /usr/local/include/
 WORKDIR /build
 
 COPY Cargo.toml Cargo.lock ./
+COPY .cargo ./.cargo
 COPY build.rs ./
 
 # Cache dependency compilation with production feature set baked in.
