@@ -8522,11 +8522,23 @@ static locale_t oxphp_locale_apply_all(locale_t loc, const char *name)
 }
 #endif
 
+/* By category: on musl a category's name can hold a ';', so categories that all
+ * carry the server's LC_ALL name as their own make up that same LC_ALL name. */
+static bool oxphp_locale_is_base(const oxphp_locale_names *names)
+{
+    for (size_t i = 0; i < OXPHP_LOCALE_NCAT; i++) {
+        if (strcmp(names->cat[i], oxphp_locale_base_names->cat[i]) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* Puts this thread under loc, whose names are names, and takes ownership of
  * both; with neither, or with the server's names, under oxphp_locale_base. */
 static void oxphp_locale_adopt(locale_t loc, oxphp_locale_names *names)
 {
-    if (names && strcmp(names->all, oxphp_locale_base_names->all) == 0) {
+    if (names && oxphp_locale_is_base(names)) {
         freelocale(loc);
         free(names);
         loc = (locale_t) 0;

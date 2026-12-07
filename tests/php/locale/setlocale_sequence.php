@@ -11,6 +11,8 @@ declare(strict_types=1);
 // returned, so a step can take back an LC_ALL name in the spelling of the libc
 // it runs on.
 return static function (): array {
+    $start = setlocale(LC_ALL, '0');
+
     // Read by an empty name, for its own category and for LC_ALL alike.
     putenv('LC_MONETARY=de_DE.UTF-8');
 
@@ -54,6 +56,12 @@ return static function (): array {
         [LC_ALL, str_repeat('v', 30)],
         [LC_TIME, '0'],
     ];
+    // On musl a category's name may hold a ';': with the LC_ALL name of the start
+    // given to every category, the LC_ALL name is that of the start again, though
+    // no category's is.
+    foreach ([LC_CTYPE, LC_NUMERIC, LC_TIME, LC_COLLATE, LC_MONETARY, LC_MESSAGES] as $category) {
+        $steps[] = [$category, $start];
+    }
 
     $out = [];
     foreach ($steps as $i => [$category, $name]) {
