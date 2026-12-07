@@ -286,7 +286,7 @@ A task can then call `thumbnail_path()` and use `Thumbnail`, whether its closure
 
 A class is preloaded only when its parent class, interfaces and traits are built in or preloaded as well, so the preload script has to load the files that declare them too. If it does not, a class loaded with `require` stops the server from starting with a fatal error, and one compiled with `opcache_compile_file()` is left out with a `Can't preload unlinked class` warning at startup, so a task that uses it gets `Class "…" not found`. Your script may still `require` a preloaded file: its functions and classes are not declared a second time, but its other top-level statements run in your script.
 
-When PHP runs as root, it refuses to preload unless `opcache.preload_user` is set. Started as root, OxPHP switches to `www-data` before PHP starts, so the published image needs no `opcache.preload_user` unless the server keeps root (`--user=root`).
+When PHP runs as root, it refuses to preload unless `opcache.preload_user` is set. Started as root, OxPHP switches to `www-data` before PHP starts, so the published image needs no `opcache.preload_user` unless the server keeps root: with `--user=root`, or where the kernel refuses the switch to `www-data` and only `opcache.preload_user=root` works (see [When the drop is refused](../getting-started/docker.md#when-the-drop-is-refused)).
 
 ## Docker Example
 
