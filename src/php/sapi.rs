@@ -1188,9 +1188,8 @@ fn fill_request_data(req: &ScriptRequest) {
         } else {
             let vars = &mut data.server_vars;
 
-            // NOTE: Process environment variables are no longer cloned here.
-            // They are registered directly from the static snapshot in
-            // oxphp_register_server_variables() (zero-clone path).
+            // The process environment is not among these:
+            // oxphp_register_server_variables() adds it from the static snapshot.
 
             // CGI/1.1 standard variables
             push_server_var(vars, "REQUEST_METHOD", req.method.as_str());
@@ -7326,6 +7325,21 @@ mod tests {
         fill_with_header_lines(&[(x_bin.clone(), b"ok"), (x_bin, b"\x80")]);
         assert!(server_var_values("HTTP_X_BIN").is_empty());
         assert!(raw_header_values("x-bin").is_empty());
+    }
+
+    /// Names reach `$_SERVER` as they are, so a dot let through here would make
+    /// a key PHP never makes, and an underscore the key of the dashed header.
+    #[test]
+    fn header_name_with_a_dot_or_an_underscore_gets_no_server_key() {
+        fill_with_header_lines(&[
+            (http::HeaderName::from_static("x-forwarded-for"), b"9.9.9.9"),
+            (http::HeaderName::from_static("x.forwarded.for"), b"6.6.6.6"),
+            (http::HeaderName::from_static("x_forwarded_for"), b"7.7.7.7"),
+        ]);
+        assert_eq!(server_var_values("HTTP_X_FORWARDED_FOR"), ["9.9.9.9"]);
+        assert!(server_var_values("HTTP_X.FORWARDED.FOR").is_empty());
+        assert_eq!(raw_header_values("x.forwarded.for"), ["6.6.6.6"]);
+        assert_eq!(raw_header_values("x_forwarded_for"), ["7.7.7.7"]);
     }
 
     #[test]

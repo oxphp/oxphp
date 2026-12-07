@@ -98,8 +98,9 @@ impl PackedPairs {
         });
     }
 
-    /// [`push_with`](Self::push_with) for a pair that goes to C as two C
-    /// strings: one holding a NUL of its own could not, and is left out.
+    /// [`push_with`](Self::push_with) for a `$_SERVER` variable. One with a NUL
+    /// in its name is left out because the bridge stores names as they are and
+    /// takes none with a NUL; a value is held to the same rule.
     pub fn push_c_with(
         &mut self,
         name: impl FnOnce(&mut Vec<u8>),
