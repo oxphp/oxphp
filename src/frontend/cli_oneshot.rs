@@ -127,8 +127,10 @@ pub fn run(opts: RunOptions) -> i32 {
     // ── Register plugin functions / classes / decorators BEFORE MINIT so the
     //    PHP module startup can expose them to the compiler (OPcache needs them
     //    at compile time). Shared with the serve path so a new plugin-artifact
-    //    kind can never reach only one frontend. This also stores the
-    //    superglobals flag in the bridge (read during MINIT and request setup).
+    //    kind can never reach only one frontend. This also stores two flags in
+    //    the bridge: superglobals (read during MINIT and request setup) and
+    //    whether an async pool will run, which module startup reads to choose its
+    //    observers, so ASYNC_WORKERS is parsed before it.
     //    The HTTP request accessors are intentionally omitted. ──
     let _registry = crate::php::bootstrap::register_plugin_artifacts(
         &mut plugin_manager,

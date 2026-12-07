@@ -388,6 +388,41 @@ jobs:
           fi
 
   # ──────────────────────────────────────────────────────────────
+  # Job 2.6: the release's copy of engine functions against the new PHP
+  # ──────────────────────────────────────────────────────────────
+  # `manifest` does not wait on this job: a difference turns the run red but
+  # holds nothing back. The rebuilt images carry PHP's own security fixes, and
+  # neither the copy nor the recorded hash can be corrected in a release's tag.
+  # ──────────────────────────────────────────────────────────────
+  engine-copy:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.plan.outputs.suite_matrix) }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: v${{ matrix.oxphp }}
+
+      - name: Copied engine functions match the PHP base image
+        env:
+          OXPHP_VER: ${{ matrix.oxphp }}
+          PHP_MINOR: ${{ matrix.php }}
+          DISTRO: ${{ matrix.distro }}
+        run: |
+          if [ ! -f scripts/check-engine-copy.sh ]; then
+            echo "v${OXPHP_VER} has no scripts/check-engine-copy.sh; skipped"
+            exit 0
+          fi
+          IMAGE=$(scripts/php-base-image.sh "$PHP_MINOR" "$DISTRO")
+          if ! docker run --rm -v "$PWD:/src:ro" -w /src "$IMAGE" scripts/check-engine-copy.sh; then
+            echo "::error::v${OXPHP_VER} runs an out-of-date copy of an engine function on PHP ${PHP_MINOR}. If what changed matters, update the copy on main and release."
+            exit 1
+          fi
+
+  # ──────────────────────────────────────────────────────────────
   # Job 3: per-(oxphp, PHP, distro) manifest merge + sign + aliases
   # ──────────────────────────────────────────────────────────────
   manifest:
