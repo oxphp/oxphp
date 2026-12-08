@@ -69,6 +69,10 @@ All notable changes to OxPHP are documented in this file.
 
 - **`--user=root` is no longer logged as a privilege drop.** The server wrote a `privilege_drop` event with `dropped privileges to uid=0`, so a check for that event passed on a root server. It now writes `privilege_drop_opted_out`, and `privilege_drop` means that the process is not root any more.
 
+### Security
+
+- **`serde_json` moves to 1.0.157, which closes RUSTSEC-2026-0649 and RUSTSEC-2026-0650; neither is reachable in OxPHP.** The first lets crafted JSON put invalid content into a `RawValue`, the second overflows the stack while parsing nested ones. Both need the crate's `raw_value` feature, which OxPHP and its dependencies do not enable.
+
 ## [0.17.0] - 2026-12-04
 
 ### Migration from 0.16.0
