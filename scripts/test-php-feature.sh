@@ -22,11 +22,13 @@ if ! command -v apk >/dev/null 2>&1 || ! command -v php-config >/dev/null 2>&1; 
 fi
 
 # Same toolchain and libphp.so link dependencies as the builder stage of
-# docker/dev/Dockerfile, plus make for the bridge.
+# docker/dev/Dockerfile, plus make for the bridge, and autoconf, bash and git
+# for scripts/check-stub.sh.
 apk add --no-cache \
     rust cargo gcc musl-dev make pkgconfig \
     readline-dev ncurses-dev curl-dev oniguruma-dev sqlite-dev argon2-dev \
-    libxml2-dev zlib-dev openssl-dev gnu-libiconv-dev
+    libxml2-dev zlib-dev openssl-dev gnu-libiconv-dev \
+    autoconf bash git
 
 # The bridge is built outside the checkout so no object files land in it.
 # `clean` first: a local make in ext/bridge leaves its objects there
@@ -55,3 +57,5 @@ fi
 echo "php::sapi tests in the build: $sapi_tests"
 
 cargo test --locked
+
+scripts/check-stub.sh

@@ -19,8 +19,8 @@ require __DIR__ . '/reflect.php';
 
 // Below this many symbols a source is taken as broken rather than small, so a
 // dump that silently came out empty cannot pass for a clean comparison.
-const MIN_RUNTIME_SYMBOLS = 0;
-const MIN_DEFINITION_SYMBOLS = 0;
+const MIN_RUNTIME_SYMBOLS = 61;
+const MIN_DEFINITION_SYMBOLS = 49;
 
 final class Mismatches
 {
