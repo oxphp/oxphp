@@ -1,91 +1,92 @@
 # Accepted differences between oxphp.stub.php and what the server registers.
 #
-# One per line:  <id> -- <reason>
+# One per line:  <id> -- <detail> -- <reason>
 #
-# <id> is the part of a compare.php line before " -- ", for example
-#   fn:oxphp_async param#1.name
+# <id> -- <detail> is a line compare.php prints, copied whole, for example
+#   fn:oxphp_async param#1.name -- stub $closure, definitions $fn
 # The reason says why the difference stays, in words a reader of this
 # repository can check without other context. A line without a reason, or one
-# that no longer matches a difference, fails the check.
+# that no longer matches a difference exactly, fails the check: a change on
+# either side shows up as a new difference.
 
 # The bridge passes no class or union return type to PHP. Where the handler
 # returns a specific class the definition says `object` or `mixed`, so PHP at
 # least sees that much; the stub names what the method actually returns.
-method:OxPHP\Shared\Channel::recv return -- returns Channel\RecvResult; the bridge can only declare object
-method:OxPHP\Shared\Channel::recvTimeout return -- returns Channel\RecvResult; the bridge can only declare object
-method:OxPHP\Shared\Channel::tryRecv return -- returns Channel\RecvResult; the bridge can only declare object
-method:OxPHP\Shared\Channel::send return -- returns Channel\SendResult; the bridge can only declare object
-method:OxPHP\Shared\Channel::sendTimeout return -- returns Channel\SendResult; the bridge can only declare object
-method:OxPHP\Shared\Channel::trySend return -- returns Channel\SendResult; the bridge can only declare object
-method:OxPHP\Shared\Channel\RecvResult::status return -- returns the RecvStatus enum; the bridge can only declare object
-method:OxPHP\Shared\Channel\SendResult::status return -- returns the SendStatus enum; the bridge can only declare object
-method:OxPHP\Shared\Pool::acquire return -- returns Pool\Handle; the bridge can only declare object
-method:OxPHP\Shared\Pool::acquireTimeout return -- returns Pool\Handle; the bridge can only declare object
-method:OxPHP\Shared\Pool::tryAcquire return -- returns Pool\Handle or null; the bridge can only declare ?object
-method:OxPHP\Shared\Pool::stats return -- returns Pool\Stats; the bridge can only declare object
-method:OxPHP\Shared\Map\KeyCursor::key return -- returns int or string; the bridge cannot declare a union and says mixed
+method:OxPHP\Shared\Channel::recv return -- stub oxphp\shared\channel\recvresult, definitions object -- returns Channel\RecvResult; the bridge can only declare object
+method:OxPHP\Shared\Channel::recvTimeout return -- stub oxphp\shared\channel\recvresult, definitions object -- returns Channel\RecvResult; the bridge can only declare object
+method:OxPHP\Shared\Channel::tryRecv return -- stub oxphp\shared\channel\recvresult, definitions object -- returns Channel\RecvResult; the bridge can only declare object
+method:OxPHP\Shared\Channel::send return -- stub oxphp\shared\channel\sendresult, definitions object -- returns Channel\SendResult; the bridge can only declare object
+method:OxPHP\Shared\Channel::sendTimeout return -- stub oxphp\shared\channel\sendresult, definitions object -- returns Channel\SendResult; the bridge can only declare object
+method:OxPHP\Shared\Channel::trySend return -- stub oxphp\shared\channel\sendresult, definitions object -- returns Channel\SendResult; the bridge can only declare object
+method:OxPHP\Shared\Channel\RecvResult::status return -- stub oxphp\shared\channel\recvstatus, definitions object -- returns the RecvStatus enum; the bridge can only declare object
+method:OxPHP\Shared\Channel\SendResult::status return -- stub oxphp\shared\channel\sendstatus, definitions object -- returns the SendStatus enum; the bridge can only declare object
+method:OxPHP\Shared\Pool::acquire return -- stub oxphp\shared\pool\handle, definitions object -- returns Pool\Handle; the bridge can only declare object
+method:OxPHP\Shared\Pool::acquireTimeout return -- stub oxphp\shared\pool\handle, definitions object -- returns Pool\Handle; the bridge can only declare object
+method:OxPHP\Shared\Pool::tryAcquire return -- stub null|oxphp\shared\pool\handle, definitions null|object -- returns Pool\Handle or null; the bridge can only declare ?object
+method:OxPHP\Shared\Pool::stats return -- stub oxphp\shared\pool\stats, definitions object -- returns Pool\Stats; the bridge can only declare object
+method:OxPHP\Shared\Map\KeyCursor::key return -- stub int|string, definitions mixed -- returns int or string; the bridge cannot declare a union and says mixed
 
 # Classes the stub declares final can still be extended at runtime: plugin
 # attribute classes never get the flag, and these classes do not set it.
 # Making them final would break a subclass someone may have written.
-class:OxPHP\Apm\Trace final -- attribute classes registered by plugins are never final
-class:OxPHP\Profile\Mark final -- attribute classes registered by plugins are never final
-class:OxPHP\Profile\SlowThreshold final -- attribute classes registered by plugins are never final
-class:OxPHP\Profile\MemoryThreshold final -- attribute classes registered by plugins are never final
-class:OxPHP\Async\BorrowedProxy final -- the class is not registered final
-class:OxPHP\Shared\Pool\Handle final -- the class is not registered final
-class:OxPHP\Server\Exception\InvalidServeContextException final -- the extension does not mark the class final
+class:OxPHP\Apm\Trace final -- stub final, definitions not final -- attribute classes registered by plugins are never final
+class:OxPHP\Profile\Mark final -- stub final, definitions not final -- attribute classes registered by plugins are never final
+class:OxPHP\Profile\SlowThreshold final -- stub final, definitions not final -- attribute classes registered by plugins are never final
+class:OxPHP\Profile\MemoryThreshold final -- stub final, definitions not final -- attribute classes registered by plugins are never final
+class:OxPHP\Async\BorrowedProxy final -- stub final, definitions not final -- the class is not registered final
+class:OxPHP\Shared\Pool\Handle final -- stub final, definitions not final -- the class is not registered final
+class:OxPHP\Server\Exception\InvalidServeContextException final -- stub final, runtime not final -- the extension does not mark the class final
 
 # A plugin attribute class has neither a constructor nor properties at
 # runtime: the server reads the attribute's arguments from the declaration.
 # ReflectionAttribute::newInstance() drops positional arguments, refuses
 # named ones, and the object it returns has none of these properties. The
 # stub declares them so an IDE checks the arguments a user writes.
-prop:OxPHP\Apm\Trace::name missing-in-runtime -- attribute classes registered by plugins declare no properties
-prop:OxPHP\Profile\Mark::label missing-in-runtime -- attribute classes registered by plugins declare no properties
-prop:OxPHP\Profile\SlowThreshold::ms missing-in-runtime -- attribute classes registered by plugins declare no properties
-prop:OxPHP\Profile\MemoryThreshold::kb missing-in-runtime -- attribute classes registered by plugins declare no properties
+prop:OxPHP\Apm\Trace::name missing-in-runtime -- in stub, not in definitions -- attribute classes registered by plugins declare no properties
+prop:OxPHP\Profile\Mark::label missing-in-runtime -- in stub, not in definitions -- attribute classes registered by plugins declare no properties
+prop:OxPHP\Profile\SlowThreshold::ms missing-in-runtime -- in stub, not in definitions -- attribute classes registered by plugins declare no properties
+prop:OxPHP\Profile\MemoryThreshold::kb missing-in-runtime -- in stub, not in definitions -- attribute classes registered by plugins declare no properties
 
 # The bridge installs no magic method that takes arguments, so the proxy has
 # none of these: a property access or a method call on it gives PHP's usual
 # warning or error instead of the BorrowException the plugin defines. The stub
 # declares the contract the plugin defines.
-method:OxPHP\Async\BorrowedProxy::__get missing-in-runtime -- not installed: the bridge skips magic methods with arguments
-method:OxPHP\Async\BorrowedProxy::__set missing-in-runtime -- not installed: the bridge skips magic methods with arguments
-method:OxPHP\Async\BorrowedProxy::__isset missing-in-runtime -- not installed: the bridge skips magic methods with arguments
-method:OxPHP\Async\BorrowedProxy::__unset missing-in-runtime -- not installed: the bridge skips magic methods with arguments
-method:OxPHP\Async\BorrowedProxy::__call missing-in-runtime -- not installed: the bridge skips magic methods with arguments
+method:OxPHP\Async\BorrowedProxy::__get missing-in-runtime -- in stub, not in definitions -- not installed: the bridge skips magic methods with arguments
+method:OxPHP\Async\BorrowedProxy::__set missing-in-runtime -- in stub, not in definitions -- not installed: the bridge skips magic methods with arguments
+method:OxPHP\Async\BorrowedProxy::__isset missing-in-runtime -- in stub, not in definitions -- not installed: the bridge skips magic methods with arguments
+method:OxPHP\Async\BorrowedProxy::__unset missing-in-runtime -- in stub, not in definitions -- not installed: the bridge skips magic methods with arguments
+method:OxPHP\Async\BorrowedProxy::__call missing-in-runtime -- in stub, not in definitions -- not installed: the bridge skips magic methods with arguments
 
 # Every shared handle refuses `clone` with a SharedException from a public
 # __clone. Nothing can call it to any effect, so the stub leaves it out.
-method:OxPHP\Shared\Atomic::__clone missing-in-stub -- always throws; cloning a shared handle is refused
-method:OxPHP\Shared\Channel::__clone missing-in-stub -- always throws; cloning a shared handle is refused
-method:OxPHP\Shared\Counter::__clone missing-in-stub -- always throws; cloning a shared handle is refused
-method:OxPHP\Shared\Flag::__clone missing-in-stub -- always throws; cloning a shared handle is refused
-method:OxPHP\Shared\Map::__clone missing-in-stub -- always throws; cloning a shared handle is refused
-method:OxPHP\Shared\Mutex::__clone missing-in-stub -- always throws; cloning a shared handle is refused
-method:OxPHP\Shared\Once::__clone missing-in-stub -- always throws; cloning a shared handle is refused
-method:OxPHP\Shared\Pool::__clone missing-in-stub -- always throws; cloning a shared handle is refused
-method:OxPHP\Shared\Pool\Handle::__clone missing-in-stub -- always throws; cloning a shared handle is refused
+method:OxPHP\Shared\Atomic::__clone missing-in-stub -- in definitions, not in stub -- always throws; cloning a shared handle is refused
+method:OxPHP\Shared\Channel::__clone missing-in-stub -- in definitions, not in stub -- always throws; cloning a shared handle is refused
+method:OxPHP\Shared\Counter::__clone missing-in-stub -- in definitions, not in stub -- always throws; cloning a shared handle is refused
+method:OxPHP\Shared\Flag::__clone missing-in-stub -- in definitions, not in stub -- always throws; cloning a shared handle is refused
+method:OxPHP\Shared\Map::__clone missing-in-stub -- in definitions, not in stub -- always throws; cloning a shared handle is refused
+method:OxPHP\Shared\Mutex::__clone missing-in-stub -- in definitions, not in stub -- always throws; cloning a shared handle is refused
+method:OxPHP\Shared\Once::__clone missing-in-stub -- in definitions, not in stub -- always throws; cloning a shared handle is refused
+method:OxPHP\Shared\Pool::__clone missing-in-stub -- in definitions, not in stub -- always throws; cloning a shared handle is refused
+method:OxPHP\Shared\Pool\Handle::__clone missing-in-stub -- in definitions, not in stub -- always throws; cloning a shared handle is refused
 
 # The extension declares these untyped and writable; the stub states what the
 # server puts in them and that a decorator is not meant to change them.
-prop:OxPHP\Decorator\Context::target readonly -- declared writable by the extension; the stub states the read-only contract
-prop:OxPHP\Decorator\Context::target type -- declared untyped by the extension; always a string
-prop:OxPHP\Decorator\Context::class readonly -- declared writable by the extension; the stub states the read-only contract
-prop:OxPHP\Decorator\Context::class type -- declared untyped by the extension; always a string
-prop:OxPHP\Decorator\Context::method readonly -- declared writable by the extension; the stub states the read-only contract
-prop:OxPHP\Decorator\Context::method type -- declared untyped by the extension; always a string
-prop:OxPHP\Decorator\Context::function readonly -- declared writable by the extension; the stub states the read-only contract
-prop:OxPHP\Decorator\Context::function type -- declared untyped by the extension; always a string
-prop:OxPHP\Decorator\Context::objectId readonly -- declared writable by the extension; the stub states the read-only contract
-prop:OxPHP\Decorator\Context::objectId type -- declared untyped by the extension; always an int
-prop:OxPHP\Decorator\Context::requestId readonly -- declared writable by the extension; the stub states the read-only contract
-prop:OxPHP\Decorator\Context::requestId type -- declared untyped by the extension; always a string
-prop:OxPHP\Decorator\Context::traceId readonly -- declared writable by the extension; the stub states the read-only contract
-prop:OxPHP\Decorator\Context::traceId type -- declared untyped by the extension; always a string
+prop:OxPHP\Decorator\Context::target readonly -- stub readonly, runtime not readonly -- declared writable by the extension; the stub states the read-only contract
+prop:OxPHP\Decorator\Context::target type -- stub string, runtime mixed -- declared untyped by the extension; always a string
+prop:OxPHP\Decorator\Context::class readonly -- stub readonly, runtime not readonly -- declared writable by the extension; the stub states the read-only contract
+prop:OxPHP\Decorator\Context::class type -- stub string, runtime mixed -- declared untyped by the extension; always a string
+prop:OxPHP\Decorator\Context::method readonly -- stub readonly, runtime not readonly -- declared writable by the extension; the stub states the read-only contract
+prop:OxPHP\Decorator\Context::method type -- stub string, runtime mixed -- declared untyped by the extension; always a string
+prop:OxPHP\Decorator\Context::function readonly -- stub readonly, runtime not readonly -- declared writable by the extension; the stub states the read-only contract
+prop:OxPHP\Decorator\Context::function type -- stub string, runtime mixed -- declared untyped by the extension; always a string
+prop:OxPHP\Decorator\Context::objectId readonly -- stub readonly, runtime not readonly -- declared writable by the extension; the stub states the read-only contract
+prop:OxPHP\Decorator\Context::objectId type -- stub int, runtime mixed -- declared untyped by the extension; always an int
+prop:OxPHP\Decorator\Context::requestId readonly -- stub readonly, runtime not readonly -- declared writable by the extension; the stub states the read-only contract
+prop:OxPHP\Decorator\Context::requestId type -- stub string, runtime mixed -- declared untyped by the extension; always a string
+prop:OxPHP\Decorator\Context::traceId readonly -- stub readonly, runtime not readonly -- declared writable by the extension; the stub states the read-only contract
+prop:OxPHP\Decorator\Context::traceId type -- stub string, runtime mixed -- declared untyped by the extension; always a string
 
 # The extension's arginfo declares mixed; the method returns an int, or a
 # float when $asFloat is true.
-method:OxPHP\Http\Request::startTime return -- the extension declares mixed; returns int or float by $asFloat
-method:OxPHP\Http\RequestInterface::startTime return -- the extension declares mixed; returns int or float by $asFloat
+method:OxPHP\Http\Request::startTime return -- stub float|int, runtime mixed -- the extension declares mixed; returns int or float by $asFloat
+method:OxPHP\Http\RequestInterface::startTime return -- stub float|int, runtime mixed -- the extension declares mixed; returns int or float by $asFloat
