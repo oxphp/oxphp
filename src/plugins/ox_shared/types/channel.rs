@@ -2235,6 +2235,7 @@ pub fn register_class(
         })
         // ── close(): void ──────────────────────────────────────────
         .method("close")
+        .returns(PhpType::Void)
         .handler(|call| {
             let entry_ptr = call.storage::<SharedHandle>()?.entry_ptr;
             let rc = unsafe { oxphp_shared_channel_close(entry_ptr) };

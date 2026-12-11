@@ -11,7 +11,7 @@ use oxphp::plugin::builders::definitions::{
     PhpConstantDef, PhpDefinitions, PhpMethodDef, PhpParamDef, PhpPropertyDef,
 };
 use oxphp::plugin::types::PhpType;
-use oxphp::plugin::{Modifiers, PluginManager, Visibility};
+use oxphp::plugin::{MagicMethod, Modifiers, PluginManager, Visibility};
 use serde_json::{json, Map, Value};
 
 fn main() -> ExitCode {
@@ -126,6 +126,35 @@ fn reachable(v: Visibility, sealed: bool) -> bool {
     v == Visibility::Public || (v == Visibility::Protected && !sealed)
 }
 
+// The bridge installs a magic handler as a public method only when the magic
+// takes no arguments; one with arguments, such as `__get` or `__call`, is not
+// installed at all. Return types follow `MagicMethod::return_tag`.
+fn add_magic_methods<T>(methods: &mut Value, handlers: &[Option<T>]) {
+    for (i, slot) in handlers.iter().enumerate() {
+        let Some(magic) = slot.as_ref().and(MagicMethod::from_index(i)) else {
+            continue;
+        };
+        if magic.arity() != (0, 0) {
+            continue;
+        }
+        let ret = match magic {
+            MagicMethod::ToString => Some("string"),
+            MagicMethod::Clone | MagicMethod::Destruct | MagicMethod::Wakeup => Some("void"),
+            MagicMethod::DebugInfo | MagicMethod::Serialize | MagicMethod::Sleep => Some("array"),
+            _ => None,
+        };
+        let mut f = Map::new();
+        f.insert("name".into(), json!(magic.php_name()));
+        f.insert("params".into(), json!([]));
+        f.insert("return".into(), json!(ret));
+        f.insert("visibility".into(), json!("public"));
+        f.insert("static".into(), json!(false));
+        f.insert("abstract".into(), json!(false));
+        f.insert("final".into(), json!(false));
+        methods[magic.php_name().to_ascii_lowercase()] = Value::Object(f);
+    }
+}
+
 fn constants(cs: &[PhpConstantDef], sealed: bool) -> Value {
     cs.iter()
         .filter(|c| reachable(c.visibility, sealed))
@@ -195,6 +224,9 @@ fn model(defs: &PhpDefinitions) -> Value {
         }
     };
     for c in &defs.classes {
+        let sealed = c.modifiers.contains(Modifiers::FINAL);
+        let mut meths = methods(&c.methods, false, sealed);
+        add_magic_methods(&mut meths, &c.magic_handlers);
         put(
             &c.fqn,
             class(
@@ -203,9 +235,9 @@ fn model(defs: &PhpDefinitions) -> Value {
                 c.modifiers,
                 c.parent.as_deref(),
                 &c.interfaces,
-                constants(&c.constants, c.modifiers.contains(Modifiers::FINAL)),
-                properties(&c.properties, c.modifiers.contains(Modifiers::FINAL)),
-                methods(&c.methods, false, c.modifiers.contains(Modifiers::FINAL)),
+                constants(&c.constants, sealed),
+                properties(&c.properties, sealed),
+                meths,
             ),
         );
     }
@@ -365,5 +397,25 @@ mod tests {
         assert_eq!(keys("oxphp\\sealed"), ["open"]);
         assert_eq!(keys("oxphp\\base"), ["guarded"]);
         assert_eq!(m["classes"]["oxphp\\mode"]["final"], json!(false));
+    }
+
+    #[test]
+    fn model_lists_the_magic_methods_the_bridge_installs() {
+        let mut c = PhpClassDef::new("OxPHP\\Handle");
+        for magic in [MagicMethod::Clone, MagicMethod::ToString, MagicMethod::Get] {
+            c.magic_handlers[magic.index()] = Some(Box::new(|_| Ok(())));
+        }
+        let defs = PhpDefinitions {
+            classes: vec![c],
+            ..Default::default()
+        };
+
+        let m = model(&defs);
+        let methods = &m["classes"]["oxphp\\handle"]["methods"];
+        assert_eq!(methods["__clone"]["return"], json!("void"));
+        assert_eq!(methods["__clone"]["visibility"], json!("public"));
+        assert_eq!(methods["__tostring"]["name"], json!("__toString"));
+        assert_eq!(methods["__tostring"]["return"], json!("string"));
+        assert!(methods.get("__get").is_none(), "{methods}");
     }
 }

@@ -1012,6 +1012,7 @@ pub fn register_class(ctx: &mut PluginContext) -> Result<(), PluginError> {
         .static_()
         .param("key", PhpType::String)
         .param("factory", PhpType::Callable)
+        .returns(PhpType::Interface("OxPHP\\Shared\\Shareable".into()))
         .handler(|call| registry_get_or_create(call, 0, 1, None))
         // ── Typed get-or-create — type-guarded on hit, type-validated on
         //    factory return. Each delegates to the shared core with its
@@ -1020,41 +1021,49 @@ pub fn register_class(ctx: &mut PluginContext) -> Result<(), PluginError> {
         .static_()
         .param("key", PhpType::String)
         .param("factory", PhpType::Callable)
+        .returns(PhpType::Class("OxPHP\\Shared\\Counter".into()))
         .handler(|call| registry_get_or_create(call, 0, 1, Some(SharedType::Counter)))
         .method("atomic")
         .static_()
         .param("key", PhpType::String)
         .param("factory", PhpType::Callable)
+        .returns(PhpType::Class("OxPHP\\Shared\\Atomic".into()))
         .handler(|call| registry_get_or_create(call, 0, 1, Some(SharedType::Atomic)))
         .method("flag")
         .static_()
         .param("key", PhpType::String)
         .param("factory", PhpType::Callable)
+        .returns(PhpType::Class("OxPHP\\Shared\\Flag".into()))
         .handler(|call| registry_get_or_create(call, 0, 1, Some(SharedType::Flag)))
         .method("once")
         .static_()
         .param("key", PhpType::String)
         .param("factory", PhpType::Callable)
+        .returns(PhpType::Class("OxPHP\\Shared\\Once".into()))
         .handler(|call| registry_get_or_create(call, 0, 1, Some(SharedType::Once)))
         .method("mutex")
         .static_()
         .param("key", PhpType::String)
         .param("factory", PhpType::Callable)
+        .returns(PhpType::Class("OxPHP\\Shared\\Mutex".into()))
         .handler(|call| registry_get_or_create(call, 0, 1, Some(SharedType::Mutex)))
         .method("channel")
         .static_()
         .param("key", PhpType::String)
         .param("factory", PhpType::Callable)
+        .returns(PhpType::Class("OxPHP\\Shared\\Channel".into()))
         .handler(|call| registry_get_or_create(call, 0, 1, Some(SharedType::Channel)))
         .method("map")
         .static_()
         .param("key", PhpType::String)
         .param("factory", PhpType::Callable)
+        .returns(PhpType::Class("OxPHP\\Shared\\Map".into()))
         .handler(|call| registry_get_or_create(call, 0, 1, Some(SharedType::Map)))
         .method("pool")
         .static_()
         .param("key", PhpType::String)
         .param("factory", PhpType::Callable)
+        .returns(PhpType::Class("OxPHP\\Shared\\Pool".into()))
         .handler(|call| {
             refuse_pool_binding(None)?;
             registry_get_or_create(call, 0, 1, Some(SharedType::Pool))
@@ -1063,6 +1072,7 @@ pub fn register_class(ctx: &mut PluginContext) -> Result<(), PluginError> {
         .method("remove")
         .static_()
         .param("key", PhpType::String)
+        .returns(PhpType::Bool)
         .handler(|call| {
             let key = call.arg_str(0)?.to_string();
             if key.is_empty() {
@@ -1077,6 +1087,7 @@ pub fn register_class(ctx: &mut PluginContext) -> Result<(), PluginError> {
         })
         .method("keys")
         .static_()
+        .returns(PhpType::Array)
         .handler(|call| {
             let names = registry().name_keys();
             call.ret_array(names.len() as u32, |b| {
@@ -1089,12 +1100,14 @@ pub fn register_class(ctx: &mut PluginContext) -> Result<(), PluginError> {
         // ── Layer-wide introspection — O(1) atomic loads.
         .method("memoryUsage")
         .static_()
+        .returns(PhpType::Int)
         .handler(|call| {
             call.ret_long(oxphp_shared_registry_memory_usage() as i64);
             Ok(())
         })
         .method("count")
         .static_()
+        .returns(PhpType::Int)
         .handler(|call| {
             call.ret_long(oxphp_shared_registry_count() as i64);
             Ok(())
