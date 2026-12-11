@@ -356,12 +356,13 @@ function oxphp_worker(callable $handler): bool {}
  * Supported argument types: null, bool, int, float, string, array.
  * Resources and objects are rejected with E_WARNING.
  *
- * Requires ASYNC_WORKERS > 0. Returns false if the async pool is disabled or
- * the queue is full.
+ * Requires ASYNC_WORKERS > 0. Throws if the async pool is disabled or the
+ * task cannot be dispatched.
  *
- * @param \Closure $closure The closure to execute asynchronously
+ * @param \Closure $fn The closure to execute asynchronously
  * @param mixed ...$args Arguments serialized to the async worker thread
- * @return int|false Promise ID (positive integer) on success, false on failure
+ * @return int Promise ID (positive integer)
+ * @throws \OxPHP\Async\AsyncException If the pool is disabled or the task cannot be dispatched
  *
  * @example
  * $p = oxphp_async(function(int $x, int $y): int {
@@ -369,7 +370,7 @@ function oxphp_worker(callable $handler): bool {}
  * }, 10, 20);
  * $result = oxphp_async_await($p); // 30
  */
-function oxphp_async(\Closure $closure, mixed ...$args): int|false {}
+function oxphp_async(\Closure $fn, mixed ...$args): int {}
 
 /**
  * Block until the async task completes and return its result.
@@ -912,7 +913,7 @@ namespace OxPHP\Http {
          *
          * Moves it with move_uploaded_file() and does not detect its type.
          * Unless this object keeps a type from before the move — a type() call
-         * that threw keeps none — type() reads the file at $path afterwards:
+         * that threw keeps none — type() reads the file at $destination afterwards:
          * for a local path, the moved file, by the absolute path the move put
          * it at, whatever the working directory is later; for a stream-wrapper
          * URL, whatever the wrapper returns when the URL is opened again —
@@ -927,10 +928,10 @@ namespace OxPHP\Http {
          * move_uploaded_file is listed in disable_functions; a function the
          * application declares under that name is not called.
          *
-         * @param string $path Destination file path
+         * @param string $destination Destination file path
          * @return bool true on success
          */
-        public function moveTo(string $path): bool;
+        public function moveTo(string $destination): bool;
     }
 
     /**
@@ -1043,7 +1044,7 @@ namespace OxPHP\Http {
         public function tmpPath(): string {}
         public function error(): int {}
         public function isValid(): bool {}
-        public function moveTo(string $path): bool {}
+        public function moveTo(string $destination): bool {}
     }
 
     /** @internal Native implementation — use TraceContextInterface for type hints. */
@@ -1211,7 +1212,7 @@ namespace OxPHP\Async {
         public function __toString(): string {}
 
         /** @throws BorrowException Always. */
-        public function __debugInfo(): ?array {}
+        public function __debugInfo(): array {}
 
         /** @throws BorrowException Always. */
         public function jsonSerialize(): mixed {}
@@ -1837,7 +1838,7 @@ namespace OxPHP\Shared {
         // ── Lifecycle ──────────────────────────────────────────────
 
         /** Close the channel. Subsequent sends produce SendResult::Closed. */
-        public function close(): bool {}
+        public function close(): void {}
 
         /** Whether the channel is closed. */
         public function isClosed(): bool {}
@@ -2733,8 +2734,9 @@ function oxphp_apm_event(string $name, ?array $attributes = null, ?int $span_id 
  * exceptions are recorded automatically, but without a stacktrace;
  * call this explicitly where the stacktrace is worth the cost.
  *
- * @param \Throwable $exception The caught exception
- * @param int|null   $span_id   Target span, or null for current span
+ * @param mixed    $exception A Throwable, or a string recorded as the message of
+ *                            an "Error"; the span is marked errored either way
+ * @param int|null $span_id   Target span, or null for current span
  *
  * @example
  * try {
@@ -2743,19 +2745,16 @@ function oxphp_apm_event(string $name, ?array $attributes = null, ?int $span_id 
  *     oxphp_apm_error($e);
  * }
  */
-function oxphp_apm_error(\Throwable $exception, ?int $span_id = null): void {}
+function oxphp_apm_error(mixed $exception, ?int $span_id = null): void {}
 
 /**
  * Set span status explicitly.
- *
- * OXPHP_APM_OK (0): operation succeeded.
- * OXPHP_APM_ERROR (1): operation failed.
  *
  * Default status is "Unset" -- OTel infers from context.
  * Use Error without oxphp_apm_error() for business logic failures
  * that aren't exceptions.
  *
- * @param int         $code        OXPHP_APM_OK or OXPHP_APM_ERROR
+ * @param int         $code        0 = Unset, 1 = Ok, 2 = Error
  * @param string|null $description Optional status description
  * @param int|null    $span_id     Target span, or null for current span
  */
@@ -2797,12 +2796,6 @@ function oxphp_apm_span_id(): string {}
  */
 function oxphp_apm_header(): string {}
 
-/** Span status: operation succeeded. */
-define('OXPHP_APM_OK', 0);
-
-/** Span status: operation failed. */
-define('OXPHP_APM_ERROR', 1);
-
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -2838,7 +2831,7 @@ namespace OxPHP\Apm {
      * }
      */
     #[\Attribute(\Attribute::TARGET_FUNCTION | \Attribute::TARGET_METHOD)]
-    final class Trace implements \OxPHP\Decorator\AttributeInterface
+    final class Trace
     {
         /**
          * @param string|null $name Span name. null = "{Class}::{method}" or "{function}"
@@ -2846,9 +2839,6 @@ namespace OxPHP\Apm {
         public function __construct(
             public readonly ?string $name = null,
         ) {}
-
-        public function before(\OxPHP\Decorator\Context $ctx): void {}
-        public function after(\OxPHP\Decorator\Context $ctx): void {}
     }
 }
 
