@@ -88,7 +88,7 @@ fn read_bridge_exception() -> PhpError {
 pub fn register_functions(ctx: &mut PluginContext, enabled: bool) -> Result<(), PluginError> {
     // 1. oxphp_async(Closure $fn, mixed ...$args): int
     ctx.function("oxphp_async")
-        .param("fn", PhpType::Callable)
+        .param("fn", PhpType::Class("Closure".into()))
         .variadic_param("args", PhpType::Mixed)
         .returns(PhpType::Int)
         .handler(move |call: &mut NativeCall| handler_async(call, enabled))?;
@@ -659,7 +659,8 @@ mod tests {
         assert_eq!(f.params.len(), 2);
         assert_eq!(f.params[0].name, "fn");
         assert!(f.params[0].required);
-        assert_eq!(f.params[0].php_type, PhpType::Callable);
+        // The handler refuses anything but a Closure.
+        assert_eq!(f.params[0].php_type, PhpType::Class("Closure".into()));
         assert_eq!(f.params[1].name, "args");
         assert!(f.params[1].is_variadic);
         assert!(f.is_variadic);

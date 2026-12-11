@@ -26,7 +26,7 @@ pub fn register_functions(
     // 1. oxphp_apm_trace(name, callback, ?attributes)
     ctx.function("oxphp_apm_trace")
         .param("name", PhpType::String)
-        .param("callback", PhpType::Mixed)
+        .param("callback", PhpType::Callable)
         .optional_param("attributes", PhpType::Array, PhpValue::Null)
         .returns(PhpType::Mixed)
         .handler(move |call: &mut NativeCall| {
@@ -755,6 +755,8 @@ mod tests {
         assert!(f.params[0].required);
         assert_eq!(f.params[1].name, "callback");
         assert!(f.params[1].required);
+        // The handler throws a TypeError for anything not callable.
+        assert_eq!(f.params[1].php_type, PhpType::Callable);
         assert_eq!(f.params[2].name, "attributes");
         assert!(!f.params[2].required);
     }
