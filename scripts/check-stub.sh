@@ -35,8 +35,8 @@ cargo run -q --locked --example dump_php_definitions > "$tmp/definitions.json"
 if ! php -n scripts/stub-check/compare.php oxphp.stub.php \
     "$tmp/runtime.json" "$tmp/definitions.json" scripts/stub-check/exceptions.txt; then
   echo "check-stub: oxphp.stub.php and the server disagree on the lines above." \
-    "Fix the stub or the registration, or add the line's id with a reason to" \
-    "scripts/stub-check/exceptions.txt." >&2
+    "Fix the stub or the registration, or copy the line into" \
+    "scripts/stub-check/exceptions.txt with \" -- <reason>\" appended." >&2
   exit 1
 fi
 echo "check-stub: oxphp.stub.php matches the server"

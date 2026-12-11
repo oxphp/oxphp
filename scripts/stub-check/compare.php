@@ -300,7 +300,7 @@ function load_model(string $path): ?array
     return $model;
 }
 
-/** @return list<array{int, string, ?string}> line number, id, reason */
+/** @return list<array{int, ?string, ?string, ?string}> line number, id, detail, reason; all null on a malformed line */
 function load_exceptions(string $path): array
 {
     $out = [];
@@ -309,10 +309,8 @@ function load_exceptions(string $path): array
         if ($line === '' || str_starts_with($line, '#')) {
             continue;
         }
-        $at = strpos($line, ' -- ');
-        $id = $at === false ? $line : trim(substr($line, 0, $at));
-        $reason = $at === false ? null : trim(substr($line, $at + 4));
-        $out[] = [$i + 1, $id, $reason === '' ? null : $reason];
+        $parts = array_map('trim', explode(' -- ', $line, 3));
+        $out[] = count($parts) === 3 && $parts[2] !== '' ? [$i + 1, ...$parts] : [$i + 1, null, null, null];
     }
     return $out;
 }
@@ -367,10 +365,12 @@ function main(array $argv): int
         });
 
     $file = basename($exceptionsPath);
-    foreach (load_exceptions($exceptionsPath) as [$line, $id, $reason]) {
+    // An exception names the difference, not only where it is: once either
+    // side changes, the line stops matching and the new difference shows.
+    foreach (load_exceptions($exceptionsPath) as [$line, $id, $detail, $reason]) {
         if ($reason === null) {
-            $m->raw[] = "$file:$line needs a reason";
-        } elseif (array_key_exists($id, $m->byId)) {
+            $m->raw[] = "$file:$line needs <id> -- <detail> -- <reason>";
+        } elseif (($m->byId[$id] ?? null) === $detail) {
             unset($m->byId[$id]);
         } else {
             $m->raw[] = "$file:$line $id matched nothing";

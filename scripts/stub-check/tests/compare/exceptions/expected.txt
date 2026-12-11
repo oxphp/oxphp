@@ -1,2 +1,2 @@
 exceptions.txt:2 fn:oxphp_y return matched nothing
-exceptions.txt:3 needs a reason
+exceptions.txt:3 needs <id> -- <detail> -- <reason>
