@@ -19,7 +19,7 @@
         "oxphp\\ord": {
             "name": "OxPHP\\Ord",
             "kind": "enum",
-            "final": true,
+            "final": false,
             "abstract": false,
             "readonly": false,
             "parent": null,

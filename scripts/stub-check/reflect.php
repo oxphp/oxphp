@@ -80,7 +80,10 @@ function stub_check_direct_interfaces(ReflectionClass $c): array
 
 function stub_check_class(ReflectionClass $c): array
 {
-    $own = fn ($member) => $member->getDeclaringClass()->getName() === $c->getName();
+    // A member no user code can reach is not API: a private one, or a
+    // protected one of a class nothing can extend (final, or an enum).
+    $own = fn ($member) => $member->getDeclaringClass()->getName() === $c->getName()
+        && ($member->isPublic() || ($member->isProtected() && !$c->isFinal() && !$c->isEnum()));
     $kind = $c->isEnum() ? 'enum' : ($c->isInterface() ? 'interface' : 'class');
 
     $constants = [];
@@ -136,7 +139,9 @@ function stub_check_class(ReflectionClass $c): array
     return [
         'name' => $c->getName(),
         'kind' => $kind,
-        'final' => $c->isFinal(),
+        // PHP refuses to extend any enum, flagged final or not; only enums a
+        // script declares carry the flag, internal ones do not.
+        'final' => $kind === 'class' && $c->isFinal(),
         // Whether the engine flags an interface abstract depends on its
         // methods; nothing a stub declares, so interfaces always say false.
         'abstract' => $kind === 'class' && $c->isAbstract(),
