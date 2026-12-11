@@ -81,7 +81,8 @@ fn params(ps: &[PhpParamDef]) -> Value {
                 "type": php_type(&p.php_type),
                 "optional": !p.required,
                 "variadic": p.is_variadic,
-                "byref": Value::Null,
+                // The bridge registers every plugin parameter by value.
+                "byref": false,
                 "default": p.default.as_ref().map(|d| d.to_php_literal()),
             })
         })
@@ -363,6 +364,12 @@ mod tests {
             modifiers: Modifiers::empty(),
             default: None,
         }
+    }
+
+    #[test]
+    fn plugin_parameters_are_passed_by_value() {
+        let p = params(&[PhpParamDef::required("out", PhpType::Array)]);
+        assert_eq!(p[0]["byref"], json!(false));
     }
 
     #[test]
