@@ -6,7 +6,15 @@ namespace OxPHP {
     final class C implements I2, \Stringable
     {
         public const K = 3;
+        protected int $hiddenInFinal = 0;
+        private const P = 1;
         public function __toString(): string {}
+        private function helper(): void {}
+    }
+    class Open
+    {
+        protected int $forSubclasses = 0;
+        private int $mine = 0;
     }
     enum E: int
     {

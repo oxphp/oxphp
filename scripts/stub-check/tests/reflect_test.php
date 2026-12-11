@@ -26,4 +26,8 @@ check($m['classes']['oxphp\e']['interfaces'] === [] && $m['classes']['oxphp\e'][
 check($m['classes']['oxphp\e']['cases'] === ['A' => '1'] && $m['classes']['oxphp\e']['backing'] === 'int', 'enum cases');
 check($m['classes']['oxphp\i2']['interfaces'] === ['OxPHP\I1'] && $m['classes']['oxphp\i2']['parent'] === null, 'interface parents');
 check($m['constants'] === ['OXPHP_X' => '2'], 'global constant');
+check(array_keys($m['classes']['oxphp\c']['properties']) === [] && array_keys($m['classes']['oxphp\c']['methods']) === ['__tostring'], 'private members and protected members of a final class dropped');
+check(array_keys($m['classes']['oxphp\c']['constants']) === ['K'], 'private constant dropped');
+check(array_keys($m['classes']['oxphp\open']['properties']) === ['forSubclasses'], 'protected member of an open class kept');
+check($m['classes']['oxphp\e']['final'] === false, 'enum final is not reported');
 echo "ok\n";

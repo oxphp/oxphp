@@ -40,8 +40,12 @@ function norm_name(?string $n): ?string
     return $n === null ? null : strtolower(ltrim($n, '\\'));
 }
 
-/** `?T` and member order and case do not matter; an untyped parameter is `mixed`. */
-function norm_type(?string $t, bool $nullIsMixed): ?string
+/**
+ * `?T` and member order and case do not matter; an untyped parameter is
+ * `mixed`. Inside class $self, `self` is that class: PHP 8.5 reflects a
+ * declared `self` as the class name, 8.4 as "self".
+ */
+function norm_type(?string $t, bool $nullIsMixed, ?string $self = null): ?string
 {
     if ($t === null) {
         return $nullIsMixed ? 'mixed' : null;
@@ -66,7 +70,10 @@ function norm_type(?string $t, bool $nullIsMixed): ?string
     $norm = [];
     foreach ($parts as $part) {
         $inner = str_starts_with($part, '(') ? substr($part, 1, -1) : $part;
-        $members = array_map(fn ($m) => norm_name($m), explode('&', $inner));
+        $members = array_map(
+            fn ($m) => $self !== null && strtolower($m) === 'self' ? norm_name($self) : norm_name($m),
+            explode('&', $inner),
+        );
         sort($members);
         $norm[] = count($members) > 1 ? '(' . implode('&', $members) . ')' : $members[0];
     }
@@ -75,9 +82,9 @@ function norm_type(?string $t, bool $nullIsMixed): ?string
 }
 
 /** A parameter typed T with a null default accepts null: PHP reads it as ?T. */
-function param_type(array $p): string
+function param_type(array $p, ?string $self): string
 {
-    $t = norm_type($p['type'], true);
+    $t = norm_type($p['type'], true, $self);
     $nullDefault = $p['default'] !== null && same_literal($p['default'], 'null');
     $acceptsNull = $t === 'mixed' || in_array('null', explode('|', $t), true);
     return $nullDefault && !$acceptsNull ? norm_type("$t|null", true) : $t;
@@ -116,7 +123,7 @@ function shown(?string $v): string
  * details; on the bridge, parameter types are not compared (the runtime does
  * not have them) and a return the runtime lacks is not either.
  */
-function compare_function(Mismatches $m, string $sym, array $a, string $an, array $b, string $bn, bool $bridge): void
+function compare_function(Mismatches $m, string $sym, array $a, string $an, array $b, string $bn, bool $bridge, ?string $self = null): void
 {
     $pre = $bridge ? 'bridge.' : '';
     if (!$bridge && $a['name'] !== $b['name']) {
@@ -135,8 +142,8 @@ function compare_function(Mismatches $m, string $sym, array $a, string $an, arra
             $m->add("$id.name", "$an \${$x['name']}, $bn \${$y['name']}");
         }
         if (!$bridge) {
-            $xt = param_type($x);
-            $yt = param_type($y);
+            $xt = param_type($x, $self);
+            $yt = param_type($y, $self);
             if ($xt !== $yt) {
                 $m->add("$id.type", "$an $xt, $bn $yt");
             }
@@ -154,8 +161,8 @@ function compare_function(Mismatches $m, string $sym, array $a, string $an, arra
         }
     }
     if (!($bridge && $b['return'] === null)) {
-        $xr = norm_type($a['return'], false);
-        $yr = norm_type($b['return'], false);
+        $xr = norm_type($a['return'], false, $self);
+        $yr = norm_type($b['return'], false, $self);
         if ($xr !== $yr) {
             $m->add("$sym {$pre}return", "$an " . shown($xr) . ", $bn " . shown($yr));
         }
@@ -236,12 +243,14 @@ function compare_class(Mismatches $m, array $a, string $an, array $b, string $bn
     compare_members($m, 'case', $owner, $a['cases'] ?? [], $b['cases'] ?? [], $bn, $bridge,
         fn ($id, $x, $y) => $value($id, $x, $y));
     compare_members($m, 'prop', $owner, $a['properties'], $b['properties'], $bn, $bridge,
-        function ($id, $x, $y) use ($m, $an, $bn, $pre, $bridge) {
+        function ($id, $x, $y) use ($m, $an, $bn, $pre, $bridge, $owner) {
             if ($x['visibility'] !== $y['visibility']) {
                 $m->add("$id {$pre}visibility", "$an {$x['visibility']}, $bn {$y['visibility']}");
             }
-            if (!$bridge && norm_type($x['type'], true) !== norm_type($y['type'], true)) {
-                $m->add("$id type", "$an " . norm_type($x['type'], true) . ", $bn " . norm_type($y['type'], true));
+            $xt = norm_type($x['type'], true, $owner);
+            $yt = norm_type($y['type'], true, $owner);
+            if (!$bridge && $xt !== $yt) {
+                $m->add("$id type", "$an $xt, $bn $yt");
             }
             foreach (['static', 'readonly'] as $flag) {
                 if ($x[$flag] !== $y[$flag]) {
@@ -250,7 +259,7 @@ function compare_class(Mismatches $m, array $a, string $an, array $b, string $bn
             }
         });
     compare_members($m, 'method', $owner, $a['methods'], $b['methods'], $bn, $bridge,
-        fn ($id, $x, $y) => compare_function($m, $id, $x, $an, $y, $bn, $bridge));
+        fn ($id, $x, $y) => compare_function($m, $id, $x, $an, $y, $bn, $bridge, $owner));
 }
 
 /**

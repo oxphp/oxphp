@@ -60,7 +60,7 @@
         "oxphp\\e": {
             "name": "OxPHP\\E",
             "kind": "enum",
-            "final": true,
+            "final": false,
             "abstract": false,
             "readonly": false,
             "parent": null,

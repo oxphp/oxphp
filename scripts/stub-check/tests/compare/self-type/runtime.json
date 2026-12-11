@@ -1,0 +1,40 @@
+{
+    "source": "runtime",
+    "functions": {},
+    "classes": {
+        "oxphp\\s": {
+            "name": "OxPHP\\S",
+            "kind": "class",
+            "final": true,
+            "abstract": false,
+            "readonly": false,
+            "parent": null,
+            "interfaces": [],
+            "constants": [],
+            "cases": null,
+            "backing": null,
+            "properties": [],
+            "methods": {
+                "make": {
+                    "name": "make",
+                    "params": [
+                        {
+                            "name": "o",
+                            "type": "self",
+                            "optional": false,
+                            "variadic": false,
+                            "byref": null,
+                            "default": null
+                        }
+                    ],
+                    "return": "self",
+                    "visibility": "public",
+                    "static": true,
+                    "abstract": false,
+                    "final": false
+                }
+            }
+        }
+    },
+    "constants": {}
+}

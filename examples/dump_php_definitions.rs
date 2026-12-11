@@ -98,9 +98,9 @@ fn function(fqn: &str, ps: &[PhpParamDef], ret: &Option<PhpType>) -> Map<String,
 
 // Reflection reports every interface method abstract whatever the
 // registration said, so `in_interface` forces it to match.
-fn methods(ms: &[PhpMethodDef], in_interface: bool) -> Value {
+fn methods(ms: &[PhpMethodDef], in_interface: bool, sealed: bool) -> Value {
     let mut out = Map::new();
-    for m in ms {
+    for m in ms.iter().filter(|m| reachable(m.visibility, sealed)) {
         let mut f = function(&m.name, &m.params, &m.return_type);
         f.insert("visibility".into(), json!(visibility(m.visibility)));
         f.insert(
@@ -120,15 +120,23 @@ fn methods(ms: &[PhpMethodDef], in_interface: bool) -> Value {
     Value::Object(out)
 }
 
-fn constants(cs: &[PhpConstantDef]) -> Value {
+// A member no user code can reach is not API: a private one, or a protected
+// one of a class nothing can extend (final, or an enum).
+fn reachable(v: Visibility, sealed: bool) -> bool {
+    v == Visibility::Public || (v == Visibility::Protected && !sealed)
+}
+
+fn constants(cs: &[PhpConstantDef], sealed: bool) -> Value {
     cs.iter()
+        .filter(|c| reachable(c.visibility, sealed))
         .map(|c| (c.name.clone(), json!(c.value.to_php_literal())))
         .collect::<Map<_, _>>()
         .into()
 }
 
-fn properties(ps: &[PhpPropertyDef]) -> Value {
+fn properties(ps: &[PhpPropertyDef], sealed: bool) -> Value {
     ps.iter()
+        .filter(|p| reachable(p.visibility, sealed))
         .map(|p| {
             let v = json!({
                 "visibility": visibility(p.visibility),
@@ -195,9 +203,9 @@ fn model(defs: &PhpDefinitions) -> Value {
                 c.modifiers,
                 c.parent.as_deref(),
                 &c.interfaces,
-                constants(&c.constants),
-                properties(&c.properties),
-                methods(&c.methods, false),
+                constants(&c.constants, c.modifiers.contains(Modifiers::FINAL)),
+                properties(&c.properties, c.modifiers.contains(Modifiers::FINAL)),
+                methods(&c.methods, false, c.modifiers.contains(Modifiers::FINAL)),
             ),
         );
     }
@@ -211,9 +219,9 @@ fn model(defs: &PhpDefinitions) -> Value {
                 Modifiers::empty(),
                 None,
                 &parents,
-                constants(&i.constants),
+                constants(&i.constants, false),
                 json!({}),
-                methods(&i.methods, true),
+                methods(&i.methods, true, false),
             ),
         );
     }
@@ -221,12 +229,14 @@ fn model(defs: &PhpDefinitions) -> Value {
         let mut v = class(
             &e.fqn,
             "enum",
-            Modifiers::FINAL,
+            // PHP refuses to extend any enum, and Reflection reports internal
+            // ones not final: the flag says nothing about an enum.
+            Modifiers::empty(),
             None,
             &e.interfaces,
-            constants(&e.constants),
+            constants(&e.constants, true),
             json!({}),
-            methods(&e.methods, false),
+            methods(&e.methods, false, true),
         );
         v["backing"] = json!(e.backing_type.as_ref().map(php_type));
         v["cases"] = e
@@ -261,7 +271,7 @@ fn model(defs: &PhpDefinitions) -> Value {
                 None,
                 &[],
                 json!({}),
-                properties(&a.properties),
+                properties(&a.properties, false),
                 Value::Object(ctor),
             ),
         );
@@ -278,6 +288,7 @@ fn model(defs: &PhpDefinitions) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oxphp::plugin::builders::definitions::{PhpClassDef, PhpEnumDef};
 
     #[test]
     fn php_type_spells_types_as_php_declares_them() {
@@ -310,5 +321,49 @@ mod tests {
         assert_eq!(php_type(&PhpType::Callable), "callable");
         assert_eq!(php_type(&PhpType::Float), "float");
         assert_eq!(php_type(&PhpType::Bool), "bool");
+    }
+
+    fn property(name: &str, visibility: Visibility) -> PhpPropertyDef {
+        PhpPropertyDef {
+            name: name.into(),
+            php_type: PhpType::Int,
+            visibility,
+            modifiers: Modifiers::empty(),
+            default: None,
+        }
+    }
+
+    #[test]
+    fn model_keeps_only_members_user_code_can_reach() {
+        let mut sealed = PhpClassDef::new("OxPHP\\Sealed");
+        sealed.modifiers = Modifiers::FINAL;
+        sealed.properties = vec![
+            property("open", Visibility::Public),
+            property("guarded", Visibility::Protected),
+            property("hidden", Visibility::Private),
+        ];
+        let mut base = PhpClassDef::new("OxPHP\\Base");
+        base.properties = vec![
+            property("guarded", Visibility::Protected),
+            property("hidden", Visibility::Private),
+        ];
+        let defs = PhpDefinitions {
+            classes: vec![sealed, base],
+            enums: vec![PhpEnumDef::new("OxPHP\\Mode")],
+            ..Default::default()
+        };
+
+        let m = model(&defs);
+        let keys = |class: &str| -> Vec<String> {
+            m["classes"][class]["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect()
+        };
+        assert_eq!(keys("oxphp\\sealed"), ["open"]);
+        assert_eq!(keys("oxphp\\base"), ["guarded"]);
+        assert_eq!(m["classes"]["oxphp\\mode"]["final"], json!(false));
     }
 }
