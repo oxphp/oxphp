@@ -446,13 +446,13 @@ oxphp_worker(function () {
 ## oxphp_async()
 
 ```php
-oxphp_async(Closure $closure, mixed ...$args): int
+oxphp_async(Closure $fn, mixed ...$args): int
 ```
 
 Dispatches a closure for execution on a dedicated async worker thread and returns a promise ID immediately. The caller continues executing without waiting for the closure to finish. Use `oxphp_async_await()` to retrieve the result.
 
 **Parameters:**
-- `$closure` — A user-defined `Closure` to run on an async worker thread
+- `$fn` — A user-defined `Closure` to run on an async worker thread
 - `...$args` — Arguments to pass to the closure. Scalar values (`null`, `bool`, `int`, `float`, `string`), arrays of those, and `OxPHP\Shared\*` instances (the only objects that may cross the thread boundary) are accepted. Resources and any non-`Shared` object are rejected.
 
 **Returns:** An integer promise ID. Pass this to `oxphp_async_await()`, `oxphp_async_await_all()`, `oxphp_async_await_race()`, or `oxphp_async_await_any()`.

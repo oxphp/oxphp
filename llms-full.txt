@@ -10515,7 +10515,7 @@ final class Channel implements Shareable, \Countable
     public function recvMany(int $max, int $ms): array;             // partial array, no throw
 
     // ── Lifecycle ──
-    public function close(): bool;
+    public function close(): void;
     public function isClosed(): bool;
     public function count(): int;
     public function id(): int;
@@ -13773,7 +13773,7 @@ interface UploadedFileInterface
 | `tmpPath()` | Path to the temporary file on disk |
 | `error()` | One of the `UPLOAD_ERR_*` constants |
 | `isValid()` | `true` when `error()` is `UPLOAD_ERR_OK` |
-| `moveTo(path)` | Moves the file to `$path` with `move_uploaded_file()`, without detecting its type. Unless this object keeps a type from before the move — a `type()` call that threw keeps none — `type()` reads the file at the destination afterwards. For a local path that is the moved file, found by the absolute path the move put it at, so a later change of working directory does not matter — including the one PHP makes itself before shutdown functions and destructors run. A stream-wrapper URL is opened again through its wrapper, and the type is detected from what that returns: `"application/octet-stream"` where the wrapper cannot open the URL for reading (with a warning) or cannot `stat` it (`compress.zlib://`, for one; with a warning on PHP 8.4), and under an error handler that turns warnings into exceptions such a call throws instead. For such destinations, call `type()` before `moveTo()`. A `data:` URL is never decoded: `move_uploaded_file()` renames to it as a local file name, which `type()` reads, or, where that fails, copies to the URL, which takes no writes — only an empty upload gets through, with nothing written, and `type()` finds no file. Another object for the same upload that keeps no type from before the move — one fetched again with `file()`, for instance — finds no file: `mime_content_type()` raises a warning for the missing file, and its `type()` returns `"application/octet-stream"` — or throws, under an error handler that turns warnings into exceptions. Returns `false` if the file is invalid or the move fails. A valid file is also not moved, with `false` and a warning, if `move_uploaded_file` is listed in `disable_functions` — that warning throws instead under an error handler that turns warnings into exceptions. A function the application declares under that name is not called. |
+| `moveTo(destination)` | Moves the file to `$destination` with `move_uploaded_file()`, without detecting its type. Unless this object keeps a type from before the move — a `type()` call that threw keeps none — `type()` reads the file at the destination afterwards. For a local path that is the moved file, found by the absolute path the move put it at, so a later change of working directory does not matter — including the one PHP makes itself before shutdown functions and destructors run. A stream-wrapper URL is opened again through its wrapper, and the type is detected from what that returns: `"application/octet-stream"` where the wrapper cannot open the URL for reading (with a warning) or cannot `stat` it (`compress.zlib://`, for one; with a warning on PHP 8.4), and under an error handler that turns warnings into exceptions such a call throws instead. For such destinations, call `type()` before `moveTo()`. A `data:` URL is never decoded: `move_uploaded_file()` renames to it as a local file name, which `type()` reads, or, where that fails, copies to the URL, which takes no writes — only an empty upload gets through, with nothing written, and `type()` finds no file. Another object for the same upload that keeps no type from before the move — one fetched again with `file()`, for instance — finds no file: `mime_content_type()` raises a warning for the missing file, and its `type()` returns `"application/octet-stream"` — or throws, under an error handler that turns warnings into exceptions. Returns `false` if the file is invalid or the move fails. A valid file is also not moved, with `false` and a warning, if `move_uploaded_file` is listed in `disable_functions` — that warning throws instead under an error handler that turns warnings into exceptions. A function the application declares under that name is not called. |
 
 Always check `isValid()` before using an uploaded file. Use `type()` rather than `clientType()` when making security-sensitive decisions:
 
@@ -14787,13 +14787,13 @@ oxphp_worker(function () {
 ## oxphp_async()
 
 ```php
-oxphp_async(Closure $closure, mixed ...$args): int
+oxphp_async(Closure $fn, mixed ...$args): int
 ```
 
 Dispatches a closure for execution on a dedicated async worker thread and returns a promise ID immediately. The caller continues executing without waiting for the closure to finish. Use `oxphp_async_await()` to retrieve the result.
 
 **Parameters:**
-- `$closure` — A user-defined `Closure` to run on an async worker thread
+- `$fn` — A user-defined `Closure` to run on an async worker thread
 - `...$args` — Arguments to pass to the closure. Scalar values (`null`, `bool`, `int`, `float`, `string`), arrays of those, and `OxPHP\Shared\*` instances (the only objects that may cross the thread boundary) are accepted. Resources and any non-`Shared` object are rejected.
 
 **Returns:** An integer promise ID. Pass this to `oxphp_async_await()`, `oxphp_async_await_all()`, `oxphp_async_await_race()`, or `oxphp_async_await_any()`.

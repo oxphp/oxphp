@@ -38,7 +38,7 @@ final class Channel implements Shareable, \Countable
     public function recvMany(int $max, int $ms): array;             // partial array, no throw
 
     // ── Lifecycle ──
-    public function close(): bool;
+    public function close(): void;
     public function isClosed(): bool;
     public function count(): int;
     public function id(): int;
