@@ -1,0 +1,12 @@
+{
+    "source": "definitions",
+    "functions": {
+        "oxphp_case": {
+            "name": "oxphp_case",
+            "params": [],
+            "return": "void"
+        }
+    },
+    "classes": {},
+    "constants": {}
+}

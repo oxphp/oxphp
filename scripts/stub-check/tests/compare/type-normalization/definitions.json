@@ -1,0 +1,44 @@
+{
+    "source": "definitions",
+    "functions": {
+        "oxphp_n": {
+            "name": "oxphp_n",
+            "params": [
+                {
+                    "name": "a",
+                    "type": "OxPHP\\A|null",
+                    "optional": false,
+                    "variadic": false,
+                    "byref": null,
+                    "default": null
+                },
+                {
+                    "name": "b",
+                    "type": "int|string",
+                    "optional": false,
+                    "variadic": false,
+                    "byref": null,
+                    "default": null
+                }
+            ],
+            "return": "int|null"
+        }
+    },
+    "classes": {
+        "oxphp\\a": {
+            "name": "OxPHP\\A",
+            "kind": "class",
+            "final": false,
+            "abstract": false,
+            "readonly": false,
+            "parent": null,
+            "interfaces": [],
+            "constants": [],
+            "cases": null,
+            "backing": null,
+            "properties": [],
+            "methods": []
+        }
+    },
+    "constants": {}
+}

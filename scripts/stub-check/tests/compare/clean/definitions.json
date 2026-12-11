@@ -1,0 +1,29 @@
+{
+    "source": "definitions",
+    "functions": {
+        "oxphp_x": {
+            "name": "oxphp_x",
+            "params": [
+                {
+                    "name": "a",
+                    "type": "int",
+                    "optional": false,
+                    "variadic": false,
+                    "byref": null,
+                    "default": null
+                },
+                {
+                    "name": "t",
+                    "type": "float",
+                    "optional": true,
+                    "variadic": false,
+                    "byref": null,
+                    "default": "0.0"
+                }
+            ],
+            "return": "int"
+        }
+    },
+    "classes": {},
+    "constants": {}
+}

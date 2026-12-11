@@ -1,0 +1,21 @@
+{
+    "source": "runtime",
+    "functions": {},
+    "classes": {
+        "oxphp\\fresh": {
+            "name": "OxPHP\\Fresh",
+            "kind": "class",
+            "final": false,
+            "abstract": false,
+            "readonly": false,
+            "parent": null,
+            "interfaces": [],
+            "constants": [],
+            "cases": null,
+            "backing": null,
+            "properties": [],
+            "methods": []
+        }
+    },
+    "constants": {}
+}

@@ -1,0 +1,2 @@
+class:OxPHP\Fresh missing-in-stub -- in runtime, not in stub
+fn:oxphp_gone missing-in-runtime -- in stub, not in runtime or definitions

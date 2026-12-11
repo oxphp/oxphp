@@ -1,0 +1,21 @@
+{
+    "source": "definitions",
+    "functions": {
+        "oxphp_e": {
+            "name": "oxphp_e",
+            "params": [
+                {
+                    "name": "exception",
+                    "type": "mixed",
+                    "optional": false,
+                    "variadic": false,
+                    "byref": null,
+                    "default": null
+                }
+            ],
+            "return": "void"
+        }
+    },
+    "classes": {},
+    "constants": {}
+}

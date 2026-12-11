@@ -1,0 +1,78 @@
+{
+    "source": "definitions",
+    "functions": {
+        "oxphp_d": {
+            "name": "oxphp_d",
+            "params": [
+                {
+                    "name": "t",
+                    "type": "float",
+                    "optional": true,
+                    "variadic": false,
+                    "byref": null,
+                    "default": "0.0"
+                },
+                {
+                    "name": "a",
+                    "type": "?array",
+                    "optional": true,
+                    "variadic": false,
+                    "byref": null,
+                    "default": "null"
+                },
+                {
+                    "name": "o",
+                    "type": "OxPHP\\E",
+                    "optional": true,
+                    "variadic": false,
+                    "byref": null,
+                    "default": "OxPHP\\E::A"
+                },
+                {
+                    "name": "s",
+                    "type": "string",
+                    "optional": true,
+                    "variadic": false,
+                    "byref": null,
+                    "default": "'a\\'b'"
+                },
+                {
+                    "name": "n",
+                    "type": "int",
+                    "optional": true,
+                    "variadic": false,
+                    "byref": null,
+                    "default": "-1"
+                },
+                {
+                    "name": "big",
+                    "type": "float",
+                    "optional": true,
+                    "variadic": false,
+                    "byref": null,
+                    "default": "1e300"
+                }
+            ],
+            "return": "void"
+        }
+    },
+    "classes": {
+        "oxphp\\e": {
+            "name": "OxPHP\\E",
+            "kind": "enum",
+            "final": true,
+            "abstract": false,
+            "readonly": false,
+            "parent": null,
+            "interfaces": [],
+            "constants": [],
+            "cases": {
+                "A": null
+            },
+            "backing": null,
+            "properties": [],
+            "methods": []
+        }
+    },
+    "constants": {}
+}

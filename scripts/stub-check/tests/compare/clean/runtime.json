@@ -1,0 +1,29 @@
+{
+    "source": "runtime",
+    "functions": {
+        "oxphp_x": {
+            "name": "oxphp_x",
+            "params": [
+                {
+                    "name": "a",
+                    "type": "int",
+                    "optional": false,
+                    "variadic": false,
+                    "byref": false,
+                    "default": null
+                },
+                {
+                    "name": "t",
+                    "type": "float",
+                    "optional": true,
+                    "variadic": false,
+                    "byref": false,
+                    "default": "0.0"
+                }
+            ],
+            "return": "int"
+        }
+    },
+    "classes": {},
+    "constants": {}
+}

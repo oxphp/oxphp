@@ -1,0 +1,53 @@
+{
+    "source": "definitions",
+    "functions": {},
+    "classes": {
+        "oxphp\\i1": {
+            "name": "OxPHP\\I1",
+            "kind": "interface",
+            "final": false,
+            "abstract": false,
+            "readonly": false,
+            "parent": null,
+            "interfaces": [],
+            "constants": [],
+            "cases": null,
+            "backing": null,
+            "properties": [],
+            "methods": []
+        },
+        "oxphp\\i2": {
+            "name": "OxPHP\\I2",
+            "kind": "interface",
+            "final": false,
+            "abstract": false,
+            "readonly": false,
+            "parent": null,
+            "interfaces": [
+                "OxPHP\\I1"
+            ],
+            "constants": [],
+            "cases": null,
+            "backing": null,
+            "properties": [],
+            "methods": []
+        },
+        "oxphp\\c": {
+            "name": "OxPHP\\C",
+            "kind": "class",
+            "final": true,
+            "abstract": false,
+            "readonly": false,
+            "parent": null,
+            "interfaces": [
+                "OxPHP\\I2"
+            ],
+            "constants": [],
+            "cases": null,
+            "backing": null,
+            "properties": [],
+            "methods": []
+        }
+    },
+    "constants": {}
+}
