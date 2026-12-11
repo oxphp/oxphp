@@ -12,10 +12,14 @@
  * Replace each call with set_time_limit($seconds). Both reset the
  * per-request execution timer to N seconds from now.
  *
+ * SPDX-License-Identifier: MIT
+ *
  * @package OxPHP
  * @version 0.17.0
  * @link https://github.com/oxphp/oxphp
  */
+
+namespace {
 
 // ═══════════════════════════════════════════════════════════════
 //  Global Functions
@@ -506,6 +510,8 @@ function oxphp_async_await_any(array $promise_ids, float $timeout = 0.0): array 
  * function handle_request(): void { ... }
  */
 function oxphp_register_decorator(string $class): bool {}
+
+}
 
 // ═══════════════════════════════════════════════════════════════
 //  OxPHP\Http — Request Object API
@@ -2616,6 +2622,8 @@ namespace OxPHP\Profile {
     }
 }
 
+namespace {
+
 // ═══════════════════════════════════════════════════════════════
 //  OxPHP APM — Functions & Attribute
 // ═══════════════════════════════════════════════════════════════
@@ -2794,6 +2802,8 @@ define('OXPHP_APM_OK', 0);
 
 /** Span status: operation failed. */
 define('OXPHP_APM_ERROR', 1);
+
+}
 
 // ═══════════════════════════════════════════════════════════════
 //  OxPHP\Apm — Trace Attribute
