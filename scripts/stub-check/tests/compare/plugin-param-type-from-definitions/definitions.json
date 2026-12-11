@@ -1,0 +1,21 @@
+{
+    "source": "definitions",
+    "functions": {
+        "oxphp_p": {
+            "name": "oxphp_p",
+            "params": [
+                {
+                    "name": "a",
+                    "type": "int",
+                    "optional": false,
+                    "variadic": false,
+                    "byref": null,
+                    "default": null
+                }
+            ],
+            "return": "int"
+        }
+    },
+    "classes": {},
+    "constants": {}
+}

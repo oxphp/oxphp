@@ -1,0 +1,3 @@
+case:OxPHP\Ord::SeqCst value -- stub 4, definitions 5
+class:OxPHP\Handle final -- stub final, definitions not final
+const:OXPHP_APM_OK missing-in-runtime -- in stub, not in runtime or definitions

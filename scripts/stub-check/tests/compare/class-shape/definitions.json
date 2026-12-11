@@ -1,0 +1,37 @@
+{
+    "source": "definitions",
+    "functions": {},
+    "classes": {
+        "oxphp\\handle": {
+            "name": "OxPHP\\Handle",
+            "kind": "class",
+            "final": false,
+            "abstract": false,
+            "readonly": false,
+            "parent": null,
+            "interfaces": [],
+            "constants": [],
+            "cases": null,
+            "backing": null,
+            "properties": [],
+            "methods": []
+        },
+        "oxphp\\ord": {
+            "name": "OxPHP\\Ord",
+            "kind": "enum",
+            "final": true,
+            "abstract": false,
+            "readonly": false,
+            "parent": null,
+            "interfaces": [],
+            "constants": [],
+            "cases": {
+                "SeqCst": "5"
+            },
+            "backing": "int",
+            "properties": [],
+            "methods": []
+        }
+    },
+    "constants": {}
+}

@@ -1,0 +1,1 @@
+fn:oxphp_e param#1.type -- stub throwable, definitions mixed

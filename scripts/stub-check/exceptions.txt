@@ -1,0 +1,9 @@
+# Accepted differences between oxphp.stub.php and what the server registers.
+#
+# One per line:  <id> -- <reason>
+#
+# <id> is the part of a compare.php line before " -- ", for example
+#   fn:oxphp_async param#1.name
+# The reason says why the difference stays, in words a reader of this
+# repository can check without other context. A line without a reason, or one
+# that no longer matches a difference, fails the check.

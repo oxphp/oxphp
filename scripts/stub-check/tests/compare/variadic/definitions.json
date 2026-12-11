@@ -1,0 +1,29 @@
+{
+    "source": "definitions",
+    "functions": {
+        "oxphp_v": {
+            "name": "oxphp_v",
+            "params": [
+                {
+                    "name": "fn",
+                    "type": "Closure",
+                    "optional": false,
+                    "variadic": false,
+                    "byref": null,
+                    "default": null
+                },
+                {
+                    "name": "args",
+                    "type": "mixed",
+                    "optional": true,
+                    "variadic": true,
+                    "byref": null,
+                    "default": null
+                }
+            ],
+            "return": "int"
+        }
+    },
+    "classes": {},
+    "constants": {}
+}
