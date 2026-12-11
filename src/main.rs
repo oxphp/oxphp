@@ -172,16 +172,7 @@ fn main() -> Result<(), types::BoxError> {
     // functions with Zend (OPcache needs them at compile time).
     let mut dispatcher = EventDispatcher::new();
     let mut plugin_manager = PluginManager::new();
-    #[cfg(feature = "plugin-otel")]
-    plugin_manager.add(Box::new(oxphp::plugins::ox_otel::OtelPlugin::new()));
-    #[cfg(feature = "plugin-apm")]
-    plugin_manager.add(Box::new(oxphp::plugins::ox_apm::ApmPlugin::new()));
-    #[cfg(feature = "plugin-async")]
-    plugin_manager.add(Box::new(oxphp::plugins::ox_async::AsyncPlugin::new()));
-    #[cfg(feature = "plugin-profiler")]
-    plugin_manager.add(Box::new(oxphp::plugins::ox_profiler::ProfilerPlugin::new()));
-    #[cfg(feature = "plugin-shared")]
-    plugin_manager.add(Box::new(oxphp::plugins::ox_shared::SharedPlugin::default()));
+    oxphp::plugins::add_serve_plugins(&mut plugin_manager);
     plugin_manager.init_all(&mut dispatcher)?;
 
     // Apply core flags set by plugins during init (e.g. OTel enables trace context).
