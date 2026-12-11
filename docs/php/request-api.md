@@ -784,35 +784,26 @@ Do not keep an object past the handler that built it. A `Request` belongs to the
 
 ## IDE Support
 
-Install the stub package to get autocompletion and type checking in PhpStorm, VS Code, or any LSP-aware editor:
+Install the stub package to get autocompletion and type checking in PhpStorm, VS Code, or any LSP-aware editor, and to let PHPStan or Psalm check calls to OxPHP functions:
 
 ```bash
 composer require --dev oxphp/stubs
 ```
 
-The stubs package provides:
+The package is one file, `vendor/oxphp/stubs/oxphp.stub.php`, declaring every function, class, interface and enum the server registers. Each release of the package has the same version number as the server release it was cut from.
 
-```
-oxphp-stubs/
-├── OxPHP/Http/
-│   ├── RequestInterface.php
-│   ├── SessionInterface.php
-│   ├── UploadedFileInterface.php
-│   ├── AttributesInterface.php
-│   ├── TraceContextInterface.php
-│   ├── Request.php
-│   ├── Session.php
-│   ├── UploadedFile.php
-│   ├── Attributes.php
-│   ├── TraceContext.php
-│   └── Exception/
-│       ├── NoActiveRequestException.php
-│       ├── AsyncContextException.php
-│       └── WorkerIdleException.php
-└── functions.php
-```
+- **PhpStorm, VS Code (Intelephense):** they index `vendor/`, so installing the package is enough.
+- **PHPStan:** with `phpstan/extension-installer` the package configures itself. Without it, add the file to `phpstan.neon`:
 
-No runtime dependency is added. The package is `require-dev` only.
+  ```neon
+  parameters:
+      scanFiles:
+          - vendor/oxphp/stubs/oxphp.stub.php
+  ```
+
+- **Psalm:** add `<stubs><file name="vendor/oxphp/stubs/oxphp.stub.php" /></stubs>` to `psalm.xml`.
+
+The stub file is never autoloaded: under OxPHP its declarations would collide with the ones the server makes. No runtime dependency is added; the package is `require-dev` only.
 
 ---
 
