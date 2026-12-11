@@ -4,7 +4,9 @@
 # Run the Rust tests that only build with the `php` feature. They link
 # libphp.so and liboxphp_bridge.so, so they cannot run on a plain host:
 # every host test run passes --no-default-features, which compiles
-# src/php/sapi.rs, executor::sapi and the other php-gated code out.
+# src/php/sapi.rs, executor::sapi and the other php-gated code out. Then
+# check oxphp.stub.php against what the server registers, which also needs
+# the PHP build (scripts/check-stub.sh).
 #
 # Runs inside a php:*-zts-alpine image (CI uses it as the job container):
 #
