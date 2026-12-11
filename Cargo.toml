@@ -233,3 +233,9 @@ name = "record_op_overhead"
 path = "benches/shared/record_op_overhead.rs"
 harness = false
 required-features = ["plugin-shared"]
+
+# Prints the plugins' PHP definitions for scripts/check-stub.sh. `test = true`
+# so `cargo test` also runs its type-formatting tests.
+[[example]]
+name = "dump_php_definitions"
+test = true
