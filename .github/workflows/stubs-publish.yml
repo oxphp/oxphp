@@ -1,0 +1,67 @@
+name: Publish stubs
+
+# Publishes oxphp.stub.php as the oxphp/stubs Composer package (repository
+# oxphp/stub, read by Packagist) under the release's own tag, once the release
+# build has succeeded. Run it by hand with a tag to retry a failed publish; a
+# tag already published with the same content is left as it is.
+#
+# Needs the secret STUB_DEPLOY_KEY: the private half of a deploy key with
+# write access to oxphp/stub.
+
+on:
+  workflow_run:
+    workflows: ["Release Build"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish, e.g. v0.18.0"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stubs-publish
+
+jobs:
+  publish:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-24.04
+    container: php:8.4-cli-alpine3.23
+    env:
+      # A release build runs on the pushed tag, so its head_branch is the tag.
+      TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.workflow_run.head_branch }}
+    steps:
+      - name: Install git and ssh
+        run: apk add --no-cache git openssh-client bash
+
+      # Before the tag reaches checkout's ref.
+      - name: Check the tag
+        run: |
+          if ! printf '%s\n' "$TAG" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+'; then
+            echo "::error::Not a release tag: '$TAG'"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Assemble the package
+        run: scripts/stubs-package.sh "$TAG" /tmp/pkg
+
+      - name: Push to oxphp/stub
+        env:
+          STUB_DEPLOY_KEY: ${{ secrets.STUB_DEPLOY_KEY }}
+        run: |
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$STUB_DEPLOY_KEY" > ~/.ssh/stub_deploy_key
+          chmod 600 ~/.ssh/stub_deploy_key
+          # GitHub's published host key (GET /meta), pinned instead of trusting
+          # whatever answers on first connect.
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > ~/.ssh/known_hosts
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/stub_deploy_key -o IdentitiesOnly=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts"
+          scripts/stubs-publish.sh /tmp/pkg "$TAG" git@github.com:oxphp/stub.git
