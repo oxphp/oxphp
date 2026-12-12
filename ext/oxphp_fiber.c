@@ -4073,7 +4073,8 @@ bool oxphp_body_parse_holds(const php_stream *stream) {
 /* Also the point between a parse's reader and its handler: no PHP code runs
  * between this return and the handler taking SG(request_info).request_body
  * (main/SAPI.c sapi_handle_post(), ext/standard/http.c request_parse_body()), so
- * what stands there now is the body the handler reads. */
+ * what stands there now is the body a handler reading SG() reads. The multipart
+ * one reads sapi_module.read_post instead (main/rfc1867.c). */
 static void oxphp_default_post_reader_bodied(void) {
     oxphp_orig_default_post_reader();
 
@@ -4116,11 +4117,11 @@ static php_stream_wrapper oxphp_php_wrapper;
  * still naming the freed stream wherever the close did not take it down.
  * fclose() and pclose() do (oxphp_body_closing()), but only for the running
  * request: a paused request whose body another request closed gets it back on
- * resume. And the classic mode's request shutdown closes the body with the
- * resource list, newest first, while a filter on an older stream can still
- * run PHP. The php:// opener rewinds what SG() names and a parse's handler
- * reads it, so both clear it first, here, and php://input or the parse makes
- * a body of its own.
+ * resume, which clears it here. And the classic mode's request shutdown closes
+ * the body with the resource list, newest first, while a filter on an older
+ * stream can still run PHP. The php:// opener rewinds what SG() names and a
+ * parse's handler reads it, so both clear it first, here, and php://input or
+ * the parse makes a body of its own.
  *
  * The dead claim goes where its request keeps what it has parsed in place of
  * — also when that request's state stands with none running — since a record
@@ -4249,9 +4250,9 @@ void oxphp_request_body_hook_install(void) {
         oxphp_orig_default_post_reader = sapi_module.default_post_reader;
         sapi_module.default_post_reader = oxphp_default_post_reader_bodied;
     } else if (serves_bodies && sapi_module.default_post_reader == NULL) {
-        php_log_err("oxphp: the SAPI has no default post reader; a urlencoded body over "
-                    "post_max_size is parsed with no body stream, which crashes the "
-                    "process when mbstring.encoding_translation is on");
+        oxphp_log_server("oxphp: the SAPI has no default post reader; a urlencoded body over "
+                         "post_max_size is parsed with no body stream, which crashes the "
+                         "process when mbstring.encoding_translation is on");
     }
 
     if (oxphp_orig_php_wops == NULL) {
@@ -4269,9 +4270,9 @@ void oxphp_request_body_hook_install(void) {
             oxphp_orig_php_wops = php_stream_php_wrapper.wops;
             Z_PTR_P(slot) = &oxphp_php_wrapper;
         } else if (serves_bodies) {
-            php_log_err("oxphp: php:// is not PHP's own stream wrapper; in worker mode a "
-                        "body php://input creates is not released with its request, and "
-                        "php://input streams left open outlive the body they read");
+            oxphp_log_server("oxphp: php:// is not PHP's own stream wrapper; in worker mode a "
+                             "body php://input creates is not released with its request, and "
+                             "php://input streams left open outlive the body they read");
         }
     }
 
@@ -4416,8 +4417,10 @@ static void oxphp_release_superseded_parses(struct oxphp_superseded_parse **kept
 /* The classic mode's request_parse_body(): the upload hashes a call parses in
  * place of. The engine's request shutdown unlinks the files of the hash
  * standing at its end and nothing else (main/SAPI.c sapi_deactivate_destroy),
- * and the call puts its own in place without freeing the earlier one, so the
- * earlier parse's temp files would stay in upload_tmp_dir. Kept, like a
+ * and up to 8.4.28 / 8.5.13 / 8.6.0 the call puts its own in place without
+ * freeing the earlier one, so the earlier parse's temp files would stay in
+ * upload_tmp_dir. Later releases add to the hash standing, which is then the
+ * one kept and the one standing at the end, and is unlinked once. Kept, like a
  * worker's, until the request ends; the bodies need nothing, since the
  * request's resource list closes them. */
 static __thread struct oxphp_superseded_parse *oxphp_classic_superseded = NULL;
@@ -7817,6 +7820,11 @@ void oxphp_fiber_restore_php_state(oxphp_request_fiber *fiber) {
     fiber->php_state.read_post_bytes = 0;
     fiber->php_state.post_read = 0;
     fiber->php_state.rfc1867_uploaded_files = NULL;
+    /* Another request can have closed this one's body while it was parked, and
+     * PHP code reads what SG() names without opening php://input:
+     * SoapServer::handle() rewinds it (ext/soap/soap.c, 8.4.28 / 8.5.13 /
+     * 8.6.0). */
+    oxphp_forget_closed_body();
 
     /* Give this request its output buffers back. The handlers that stood here
      * were released before the resume; the stack's own allocation is what is

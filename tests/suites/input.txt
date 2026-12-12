@@ -23,10 +23,16 @@ input/test_request_parse_body_as_resources_close_unlinks_uploads >> ?sighting=2
 input/test_request_parse_body_bailout_leaves_parse_usable >> ?sighting=1 | PUT | -H "Transfer-Encoding: chunked" -F "field=value" | 500 |
 input/test_request_parse_body_bailout_leaves_parse_usable >> ?sighting=2
 
-# fclose() or gzclose() of the memory stream inside a php://temp closes the temp stream.
+# fclose() or gzclose() of the memory stream inside a php://temp closes the temp
+# stream on 8.4 and 8.5 and is refused on 8.6; a close from a user filter running
+# on either stream is refused.
 input/test_temp_inner_stream_fclose
 input/test_temp_inner_stream_fclose >> ?via=gzclose
 input/test_temp_inner_stream_fclose >> ?via=flush
+input/test_temp_inner_stream_fclose >> ?via=write
+input/test_temp_inner_stream_fclose >> ?via=pclose
+input/test_temp_inner_stream_fclose >> ?via=pclose_self
+input/test_temp_inner_stream_fclose >> ?via=pclose_outer
 
 # The request body closed from the script: php://input opened after the close
 # reads a body of its own, and one opened before reads nothing more.
@@ -55,3 +61,14 @@ input/test_body_freed_before_filter_close >> ?sighting=1&route=open | PUT | -H "
 input/test_body_freed_before_filter_close >> ?sighting=2&route=open
 input/test_body_freed_before_filter_close >> ?sighting=1&route=parse | PUT | -H "Content-Type: application/x-www-form-urlencoded" --data-binary "a=1&b=2" | |
 input/test_body_freed_before_filter_close >> ?sighting=2&route=parse
+
+# And a filter's onClose() on a stream opened after the body: fclose() of the
+# body and pclose() of the memory stream inside it close nothing then, and
+# php://input still reads the body; pclose() of the body closes it, and a reader
+# opened before reads nothing. Pairs, in order.
+input/test_body_close_from_filter_as_request_ends >> ?sighting=1&route=fclose | PUT | -H "Content-Type: application/x-www-form-urlencoded" --data-binary "a=1&b=2" | |
+input/test_body_close_from_filter_as_request_ends >> ?sighting=2&route=fclose
+input/test_body_close_from_filter_as_request_ends >> ?sighting=1&route=pclose_inner | PUT | -H "Content-Type: application/x-www-form-urlencoded" --data-binary "a=1&b=2" | |
+input/test_body_close_from_filter_as_request_ends >> ?sighting=2&route=pclose_inner
+input/test_body_close_from_filter_as_request_ends >> ?sighting=1&route=pclose | PUT | -H "Content-Type: application/x-www-form-urlencoded" --data-binary "a=1&b=2" | |
+input/test_body_close_from_filter_as_request_ends >> ?sighting=2&route=pclose

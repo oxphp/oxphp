@@ -7,21 +7,83 @@ require_once __DIR__ . '/../test_helper.php';
 // php://temp is a stream over a memory stream of its own, and both are
 // registered resources, so get_resources() hands the inner one out. Freeing the
 // inner one alone would leave the outer stream using it, and closing it a
-// second time when it is closed itself. fclose() — and gzclose(), which is the
-// same function — close the outer stream instead, which closes the inner one
-// with it, as pclose() and the end of a request already do.
+// second time when it is closed itself. On 8.4 and 8.5 fclose() — and
+// gzclose(), which is the same function — close the outer stream instead,
+// which closes the inner one with it, as pclose() and the end of a request
+// already do. From 8.6.0 PHP marks every enclosed stream as one fclose() must
+// refuse (main/streams/streams.c php_stream_encloses()), and it is refused.
 //
-// Route flush closes the inner stream from inside the close of the outer one: a
-// write filter on it runs as the outer stream's close flushes it, and calls
-// fclose() on it there. The outer stream is closed by then, so the call is left
-// to fclose(), which refuses it with a warning and false: PHP marks a stream as
-// one fclose() must refuse while a user filter on it runs
-// (ext/standard/user_filters.c, 8.4.28 / 8.5.13 / 8.6.0).
+// The other routes close a stream from a user filter's callback, which marks
+// the stream it runs on the same way while it runs (ext/standard/user_filters.c,
+// 8.4.28 / 8.5.13 / 8.6.0). Each close is refused with a warning, false from
+// fclose() and -1 from pclose(), and the outer stream stays usable:
+//   flush        a filter on the inner stream fcloses it as the outer one's
+//                close flushes it — the outer resource is closed by then;
+//   write        the same filter fcloses it as a write to the open outer stream
+//                reaches it, which would free it under the running filter;
+//   pclose       likewise with pclose();
+//   pclose_self  a filter on the outer stream pcloses that stream;
+//   pclose_outer a filter on the outer stream pcloses the inner one, which
+//                pclose() would pass on to the outer stream.
+// pclose() refuses a stream a filter runs on itself only from 8.4.29 / 8.5.14 /
+// 8.6.1 (ext/standard/file.c); before, these closes freed the stream under the
+// filter.
 
 $t = new TestCase('temp_inner_stream_fclose', 'input');
 
 $via = (string) ($_GET['via'] ?? 'fclose');
 $t->meta('via', $via);
+$t->assertTrue('the suite line names a known route', in_array(
+    $via,
+    ['fclose', 'gzclose', 'flush', 'write', 'pclose', 'pclose_self', 'pclose_outer'],
+    true
+));
+
+if (!class_exists('OxphpCloseFromFilter', false)) {
+    final class OxphpCloseFromFilter extends php_user_filter
+    {
+        /** @var resource|null */
+        public static $target = null;
+        public static string $call = 'fclose';
+        public static bool $onClosing = false;
+        public static mixed $result = null;
+        public static ?string $warning = null;
+
+        public function filter($in, $out, &$consumed, bool $closing): int
+        {
+            while ($bucket = stream_bucket_make_writeable($in)) {
+                $consumed += $bucket->datalen;
+                stream_bucket_append($out, $bucket);
+            }
+            if (self::$target !== null && $closing === self::$onClosing) {
+                $target = self::$target;
+                self::$target = null;
+                self::$result = OxphpCloseFromFilter::attempt(self::$call, $target, self::$warning);
+            }
+            return PSFS_PASS_ON;
+        }
+
+        /** @param resource $stream */
+        public static function attempt(string $call, $stream, ?string &$warning): mixed
+        {
+            set_error_handler(static function (int $errno, string $errstr) use (&$warning): bool {
+                $warning = $errstr;
+                return true;
+            });
+            try {
+                return $call($stream);
+            } catch (\Throwable $e) {
+                return get_class($e) . ': ' . $e->getMessage();
+            } finally {
+                restore_error_handler();
+            }
+        }
+    }
+    stream_filter_register('oxphp.close_from_filter', OxphpCloseFromFilter::class);
+}
+OxphpCloseFromFilter::$target = null;
+OxphpCloseFromFilter::$result = null;
+OxphpCloseFromFilter::$warning = null;
 
 $before = array_keys(get_resources('stream'));
 $outer = fopen('php://temp', 'r+');
@@ -34,53 +96,44 @@ foreach (get_resources('stream') as $id => $res) {
 }
 $t->assertNotNull('the inner memory stream is reachable as a resource', $inner);
 
-if ($inner !== null && $via === 'flush') {
-    if (!class_exists('OxphpCloseInnerOnFlush', false)) {
-        final class OxphpCloseInnerOnFlush extends php_user_filter
-        {
-            /** @var resource|null */
-            public static $target = null;
-            public static mixed $result = null;
-            public static ?string $warning = null;
-
-            public function filter($in, $out, &$consumed, bool $closing): int
-            {
-                while ($bucket = stream_bucket_make_writeable($in)) {
-                    $consumed += $bucket->datalen;
-                    stream_bucket_append($out, $bucket);
-                }
-                if ($closing && self::$target !== null) {
-                    $target = self::$target;
-                    self::$target = null;
-                    set_error_handler(static function (int $errno, string $errstr): bool {
-                        self::$warning = $errstr;
-                        return true;
-                    });
-                    try {
-                        self::$result = fclose($target);
-                    } catch (\Throwable $e) {
-                        self::$result = get_class($e) . ': ' . $e->getMessage();
-                    } finally {
-                        restore_error_handler();
-                    }
-                }
-                return PSFS_PASS_ON;
-            }
-        }
-        stream_filter_register('oxphp.close_inner_on_flush', OxphpCloseInnerOnFlush::class);
+if ($inner !== null && ($via === 'fclose' || $via === 'gzclose')) {
+    $warning = null;
+    $closed = OxphpCloseFromFilter::attempt($via, $inner, $warning);
+    $t->meta('result', $closed);
+    $t->meta('warning', $warning);
+    if (PHP_VERSION_ID >= 80600) {
+        $t->assertSame("{$via}() of the inner stream is refused", $closed, false);
+        $t->assertNotNull('with a warning', $warning);
+        $t->assertTrue('and the stream it is inside of stays open', is_resource($outer));
+        $t->assertTrue('which closes as usual', fclose($outer));
+    } else {
+        $t->assertSame("{$via}() of the inner stream succeeds", $closed, true);
+        $t->assertFalse('and closes the stream it is inside of', is_resource($outer));
     }
-    OxphpCloseInnerOnFlush::$target = $inner;
-    stream_filter_append($inner, 'oxphp.close_inner_on_flush', STREAM_FILTER_WRITE);
-    $t->assertTrue('fclose() of the outer stream succeeds', fclose($outer));
-    $t->meta('result', OxphpCloseInnerOnFlush::$result);
-    $t->meta('warning', OxphpCloseInnerOnFlush::$warning);
-    $t->assertTrue('the filter ran on the inner stream as the outer one closed', OxphpCloseInnerOnFlush::$target === null);
-    $t->assertSame('its fclose() of the inner stream was refused', OxphpCloseInnerOnFlush::$result, false);
-    $t->assertNotNull('with a warning', OxphpCloseInnerOnFlush::$warning);
 } elseif ($inner !== null) {
-    $closed = $via === 'gzclose' ? gzclose($inner) : fclose($inner);
-    $t->assertTrue("{$via}() of the inner stream succeeds", $closed);
-    $t->assertFalse('and closes the stream it is inside of', is_resource($outer));
+    $refused = $via === 'flush' || $via === 'write' ? false : -1;
+    OxphpCloseFromFilter::$call = $via === 'flush' || $via === 'write' ? 'fclose' : 'pclose';
+    OxphpCloseFromFilter::$onClosing = $via === 'flush';
+    OxphpCloseFromFilter::$target = $via === 'pclose_self' ? $outer : $inner;
+    $filtered = $via === 'pclose_self' || $via === 'pclose_outer' ? $outer : $inner;
+    stream_filter_append($filtered, 'oxphp.close_from_filter', STREAM_FILTER_WRITE);
+
+    if ($via === 'flush') {
+        $t->assertTrue('fclose() of the outer stream succeeds', fclose($outer));
+    } else {
+        $t->assertSame('the write that ran the filter completes', fwrite($outer, '+more'), 5);
+    }
+    $t->meta('result', OxphpCloseFromFilter::$result);
+    $t->meta('warning', OxphpCloseFromFilter::$warning);
+    $t->assertTrue('the filter ran and made its call', OxphpCloseFromFilter::$target === null);
+    $t->assertSame('the call from the filter was refused', OxphpCloseFromFilter::$result, $refused);
+    $t->assertNotNull('with a warning', OxphpCloseFromFilter::$warning);
+    if ($via !== 'flush') {
+        $t->assertTrue('the outer stream is still open', is_resource($outer));
+        rewind($outer);
+        $t->assertSame('and holds what was written to it', stream_get_contents($outer), 'outer+more');
+        $t->assertTrue('and closes as usual', fclose($outer));
+    }
 }
 
 $t->done();
