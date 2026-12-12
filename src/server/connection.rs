@@ -822,7 +822,7 @@ async fn await_queued(
 /// A plain-text refusal of the request `parts` describes. After one of an
 /// HTTP/1.x `CONNECT` the connection is closed, as nginx closes it: what the
 /// client sent behind the `CONNECT` was meant for the tunnel, not for this
-/// server, and hyper 1.10 keeps the connection open after any answer to a
+/// server, and hyper 1.12 keeps the connection open after any answer to a
 /// `CONNECT` that is not a 2xx. HTTP/2 forbids a Connection header, and there
 /// the stream ends.
 fn refusal(

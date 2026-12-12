@@ -33,9 +33,12 @@ require_once __DIR__ . '/../test_helper.php';
 // suite so that nothing else opens or closes a stream in between:
 //   1. GET  — record which stream resources the worker already holds. No body of
 //             its own, so none of them is one.
-//   2. POST — everything that is not in that baseline is this request's body and
-//             the memory stream it encloses. Close them, open the batch, park it
-//             along with the ids of every resource it registered.
+//   2. POST — the temp and memory streams that are not in that baseline are this
+//             request's body and the memory stream it encloses. Close them — or,
+//             with ?close=inner, only the memory stream, which has to close the
+//             body with it — open the batch, park it along with the ids of every
+//             resource it registered. Picked by type, so that a stream something
+//             else left open since the baseline is not closed with them.
 //   3. GET  — every one of those ids must still be in the resource list, and
 //             every parked handle must still read back what was written into it.
 //
@@ -71,35 +74,34 @@ if ($sighting === 1) {
     // request's input rebuild, so this says the body was really there.
     $t->assertSame('$_POST came from this request\'s body', $_POST['probe'] ?? null, 'double-close');
 
-    $fresh = [];
+    $pair = [];
     foreach (get_resources('stream') as $id => $res) {
-        if (!in_array($id, $baseline, true)) {
-            $fresh[$id] = $res;
+        $type = (string) (stream_get_meta_data($res)['stream_type'] ?? '?');
+        if (!in_array($id, $baseline, true) && ($type === 'TEMP' || $type === 'MEMORY')) {
+            $pair[$type] = $res;
         }
     }
-    $t->assertGreaterThan(
-        'the request body is reachable as a stream resource',
-        count($fresh),
-        0
+    $t->meta('body_stream_types', array_keys($pair));
+    $t->assertCount(
+        'the request body is reachable as the buffered pair (a temp stream over a memory stream)',
+        $pair,
+        2
     );
 
-    $types = [];
-    foreach ($fresh as $res) {
-        $meta = stream_get_meta_data($res);
-        $types[] = (string) ($meta['stream_type'] ?? '?');
-    }
-    $t->meta('body_stream_types', $types);
-    $t->assertTrue(
-        'and it is the buffered body pair (a temp stream over a memory stream)',
-        in_array('TEMP', $types, true) && in_array('MEMORY', $types, true)
-    );
-
-    // Closing the temp stream closes the memory stream it encloses, so the
-    // second handle is already retired by the time the loop reaches it. Asked
-    // rather than assumed: fclose() on a retired resource is a TypeError.
-    foreach ($fresh as $res) {
-        if (is_resource($res)) {
-            fclose($res);
+    if (($_GET['close'] ?? 'pair') === 'inner') {
+        if (isset($pair['MEMORY'], $pair['TEMP'])) {
+            fclose($pair['MEMORY']);
+            $t->assertFalse('closing the memory stream closes the body it is inside of', is_resource($pair['TEMP']));
+        }
+    } else {
+        // Closing the temp stream closes the memory stream it encloses, so the
+        // second handle is already retired by the time the loop reaches it.
+        // Asked rather than assumed: fclose() on a retired resource is a
+        // TypeError.
+        foreach ($pair as $res) {
+            if (is_resource($res)) {
+                fclose($res);
+            }
         }
     }
 

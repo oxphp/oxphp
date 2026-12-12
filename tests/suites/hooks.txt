@@ -402,6 +402,70 @@ hooks/test_body_stream_not_double_closed >> ?sighting=1
 hooks/test_body_stream_not_double_closed >> ?sighting=2 | POST | -H "Content-Type: application/x-www-form-urlencoded" -d "probe=double-close" | |
 hooks/test_body_stream_not_double_closed >> ?sighting=3
 
+# The same, closing only the memory stream inside the body: that has to close
+# the body with it, or the end of the request frees the memory stream again.
+hooks/test_body_stream_not_double_closed >> ?sighting=1&close=inner
+hooks/test_body_stream_not_double_closed >> ?sighting=2&close=inner | POST | -H "Content-Type: application/x-www-form-urlencoded" -d "probe=double-close" | |
+hooks/test_body_stream_not_double_closed >> ?sighting=3&close=inner
+
+# A body the script closed leaves its resource behind until the release at the
+# end of its request consumes it. Three POSTs, adjacent; the last compares.
+hooks/test_closed_body_resource_released >> ?sighting=1 | POST | -H "Content-Type: application/x-www-form-urlencoded" -d "probe=released" | |
+hooks/test_closed_body_resource_released >> ?sighting=2 | POST | -H "Content-Type: application/x-www-form-urlencoded" -d "probe=released" | |
+hooks/test_closed_body_resource_released >> ?sighting=3 | POST | -H "Content-Type: application/x-www-form-urlencoded" -d "probe=released" | |
+# A body the script closed, recorded by request_parse_body(), with a php://input
+# reader whose filter opens php://input as the request ends: released once.
+# A pair, adjacent.
+hooks/test_closed_body_released_once_at_request_end >> ?sighting=1 | PUT | -H "Content-Type: application/json" -d '{"a":1}' | |
+hooks/test_closed_body_released_once_at_request_end >> ?sighting=2
+
+# A php://input opened by a filter's onClose() as the request ends reads nothing
+# once the body it reads closes under a filter that reads it. A pair, adjacent.
+hooks/test_input_opened_as_request_ends_outlives_no_body >> ?sighting=1 | POST | -H "Content-Type: application/x-www-form-urlencoded" -d "probe=late-reader" | |
+hooks/test_input_opened_as_request_ends_outlives_no_body >> ?sighting=2
+
+# request_parse_body() from a filter's onClose() as the request ends: the upload
+# registry and the body it replaces are still that request's, and go with it.
+# Pairs, adjacent.
+hooks/test_request_parse_body_at_request_end_unlinks_uploads >> ?sighting=1 | POST | -F "doc=@$FIXTURES_DIR/small.txt" | |
+hooks/test_request_parse_body_at_request_end_unlinks_uploads >> ?sighting=2
+hooks/test_request_parse_body_at_request_end_releases_body >> ?sighting=1 | POST | -H "Content-Type: application/x-www-form-urlencoded" -d "probe=reparse" | |
+hooks/test_request_parse_body_at_request_end_releases_body >> ?sighting=2
+
+# php://input after the script closes a body — its own, or a paused request's:
+# no php://input stream reads the memory the body had.
+input/test_php_input_after_body_closed | POST | -H "Content-Type: application/x-www-form-urlencoded" -d "probe=closed-body" | |
+input/test_php_input_reader_after_body_closed | POST | -H "Content-Type: application/x-www-form-urlencoded" -d "probe=closed-reader" | |
+input/test_php_input_reader_after_body_closed >> ?via=pclose | POST | -H "Content-Type: application/x-www-form-urlencoded" -d "probe=closed-reader" | |
+input/test_php_input_reader_after_body_closed >> ?via=inner | POST | -H "Content-Type: application/x-www-form-urlencoded" -d "probe=closed-reader" | |
+hooks/test_php_input_after_parked_body_closed | POST | -H "Content-Type: application/x-www-form-urlencoded" -d "probe=parked-body" | |
+
+# A request that closed its body ends while a neighbour it sent is parked with
+# php://input open on a body of its own; the second line reads the neighbour's
+# answer. A pair, adjacent.
+hooks/test_neighbour_input_survives_closed_body >> ?sighting=1 | POST | -H "Content-Type: application/x-www-form-urlencoded" -d "probe=neighbour" | |
+hooks/test_neighbour_input_survives_closed_body >> ?sighting=2
+
+# php://input opened by a filter's onClose() as the body closes, after the
+# request let go of it: the body made there is closed by the worker. Adjacent.
+hooks/test_input_opened_while_body_closes >> ?sighting=1
+hooks/test_input_opened_while_body_closes >> ?sighting=2 | POST | -H "Content-Type: application/x-www-form-urlencoded" -d "probe=foreign" | |
+hooks/test_input_opened_while_body_closes >> ?sighting=3
+
+# A chain of bodies made between requests, each as the one before is released,
+# longer than the rounds the release points between two requests go: none is
+# left open for the life of the worker. Six sightings, adjacent.
+hooks/test_stray_input_body_released >> ?sighting=1
+hooks/test_stray_input_body_released >> ?sighting=2 | POST | -H "Content-Type: application/x-www-form-urlencoded" -d "probe=stray" | |
+hooks/test_stray_input_body_released >> ?sighting=3
+hooks/test_stray_input_body_released >> ?sighting=4
+hooks/test_stray_input_body_released >> ?sighting=5
+hooks/test_stray_input_body_released >> ?sighting=6
+
+# An SplFileObject on php://input kept past its request. A pair, adjacent.
+hooks/test_php_input_splfileobject_after_request >> ?sighting=1 | POST | -H "Content-Type: application/x-www-form-urlencoded" -d "probe=spl-first" | |
+hooks/test_php_input_splfileobject_after_request >> ?sighting=2 | POST | -H "Content-Type: application/x-www-form-urlencoded" -d "probe=spl-second" | |
+
 # The handle a request deliberately keeps: the first request parks it in the
 # worker-scope store, the second asks what became of it. It must be closed, not
 # left pointing at the body its own request already released.
@@ -420,6 +484,8 @@ hooks/test_php_input_filter_close_fatal | POST | -H "Content-Type: application/x
 hooks/test_worker_serves_after_input_filter_close >> ?case=fatal
 hooks/test_php_input_filter_close_drops_handle | POST | -H "Content-Type: application/x-www-form-urlencoded" -d "probe=filter-drop" | |
 hooks/test_worker_serves_after_input_filter_close >> ?case=drop
+hooks/test_body_filter_close_fatal | POST | -H "Content-Type: application/x-www-form-urlencoded" -d "probe=body-filter-fatal" | 500 |
+hooks/test_worker_serves_after_input_filter_close >> ?case=bodyfatal
 
 # A multipart upload in a request that suspends. The uploaded-file registry is
 # one slot per worker thread and is the only thing is_uploaded_file() and
@@ -436,6 +502,17 @@ hooks/test_parse_diag_sees_its_own_request >> ?phase=arm
 hooks/test_parse_diag_sees_its_own_request >> ?phase=multipart | POST | -H "Content-Type: multipart/form-data; boundary=oxphpParseDiag21" --data-binary "@$FIXTURES_DIR/twentyone_uploads.multipart" | |
 hooks/test_parse_diag_sees_its_own_request >> ?phase=arm
 hooks/test_parse_diag_sees_its_own_request >> ?phase=urlencoded | POST | -H "Content-Type: application/x-www-form-urlencoded" --data-binary "@$FIXTURES_DIR/thousand_and_one.urlencoded" | |
+
+# The same over-limit multipart body, with an error handler that calls
+# request_parse_body() from the warning raised inside the parse. In order:
+# arm, probe, check.
+hooks/test_request_parse_body_nested_in_multipart >> ?phase=arm
+hooks/test_request_parse_body_nested_in_multipart >> ?phase=probe | POST | -H "Content-Type: multipart/form-data; boundary=oxphpParseDiag21" --data-binary "@$FIXTURES_DIR/twentyone_uploads.multipart" | |
+hooks/test_request_parse_body_nested_in_multipart >> ?phase=check
+hooks/test_multipart_bailout_leaves_parse_usable >> ?phase=arm
+hooks/test_multipart_bailout_leaves_parse_usable >> ?phase=probe | POST | -H "Content-Type: multipart/form-data; boundary=oxphpParseDiag21" --data-binary "@$FIXTURES_DIR/twentyone_uploads.multipart" | 500 |
+hooks/test_multipart_bailout_leaves_parse_usable >> ?phase=check
+hooks/test_multipart_bailout_leaves_parse_usable >> ?phase=check&in=shutdown
 
 # The same guarantee on the other dispatch path: this one suspends and has its
 # over-limit inner self-request served from the event-loop tick.
@@ -513,6 +590,10 @@ hooks/test_request_parse_body_bailout_frees_replaced_type_copy >> ?sighting=3 | 
 hooks/test_request_parse_body_blocks_switching >> ?sighting=1 | POST | -H "Content-Type: application/x-www-form-urlencoded" -d "probe=blocked" | |
 hooks/test_request_parse_body_blocks_switching >> ?sighting=2 | POST | -H "Content-Type: application/x-www-form-urlencoded" -d "probe=blocked" | 500 |
 hooks/test_request_parse_body_blocks_switching >> ?sighting=3
+
+# A fatal from inside request_parse_body($options), served while another
+# request is parked: the parked one parses under its own limits when it resumes.
+hooks/test_request_parse_body_fatal_leaves_no_options
 
 # RUNTIME_HOOKS=1 in this profile's compose file. The test reads back what the
 # process says it installed, on `/config` and from PHP, and pins that `1` comes

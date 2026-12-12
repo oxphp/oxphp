@@ -1,0 +1,10 @@
+# profile: mbtranslateworker
+# description: mbstring.encoding_translation with a urlencoded body over post_max_size, worker mode
+
+# Each line goes over the 16-byte post_max_size of this profile but the last,
+# which says the translating handler is the one parsing bodies here. A server
+# that dereferences the missing body dies on the first line and every later one
+# fails with it; the last line alone would pass on such a build.
+mbtranslate/test_body_over_post_max_size >> ?case=post | POST | -H "Content-Type: application/x-www-form-urlencoded" --data "a=12345678901234567890" | |
+mbtranslate/test_body_over_post_max_size >> ?case=put | PUT | -H "Content-Type: application/x-www-form-urlencoded" --data "a=12345678901234567890" | |
+mbtranslate/test_body_over_post_max_size >> ?case=within | POST | -H "Content-Type: application/x-www-form-urlencoded" --data "a=1" | |
