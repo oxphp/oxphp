@@ -235,7 +235,10 @@ harness = false
 required-features = ["plugin-shared"]
 
 # Prints the plugins' PHP definitions for scripts/check-stub.sh. `test = true`
-# so `cargo test` also runs its type-formatting tests.
+# so `cargo test` also runs its type-formatting tests. The path is explicit
+# because Cargo looks up an inferred one whenever it reads the manifest, and
+# the Dockerfiles do not copy examples/: without it no image builds.
 [[example]]
 name = "dump_php_definitions"
+path = "examples/dump_php_definitions.rs"
 test = true
