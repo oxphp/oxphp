@@ -40,15 +40,13 @@ impl ResponseCut {
 ///
 /// hyper drops what it has not written yet when a body fails: HTTP/1.1 closes
 /// the connection without flushing its write buffer, and HTTP/2's reset
-/// discards the stream's frames still queued (hyper 1.10, h2 0.4.17). A cut
+/// discards the stream's frames still queued (hyper 1.12, h2 0.4.17). A cut
 /// sent right behind a stream's last chunk would take that chunk with it.
 /// Over HTTP/1.1 the body is polled by the connection's own loop, which
-/// flushes after a poll that finds the body pending — except the poll it makes
-/// right after a flush, after which it returns without flushing again. Of two
-/// pending polls in a row one is always followed by a flush. That flush is a
-/// single attempt and writes what the socket takes at once: a chunk that fits
-/// arrives whole, and of a larger one, or of output a slow client has not yet
-/// read, the rest is lost with the cut. Over HTTP/2 the body is polled by a
+/// flushes what it has buffered after every poll that finds the body pending.
+/// That flush is a single attempt and writes what the socket takes at once: a
+/// chunk that fits arrives whole, and of a larger one, or of output a slow
+/// client has not yet read, the rest is lost with the cut. Over HTTP/2 the body is polled by a
 /// task of its own, and the reset drops every frame of the stream still
 /// queued, its response headers included: the two polls yield to the scheduler
 /// twice, which on an idle runtime lets the connection's task write the headers

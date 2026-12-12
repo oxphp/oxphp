@@ -314,9 +314,10 @@ async fn a_cut_response_closes_without_the_last_chunk_and_is_not_a_fault() {
 }
 
 /// A socket that hands the body its last chunk and cut during the first
-/// write, which is hyper's flush of the head. hyper's HTTP/1.1 loop then polls
-/// the body once more and, finding it pending, returns without flushing what
-/// that poll buffered (hyper 1.10 `Dispatcher::poll_loop`).
+/// write, which is hyper's flush of the head, so the next poll of the body finds
+/// both waiting. hyper buffers the chunk and polls the body again in the same
+/// turn: a cut handed over there closes the connection with the chunk still in
+/// the write buffer (hyper 1.12 `Dispatcher::poll_write`).
 struct TailOnFirstWrite {
     io: TokioIo<TcpStream>,
     chunks: Option<tokio::sync::mpsc::Sender<oxphp::types::StreamChunk>>,

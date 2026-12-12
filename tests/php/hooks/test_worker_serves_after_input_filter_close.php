@@ -23,7 +23,7 @@ require_once __DIR__ . '/../test_helper.php';
 $t = new TestCase('worker_serves_after_input_filter_close', 'hooks');
 
 $case = (string) ($_GET['case'] ?? '');
-$t->assertTrue('the suite line names the case', in_array($case, ['fatal', 'drop'], true));
+$t->assertTrue('the suite line names the case', in_array($case, ['fatal', 'drop', 'bodyfatal'], true));
 
 $marker = "/tmp/oxphp-input-filter-close-$case";
 $reached = is_file($marker);
@@ -53,7 +53,7 @@ if ($case === 'fatal') {
         is_resource($sharedState['php_input_filter_close'] ?? null)
     );
     unset($sharedState['php_input_filter_close']);
-} else {
+} elseif ($case === 'drop') {
     $t->assertNull(
         'onclose() dropped the only reference to the handle',
         OxPHPInputHandleHolder::$handle

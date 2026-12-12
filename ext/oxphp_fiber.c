@@ -3552,6 +3552,26 @@ static void oxphp_call_cells_minit(void) {
  * fiber (php_state.request_body_res) for the same reason the body pointer is. */
 static __thread zend_resource *oxphp_owned_body_res = NULL;
 
+/* The request whose body state — SG(), the claim, its superseded parses —
+ * stands on the thread with no request current: from the install at its
+ * resume, and from the end of each of its slices, until a park takes the state
+ * back off the thread or oxphp_scheduler_finalize_fiber() releases its parses.
+ * What runs in those windows is that request's to answer for: a destructor an
+ * ini handler drops as the state is put back, a session handler let go of as a
+ * slice ends, a filter's onClose() as its php://input streams close. */
+static __thread oxphp_request_fiber *oxphp_installed_fiber = NULL;
+
+/* The request the body state on the thread belongs to: the one running, or the
+ * one whose state stands with none running. NULL when it belongs to no
+ * request. */
+static oxphp_request_fiber *oxphp_body_owner(void) {
+    oxphp_request_fiber *self = oxphp_current_fiber;
+    if (self != NULL) {
+        return self->task_mode ? NULL : self;
+    }
+    return oxphp_installed_fiber;
+}
+
 /* The stream `res` names, or NULL if it no longer names one. */
 static php_stream *oxphp_live_body_of(zend_resource *res) {
     if (res == NULL || res->type != php_file_le_stream() || res->ptr == NULL) {
@@ -3561,16 +3581,8 @@ static php_stream *oxphp_live_body_of(zend_resource *res) {
 }
 
 /* Give back the reference in `slot`. Never closes anything, whatever the state of
- * the resource. While the body is open ours is not the last reference: no zval
- * holds the one the body was registered with (SG(request_info).request_body is a
- * raw pointer), and only _php_stream_free() gives that one back: after
- * zend_list_close() has run zend_resource_dtor, and not at all on a close with
- * PHP_STREAM_FREE_KEEP_RSRC, as fclose() makes (main/streams/streams.c, 8.4.28).
- * So if ours is ever the last, only the zend_resource itself is left to free. This
- * holds for the body, not for streams in general: a stream handed to a script
- * gives its registration reference to the script's zval (see
- * oxphp_close_input_wrapper_guarded()). Closing is the caller's decision and
- * rests on the liveness test above. */
+ * the resource, and leaves the reference the body was registered with standing
+ * (see oxphp_release_body()). */
 static void oxphp_drop_body_res(zend_resource **slot) {
     if (*slot != NULL) {
         zend_list_delete(*slot);
@@ -3578,12 +3590,28 @@ static void oxphp_drop_body_res(zend_resource **slot) {
     }
 }
 
+/* A claim found standing where a request is being installed — PHP run between
+ * requests made it after the last release of what belongs to no request — and
+ * which cannot be released there, since that runs the body's filters. Set aside
+ * for the next such release instead of dropped: dropped, its stream would stay
+ * open until the worker exits. One at a time; a second is dropped. */
+static __thread zend_resource *oxphp_stray_body_res = NULL;
+
+static void oxphp_set_aside_body_res(zend_resource **slot) {
+    if (oxphp_stray_body_res == NULL) {
+        oxphp_stray_body_res = *slot;
+        *slot = NULL;
+    } else {
+        oxphp_drop_body_res(slot);
+    }
+}
+
 /* Take ownership of whatever SG(request_info).request_body names now.
  *
  * Called from the points at which a body has just been created and userland has
- * not run since: the per-request input rebuild, and the two hooks below — the
- * SAPI's read_post callback and the php:// wrapper's opener. Idempotent, and the
- * common case is that the body is already the one we hold.
+ * not run since: the per-request input rebuild, and the hooks below — the SAPI's
+ * read_post callback, its default post reader and the php:// wrapper's opener.
+ * Idempotent, and the common case is that the body is already the one we hold.
  *
  * A body that replaces one we own is adopted in its place, and the one it
  * replaced is kept for the end of the request rather than closed. php-src
@@ -3599,13 +3627,13 @@ static void oxphp_drop_body_res(zend_resource **slot) {
  * The order of the tests below is the whole of the care this needs. Reading
  * body->res is a dereference, and SG(request_info).request_body is exactly the
  * pointer that goes stale when userland closes the body: php-src leaves it
- * standing. So nothing is read through it until the claim already held says it
- * is still the body's — and when the claim is dead, this returns rather than
- * asking anything of a pointer that may be dangling. Skipping that step is
- * not academic: the walk that opens php://temp after closing the body would
- * otherwise read the resource of whichever stream has taken the block and adopt
- * THAT as the body, and the end of the request would close it. */
-static bool oxphp_keep_superseded_parse(oxphp_request_fiber *self, php_stream *body,
+ * standing, and fclose() and pclose() take it down only for the running
+ * request, not in a paused request's saved state. So
+ * nothing is read through it until the claim already held says it is still the
+ * body's — and when the claim is dead, this returns rather than asking anything
+ * of a pointer that may be dangling. */
+struct oxphp_superseded_parse;
+static bool oxphp_keep_superseded_parse(struct oxphp_superseded_parse **kept_list,
                                         zend_resource *res, HashTable *files);
 
 static void oxphp_adopt_request_body(void) {
@@ -3638,9 +3666,11 @@ static void oxphp_adopt_request_body(void) {
          * and the stream it put there was made by the call this runs inside.
          * Ours is kept here rather than only when that call starts: it can
          * have been made since, by the call or by code its error handler ran. */
-        oxphp_request_fiber *self = oxphp_current_fiber;
-        if (self != NULL && !self->task_mode) {
-            oxphp_keep_superseded_parse(self, owned, oxphp_owned_body_res, NULL);
+        oxphp_request_fiber *self = oxphp_body_owner();
+        if (self != NULL) {
+            oxphp_keep_superseded_parse(&self->superseded_parses, oxphp_owned_body_res, NULL);
+        } else {
+            oxphp_set_aside_body_res(&oxphp_owned_body_res);
         }
     }
 
@@ -3650,6 +3680,314 @@ static void oxphp_adopt_request_body(void) {
     oxphp_drop_body_res(&oxphp_owned_body_res);
     oxphp_owned_body_res = body->res;
     GC_ADDREF(oxphp_owned_body_res);
+}
+
+/* Close `stream` with php_stream_free(), containing a bailout. Freeing a stream
+ * is not a leaf operation: it flushes the stream and tears down its filter
+ * chains, and a filter a script appended is a PHP object whose filter() runs in
+ * the flush and whose onClose() runs in the teardown. A fatal raised there must
+ * not longjmp out of the end of a request: that leaves the worker loop without
+ * ending the requests still multiplexed on this worker, and they answer nobody.
+ * Recovered with the worker's own routine rather than by lowering
+ * CG(unclean_shutdown) the way the teardown-time release does — that one runs
+ * on a worker that is going away, this one on a worker that keeps serving, and
+ * the difference is the collector: zend_bailout raises gc_protect() beside the
+ * other flag, and only zend_activate lowers it, which worker mode runs once per
+ * worker. */
+static void oxphp_stream_free_guarded(php_stream *stream, int options) {
+    oxphp_vm_stack_mark mark;
+    oxphp_vm_stack_save(&mark);
+
+    zend_try {
+        php_stream_free(stream, options);
+    } zend_catch {
+        /* The exception left standing goes with the rest: not every bailout
+         * caught here has been through php_error_cb — a write to a cancelled
+         * request makes a bare one, with nothing flagged — so it can still have
+         * a destructor to run, and the recovery is what runs one safely. */
+        oxphp_recover(&mark, true);
+    } zend_end_try();
+}
+
+/* Release a body worker mode owns: close it, and give back both references
+ * that keep its zend_resource — ours, and the one it was registered with.
+ * `slot` is cleared before anything runs, and the caller has cleared
+ * SG(request_info).request_body: a filter on the body runs PHP as it closes,
+ * and a php://input it opens then makes a body of its own instead of rewinding
+ * this one.
+ *
+ * No zval holds the registration reference: SG(request_info).request_body is a
+ * raw pointer. Closing a live body with php_stream_free() gives it back. A body
+ * userland has closed has not given it back — fclose() closes with
+ * PHP_STREAM_FREE_KEEP_RSRC, pclose() through zend_list_close(), and neither
+ * deletes the resource (ext/standard/file.c, main/streams/streams.c, 8.4.28 /
+ * 8.5.13 / 8.6.0) — so it is deleted here, or the closed resource stays in
+ * EG(regular_list) for the life of the worker. That takes each body being
+ * released by one call only: a superseded-parse record naming the current
+ * claim only drops its own reference. The count check keeps a path that did
+ * consume it from freeing the zend_resource under our own delete below.
+ *
+ * A live body's php://input readers are retired before it closes, wherever
+ * they are tracked: one opened with no request's state on the thread, or while
+ * its request's parses were being released, is closed only after the body. */
+static void oxphp_release_body(zend_resource **slot) {
+    zend_resource *res = *slot;
+    if (res == NULL) {
+        return;
+    }
+    *slot = NULL;
+
+    php_stream *body = oxphp_live_body_of(res);
+    if (body != NULL) {
+        oxphp_body_closing(body);
+        oxphp_stream_free_guarded(body, PHP_STREAM_FREE_CLOSE);
+    } else if (GC_REFCOUNT(res) > 1) {
+        zend_list_delete(res);
+    }
+    zend_list_delete(res);
+}
+
+/* ─── php://input streams ─────────────────────────────────
+ *
+ * The stream php://input opens holds the body it reads through as a bare
+ * pointer that counts no references (php_stream_input_t.body, php-src
+ * ext/standard/php_fopen_wrapper.c, 8.4.28 / 8.5.13 / 8.6.0). Everywhere else
+ * that costs nothing, because the two are released together by the destruction
+ * of the request's resource list. A worker's request has no resource list of
+ * its own, so the body is closed by hand where the request ends — and a handle
+ * the request left standing in worker-scope state (a static, a global, a PSR-7
+ * ServerRequest a per-worker container keeps) would go on reading freed memory.
+ * So every php://input stream a request opens is closed where the request
+ * ends, and the next read of it fails at the point of misuse the way a read of
+ * any closed stream does.
+ *
+ * Which streams those are is recorded as they are opened, by resource handle,
+ * on the fiber of the request whose state stands on the thread — on the thread
+ * itself, for one opened with none. A request parked with its body carries its handles
+ * with it untouched, and a request's end closes its own and no other's.
+ *
+ * Closed the way fclose() closes one — PHP_STREAM_FREE_KEEP_RSRC — and not with
+ * php_stream_close(). The one reference such a stream is registered with is the
+ * one handed to the script (php_stream_to_zval does not add another), so the
+ * delete php_stream_close() performs would free the zend_resource while the
+ * variable still names it. KEEP_RSRC leaves it standing, marked closed — type
+ * -1, ptr NULL — and the script's last reference going away is what frees it. */
+
+/* php://input streams opened with no request's state on the thread, for the
+ * next point that lets go of what belongs to no request
+ * (oxphp_release_foreign_input()). */
+static __thread oxphp_stream_handles oxphp_foreign_input_handles = {0};
+
+/* The stream `handle` names, or NULL once it is closed or gone. */
+static php_stream *oxphp_stream_of_handle(zend_long handle) {
+    zend_resource *res = zend_hash_index_find_ptr(&EG(regular_list), handle);
+    if (res == NULL || res->type != php_file_le_stream() || res->ptr == NULL) {
+        return NULL;
+    }
+    return (php_stream *) res->ptr;
+}
+
+static void oxphp_stream_handles_compact(oxphp_stream_handles *list) {
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < list->count; i++) {
+        if (oxphp_stream_of_handle(list->items[i]) != NULL) {
+            list->items[kept++] = list->items[i];
+        }
+    }
+    list->count = kept;
+}
+
+/* Append `handle` to `list`, growing it unless compacting away the handles of
+ * streams that are gone freed at least half — which keeps an append amortized
+ * O(1) however many of them stay open. False when it could not be grown. */
+static bool oxphp_stream_handles_append(oxphp_stream_handles *list, zend_long handle) {
+    if (list->count == list->cap) {
+        oxphp_stream_handles_compact(list);
+        if (list->count == list->cap || list->count > list->cap / 2) {
+            uint32_t cap = list->cap != 0 ? list->cap * 2 : 4;
+            /* realloc rather than erealloc: the list is the server's, and must
+             * not count against the script's memory_limit. */
+            zend_long *items = realloc(list->items, cap * sizeof(*items));
+            if (items == NULL) {
+                return false;
+            }
+            list->items = items;
+            list->cap = cap;
+        }
+    }
+    list->items[list->count++] = handle;
+    return true;
+}
+
+static void oxphp_track_input(php_stream *stream) {
+    oxphp_request_fiber *self = oxphp_body_owner();
+    oxphp_stream_handles *list = self != NULL ? &self->input_handles
+                                              : &oxphp_foreign_input_handles;
+
+    /* One that cannot be recorded is closed with the worker instead. */
+    oxphp_stream_handles_append(list, stream->res->handle);
+}
+
+/* The bodies php://input streams have been opened on, in every mode: what
+ * tells fclose() and pclose() that the stream they are closing has readers to
+ * retire. Per thread, the bodies of parked requests included; forgotten when
+ * the engine's request shutdown destroys the resource list. */
+static __thread oxphp_stream_handles oxphp_read_bodies = {0};
+
+static void oxphp_note_read_body(php_stream *body) {
+    zend_long handle = body->res->handle;
+    for (uint32_t i = 0; i < oxphp_read_bodies.count; i++) {
+        if (oxphp_read_bodies.items[i] == handle) {
+            return;
+        }
+    }
+    /* One that cannot be recorded keeps PHP's own behaviour: its readers
+     * dangle once the script closes it. */
+    oxphp_stream_handles_append(&oxphp_read_bodies, handle);
+}
+
+/* What a php://input stream reads once it has been retired: nothing, and it
+ * holds no state. Labelled as the stream it replaces, which is what
+ * stream_get_meta_data() reports. */
+static ssize_t oxphp_retired_input_write(php_stream *stream, const char *buf, size_t count) {
+    return -1;
+}
+
+static ssize_t oxphp_retired_input_read(php_stream *stream, char *buf, size_t count) {
+    stream->eof = 1;
+    return 0;
+}
+
+static int oxphp_retired_input_close(php_stream *stream, int close_handle) {
+    return 0;
+}
+
+static int oxphp_retired_input_flush(php_stream *stream) {
+    return -1;
+}
+
+static int oxphp_retired_input_seek(php_stream *stream, zend_off_t offset, int whence,
+                                    zend_off_t *newoffset) {
+    return -1;
+}
+
+static const php_stream_ops oxphp_retired_input_ops = {
+    .write = oxphp_retired_input_write,
+    .read = oxphp_retired_input_read,
+    .close = oxphp_retired_input_close,
+    .flush = oxphp_retired_input_flush,
+    .label = "Input",
+    .seek = oxphp_retired_input_seek,
+};
+
+/* Leave a php://input stream open but cut from its body: its state freed
+ * through its own close op, which only frees it (php_stream_input_close,
+ * 8.4.28 / 8.5.13 / 8.6.0), and its ops replaced with ones that hold none. Runs
+ * no PHP. For a stream that must not be freed — PHP_STREAM_FLAG_NO_FCLOSE marks
+ * one SplFileObject holds by raw pointer, which an fclose() from outside would
+ * leave dangling — for one opened by a close the release had no budget left
+ * for, and for one whose body is being closed under it. Freed later the usual
+ * way, by whoever holds it. */
+static void oxphp_retire_input(php_stream *stream) {
+    stream->ops->close(stream, 1);
+    stream->abstract = NULL;
+    stream->ops = &oxphp_retired_input_ops;
+    stream->readpos = 0;
+    stream->writepos = 0;
+    stream->eof = 1;
+}
+
+/* php_stream_input_t (ext/standard/php_fopen_wrapper.c), which php-src keeps
+ * private: the same two fields in 8.4.28, 8.5.13 and 8.6.0. */
+typedef struct {
+    php_stream *body;
+    zend_off_t position;
+} oxphp_php_input_state;
+
+/* Retire every php://input stream that reads through `body`, wherever its
+ * resource is held. Runs no PHP, so the resource list cannot change under the
+ * walk. */
+static void oxphp_retire_readers_of(php_stream *body) {
+    zend_resource *res;
+    ZEND_HASH_FOREACH_PTR(&EG(regular_list), res) {
+        if (res->type != php_file_le_stream() || res->ptr == NULL) {
+            continue;
+        }
+        php_stream *stream = (php_stream *) res->ptr;
+        if (stream->ops != &oxphp_retired_input_ops && stream->abstract != NULL
+            && stream->ops->label != NULL && strcmp(stream->ops->label, "Input") == 0
+            && ((oxphp_php_input_state *) stream->abstract)->body == body) {
+            oxphp_retire_input(stream);
+        }
+    } ZEND_HASH_FOREACH_END();
+}
+
+void oxphp_body_closing(php_stream *stream) {
+    /* Compared, never read through: SG() can be naming a stream freed by a close
+     * that came some other way, and `stream` was allocated at its address. */
+    if (stream == SG(request_info).request_body) {
+        SG(request_info).request_body = NULL;
+    }
+    if (oxphp_read_bodies.count == 0 || stream->res == NULL) {
+        return;
+    }
+    for (uint32_t i = 0; i < oxphp_read_bodies.count; i++) {
+        if (oxphp_read_bodies.items[i] == stream->res->handle) {
+            oxphp_retire_readers_of(stream);
+            return;
+        }
+    }
+}
+
+/* Closes a release makes beyond the handles it starts with: each close runs
+ * the stream's filters, and one can open php://input again. */
+#define OXPHP_INPUT_CLOSE_SLACK 8
+
+/* Close every stream `list` names and empty it. Taken from the end, so that
+ * what the list holds below the cursor is always still to do: a close can append
+ * to the list (a filter's onClose() opening php://input with no request
+ * running) and the append can compact it. */
+static void oxphp_close_input_handles(oxphp_stream_handles *list) {
+    uint32_t closes_left = list->count + OXPHP_INPUT_CLOSE_SLACK;
+
+    while (list->count > 0) {
+        php_stream *stream = oxphp_stream_of_handle(list->items[--list->count]);
+        if (stream == NULL) {
+            continue;
+        }
+        if ((stream->flags & PHP_STREAM_FLAG_NO_FCLOSE) || closes_left == 0) {
+            oxphp_retire_input(stream);
+            continue;
+        }
+        closes_left--;
+        oxphp_stream_free_guarded(stream, PHP_STREAM_FREE_KEEP_RSRC | PHP_STREAM_FREE_CLOSE);
+    }
+}
+
+/* Rounds a release of what belongs to no request goes: closing a body or a
+ * php://input stream runs its filters, and one can open php://input — and with
+ * it a body — again. What is left after the last round waits for the next
+ * release. */
+#define OXPHP_FOREIGN_INPUT_ROUNDS 4
+
+void oxphp_release_foreign_input(void) {
+    for (int round = 0; round < OXPHP_FOREIGN_INPUT_ROUNDS; round++) {
+        if (oxphp_foreign_input_handles.count == 0 && oxphp_owned_body_res == NULL
+            && oxphp_stray_body_res == NULL && SG(request_info).request_body == NULL
+            && SG(rfc1867_uploaded_files) == NULL) {
+            return;
+        }
+        oxphp_close_input_handles(&oxphp_foreign_input_handles);
+        SG(request_info).request_body = NULL;
+        oxphp_release_body(&oxphp_owned_body_res);
+        oxphp_release_body(&oxphp_stray_body_res);
+        /* An upload hash standing here is one a request_parse_body() call made
+         * with no request's state on the thread parsed into, and nothing else
+         * would unlink its files: the next request's reset only drops it. */
+        if (SG(rfc1867_uploaded_files) != NULL) {
+            destroy_uploaded_files_hash();
+        }
+    }
 }
 
 /* The SAPI's own read_post, wrapped so that ownership is taken wherever a body
@@ -3681,6 +4019,34 @@ static size_t oxphp_read_post_owning(char *buffer, size_t count_bytes) {
     return read_bytes;
 }
 
+/* The SAPI's default post reader, which sapi_read_post_data() calls after the
+ * reader of every Content-Type (main/SAPI.c, 8.4.28 / 8.5.13 / 8.6.0) — the
+ * request's own parse, request_parse_body(), and the classic mode's startup
+ * alike.
+ *
+ * A urlencoded body over post_max_size is refused by its reader,
+ * sapi_read_standard_form_data(), before it creates the body stream, and the
+ * handler that runs next has to cope with there being none. php-src's own does
+ * (php_std_post_handler); mbstring's, which mbstring.encoding_translation puts
+ * in its place, rewinds SG(request_info).request_body unconditionally
+ * (ext/mbstring/mb_gpc.c php_mb_post_handler) and faults the process. The empty
+ * stream put here is the one the php://input opener would make for a request
+ * with no body: the parse finds nothing, and php://input still reads the body
+ * through the SAPI, since nothing has read it. */
+static void (*oxphp_orig_default_post_reader)(void) = NULL;
+
+static void oxphp_default_post_reader_bodied(void) {
+    oxphp_orig_default_post_reader();
+
+    const sapi_post_entry *entry = SG(request_info).post_entry;
+    if (entry != NULL && entry->post_reader == sapi_read_standard_form_data
+        && SG(request_info).request_body == NULL) {
+        SG(request_info).request_body =
+            php_stream_temp_create_ex(TEMP_STREAM_DEFAULT, SAPI_POST_BLOCK_SIZE, PG(upload_tmp_dir));
+        oxphp_adopt_request_body();
+    }
+}
+
 /* And the other creation site: the php:// wrapper's own opener, which is where
  * php://input makes a body for a request that has none
  * (ext/standard/php_fopen_wrapper.c). Taken here rather than left to the read
@@ -3688,7 +4054,8 @@ static size_t oxphp_read_post_owning(char *buffer, size_t count_bytes) {
  * and a request may never read a byte through it — every multipart POST that
  * touches php://input is exactly that, and without this the body it makes would
  * be owned by nobody and released by nothing, one leaked stream pair per request
- * for the life of the worker.
+ * for the life of the worker. It is also where the php://input streams
+ * themselves are recorded for the end of the request.
  *
  * Wrapped by standing in for it rather than by patching it: the wrapper php-src
  * exports is const, but the registry holds a pointer to it, so a copy with one
@@ -3697,7 +4064,8 @@ static size_t oxphp_read_post_owning(char *buffer, size_t count_bytes) {
  * php:// to the end of the table and with it the order stream_get_wrappers()
  * reports, in every mode including the ones this has nothing to do with. Every
  * other php:// path — temp, memory, output, filter, stdin — passes straight
- * through and pays one pointer compare inside the claim. */
+ * through and pays a few compares; a dead claim standing is dealt with below
+ * whichever path is opened. */
 static const php_stream_wrapper_ops *oxphp_orig_php_wops = NULL;
 static php_stream_wrapper_ops oxphp_php_wops;
 static php_stream_wrapper oxphp_php_wrapper;
@@ -3706,11 +4074,30 @@ static php_stream *oxphp_php_wrapper_opener(
         php_stream_wrapper *wrapper, const char *path, const char *mode,
         int options, zend_string **opened_path,
         php_stream_context *context STREAMS_DC) {
+    /* A claim on a body userland has closed. fclose() and pclose() take the
+     * body out of SG() as they close it (oxphp_body_closing()), but only out of
+     * the running request's: a paused request whose body another request
+     * closed gets back on resume an SG() naming the freed stream, which the
+     * opener rewinds. Cleared first, so that php://input makes a body of its
+     * own. The dead claim goes where its request keeps what it has parsed in
+     * place of — also when that request's state stands with none running —
+     * since a record can name it already, and a body released by two calls
+     * would lose a reference that is not ours. With no request it is released
+     * here; releasing a dead one runs no PHP. */
+    zend_resource *owned = oxphp_owned_body_res;
+    if (owned != NULL && oxphp_live_body_of(owned) == NULL) {
+        oxphp_request_fiber *self = oxphp_body_owner();
+        SG(request_info).request_body = NULL;
+        if (self != NULL
+            && oxphp_keep_superseded_parse(&self->superseded_parses, owned, NULL)) {
+            oxphp_drop_body_res(&oxphp_owned_body_res);
+        } else {
+            oxphp_release_body(&oxphp_owned_body_res);
+        }
+    }
+
     /* Only the transition is interesting, and asking for it costs a compare:
-     * the opener creates a body exactly when the request has none, and a claim
-     * taken on any other opening of php:// would be one taken on whatever
-     * SG(request_info).request_body happens to be pointing at — which after a
-     * body closed from userland is freed memory. */
+     * the opener creates a body exactly when the request has none. */
     bool had_body = SG(request_info).request_body != NULL;
 
     php_stream *stream = oxphp_orig_php_wops->stream_opener(
@@ -3718,6 +4105,17 @@ static php_stream *oxphp_php_wrapper_opener(
 
     if (!had_body && SG(request_info).request_body != NULL) {
         oxphp_adopt_request_body();
+    }
+    /* "Input" is php_stream_input_ops' label and unique in php-src. The body
+     * it reads through is SG()'s, which the opener has just rewound or made. */
+    if (stream != NULL && stream->ops->label != NULL && strcmp(stream->ops->label, "Input") == 0) {
+        php_stream *read_body = SG(request_info).request_body;
+        if (read_body != NULL && read_body->res != NULL) {
+            oxphp_note_read_body(read_body);
+        }
+        if (oxphp_bridge_is_worker_mode()) {
+            oxphp_track_input(stream);
+        }
     }
     return stream;
 }
@@ -3731,11 +4129,73 @@ static zval *oxphp_php_wrapper_slot(void) {
     return wrappers != NULL ? zend_hash_str_find(wrappers, "php", sizeof("php") - 1) : NULL;
 }
 
+/* ─── Multipart parse in progress ─────────────────────────
+ *
+ * rfc1867 keeps the names it has registered as uploads in
+ * PG(rfc1867_protected_variables), one per thread, which it initializes right
+ * before the MULTIPART_EVENT_START callback and destroys right after
+ * MULTIPART_EVENT_END, with no user code between either pair (main/rfc1867.c,
+ * 8.4.28 / 8.5.13 / 8.6.0). Between the two it raises warnings — "Maximum number
+ * of allowable file uploads has been exceeded" among them — that reach the
+ * application's error handler. So the window is known exactly by a callback of
+ * our own, chained like ext/session's, and two things follow from it:
+ *
+ * - a request_parse_body() called from that handler would initialize the table
+ *   over the live one and destroy it under the parse it interrupted, so it is
+ *   refused instead;
+ * - a bailout from that handler leaves the table allocated, and in worker mode
+ *   nothing frees the request heap it lives on, so the catch arms destroy it.
+ *
+ * The flag is per thread, like the table: switching is blocked across every
+ * parse a worker runs (the input build and the request_parse_body() guard), so
+ * no other request can enter a window while one is open. */
+static __thread bool oxphp_multipart_parse_open = false;
+static zend_result (*oxphp_orig_rfc1867_callback)(unsigned int event, void *event_data,
+                                                  void **extra) = NULL;
+
+/* Raised before the chained callback runs and lowered after it, so that the
+ * window covers whatever that callback does on either event. */
+static zend_result oxphp_rfc1867_window(unsigned int event, void *event_data, void **extra) {
+    if (event == MULTIPART_EVENT_START) {
+        oxphp_multipart_parse_open = true;
+    }
+    zend_result result = oxphp_orig_rfc1867_callback != NULL
+                         ? oxphp_orig_rfc1867_callback(event, event_data, extra) : SUCCESS;
+    if (event == MULTIPART_EVENT_END) {
+        oxphp_multipart_parse_open = false;
+    }
+    return result;
+}
+
+bool oxphp_multipart_parse_running(void) {
+    return oxphp_multipart_parse_open;
+}
+
+void oxphp_multipart_parse_abandon(void) {
+    if (oxphp_multipart_parse_open) {
+        zend_hash_destroy(&PG(rfc1867_protected_variables));
+        oxphp_multipart_parse_open = false;
+    }
+}
+
 void oxphp_request_body_hook_install(void) {
-    if (sapi_module.read_post != NULL
-        && sapi_module.read_post != oxphp_read_post_owning) {
+    /* What a SAPI with no read_post has no body to own — the CLI persona among
+     * them — so only a SAPI with one says when a hook could not be put in. */
+    bool serves_bodies = sapi_module.read_post != NULL;
+
+    if (serves_bodies && sapi_module.read_post != oxphp_read_post_owning) {
         oxphp_orig_read_post = sapi_module.read_post;
         sapi_module.read_post = oxphp_read_post_owning;
+    }
+
+    if (sapi_module.default_post_reader != NULL
+        && sapi_module.default_post_reader != oxphp_default_post_reader_bodied) {
+        oxphp_orig_default_post_reader = sapi_module.default_post_reader;
+        sapi_module.default_post_reader = oxphp_default_post_reader_bodied;
+    } else if (serves_bodies && sapi_module.default_post_reader == NULL) {
+        php_log_err("oxphp: the SAPI has no default post reader; a urlencoded body over "
+                    "post_max_size is parsed with no body stream, which crashes the "
+                    "process when mbstring.encoding_translation is on");
     }
 
     if (oxphp_orig_php_wops == NULL) {
@@ -3743,7 +4203,7 @@ void oxphp_request_body_hook_install(void) {
 
         /* Only ever stands in for the wrapper php-src itself registered. A build
          * where php:// is missing, or already answered by someone else, is left
-         * exactly as it is and keeps the read_post claim. */
+         * exactly as it is and keeps the other hooks. */
         if (slot != NULL && Z_PTR_P(slot) == (const void *) &php_stream_php_wrapper) {
             oxphp_php_wrapper = php_stream_php_wrapper;
             oxphp_php_wops = *php_stream_php_wrapper.wops;
@@ -3752,11 +4212,25 @@ void oxphp_request_body_hook_install(void) {
 
             oxphp_orig_php_wops = php_stream_php_wrapper.wops;
             Z_PTR_P(slot) = &oxphp_php_wrapper;
+        } else if (serves_bodies) {
+            php_log_err("oxphp: php:// is not PHP's own stream wrapper; in worker mode a "
+                        "body php://input creates is not released with its request, and "
+                        "php://input streams left open outlive the body they read");
         }
+    }
+
+    if (php_rfc1867_callback != oxphp_rfc1867_window) {
+        oxphp_orig_rfc1867_callback = php_rfc1867_callback;
+        php_rfc1867_callback = oxphp_rfc1867_window;
     }
 }
 
 void oxphp_request_body_hook_restore(void) {
+    if (php_rfc1867_callback == oxphp_rfc1867_window) {
+        php_rfc1867_callback = oxphp_orig_rfc1867_callback;
+    }
+    oxphp_orig_rfc1867_callback = NULL;
+
     /* MSHUTDOWN runs from zend_shutdown(), which php_module_shutdown() calls
      * before php_shutdown_stream_wrappers() — the registry is still there. */
     if (oxphp_orig_php_wops != NULL) {
@@ -3767,176 +4241,14 @@ void oxphp_request_body_hook_restore(void) {
         }
         oxphp_orig_php_wops = NULL;
     }
+    if (sapi_module.default_post_reader == oxphp_default_post_reader_bodied) {
+        sapi_module.default_post_reader = oxphp_orig_default_post_reader;
+    }
+    oxphp_orig_default_post_reader = NULL;
     if (sapi_module.read_post == oxphp_read_post_owning) {
         sapi_module.read_post = oxphp_orig_read_post;
     }
     oxphp_orig_read_post = NULL;
-}
-
-/* Close every php://input handle that reads through `body`, before `body` is
- * closed.
- *
- * The wrapper php://input opens is a stream of its own, and it holds the body it
- * reads through as a bare pointer that counts no references
- * (php_stream_input_t.body, php-src ext/standard/php_fopen_wrapper.c — the same
- * two-field struct in 8.4, 8.5 and master, with the body first). Everywhere else
- * that costs nothing, because the two are released together by the destruction
- * of the request's resource list. A worker's request has no resource list of its
- * own, so the body is closed by hand where the request ends — and a handle the
- * request opened and left standing in worker-scope state (assigned to a static
- * or a global, or carried there by a PSR-7 ServerRequest that a per-worker
- * container holds on to) is left pointing into freed memory, where before it
- * merely read a stale body. Closed here instead, so the next read of it raises
- * PHP's own "supplied resource is not a valid stream resource" at the point of
- * misuse.
- *
- * Matching is on the body pointer, not on the wrapper alone: a suspended request
- * carries its own body away with it (oxphp_fiber_save_php_state), and its handle
- * has to keep working when it comes back.
- *
- * Closed the way fclose() closes one — PHP_STREAM_FREE_KEEP_RSRC — and not with
- * php_stream_close(). The resource list holds no reference of its own: the one
- * reference a stream is registered with is the one handed to the script
- * (php_stream_to_zval does not add another), so the delete php_stream_close()
- * performs takes the count to zero and frees the zend_resource while the
- * variable still names it. That trades the stale body for a use-after-free of
- * the handle itself, which is strictly worse. KEEP_RSRC leaves the resource
- * standing, marked closed — type -1, ptr NULL — and the script's last reference
- * to it going away is what frees it.
- *
- * Everything else here is because freeing one of these handles is not a leaf
- * operation. Releasing a stream flushes it and tears down its filter chains, and
- * a filter a script registered itself is a PHP object: its dtor calls the
- * object's onclose(), and the flush ahead of that runs its filter(). So
- * arbitrary PHP runs from here, and it can do all three of the things this walk
- * would otherwise assume away.
- *
- * It can move the table. Registering a resource reallocates EG(regular_list),
- * so nothing may dereference the iterator after a close — hence one close per
- * pass and then start over, which is the same reason php-src walks this table by
- * index in zend_close_rsrc_list() rather than with the FOREACH macros. A quieter
- * second route to the same move: _php_stream_free() ends with zend_list_delete()
- * on the stream's context, and while php://input carries none when it is opened,
- * a script asking any of the stream_context_* accessors about the handle gives
- * it one — decode_context_param() allocates a context for a stream that has none
- * and assigns it without adding a reference, so the stream holds the only one.
- *
- * It can free the resource this walk is looking at, by dropping the script's
- * last reference to the handle — an unset() in onclose(), or a __destruct on
- * anything the filter object was holding. list_entry_destructor() efrees the
- * zend_resource outright, so `res` is not readable after the close either. The
- * walk therefore asks nothing about the outcome and bounds itself instead: one
- * pass per resource present at entry is more than any run of successful closes
- * can need, and a close that made no progress cannot spin the loop for ever.
- *
- * And it can bail out, which is what the guard below is for. */
-static void oxphp_close_input_wrapper_guarded(php_stream *stream) {
-    /* A fatal raised by one request's onclose() must not longjmp out of request
-     * finalization: that leaves the worker loop without ending the requests
-     * still multiplexed on this worker, and they answer nobody. Recovered with
-     * the worker's own routine rather than by lowering CG(unclean_shutdown) the
-     * way the teardown-time release does — that one runs on a worker that is
-     * going away, this one on a worker that keeps serving, and the difference is
-     * the collector: zend_bailout raises gc_protect() beside the other flag, and
-     * only zend_activate lowers it, which worker mode runs once per worker. */
-    oxphp_vm_stack_mark mark;
-    oxphp_vm_stack_save(&mark);
-
-    zend_try {
-        php_stream_free(stream, PHP_STREAM_FREE_KEEP_RSRC | PHP_STREAM_FREE_CLOSE);
-    } zend_catch {
-        /* The exception left standing goes with the rest: not every bailout
-         * caught here has been through php_error_cb — a write to a cancelled
-         * request makes a bare one, with nothing flagged — so it can still have
-         * a destructor to run, and the recovery is what runs one safely. */
-        oxphp_recover(&mark, true);
-    } zend_end_try();
-}
-
-static void oxphp_close_input_wrappers_for(php_stream *body) {
-    if (!body) {
-        return;
-    }
-
-    int stream_type = php_file_le_stream();
-    /* One pass per resource standing at entry, plus the pass that finds nothing.
-     * Every close that gets as far as retiring its resource removes one possible
-     * match, so this bounds a walk that is making progress without ever asking
-     * whether it did — and caps the two ways it would not: a close that bailed
-     * before retiring anything, and userland opening a fresh handle on this same
-     * body from inside its own onclose(). */
-    uint32_t passes_left = zend_hash_num_elements(&EG(regular_list)) + 1;
-    bool restart = true;
-
-    while (restart && passes_left > 0) {
-        zend_resource *res;
-
-        passes_left--;
-        restart = false;
-        ZEND_HASH_FOREACH_PTR(&EG(regular_list), res) {
-            /* A NULL ptr is a resource already closed — including one an earlier
-             * pass of this walk closed, which is what keeps the passes finite. */
-            if (!res || res->type != stream_type || !res->ptr) {
-                continue;
-            }
-            php_stream *stream = (php_stream *) res->ptr;
-            /* "Input" is php_stream_input_ops' label and is unique in php-src,
-             * so it names this wrapper and nothing else. Checked before the
-             * abstract is read, because it is what makes reading it as a
-             * php_stream_input_t valid at all. */
-            if (!stream->ops || !stream->ops->label
-                || strcmp(stream->ops->label, "Input") != 0
-                || !stream->abstract
-                || *(php_stream **) stream->abstract != body) {
-                continue;
-            }
-            /* Left alone if php-src has marked it not the caller's to close.
-             * SplFileObject raises this flag on the stream it then holds by raw
-             * pointer, with the stated purpose of stopping an fclose() from
-             * outside leaving that pointer dangling — freeing it here is that
-             * fclose(). Such a handle keeps the stale body it had before this
-             * walk existed, which is the open problem it already had, rather
-             * than being handed a worse one in exchange. */
-            if (stream->flags & PHP_STREAM_FLAG_NO_FCLOSE) {
-                continue;
-            }
-            oxphp_close_input_wrapper_guarded(stream);
-            restart = true;
-            break;
-        } ZEND_HASH_FOREACH_END();
-    }
-}
-
-/* Release a body worker mode owns: the php://input handles reading it, the
- * stream, and the claim on it. `named` is the pointer the body is known by and
- * `slot` the claim; both are cleared. */
-static void oxphp_release_body(php_stream **named, zend_resource **slot) {
-    if (*named) {
-        /* Before the close rather than after it: the match is on this pointer,
-         * and after the close it names freed memory. php_stream_input_close()
-         * does not touch the body, so the wrappers going first costs nothing.
-         *
-         * Run whatever became of the body, including when userland has already
-         * closed it. The walk only compares this address, never reads through
-         * it, and the handles it is looking for are exactly the ones that would
-         * otherwise go on naming freed memory into the next request. (A body
-         * closed from userland can have had its block taken by a stream opened
-         * since, and a php://input handle on THAT one would then match. Losing a
-         * handle to a body the request no longer has is the lesser of the two,
-         * and it takes a request that closed its own body to reach at all.) */
-        oxphp_close_input_wrappers_for(*named);
-        *named = NULL;
-    }
-    /* The body itself is closed through the claim rather than through the
-     * pointer above — the whole point of holding one. Three outcomes: the claim
-     * names a live stream, which is closed; it names one userland has already
-     * closed, and there is nothing left to close; or there is no claim, and
-     * nothing to close here. */
-    php_stream *body = oxphp_live_body_of(*slot);
-    if (body != NULL) {
-        php_stream_close(body);
-    }
-    oxphp_drop_body_res(slot);
 }
 
 /* Unlink the temp files of the uploads `*slot` registers and free it.
@@ -3957,24 +4269,21 @@ static void oxphp_destroy_uploaded_files(HashTable **slot) {
 /* A body and an uploaded-file hash a request_parse_body() call may parse in
  * place of, kept for the end of the request: the body and hash standing when a
  * call is made, the hash standing when it returns, and a body replaced while it
- * runs.
- * `body` is only an address, of a stream userland may have closed; `body_res`
- * holds a reference of its own. A call can exit before replacing either, so
- * either can still be current when the request ends, and what is current is
- * its owner's to release. Either can be NULL. */
+ * runs or closed from userland. `body_res` holds a reference of its own. A call
+ * can exit before replacing either, so either can still be current when the
+ * request ends, and what is current is its owner's to release. Either can be
+ * NULL. */
 struct oxphp_superseded_parse {
     struct oxphp_superseded_parse *next;
-    php_stream *body;
     zend_resource *body_res;
     HashTable *files;
 };
 
-/* Keep `res`, the claim on `body`, and `files` on `self` for the end of the
- * request, each unless it is kept already. Either can be NULL. False when they
- * could not be kept. */
-static bool oxphp_keep_superseded_parse(oxphp_request_fiber *self, php_stream *body,
+/* Keep `res` and `files` on `kept_list` for the end of the request, each unless
+ * it is kept already. Either can be NULL. False when they could not be kept. */
+static bool oxphp_keep_superseded_parse(struct oxphp_superseded_parse **kept_list,
                                         zend_resource *res, HashTable *files) {
-    for (struct oxphp_superseded_parse *kept = self->superseded_parses; kept; kept = kept->next) {
+    for (struct oxphp_superseded_parse *kept = *kept_list; kept; kept = kept->next) {
         if (kept->body_res == res) {
             res = NULL;
         }
@@ -3992,13 +4301,12 @@ static bool oxphp_keep_superseded_parse(oxphp_request_fiber *self, php_stream *b
         return false;
     }
     if (res != NULL) {
-        kept->body = body;
         kept->body_res = res;
         GC_ADDREF(res);
     }
     kept->files = files;
-    kept->next = self->superseded_parses;
-    self->superseded_parses = kept;
+    kept->next = *kept_list;
+    *kept_list = kept;
     return true;
 }
 
@@ -4010,26 +4318,20 @@ void oxphp_supersede_request_body_parse(void) {
      * and oxphp_adopt_request_body() refuses to claim the body the new parse
      * puts there while the dead claim stands. */
     zend_resource *res = oxphp_owned_body_res;
-    php_stream *live = oxphp_live_body_of(res);
-    bool dead_claim = res != NULL && live == NULL;
+    bool dead_claim = res != NULL && oxphp_live_body_of(res) == NULL;
 
     /* Kept to the end of the request rather than released now — php-fpm does
      * not release them before then either: a php://input handle opened before
      * this call goes on reading the current body, and $_FILES, which the call
      * leaves as it was, goes on naming the files the current hash registers. A
      * call that exits before replacing either leaves the same body and hash
-     * standing for the next one, which must not keep them twice. A dead claim's
-     * resource names no stream any more; the pointer SG() still holds is what
-     * its php://input handles read through. */
-    if (!oxphp_keep_superseded_parse(self, live != NULL ? live : SG(request_info).request_body,
-                                     res, SG(rfc1867_uploaded_files))) {
+     * standing for the next one, which must not keep them twice. */
+    if (!oxphp_keep_superseded_parse(&self->superseded_parses, res, SG(rfc1867_uploaded_files))) {
         return;
     }
 
     /* Now recorded, the dead claim is cleared so that the new body is claimed
-     * like any other. The php://input handles naming the freed body are closed
-     * at the end of the request with the record's, not here: closing one runs
-     * its filters, and this is inside a call the script made. */
+     * like any other. */
     if (dead_claim) {
         SG(request_info).request_body = NULL;
         oxphp_drop_body_res(&oxphp_owned_body_res);
@@ -4040,20 +4342,20 @@ void oxphp_keep_request_body_parse_files(void) {
     oxphp_request_fiber *self = oxphp_current_fiber;
     ZEND_ASSERT(self != NULL && !self->task_mode);
 
-    oxphp_keep_superseded_parse(self, NULL, NULL, SG(rfc1867_uploaded_files));
+    oxphp_keep_superseded_parse(&self->superseded_parses, NULL, SG(rfc1867_uploaded_files));
 }
 
-/* Release what oxphp_keep_superseded_parse() kept for `fiber`, except what is
- * still current — the body `current_res` claims and the hash
- * `current_files` — which its owner releases. The owner clears the pointer a
- * body is known by before closing it; closed from here, the current body would
- * still be SG()'s while its filters ran, and a php://input one of them opened
- * would be handed the stream being freed. */
-static void oxphp_release_superseded_parses(oxphp_request_fiber *fiber,
+/* Release what oxphp_keep_superseded_parse() kept on `kept_list`, except what is
+ * still current — the body `current_res` claims and the hash `current_files` —
+ * which its owner releases. The owner clears the pointer a body is known by
+ * before closing it; closed from here, the current body would still be SG()'s
+ * while its filters ran, and a php://input one of them opened would be handed
+ * the stream being freed. */
+static void oxphp_release_superseded_parses(struct oxphp_superseded_parse **kept_list,
                                             zend_resource *current_res,
                                             HashTable *current_files) {
-    struct oxphp_superseded_parse *kept = fiber->superseded_parses;
-    fiber->superseded_parses = NULL;
+    struct oxphp_superseded_parse *kept = *kept_list;
+    *kept_list = NULL;
     while (kept != NULL) {
         struct oxphp_superseded_parse *next = kept->next;
         if (kept->files != current_files) {
@@ -4062,11 +4364,71 @@ static void oxphp_release_superseded_parses(oxphp_request_fiber *fiber,
         if (kept->body_res == current_res) {
             oxphp_drop_body_res(&kept->body_res);
         } else {
-            oxphp_release_body(&kept->body, &kept->body_res);
+            oxphp_release_body(&kept->body_res);
         }
         free(kept);
         kept = next;
     }
+}
+
+/* The classic mode's request_parse_body(): the upload hashes a call parses in
+ * place of. The engine's request shutdown unlinks the files of the hash
+ * standing at its end and nothing else (main/SAPI.c sapi_deactivate_destroy),
+ * and the call puts its own in place without freeing the earlier one, so the
+ * earlier parse's temp files would stay in upload_tmp_dir. Kept, like a
+ * worker's, until the request ends; the bodies need nothing, since the
+ * request's resource list closes them. */
+static __thread struct oxphp_superseded_parse *oxphp_classic_superseded = NULL;
+
+void oxphp_keep_classic_parse_files(void) {
+    HashTable *files = SG(rfc1867_uploaded_files);
+    if (files == NULL) {
+        return;
+    }
+    if (!oxphp_bridge_is_worker_mode()) {
+        oxphp_keep_superseded_parse(&oxphp_classic_superseded, NULL, files);
+        return;
+    }
+    /* A worker's post-deactivate comes once, long after the request whose hash
+     * this is has freed it; that request's own records are released with it.
+     * With no request's state standing the hash is no request's, and is left
+     * alone. */
+    oxphp_request_fiber *owner = oxphp_body_owner();
+    if (owner != NULL) {
+        oxphp_keep_superseded_parse(&owner->superseded_parses, NULL, files);
+    }
+}
+
+void oxphp_release_classic_parse_files(void) {
+    if (oxphp_classic_superseded != NULL) {
+        oxphp_release_superseded_parses(&oxphp_classic_superseded, NULL,
+                                        SG(rfc1867_uploaded_files));
+    }
+}
+
+void oxphp_request_body_forget(void) {
+    oxphp_owned_body_res = NULL;
+    oxphp_installed_fiber = NULL;
+    oxphp_stray_body_res = NULL;
+    free(oxphp_foreign_input_handles.items);
+    oxphp_foreign_input_handles = (oxphp_stream_handles) {0};
+    free(oxphp_read_bodies.items);
+    oxphp_read_bodies = (oxphp_stream_handles) {0};
+    oxphp_multipart_parse_open = false;
+
+    struct oxphp_superseded_parse *kept = oxphp_classic_superseded;
+    oxphp_classic_superseded = NULL;
+    while (kept != NULL) {
+        struct oxphp_superseded_parse *next = kept->next;
+        free(kept);
+        kept = next;
+    }
+}
+
+void oxphp_reset_request_parse_body_context(void) {
+    SG(request_parse_body_context).throw_exceptions = false;
+    memset(&SG(request_parse_body_context).options_cache, 0,
+           sizeof(SG(request_parse_body_context).options_cache));
 }
 
 #if PHP_VERSION_ID >= 80600
@@ -4495,11 +4857,16 @@ static void oxphp_fiber_free_task_payload(oxphp_request_fiber *fiber) {
      * released them, and the worker's resource list — the only other thing that
      * would close the stream — is about to go away with the worker itself, which
      * is too late to keep upload_tmp_dir clean. The same goes for what its
-     * earlier body parses left. */
-    oxphp_release_superseded_parses(fiber, fiber->php_state.request_body_res,
+     * earlier body parses left, and for its php://input streams, in the order
+     * the end of a request releases them. */
+    oxphp_close_input_handles(&fiber->input_handles);
+    free(fiber->input_handles.items);
+    fiber->input_handles = (oxphp_stream_handles) {0};
+    oxphp_release_superseded_parses(&fiber->superseded_parses, fiber->php_state.request_body_res,
                                     fiber->php_state.rfc1867_uploaded_files);
     oxphp_destroy_uploaded_files(&fiber->php_state.rfc1867_uploaded_files);
-    oxphp_release_body(&fiber->php_state.request_body, &fiber->php_state.request_body_res);
+    fiber->php_state.request_body = NULL;
+    oxphp_release_body(&fiber->php_state.request_body_res);
     /* Request-fiber state, like unhandled_exc above: only a fiber destroyed
      * while parked still holds these, since resuming hands them back to the
      * symbol table. Released here so worker teardown does not leak the arrays. */
@@ -4529,6 +4896,9 @@ static void oxphp_fiber_free_task_payload(oxphp_request_fiber *fiber) {
  * from the active list before pushing onto the free list), so no fiber reaches
  * here twice. */
 static void oxphp_fiber_release(oxphp_request_fiber *fiber) {
+    if (oxphp_installed_fiber == fiber) {
+        oxphp_installed_fiber = NULL;
+    }
     zend_object *obj = &fiber->zf->std;
     if (!(OBJ_FLAGS(obj) & IS_OBJ_DESTRUCTOR_CALLED)) {
         GC_ADD_FLAGS(obj, IS_OBJ_DESTRUCTOR_CALLED);
@@ -6276,6 +6646,9 @@ static ZEND_NAMED_FUNCTION(oxphp_fiber_loop_handler) {
             if (input_switch_blocked) {
                 zend_fiber_switch_unblock();
             }
+            /* And a multipart parse it cut short leaves the table rfc1867 keeps
+             * its upload names in, on a heap no request end frees. */
+            oxphp_multipart_parse_abandon();
             /* The exception left standing goes with the rest: not every bailout
              * caught here has been through php_error_cb — a write to a cancelled
              * request makes a bare one, with nothing flagged — so it can still
@@ -7225,6 +7598,7 @@ void oxphp_fiber_save_php_state(oxphp_request_fiber *fiber) {
      * request answering for a body that is not its own. */
     fiber->php_state.request_body = SG(request_info).request_body;
     fiber->php_state.request_body_res = oxphp_owned_body_res;
+    oxphp_installed_fiber = NULL;
     fiber->php_state.read_post_bytes = SG(read_post_bytes);
     fiber->php_state.post_read = SG(post_read);
     fiber->php_state.rfc1867_uploaded_files = SG(rfc1867_uploaded_files);
@@ -7374,13 +7748,16 @@ void oxphp_fiber_restore_php_state(oxphp_request_fiber *fiber) {
      * exactly what a new request's init does with them.
      *
      * The one thing that cannot merely be dropped is the claim on a body: a
-     * reference is held behind it, so a claim standing here is given back rather
-     * than overwritten. It should never be standing — the request that ended
-     * gave its own back, and one still running parked its own — and the call is
-     * a no-op then. */
-    oxphp_drop_body_res(&oxphp_owned_body_res);
+     * reference is held behind it, so a claim standing here is set aside for
+     * the next release of what belongs to no request rather than overwritten.
+     * None stands here as a rule — the request that ended gave its own back,
+     * one still running parked its own, and one PHP made between slices was
+     * released before this resume (oxphp_release_foreign_input) — but that
+     * release stops after a bounded number of rounds. */
+    oxphp_set_aside_body_res(&oxphp_owned_body_res);
     SG(request_info).request_body = fiber->php_state.request_body;
     oxphp_owned_body_res = fiber->php_state.request_body_res;
+    oxphp_installed_fiber = fiber;
     fiber->php_state.request_body_res = NULL;
     SG(read_post_bytes) = fiber->php_state.read_post_bytes;
     SG(post_read) = fiber->php_state.post_read;
@@ -7725,27 +8102,25 @@ void oxphp_reset_request_post_state(void) {
     SG(request_info).request_body = NULL;
     SG(rfc1867_uploaded_files) = NULL;
     /* And the claim on a body that goes with that pointer. The end of a request
-     * gives it back, so there should be nothing here. Giving it back rather than
-     * overwriting it frees the zend_resource of a body that is already closed,
-     * where ours is the last reference. A body a path past the end of the
-     * request left open still holds the reference it was registered with, so
-     * that stream and its resource stay allocated either way. */
-    oxphp_drop_body_res(&oxphp_owned_body_res);
+     * gives it back, and what stands between requests is released before the
+     * next one is admitted (oxphp_release_foreign_input), so as a rule nothing
+     * is here. Set aside for the next such release rather than released here,
+     * because releasing runs the body's filters and this runs inside the
+     * request being started. */
+    oxphp_set_aside_body_res(&oxphp_owned_body_res);
 
     /* The context request_parse_body() runs the parse under, reset the way
      * sapi_activate() resets it. That function restores both fields itself when
      * it returns, but any bailout inside the parse — a fatal error, say, or the
-     * execution timeout — jumps straight past the line that would,
-     * and in worker mode nothing else puts them back. Left standing, the flag
-     * turns every later oversized or malformed body on that worker into a thrown
-     * RequestParseBodyException raised from this reset, where no request is
-     * running to catch it, and the option cache silently applies one request's
-     * post_max_size / max_file_uploads / max_input_vars to every request after
-     * it. Both are only reachable at all because the parse below now runs per
-     * request. */
-    SG(request_parse_body_context).throw_exceptions = false;
-    memset(&SG(request_parse_body_context).options_cache, 0,
-           sizeof(SG(request_parse_body_context).options_cache));
+     * execution timeout — jumps straight past the line that would. The guard
+     * around request_parse_body() puts them back on the bailout's way out; this
+     * is the per-request reset sapi_activate() does, which a worker does not
+     * run. Left standing, the flag turns every later oversized or malformed body
+     * on that worker into a thrown RequestParseBodyException raised from this
+     * reset, where no request is running to catch it, and the option cache
+     * silently applies one request's post_max_size / max_file_uploads /
+     * max_input_vars to every request after it. */
+    oxphp_reset_request_parse_body_context();
 }
 
 /* ─── Shared per-request body teardown ─────────────────── */
@@ -7754,7 +8129,7 @@ void oxphp_release_request_post_state(void) {
     /* The end of a request, for the two things the body parse leaves behind.
      *
      * In every other SAPI both are released by machinery that runs once per
-     * request: the uploaded-file hash by sapi_deactivate_module(), and the
+     * request: the uploaded-file hash by sapi_deactivate_destroy(), and the
      * buffered body by the destruction of the request's resource list. A worker
      * runs each of those once per WORKER, so without this the temp files of
      * every upload stay in upload_tmp_dir and every POST leaves its buffered
@@ -7767,7 +8142,8 @@ void oxphp_release_request_post_state(void) {
     if (SG(rfc1867_uploaded_files)) {
         destroy_uploaded_files_hash();
     }
-    oxphp_release_body(&SG(request_info).request_body, &oxphp_owned_body_res);
+    SG(request_info).request_body = NULL;
+    oxphp_release_body(&oxphp_owned_body_res);
 }
 
 /* ─── Session state between requests ───────────────────── */
@@ -8211,7 +8587,7 @@ static bool oxphp_session_handler_unchanged(const oxphp_session_handler *h) {
 /* Drop the references `h` holds. One can be the last on a userland handler
  * object, whose __destruct then runs here, on the scheduler outside any fiber —
  * so a bailout out of it is recovered as the scheduler recovers the others it
- * catches (see oxphp_close_input_wrapper_guarded()). Whose output and context
+ * catches (see oxphp_stream_free_guarded()). Whose output and context
  * it runs with is whatever the caller has installed. */
 static void oxphp_session_handler_release(oxphp_session_handler *h) {
     for (size_t i = 0; i < OXPHP_SESSION_USER_NAMES; i++) {
@@ -8918,6 +9294,7 @@ void oxphp_scheduler_start_fiber(oxphp_fiber_scheduler *sched, oxphp_request_fib
     EG(stack_base) = saved_stack_base;
     EG(stack_limit) = saved_stack_limit;
     sched->current = NULL;
+    oxphp_installed_fiber = fiber;
 
     /* Before the early return below, so a request that ends in its first slice
      * stops holding the worker as well. */
@@ -8953,6 +9330,7 @@ void oxphp_scheduler_start_fiber(oxphp_fiber_scheduler *sched, oxphp_request_fib
 static void oxphp_fiber_release_what_stands(void) {
     oxphp_fiber_release_header_callback();
     oxphp_end_request_superglobals();
+    oxphp_release_foreign_input();
     oxphp_output_handlers_release();
 #if PHP_VERSION_ID >= 80500
     oxphp_fatal_backtrace_release();
@@ -9051,6 +9429,7 @@ void oxphp_scheduler_resume_fiber(oxphp_fiber_scheduler *sched, oxphp_request_fi
     EG(stack_limit) = saved_stack_limit;
     oxphp_current_fiber = NULL;
     sched->current = NULL;
+    oxphp_installed_fiber = fiber;
 
     oxphp_session_after_slice(sched, fiber);
 
@@ -9215,11 +9594,20 @@ void oxphp_scheduler_finalize_fiber(oxphp_fiber_scheduler *sched, oxphp_request_
     oxphp_bridge_cleanup_promises_for_fiber(fiber->fiber_id);
 
     /* Release what this request's body parses left behind — their uploaded-file
-     * temp files and their buffered bodies. Before the response rather than after
-     * only because everything else this function does to end the request is
-     * grouped this way; nothing in the response reads either one. */
-    oxphp_release_superseded_parses(fiber, oxphp_owned_body_res, SG(rfc1867_uploaded_files));
+     * temp files and their buffered bodies — and the php://input streams it
+     * opened, which go first: they read those bodies through a bare pointer.
+     * Before the response rather than after only because everything else this
+     * function does to end the request is grouped this way; nothing in the
+     * response reads any of them. Each close can run a filter's onClose(), with
+     * no request current. Until the parses are taken off the fiber, what one
+     * opens is still this request's and joins the lists released here; after
+     * that it belongs to no request and is released last. */
+    oxphp_close_input_handles(&fiber->input_handles);
+    oxphp_installed_fiber = NULL;
+    oxphp_release_superseded_parses(&fiber->superseded_parses, oxphp_owned_body_res,
+                                    SG(rfc1867_uploaded_files));
     oxphp_release_request_post_state();
+    oxphp_release_foreign_input();
 
     /* Send the HTTP response via Rust (same as worker_send_callback) */
     oxphp_bridge_worker_send_response();
@@ -10357,6 +10745,11 @@ int oxphp_scheduler_tick(oxphp_fiber_scheduler *sched) {
          * registered. Here for the reason the release above is: letting go of
          * it can run a destructor. */
         oxphp_fiber_release_header_callback();
+
+        /* And a body or php://input streams that PHP run outside any request
+         * left on the thread, which the new request would otherwise take for
+         * its own. Closing one runs its filters, so here for the same reason. */
+        oxphp_release_foreign_input();
 
 #if PHP_VERSION_ID >= 80500
         /* And the backtrace PHP 8.5 keeps of the last fatal, which

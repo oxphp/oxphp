@@ -7994,9 +7994,35 @@ static void oxphp_filter_checks_restore(void)
  * protected-variable table it works through are one per thread and do not
  * travel with a parked request.
  *
- * Outside a request fiber it passes straight through: the classic mode and the
- * CLI have a request shutdown of their own, and an async task has no body. */
+ * Outside a request fiber it neither blocks nor supersedes: the classic mode and
+ * the CLI have a request shutdown of their own, and an async task has no body.
+ * That shutdown closes every body with the resource list but unlinks the files
+ * of the last upload hash only, so the hashes a call parses in place of are
+ * kept for the module's post-deactivate. A worker runs that once, so there a
+ * call made as a request ends — from a filter's onClose() — keeps them with
+ * that request's parses instead, and one made with no request at all keeps
+ * none.
+ *
+ * In every mode a call made inside a multipart parse — from the application's
+ * error handler, which the parse's own warnings reach — is refused: it would
+ * initialize rfc1867's table of upload names over the live one and destroy it
+ * under the parse it interrupted, which goes on using it. And in every mode a
+ * bailout out of a call is caught on its way through, because what the call
+ * leaves on the thread is read by whatever PHP runs on it before the next
+ * request starts: the shutdown functions of the request that fatalled, the
+ * requests parked on a worker. */
 static zif_handler oxphp_orig_request_parse_body = NULL;
+
+/* Undo what a call ended by a bailout leaves on the thread: the options and
+ * exception mode it parses under, which stand until the next request starts,
+ * and rfc1867's table of upload names, which the parse destroys only at its own
+ * end. A parse still open is the call's own, since the call is refused while
+ * one is open. */
+static void oxphp_request_parse_body_unwound(void)
+{
+    oxphp_reset_request_parse_body_context();
+    oxphp_multipart_parse_abandon();
+}
 
 /* The content-type copy a running call has taken on to free. */
 static __thread char *oxphp_parse_type_copy_taken = NULL;
@@ -8011,10 +8037,11 @@ static void oxphp_settle_parse_type_copy(char *before, bool taken, char *outer_t
 
 static ZEND_NAMED_FUNCTION(oxphp_guarded_request_parse_body)
 {
-    oxphp_request_fiber *self = oxphp_current_fiber;
-    if (self == NULL || self->task_mode) {
-        oxphp_orig_request_parse_body(INTERNAL_FUNCTION_PARAM_PASSTHRU);
-        return;
+    if (oxphp_multipart_parse_running()) {
+        zend_throw_error(zend_ce_request_parse_body_exception,
+                         "request_parse_body() cannot be called while a multipart body is "
+                         "being parsed");
+        RETURN_THROWS();
     }
 
     /* sapi_read_post_data() writes its copy of the whole Content-Type header
@@ -8034,6 +8061,20 @@ static ZEND_NAMED_FUNCTION(oxphp_guarded_request_parse_body)
         oxphp_parse_type_copy_taken = before;
     }
 
+    oxphp_request_fiber *self = oxphp_current_fiber;
+    if (self == NULL || self->task_mode) {
+        oxphp_keep_classic_parse_files();
+        zend_try {
+            oxphp_orig_request_parse_body(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+        } zend_catch {
+            oxphp_settle_parse_type_copy(before, taken, outer_taken);
+            oxphp_request_parse_body_unwound();
+            zend_bailout();
+        } zend_end_try();
+        oxphp_settle_parse_type_copy(before, taken, outer_taken);
+        return;
+    }
+
     zend_fiber_switch_block();
     zend_try {
         oxphp_supersede_request_body_parse();
@@ -8045,6 +8086,7 @@ static ZEND_NAMED_FUNCTION(oxphp_guarded_request_parse_body)
          * from ever parking again. */
         zend_fiber_switch_unblock();
         oxphp_settle_parse_type_copy(before, taken, outer_taken);
+        oxphp_request_parse_body_unwound();
         zend_bailout();
     } zend_end_try();
     zend_fiber_switch_unblock();
@@ -8062,6 +8104,138 @@ static void oxphp_request_parse_body_guard_restore(void)
     oxphp_hook_restore("request_parse_body", sizeof("request_parse_body") - 1,
                        oxphp_orig_request_parse_body);
     oxphp_orig_request_parse_body = NULL;
+}
+
+/* ─── fclose() and pclose() of a body or an enclosed stream ─
+ *
+ * php://temp encloses a second stream — php://memory, until it spills to a file
+ * — and the request body is a php://temp. get_resources() hands a script that
+ * inner stream as a resource of its own, and fclose() frees what it is given:
+ * _php_stream_free() redirects to the enclosing stream only for a close from
+ * the resource destructor (main/streams/streams.c, 8.4.28 / 8.5.13 / 8.6.0).
+ * The enclosing stream then goes on using the freed one, and frees it a second
+ * time when it is closed itself. So fclose() of an enclosed stream closes the
+ * stream that encloses it, as the resource destructor and pclose() already do:
+ * by calling fclose() with that stream, which keeps fclose()'s refusal of a
+ * stream marked PHP_STREAM_FLAG_NO_FCLOSE and its return value.
+ *
+ * And the stream either call closes can be the request body, which PHP goes on
+ * naming in SG(request_info).request_body and which every php://input stream
+ * opened on it reads through a bare pointer (ext/standard/php_fopen_wrapper.c):
+ * the next php://input opened would rewind the freed stream, and one already
+ * open would read it. oxphp_body_closing() takes the body out of SG() and
+ * retires those readers before the close.
+ *
+ * Every internal function whose handler is fclose()'s or pclose()'s is
+ * covered, gzclose() (ext/zlib) among them. Any other argument passes straight
+ * through. */
+static zif_handler oxphp_orig_fclose = NULL;
+static zif_handler oxphp_orig_pclose = NULL;
+
+/* The open stream a one-argument call was given, or NULL. */
+static php_stream *oxphp_close_call_stream(zend_execute_data *execute_data)
+{
+    if (ZEND_NUM_ARGS() != 1) {
+        return NULL;
+    }
+    zval *arg = ZEND_CALL_ARG(execute_data, 1);
+    if (Z_TYPE_P(arg) != IS_RESOURCE || Z_RES_P(arg)->ptr == NULL
+        || (Z_RES_TYPE_P(arg) != php_file_le_stream()
+            && Z_RES_TYPE_P(arg) != php_file_le_pstream())) {
+        return NULL;
+    }
+    return (php_stream *) Z_RES_P(arg)->ptr;
+}
+
+static ZEND_NAMED_FUNCTION(oxphp_fclose_hooked)
+{
+    php_stream *stream = oxphp_close_call_stream(execute_data);
+    if (stream == NULL) {
+        oxphp_orig_fclose(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+        return;
+    }
+
+    php_stream *enclosing = stream->enclosing_stream;
+    php_stream *target = enclosing != NULL && enclosing->res != NULL ? enclosing : stream;
+    if (!(target->flags & PHP_STREAM_FLAG_NO_FCLOSE)) {
+        oxphp_body_closing(target);
+    }
+    if (target == stream) {
+        oxphp_orig_fclose(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+        return;
+    }
+
+    /* The argument slot is the call's own and is released with the call, so it
+     * is given the enclosing stream's resource with a reference of its own, and
+     * the reference it held is let go of once the call has returned — or a
+     * bailout out of the close (a filter's onClose() that fatals) has gone
+     * through, which does not release what the call holds. */
+    zval *arg = ZEND_CALL_ARG(execute_data, 1);
+    zval enclosed;
+    ZVAL_COPY_VALUE(&enclosed, arg);
+    GC_ADDREF(target->res);
+    ZVAL_RES(arg, target->res);
+    zend_try {
+        oxphp_orig_fclose(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+    } zend_catch {
+        zval_ptr_dtor(&enclosed);
+        zend_bailout();
+    } zend_end_try();
+    zval_ptr_dtor(&enclosed);
+}
+
+static ZEND_NAMED_FUNCTION(oxphp_pclose_hooked)
+{
+    /* pclose() closes through the resource destructor, which goes to the
+     * enclosing stream itself. */
+    php_stream *stream = oxphp_close_call_stream(execute_data);
+    if (stream != NULL) {
+        oxphp_body_closing(stream->enclosing_stream != NULL ? stream->enclosing_stream : stream);
+    }
+    oxphp_orig_pclose(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+}
+
+/* Put `hooked` in place of the handler of `name` and of every other internal
+ * function that shares it; `*orig` keeps the handler replaced. */
+static void oxphp_close_hook_install(const char *name, size_t name_len, zif_handler *orig,
+                                     zif_handler hooked)
+{
+    zend_function *fn = zend_hash_str_find_ptr(CG(function_table), name, name_len);
+    if (fn == NULL || fn->type != ZEND_INTERNAL_FUNCTION) {
+        return;
+    }
+    *orig = fn->internal_function.handler;
+    ZEND_HASH_MAP_FOREACH_PTR(CG(function_table), fn) {
+        if (fn->type == ZEND_INTERNAL_FUNCTION && fn->internal_function.handler == *orig) {
+            fn->internal_function.handler = hooked;
+        }
+    } ZEND_HASH_FOREACH_END();
+}
+
+static void oxphp_close_hook_restore(zif_handler *orig, zif_handler hooked)
+{
+    if (*orig == NULL) {
+        return;
+    }
+    zend_function *fn;
+    ZEND_HASH_MAP_FOREACH_PTR(CG(function_table), fn) {
+        if (fn->type == ZEND_INTERNAL_FUNCTION && fn->internal_function.handler == hooked) {
+            fn->internal_function.handler = *orig;
+        }
+    } ZEND_HASH_FOREACH_END();
+    *orig = NULL;
+}
+
+static void oxphp_fclose_hook_install(void)
+{
+    oxphp_close_hook_install(ZEND_STRL("fclose"), &oxphp_orig_fclose, oxphp_fclose_hooked);
+    oxphp_close_hook_install(ZEND_STRL("pclose"), &oxphp_orig_pclose, oxphp_pclose_hooked);
+}
+
+static void oxphp_fclose_hook_restore(void)
+{
+    oxphp_close_hook_restore(&oxphp_orig_pclose, oxphp_pclose_hooked);
+    oxphp_close_hook_restore(&oxphp_orig_fclose, oxphp_fclose_hooked);
 }
 
 /* ─── array_multisort() must not switch fibers mid-call ──
@@ -10626,6 +10800,11 @@ static void oxphp_soft_reset(void) {
     zend_try {
         oxphp_fiber_release_header_callback();
     } zend_end_try();
+
+    /* And a body or php://input streams that the PHP run above left on the
+     * thread, which the next request would take for its own. Each close is
+     * guarded on its own. */
+    oxphp_release_foreign_input();
 
     /* memory_limit is the one directive that restore cannot finish on its own.
      * Lowering the allocator's ceiling is refused outright while more than the
@@ -14617,6 +14796,7 @@ PHP_MINIT_FUNCTION(oxphp_sapi)
     oxphp_filter_checks_install();
 #endif
     oxphp_request_parse_body_guard_install();
+    oxphp_fclose_hook_install();
     oxphp_array_multisort_guard_install();
     oxphp_session_gate_install();
     oxphp_exception_handler_hooks_install();
@@ -14668,6 +14848,7 @@ PHP_MSHUTDOWN_FUNCTION(oxphp_sapi)
     oxphp_putenv_hook_restore();
 #endif
     oxphp_array_multisort_guard_restore();
+    oxphp_fclose_hook_restore();
     oxphp_request_parse_body_guard_restore();
 #if PHP_VERSION_ID >= 80600
     oxphp_filter_checks_restore();
@@ -14759,6 +14940,17 @@ PHP_RSHUTDOWN_FUNCTION(oxphp_sapi)
  * reset still ahead frees whatever the request left in it. */
 ZEND_MODULE_POST_ZEND_DEACTIVATE_D(oxphp_sapi)
 {
+    /* Here rather than in RSHUTDOWN: the resource list is closed after that,
+     * and a filter's onClose() on a php://input stream left open can call
+     * request_parse_body() as it closes. The hashes are still allocated here,
+     * and the engine's sapi shutdown, which unlinks the current one, is still
+     * to come (php_request_shutdown(), 8.4.28 / 8.5.13 / 8.6.0). */
+    oxphp_release_classic_parse_files();
+
+    /* Forget, never release: the resource list the request-body state names
+     * is gone. */
+    oxphp_request_body_forget();
+
     /* Forget, never release: a Worker instance still cached here is one
      * RSHUTDOWN did not release — created after it ran, or left by a bailout
      * before it got that far. Releasing it now would free nothing the heap

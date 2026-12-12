@@ -7,3 +7,29 @@ input/test_php_input_empty_get
 input/test_php_input_multipart_empty | POST | -F "field=value" | |
 input/test_php_input_binary | POST | -H "Content-Type: application/octet-stream" -d "binary_data_here" | |
 input/test_request_parse_body_put | PUT | -H "Content-Type: application/x-www-form-urlencoded" -d "probe=put&n=2" | |
+
+# request_parse_body() on a multipart POST parses it again; the first parse's
+# uploads are the request's all the same and go with it. A pair, in order.
+input/test_request_parse_body_unlinks_superseded_uploads >> ?sighting=1 | POST | -F "doc=@$FIXTURES_DIR/small.txt" | |
+input/test_request_parse_body_unlinks_superseded_uploads >> ?sighting=2
+
+# The same call from a filter's onClose() as the request's resource list closes,
+# after every module's request shutdown. A pair, in order.
+input/test_request_parse_body_as_resources_close_unlinks_uploads >> ?sighting=1 | POST | -F "doc=@$FIXTURES_DIR/small.txt" | |
+input/test_request_parse_body_as_resources_close_unlinks_uploads >> ?sighting=2
+
+# A fatal inside the multipart parse of a request_parse_body() call ends the
+# parse; a shutdown function of the same request can call it again. A pair, in order.
+input/test_request_parse_body_bailout_leaves_parse_usable >> ?sighting=1 | PUT | -H "Transfer-Encoding: chunked" -F "field=value" | 500 |
+input/test_request_parse_body_bailout_leaves_parse_usable >> ?sighting=2
+
+# fclose() or gzclose() of the memory stream inside a php://temp closes the temp stream.
+input/test_temp_inner_stream_fclose
+input/test_temp_inner_stream_fclose >> ?via=gzclose
+
+# The request body closed from the script: php://input opened after the close
+# reads a body of its own, and one opened before reads nothing more.
+input/test_php_input_after_body_closed | POST | -H "Content-Type: application/x-www-form-urlencoded" -d "probe=closed-body" | |
+input/test_php_input_reader_after_body_closed | POST | -H "Content-Type: application/x-www-form-urlencoded" -d "probe=closed-reader" | |
+input/test_php_input_reader_after_body_closed >> ?via=pclose | POST | -H "Content-Type: application/x-www-form-urlencoded" -d "probe=closed-reader" | |
+input/test_php_input_reader_after_body_closed >> ?via=inner | POST | -H "Content-Type: application/x-www-form-urlencoded" -d "probe=closed-reader" | |

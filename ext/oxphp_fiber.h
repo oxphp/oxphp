@@ -242,20 +242,18 @@ typedef struct {
      * the WORKER here, not to the request, so a request that did not close its
      * own body would leave a whole copy of it standing for the life of the
      * worker. The close happens where the request ends
-     * (oxphp_release_request_post_state), which is why the restore may drop
-     * whatever stands in its place — that pointer belongs to a request that has
-     * already been ended, and ending it is what set this one's field to NULL.
+     * (oxphp_release_request_post_state); a body standing on the thread when
+     * no request is running is closed before the next one is installed
+     * (oxphp_release_foreign_input).
      *
      * The two body fields travel as a pair and say different things. The pointer
-     * is what the engine reads and what the php://input handles opened on this
-     * body are matched against — an address comparison that never dereferences
-     * it. The resource is what says whether that address is still the body's:
-     * userland can reach the body through get_resources('stream') and close it,
-     * and the request must not then close it a second time. Held with a
-     * reference of its own while set, so the zend_resource cannot be freed or
-     * its handle recycled while a parked request still names it; the reference
-     * is given back where the body is released. See the ownership block above
-     * oxphp_close_input_wrappers_for() in ext/oxphp_fiber.c. */
+     * is what the engine reads, and nothing here reads through it. The resource
+     * is what says whether that address is still the body's: userland can reach
+     * the body through get_resources('stream') and close it, and the request
+     * must not then close it a second time. Held with a reference of its own
+     * while set, so the zend_resource cannot be freed while a parked request
+     * still names it; the reference is given back where the body is released.
+     * See the ownership block above oxphp_owned_body_res in ext/oxphp_fiber.c. */
     struct _php_stream *request_body;
     zend_resource *request_body_res;
     int64_t read_post_bytes;
@@ -511,6 +509,16 @@ typedef struct {
     const zend_execute_data *caller;
     int depth;                      /* zend_stack_count(&EG(user_error_handlers)) */
 } oxphp_error_handler_call;
+
+/* Resource handles of streams. A handle is never reused within a request
+ * (EG(regular_list) hands them out in increasing order), so it identifies its
+ * stream for as long as the resource exists. Grown with malloc and kept when
+ * emptied. */
+typedef struct {
+    zend_long *items;
+    uint32_t count;
+    uint32_t cap;
+} oxphp_stream_handles;
 
 /* ─── Request Fiber ────────────────────────────────────── */
 
@@ -850,6 +858,11 @@ typedef struct _oxphp_request_fiber {
      * the body and hash still current. Request fibers only; empty between
      * requests. See struct oxphp_superseded_parse. */
     struct oxphp_superseded_parse *superseded_parses;
+
+    /* The php://input streams this fiber's requests opened, for the end of the
+     * request to close. Worker mode only; emptied at the end of each request,
+     * the buffer kept for the next one and freed with the fiber. */
+    oxphp_stream_handles input_handles;
 
     /* The calls of the application's error handler this fiber has made, outermost
      * first — the ones it is inside, and returned ones not let go of yet — and
@@ -1379,6 +1392,39 @@ void oxphp_supersede_request_body_parse(void);
  * rfc1867 puts its own in place before it reads a byte (main/rfc1867.c), so no
  * hook of ours sees the one it replaces. */
 void oxphp_keep_request_body_parse_files(void);
+
+/* Let go of the body, the claim on it, the upload hash and the php://input
+ * streams that PHP run with no request's state on the thread left there, before
+ * they are taken for the next request's. Called wherever the scheduler lets go
+ * of what belongs to no request. Closing runs filters, so each close is guarded
+ * against a bailout and the release goes round a bounded number of times. */
+void oxphp_release_foreign_input(void);
+
+/* Forget, without releasing, the request-body state the extension keeps per
+ * thread, once the engine's request shutdown has destroyed the resource list
+ * and the heap it names. */
+void oxphp_request_body_forget(void);
+
+/* Whether rfc1867 is inside a multipart parse on this thread, and, after a
+ * bailout out of one, destroy the table of upload names it leaves. */
+bool oxphp_multipart_parse_running(void);
+void oxphp_multipart_parse_abandon(void);
+
+/* fclose() or pclose() is about to close `stream` — the stream it was given,
+ * or the one enclosing it. When that is a request body, SG() stops naming it
+ * and the php://input streams reading through it are retired, so that neither
+ * is left with a pointer to a freed stream. */
+void oxphp_body_closing(php_stream *stream);
+
+/* Reset SG(request_parse_body_context) the way sapi_activate() does. */
+void oxphp_reset_request_parse_body_context(void);
+
+/* For request_parse_body() outside a request fiber: keep the upload hash that
+ * stands before a call for the end of its request to unlink. In the classic
+ * mode that is the module's post-deactivate, which unlinks every kept one but
+ * the hash standing then; in worker mode, the finalize of the request ending. */
+void oxphp_keep_classic_parse_files(void);
+void oxphp_release_classic_parse_files(void);
 
 /* Targeted per-fiber request init (safe to call while other fibers are suspended).
  * Unlike oxphp_soft_reset(), this does not tear down the output layer: it resets
