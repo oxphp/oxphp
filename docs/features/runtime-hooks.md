@@ -88,7 +88,7 @@ Where a fiber switch is refused, the hooked `sleep()`/`usleep()` hand the call t
 Switching is blocked wherever leaving the current frame would be unsafe, which covers more than a list can close. It is blocked:
 
 - inside a `declare(ticks)` handler and inside pcntl's signal dispatch, both upstream PHP's own doing;
-- while a request's input is being built, in Worker mode by `request_parse_body()` as well as before the script runs;
+- while a request's input is being built: by `request_parse_body()` in every routing mode, and in Worker mode before the script runs as well;
 - inside a `FILTER_CALLBACK` reached from `filter_input_array()` given a per-field definitions array, described in the note under `$_GET` in [Superglobals](../php/superglobals.md);
 - inside `array_multisort()`, in the code it runs as it compares — a `__toString()`, an error handler or a destructor, say — since the sort keeps its comparison functions on the worker thread for the length of the call.
 

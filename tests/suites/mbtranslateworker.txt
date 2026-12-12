@@ -8,3 +8,13 @@
 mbtranslate/test_body_over_post_max_size >> ?case=post | POST | -H "Content-Type: application/x-www-form-urlencoded" --data "a=12345678901234567890" | |
 mbtranslate/test_body_over_post_max_size >> ?case=put | PUT | -H "Content-Type: application/x-www-form-urlencoded" --data "a=12345678901234567890" | |
 mbtranslate/test_body_over_post_max_size >> ?case=within | POST | -H "Content-Type: application/x-www-form-urlencoded" --data "a=1" | |
+
+# A handler left standing by an earlier request cannot close the body this
+# request's parse is reading. Chunked, so the 16-byte limit is met while reading.
+mbtranslate/test_body_close_refused_during_input_build >> ?phase=arm
+mbtranslate/test_body_close_refused_during_input_build >> ?phase=probe | POST | -H "Transfer-Encoding: chunked" -H "Content-Type: application/x-www-form-urlencoded" --data "a=12345678901234567890" | |
+# A parse a fatal error ended no longer holds the body: the next request closes
+# its own.
+mbtranslate/test_body_close_refused_during_input_build >> ?phase=fatal-arm
+mbtranslate/test_body_close_refused_during_input_build >> ?phase=fatal-probe | POST | -H "Transfer-Encoding: chunked" -H "Content-Type: application/x-www-form-urlencoded" --data "a=12345678901234567890" | 500 |
+mbtranslate/test_body_close_refused_during_input_build >> ?phase=after | POST | -H "Content-Type: application/x-www-form-urlencoded" --data "a=1" | |

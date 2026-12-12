@@ -616,3 +616,12 @@ worker/test_opcache_enable_stays_off >> ?phase=check
 # Decorated calls of two requests on one worker end out of order: each gets
 # its own after().
 hooks/test_decorated_calls_of_two_requests_interleave
+
+# The application's error handler cannot close a body request_parse_body() is
+# reading: PHP reads it on once the handler returns. One line per place it does —
+# the reader's rewind after the over-limit warning (chunked, so the limit is met
+# while reading), and the urlencoded handler's loop after the nesting warning,
+# without and with a nested call that warns while reading a body of its own.
+input/test_request_body_close_refused_while_parsed >> ?route=length | PUT | -H "Transfer-Encoding: chunked" -H "Content-Type: application/x-www-form-urlencoded" --data-binary "$(printf 'a=%020000d' 0)" | |
+input/test_request_body_close_refused_while_parsed >> ?route=nesting | PUT | -H "Content-Type: application/x-www-form-urlencoded" --data-binary "a$(printf '[b]%.0s' {1..70})=1$(printf '&c[]=%0100d' {1..300})" | |
+input/test_request_body_close_refused_while_parsed >> ?route=nested | PUT | -H "Transfer-Encoding: chunked" -H "Content-Type: application/x-www-form-urlencoded" --data-binary "a$(printf '[b]%.0s' {1..70})=1$(printf '&c[]=%0100d' {1..300})" | |
