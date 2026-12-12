@@ -1382,22 +1382,24 @@ void oxphp_request_body_hook_restore(void);
 /* Called by the request_parse_body() wrapper before the original runs, in the
  * calling request's fiber with switching blocked, once a claim on a closed body
  * has been let go of (oxphp_forget_closed_body()). php-src puts the new parse's
- * body, uploaded-file hash and content-type copy where the previous parse's
- * stand without freeing them; this keeps the previous body and hash for the end
- * of the request to release. The copy is the wrapper's to free. */
+ * body and content-type copy where the previous parse's stand without freeing
+ * them, and up to 8.4.28 / 8.5.13 / 8.6.0 its uploaded-file hash as well; this
+ * keeps the previous body and hash for the end of the request to release. The
+ * copy is the wrapper's to free. */
 void oxphp_supersede_request_body_parse(void);
 
 /* Let go of a claim on a body that has been closed, and take that body out of
- * SG(request_info).request_body, which can still name it. Called before
- * request_parse_body(), in every mode, and the php:// opener read what SG()
- * names. */
+ * SG(request_info).request_body, which can still name it. Called as a parked
+ * request resumes, and, in every mode, before request_parse_body() and the
+ * php:// opener read what SG() names. */
 void oxphp_forget_closed_body(void);
 
 /* Called by the same wrapper once the original has returned, likewise. Keeps
  * the uploaded-file hash the call leaves standing: when the call was made from
- * an enclosing one's error handler, that one's parse replaces it next, and
- * rfc1867 puts its own in place before it reads a byte (main/rfc1867.c), so no
- * hook of ours sees the one it replaces. */
+ * an enclosing one's error handler, that one's parse comes next, and up to
+ * 8.4.28 / 8.5.13 / 8.6.0 rfc1867 puts its own hash in place before it reads a
+ * byte (main/rfc1867.c), so no hook of ours sees the one it replaces. Later
+ * releases add to the hash instead. */
 void oxphp_keep_request_body_parse_files(void);
 
 /* Let go of the body, the claim on it, the upload hash and the php://input

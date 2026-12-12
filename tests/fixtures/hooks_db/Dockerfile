@@ -4,6 +4,11 @@
 # with php_stream_read() on a tcp:// stream, which is the path the socket hooks
 # replace — that is what makes them worth testing together.
 #
+# And soap, which no other profile has: SoapServer::handle() reads the request
+# body through SG(request_info) rather than php://input, and
+# test_soapserver_after_parked_body_closed needs a reader of that kind. It builds
+# against the libxml2 the base image already has.
+#
 # Requires the dev image to be built first:
 #   docker build -f docker/dev/Dockerfile -t oxphp-oxphp:latest .
 #
@@ -28,13 +33,13 @@ COPY --from=ghcr.io/php/pie:1-bin /pie /usr/local/bin/pie
 # takes a pinned commit of its develop branch.
 # $PHPIZE_DEPS comes from the PHP base image; PIE needs unzip for what it downloads.
 RUN set -eux; \
-    apk add --no-cache --virtual .hooks-db-build $PHPIZE_DEPS unzip; \
-    docker-php-ext-install pdo_mysql mysqli; \
+    apk add --no-cache --virtual .hooks-db-build $PHPIZE_DEPS unzip libxml2-dev; \
+    docker-php-ext-install pdo_mysql mysqli soap; \
     phpredis=phpredis/phpredis; \
     if [ "$(php-config --vernum)" -ge 80600 ]; then phpredis='phpredis/phpredis:dev-develop#b7c382c82c83df3831efebfd7dc36cd7a9f6d864'; fi; \
     pie install --no-cache "$phpredis"; \
     apk del .hooks-db-build; \
-    php -m | grep -E '^(pdo_mysql|mysqli|redis)$'
+    php -m | grep -E '^(pdo_mysql|mysqli|redis|soap)$'
 
 # mysqli and redis are enabled from files that sort after the dev image's
 # extension.ini, the way a hand-written mysqli.ini or redis.ini does, while

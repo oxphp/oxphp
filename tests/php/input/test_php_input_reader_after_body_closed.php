@@ -13,7 +13,9 @@ require_once __DIR__ . '/../test_helper.php';
 // more instead.
 //
 // ?via= closes the body with fclose() (the default), with pclose(), or with
-// fclose() of the memory stream the body encloses.
+// fclose() of the memory stream the body encloses. From 8.6.0 PHP refuses that
+// last one (main/streams/streams.c php_stream_encloses()), and the reader goes
+// on reading the body.
 
 $t = new TestCase('php_input_reader_after_body_closed', 'input');
 
@@ -42,6 +44,23 @@ if ($bodyId !== null) {
             $inner !== null ? stream_get_meta_data($inner)['stream_type'] : null,
             'MEMORY'
         );
+        if ($inner !== null && PHP_VERSION_ID >= 80600) {
+            $warning = null;
+            set_error_handler(static function (int $errno, string $errstr) use (&$warning): bool {
+                $warning = $errstr;
+                return true;
+            });
+            try {
+                $closed = fclose($inner);
+            } finally {
+                restore_error_handler();
+            }
+            $t->assertSame('fclose() of the memory stream is refused', $closed, false);
+            $t->assertNotNull('with a warning', $warning);
+            rewind($reader);
+            $t->assertSame('and the reader goes on reading the body', stream_get_contents($reader), 'probe=closed-reader');
+            $t->done();
+        }
         if ($inner !== null) {
             fclose($inner);
         }

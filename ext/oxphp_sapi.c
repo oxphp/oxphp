@@ -7984,9 +7984,11 @@ static void oxphp_filter_checks_restore(void)
  *
  * A worker POST body is normally parsed before the script runs, so the script's
  * request_parse_body() is a second parse in the same request, as is any second
- * call, and php-src puts its body, upload hash and content-type copy in place of
- * the earlier parse's without freeing them; the body and hash are kept for the
- * end of the request (struct oxphp_superseded_parse), the copy is freed below.
+ * call, and php-src puts its body and content-type copy in place of the
+ * earlier parse's without freeing them, and up to 8.4.28 / 8.5.13 / 8.6.0 its
+ * upload hash as well; later releases add the call's uploads to the hash
+ * standing (main/rfc1867.c). The body and hash are kept for the end of the
+ * request (struct oxphp_superseded_parse), the copy is freed below.
  *
  * Switching is blocked for the whole call in every mode, as for the request's
  * own parse (oxphp_fiber_loop_handler): the parse runs the application's error
@@ -8003,11 +8005,11 @@ static void oxphp_filter_checks_restore(void)
  * Outside a request fiber it does not supersede: the classic mode and the CLI
  * have a request shutdown of their own, and an async task has no body.
  * That shutdown closes every body with the resource list but unlinks the files
- * of the last upload hash only, so the hashes a call parses in place of are
- * kept for the module's post-deactivate. A worker runs that once, so there a
- * call made as a request ends — from a filter's onClose() — keeps them with
- * that request's parses instead, and one made with no request at all keeps
- * none.
+ * of the last upload hash only, so a hash a call parses in place of, up to
+ * 8.4.28 / 8.5.13 / 8.6.0, is kept for the module's post-deactivate. A worker
+ * runs that once, so there a call made as a request ends — from a filter's
+ * onClose() — keeps it with that request's parses instead, and one made with
+ * no request at all keeps none.
  *
  * In every mode a call made inside a multipart parse — from the application's
  * error handler, which the parse's own warnings reach — is refused: it would
@@ -8116,21 +8118,34 @@ static void oxphp_request_parse_body_guard_restore(void)
  *
  * php://temp encloses a second stream — php://memory, until it spills to a file
  * — and the request body is a php://temp. get_resources() hands a script that
- * inner stream as a resource of its own, and fclose() frees what it is given:
- * _php_stream_free() redirects to the enclosing stream only for a close from
- * the resource destructor (main/streams/streams.c, 8.4.28 / 8.5.13 / 8.6.0).
- * The enclosing stream then goes on using the freed one, and frees it a second
- * time when it is closed itself. So fclose() of an enclosed stream closes the
- * stream that encloses it, as the resource destructor and pclose() already do:
- * by calling fclose() with that stream, which keeps fclose()'s refusal of a
- * stream marked PHP_STREAM_FLAG_NO_FCLOSE and its return value.
+ * inner stream as a resource of its own. On 8.4 and 8.5 fclose() frees what it
+ * is given: _php_stream_free() redirects to the enclosing stream only for a
+ * close from the resource destructor (main/streams/streams.c, 8.4.28 /
+ * 8.5.13). The enclosing stream then goes on using the freed one, and frees it
+ * a second time when it is closed itself. So fclose() of an enclosed stream
+ * closes the stream that encloses it, as the resource destructor and pclose()
+ * already do: by calling fclose() with that stream, which keeps fclose()'s
+ * refusal of a stream marked PHP_STREAM_FLAG_NO_FCLOSE and its return value.
+ * From 8.6.0 php_stream_encloses() marks every enclosed stream so, and fclose()
+ * refuses it.
+ *
+ * A stream so marked is refused before anything is done for it, by fclose()
+ * itself: a user filter's callback marks the stream it runs on
+ * (ext/standard/user_filters.c), and closing the stream that encloses it would
+ * free it under the running filter. pclose() refuses such a stream itself only
+ * from 8.4.29 / 8.5.14 / 8.6.1 (ext/standard/file.c), after what is done below
+ * for a closing body would already be done, so it is refused here on every
+ * version, and so is an enclosed stream whose enclosing one is marked.
  *
  * And the stream either call closes can be the request body, which PHP goes on
  * naming in SG(request_info).request_body and which every php://input stream
  * opened on it reads through a bare pointer (ext/standard/php_fopen_wrapper.c):
  * the next php://input opened would rewind the freed stream, and one already
  * open would read it. oxphp_body_closing() takes the body out of SG() and
- * retires those readers before the close.
+ * retires those readers before the close. Not while the request's resource
+ * list is being closed, when _php_stream_free() closes a stream only from its
+ * own resource's destructor: fclose() closes nothing then, and neither does
+ * pclose() of an enclosed stream.
  *
  * Neither closes a body a parse running on the thread reads
  * (oxphp_body_parse_holds()): php-src reads it on once the application's error
@@ -8162,7 +8177,8 @@ static php_stream *oxphp_close_call_stream(zend_execute_data *execute_data)
 static ZEND_NAMED_FUNCTION(oxphp_fclose_hooked)
 {
     php_stream *stream = oxphp_close_call_stream(execute_data);
-    if (stream == NULL) {
+    if (stream == NULL || (stream->flags & PHP_STREAM_FLAG_NO_FCLOSE)
+        || (EG(flags) & EG_FLAGS_IN_RESOURCE_SHUTDOWN)) {
         oxphp_orig_fclose(INTERNAL_FUNCTION_PARAM_PASSTHRU);
         return;
     }
@@ -8211,11 +8227,18 @@ static ZEND_NAMED_FUNCTION(oxphp_pclose_hooked)
     php_stream *stream = oxphp_close_call_stream(execute_data);
     if (stream != NULL) {
         php_stream *target = stream->enclosing_stream != NULL ? stream->enclosing_stream : stream;
+        if ((stream->flags | target->flags) & PHP_STREAM_FLAG_NO_FCLOSE) {
+            php_error_docref(NULL, E_WARNING, ZEND_LONG_FMT " is not a valid stream resource",
+                             stream->res->handle);
+            RETURN_LONG(-1);
+        }
         if (oxphp_body_parse_holds(target)) {
             php_error_docref(NULL, E_WARNING, "Cannot close the request body while it is being parsed");
             RETURN_LONG(-1);
         }
-        oxphp_body_closing(target);
+        if (target == stream || !(EG(flags) & EG_FLAGS_IN_RESOURCE_SHUTDOWN)) {
+            oxphp_body_closing(target);
+        }
     }
     oxphp_orig_pclose(INTERNAL_FUNCTION_PARAM_PASSTHRU);
 }

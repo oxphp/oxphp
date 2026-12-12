@@ -36,7 +36,9 @@ require_once __DIR__ . '/../test_helper.php';
 //   2. POST — the temp and memory streams that are not in that baseline are this
 //             request's body and the memory stream it encloses. Close them — or,
 //             with ?close=inner, only the memory stream, which has to close the
-//             body with it — open the batch, park it along with the ids of every
+//             body with it; from 8.6.0 PHP refuses that close
+//             (main/streams/streams.c php_stream_encloses()), and the body is
+//             closed after it — open the batch, park it along with the ids of every
 //             resource it registered. Picked by type, so that a stream something
 //             else left open since the baseline is not closed with them.
 //   3. GET  — every one of those ids must still be in the resource list, and
@@ -89,7 +91,21 @@ if ($sighting === 1) {
     );
 
     if (($_GET['close'] ?? 'pair') === 'inner') {
-        if (isset($pair['MEMORY'], $pair['TEMP'])) {
+        if (isset($pair['MEMORY'], $pair['TEMP']) && PHP_VERSION_ID >= 80600) {
+            $warning = null;
+            set_error_handler(static function (int $errno, string $errstr) use (&$warning): bool {
+                $warning = $errstr;
+                return true;
+            });
+            try {
+                $closed = fclose($pair['MEMORY']);
+            } finally {
+                restore_error_handler();
+            }
+            $t->assertSame('closing the memory stream is refused', $closed, false);
+            $t->assertNotNull('with a warning', $warning);
+            $t->assertTrue('closing the body closes it then', fclose($pair['TEMP']));
+        } elseif (isset($pair['MEMORY'], $pair['TEMP'])) {
             fclose($pair['MEMORY']);
             $t->assertFalse('closing the memory stream closes the body it is inside of', is_resource($pair['TEMP']));
         }

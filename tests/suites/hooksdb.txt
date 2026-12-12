@@ -265,6 +265,10 @@ hooksdb/test_shared_mysqli_close_refused_while_a_call_waits_on_another_stream
 # A connect that fails on a closed object returns false, as mysqli's own does.
 hooksdb/test_mysqli_failed_connect_on_a_closed_object_returns_false
 
+# SoapServer::handle() reads the request body through SG() directly. A body
+# another request closed while this one was parked is not found there on resume.
+hooksdb/test_soapserver_after_parked_body_closed | POST | -H "Content-Type: text/xml" -H "Content-Encoding: x-oxphp-unknown" -d "<probe/>" | |
+
 # After everything else, because the first of these retires the worker. A
 # persistent connection belongs to the thread that opened it, and a thread that
 # exits has to close it on the way out: PHP closes them only at process shutdown,
