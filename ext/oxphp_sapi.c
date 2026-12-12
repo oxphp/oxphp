@@ -7996,6 +7996,10 @@ static void oxphp_filter_checks_restore(void)
  * request, and two parses a Fiber switch interleaved would not end in the order
  * they began.
  *
+ * In every mode the call first lets go of a claim on a body that has been
+ * closed (oxphp_forget_closed_body()), which SG() can go on naming: the parse
+ * reads what SG() names when its reader refuses the body for post_max_size.
+ *
  * Outside a request fiber it does not supersede: the classic mode and the CLI
  * have a request shutdown of their own, and an async task has no body.
  * That shutdown closes every body with the resource list but unlinks the files
@@ -8070,6 +8074,7 @@ static ZEND_NAMED_FUNCTION(oxphp_guarded_request_parse_body)
     zend_fiber_switch_block();
     oxphp_body_parse_enter(&parse);
     zend_try {
+        oxphp_forget_closed_body();
         if (in_request) {
             oxphp_supersede_request_body_parse();
         } else {
@@ -8162,8 +8167,12 @@ static ZEND_NAMED_FUNCTION(oxphp_fclose_hooked)
         return;
     }
 
+    /* An enclosing stream whose resource is closed is being closed itself,
+     * and is closing this one: the call is fclose()'s own to answer. */
     php_stream *enclosing = stream->enclosing_stream;
-    php_stream *target = enclosing != NULL && enclosing->res != NULL ? enclosing : stream;
+    php_stream *target = enclosing != NULL && enclosing->res != NULL && enclosing->res->ptr != NULL
+                             ? enclosing
+                             : stream;
     if (oxphp_body_parse_holds(target)) {
         php_error_docref(NULL, E_WARNING, "Cannot close the request body while it is being parsed");
         RETURN_FALSE;

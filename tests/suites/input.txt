@@ -26,6 +26,7 @@ input/test_request_parse_body_bailout_leaves_parse_usable >> ?sighting=2
 # fclose() or gzclose() of the memory stream inside a php://temp closes the temp stream.
 input/test_temp_inner_stream_fclose
 input/test_temp_inner_stream_fclose >> ?via=gzclose
+input/test_temp_inner_stream_fclose >> ?via=flush
 
 # The request body closed from the script: php://input opened after the close
 # reads a body of its own, and one opened before reads nothing more.
@@ -46,3 +47,11 @@ input/test_request_body_close_refused_while_parsed >> ?route=nested | PUT | -H "
 # again — from a shutdown function of the same request.
 input/test_body_closes_after_parse_fatal >> ?sighting=1 | PUT | -H "Transfer-Encoding: chunked" -H "Content-Type: application/x-www-form-urlencoded" --data-binary "$(printf 'a=%020000d' 0)" | 500 |
 input/test_body_closes_after_parse_fatal >> ?sighting=2
+
+# The end of a request closes the body before a stream opened earlier, and a
+# filter's onClose() on that stream finds no body: through a php://input it
+# opens or a request_parse_body() call. Pairs, in order.
+input/test_body_freed_before_filter_close >> ?sighting=1&route=open | PUT | -H "Content-Type: application/x-www-form-urlencoded" --data-binary "a=1&b=2" | |
+input/test_body_freed_before_filter_close >> ?sighting=2&route=open
+input/test_body_freed_before_filter_close >> ?sighting=1&route=parse | PUT | -H "Content-Type: application/x-www-form-urlencoded" --data-binary "a=1&b=2" | |
+input/test_body_freed_before_filter_close >> ?sighting=2&route=parse
