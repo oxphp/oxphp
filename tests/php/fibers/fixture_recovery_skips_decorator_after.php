@@ -2,8 +2,8 @@
 
 declare(strict_types=1);
 
-// Inner request for fibers/test_recovery_after_handler_holds_the_worker
-// (?case=sleep) and fibers/test_recovery_after_handler_throw_keeps_the_worker
+// Inner request for fibers/test_recovery_skips_a_decorators_sleeping_after
+// (?case=sleep) and fibers/test_recovery_skips_a_decorators_throwing_after
 // (?case=throw).
 //
 // A decorated function fatals. The fatal leaves the decorated call open, and

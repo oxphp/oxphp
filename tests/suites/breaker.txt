@@ -334,3 +334,15 @@ breaker/test_breaker_fatal_dropping_an_exception_between_slices >> /tests/fibers
 log ~oxphp: OxphpDroppedExceptionWithFatalDestructor: thrown by the holder's save handler destructor [resume] in
 log ~oxphp: OxphpDroppedExceptionWithFatalDestructor: thrown by the holder's save handler destructor [admission] in
 log ~oxphp: worker 0: a fatal error ended the drop of an exception thrown where no request or task was running to catch it
+
+# A stream whose client left, then a throw from its shutdown function, then a
+# write from its save handler as the session is written. The throw is reported
+# as a fatal error with no bailout behind it, an application outcome; the write
+# is the client leaving.
+# Neither counts, and the report must not make the write read as a fatal. The
+# probe ahead of the block completes, so the run starts from zero.
+breaker/test_breaker_abort_stream_shutdown_throw_baseline
+breaker/test_breaker_abort_stream_shutdown_throw | GET | --max-time 1.5 | 0 |
+breaker/test_breaker_abort_stream_shutdown_throw | GET | --max-time 1.5 | 0 |
+breaker/test_breaker_abort_stream_shutdown_throw | GET | --max-time 1.5 | 0 |
+breaker/test_breaker_abort_stream_shutdown_throw_neutral

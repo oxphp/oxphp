@@ -139,10 +139,15 @@ static __thread oxphp_bailout_site oxphp_bailout_frame = {NULL, NULL};
 typedef void (*oxphp_error_cb_t)(int type, zend_string *file, const uint32_t line, zend_string *message);
 static oxphp_error_cb_t oxphp_next_error_cb = NULL;
 
-/* The error types that end in a bailout. E_RECOVERABLE_ERROR is not one of
- * them — it throws — and recording a frame no bailout follows would leave a
- * stale pointer for the next fatal to walk. */
-#define OXPHP_BAILOUT_ERROR_TYPES (E_ERROR | E_CORE_ERROR | E_COMPILE_ERROR | E_USER_ERROR | E_PARSE)
+/* The error types php_error_cb() answers with a bailout once a report of one
+ * reaches the error callback. E_RECOVERABLE_ERROR is one of them; a user error
+ * handler that handles one keeps it from reaching the callback at all. A report
+ * carrying E_DONT_BAIL is not one php_error_cb() bails out on, and is not
+ * counted as one (see oxphp_bailout_frame_cb()).
+ * SYNC: php-src/main/main.c php_error_cb() "Bail out if we can't recover";
+ *       php-src/Zend/zend.c zend_error_impl() */
+#define OXPHP_BAILOUT_ERROR_TYPES \
+    (E_ERROR | E_CORE_ERROR | E_COMPILE_ERROR | E_USER_ERROR | E_PARSE | E_RECOVERABLE_ERROR)
 
 /* A fatal of those types was reported without E_DONT_BAIL — one the engine
  * answers with a bailout of its own, flagging every live object on the thread as
@@ -599,10 +604,25 @@ static void oxphp_bailout_frame_cb(int type, zend_string *file, const uint32_t l
     if (zend_alloc_in_memory_limit_error_reporting()) {
         oxphp_heap_past_limit = true;
     }
-    if (type & OXPHP_BAILOUT_ERROR_TYPES) {
-        if (!(type & E_DONT_BAIL)) {
-            oxphp_fatal_bailed = true;
+    /* A report with E_DONT_BAIL is the uncaught-exception report, an application
+     * outcome rather than a fatal of the engine's, and not counted as one. With
+     * a frame current no bailout follows it, and its frame is not recorded: a
+     * later bailout that records none — a write cancelled outside a request
+     * fiber — would walk it. With none, the throw is usually about to bail out
+     * by itself (zend_throw_exception_internal()), and the empty record keeps
+     * the recovery from that bailout off any frame a bailout swallowed earlier
+     * recorded. Not always: a suspended Fiber destroyed with no frame reports
+     * the throw it ended on and returns, and the steps whose frame such a report
+     * could hide hold theirs across it.
+     * SYNC: php-src/Zend/zend_exceptions.c zend_exception_error(),
+     *       zend_throw_exception_internal();
+     *       php-src/Zend/zend_fibers.c zend_fiber_object_destroy() */
+    if ((type & OXPHP_BAILOUT_ERROR_TYPES) && (type & E_DONT_BAIL)) {
+        if (EG(current_execute_data) == NULL) {
+            oxphp_record_bailout_frame();
         }
+    } else if (type & OXPHP_BAILOUT_ERROR_TYPES) {
+        oxphp_fatal_bailed = true;
         oxphp_record_bailout_frame();
         /* And that this request had a fatal at all, which is the one thing the
          * cancellation mark on the write path cannot work out for itself: the
@@ -794,9 +814,52 @@ void oxphp_fiber_record_cancel_bailout_frame(void) {
  * been raised in the recovery: displaying that fatal is a write too, and a
  * write that returns lets the engine go on to flag every object alive on the
  * thread as destructed, the requests multiplexed beside this one included,
- * where one that bails out stops it short of that. */
+ * where one that bails out stops it short of that.
+ *
+ * Nor for longer than OXPHP_RECOVERY_WRITE_GRACE_NS after the first write it
+ * dropped. The writes go nowhere, so a finite tail — closing a document, a last
+ * event, an output handler's flush — is over in far less. What outlasts it is a
+ * loop whose only exit is a failed write, an endless event loop or fpassthru()
+ * of an upstream that does not end, and with parking held off for the whole
+ * recovery and no time limit on a stream that asked for none, it would hold the
+ * thread and every request on it until the server is stopped. Counted from the
+ * first dropped write, so the work a destructor does before it writes is not
+ * charged to it. Past it the write ends the step it is made in, as it would
+ * outside a recovery — with an exception pending too: fpassthru() of a stream
+ * that does not end goes on writing under the throw of an output handler, and
+ * nothing in its loop looks at the slot. The exception such a bailout carries
+ * out of the step is left to the drop after it (oxphp_recovery_drop_raised()).
+ * SYNC: php-src/main/streams/streams.c _php_stream_passthru() */
+#define OXPHP_RECOVERY_WRITE_GRACE_NS (1000LL * 1000 * 1000)
+
+/* When the recovery the thread is in first dropped a write; 0 before that. */
+static __thread int64_t oxphp_recovery_writes_since_ns = 0;
+
 bool oxphp_fiber_recovery_absorbs_writes(void) {
-    return oxphp_recovery_depth > 0 && !oxphp_fatal_bailed;
+    if (oxphp_recovery_depth == 0 || oxphp_fatal_bailed) {
+        return false;
+    }
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    const int64_t now_ns = (int64_t) ts.tv_sec * 1000000000 + ts.tv_nsec;
+    if (oxphp_recovery_writes_since_ns == 0) {
+        oxphp_recovery_writes_since_ns = now_ns;
+    }
+    return now_ns - oxphp_recovery_writes_since_ns < OXPHP_RECOVERY_WRITE_GRACE_NS;
+}
+
+/* Server messages go to the SAPI's logger, which is the server log, rather than
+ * through php_log_err(). With error_log naming a file, that one writes the line
+ * only there, and builds it with emalloc first — which on a path past a bailout,
+ * with the failed request's memory still held, can run past memory_limit again
+ * and bail out of code that has not finished its own cleanup; and it leaves
+ * PG(in_error_log) up when it does, which silences every later line PHP logs
+ * on the thread.
+ * SYNC: php-src/main/main.c php_log_err_with_severity() */
+void oxphp_log_server(const char *line) {
+    if (sapi_module.log_message != NULL) {
+        sapi_module.log_message(line, LOG_NOTICE);
+    }
 }
 
 static void oxphp_exec_timer_minit(void);
@@ -1817,11 +1880,65 @@ static bool oxphp_gc_put_guard_back(bool protect) {
  * keeps the guard up. */
 static void oxphp_gc_unprotect_after_bailout(bool protect) {
     if (!oxphp_gc_put_guard_back(protect)) {
-        php_log_err("oxphp: a fatal interrupted a cycle collection — the "
-                    "collector cannot be restarted in this process, so this "
-                    "worker is retiring and the pool will replace it");
+        oxphp_log_server("oxphp: a fatal interrupted a cycle collection — the "
+                         "collector cannot be restarted in this process, so this "
+                         "worker is retiring and the pool will replace it");
         oxphp_bridge_schedule_exit();
     }
+}
+
+/* The slot and the stack set_exception_handler() pushes onto belong to the
+ * thread, and a worker never resets them, so what is installed is whatever the
+ * last request to call set_exception_handler() left — often not the request a
+ * bailout is ending. The engine hands a throw made with no frame beneath it to
+ * that handler, which would run another request's code inside this one and write
+ * into this one's response, and after a bailout there is no frame. So for the
+ * user code run after one, both are taken off the thread and kept here, and the
+ * engine finds no handler to call: it reports such a throw as uncaught.
+ *
+ * Only the call is held off. set_exception_handler() and the functions beside it
+ * act on what is kept here while it is (oxphp_exception_handler_state()), so a
+ * request that takes its handler off in a destructor still takes it off when a
+ * fatal is what runs that destructor.
+ * SYNC: php-src/Zend/zend_exceptions.c zend_throw_exception_internal() */
+static __thread bool oxphp_exception_handler_hidden = false;
+static __thread zval oxphp_hidden_exception_handler;
+static __thread zend_stack oxphp_hidden_exception_handlers;
+
+/* True if this call hid the handler, for oxphp_exception_handler_show(); false
+ * where it was hidden already, by a caller that shows it when it is done. */
+static bool oxphp_exception_handler_hide(void) {
+    if (oxphp_exception_handler_hidden) {
+        return false;
+    }
+    ZVAL_COPY_VALUE(&oxphp_hidden_exception_handler, &EG(user_exception_handler));
+    ZVAL_UNDEF(&EG(user_exception_handler));
+    oxphp_hidden_exception_handlers = EG(user_exception_handlers);
+    zend_stack_init(&EG(user_exception_handlers), sizeof(zval));
+    oxphp_exception_handler_hidden = true;
+    return true;
+}
+
+static void oxphp_exception_handler_show(bool hid) {
+    if (!hid) {
+        return;
+    }
+    /* Only the engine's own handler call writes them otherwise, and it does not
+     * run while the slot is empty. */
+    ZEND_ASSERT(Z_ISUNDEF(EG(user_exception_handler)));
+    ZEND_ASSERT(zend_stack_is_empty(&EG(user_exception_handlers)));
+    ZVAL_COPY_VALUE(&EG(user_exception_handler), &oxphp_hidden_exception_handler);
+    EG(user_exception_handlers) = oxphp_hidden_exception_handlers;
+    oxphp_exception_handler_hidden = false;
+}
+
+bool oxphp_exception_handler_state(zval **slot, zend_stack **stack) {
+    if (!oxphp_exception_handler_hidden) {
+        return false;
+    }
+    *slot = &oxphp_hidden_exception_handler;
+    *stack = &oxphp_hidden_exception_handlers;
+    return true;
 }
 
 /* Drop an exception a step of the recovery left standing, unless it is the one
@@ -1841,11 +1958,25 @@ static void oxphp_gc_unprotect_after_bailout(bool protect) {
  * standing, it would refuse every call into user code the next step makes, the
  * onClose() of a stream filter or the stream_close() of a stream wrapper on a
  * stream the release closes, say. Forgetting it loses nothing: the error has
- * been reported by then, through the error callback. */
+ * been reported by then, through the error callback.
+ *
+ * And drained again when a bailout out of the drain leaves one standing. A
+ * fatal's report takes a pending exception out of the slot on its way, but a
+ * write past the grace (see oxphp_fiber_recovery_absorbs_writes()) bails out
+ * with whatever the destructor making it had thrown still there. Bounded as the
+ * drain is, since every turn runs a destructor that can do it again; one left
+ * past the ceiling is the caller's to meet (see the end of oxphp_recover()).
+ * SYNC: php-src/Zend/zend.c zend_error_zstr_at() */
 static void oxphp_recovery_drop_raised(const oxphp_vm_stack_mark *mark,
                                        const zend_object *ex_on_entry) {
     oxphp_recovery_put_back(mark);
-    if (EG(exception) && EG(exception) != ex_on_entry) {
+    for (unsigned turn = 0; EG(exception) && EG(exception) != ex_on_entry; turn++) {
+        if (UNEXPECTED(turn == OXPHP_EXCEPTION_DRAIN_LIMIT)) {
+            oxphp_log_server("oxphp: a bailout out of an exception's destructor left "
+                             "another exception standing on every attempt to drop it — "
+                             "the last one is left standing");
+            break;
+        }
         zend_try {
             oxphp_discard_pending_exception();
         } zend_end_try();
@@ -2017,52 +2148,41 @@ static void oxphp_recover(const oxphp_vm_stack_mark *mark, bool discard_pending)
      * would also make Fiber::start() throw in user code whose client runs on
      * fibers; a suspend of the request's own fiber is refused by the scheduler.
      *
-     * No exception handler. The slot and the stack set_exception_handler() pushes
-     * onto belong to the thread and a worker never resets them, so what is
-     * installed is whatever the last request to call set_exception_handler()
-     * left — often not this one. A throw made here with no frame beneath it is
-     * handed to that handler, which would run another request's code inside this
-     * one and write into this one's response. Hidden, it is reported as an
-     * uncaught exception, and ends the step it was raised in.
-     * SYNC: php-src/Zend/zend_exceptions.c zend_throw_exception_internal()
-     *
-     * And no failure of the request's own from a throw here. With nothing to
-     * catch it the engine reports such a throw as an uncaught exception, an
-     * E_ERROR — which raises fatal_reported, and that flag is what turns the claim
-     * a cancelled write leaves into a failure the breaker counts. The request's
-     * outcome was decided before this ran, and a destructor's throw is an
-     * application outcome wherever it happens, so the flag is put back. Not after
-     * a fatal, though: that report goes out without E_DONT_BAIL, and unless
-     * displaying it is the write that ends it first, the engine answers it with
-     * a bailout of its own. That is a fatal like any other, and the client
-     * having left first does not undo it, so a fatal raised in here stands and
-     * the request is filed as one — even one whose display got no further, as a
+     * No exception handler: see oxphp_exception_handler_hide(). A throw made
+     * here with no frame beneath it is reported as an uncaught exception, and
+     * most such throws then end the step they were raised in. A fatal raised in
+     * here stands, and the
+     * request is filed as one — even one whose display got no further, as a
      * fatal after a cancelled write is everywhere else. */
     oxphp_park_blocked++;
     oxphp_recovery_depth++;
 
-    zval saved_handler;
-    ZVAL_COPY_VALUE(&saved_handler, &EG(user_exception_handler));
-    ZVAL_UNDEF(&EG(user_exception_handler));
-    zend_stack saved_handlers = EG(user_exception_handlers);
-    zend_stack_init(&EG(user_exception_handlers), sizeof(zval));
+    const bool hid_handler = oxphp_exception_handler_hide();
 
-    oxphp_request_fiber *fiber = oxphp_current_fiber;
-    bool fatal_reported = fiber != NULL && fiber->fatal_reported;
     bool outer_fatal_bailed = oxphp_fatal_bailed;
     oxphp_fatal_bailed = false;
 
     if (discard_pending) {
-        zend_try {
-            oxphp_discard_pending_exception();
-        } zend_end_try();
-        oxphp_recovery_put_back(mark);
+        /* The frame the request fataled on, held across the drop as across the
+         * observer walk below, for the same reason: a fatal in the destructor of
+         * what is dropped records a frame of its own, with nothing beneath it,
+         * and the release would start there instead. Kept only when there was
+         * one: a recovery entered with none walks the destructor's frames, which
+         * are above the mark. */
+        oxphp_bailout_site bailout_frame = oxphp_bailout_frame;
+        oxphp_recovery_drop_raised(mark, NULL);
+        if (bailout_frame.frame != NULL) {
+            oxphp_bailout_frame = bailout_frame;
+        }
     }
 
     /* The caller's exception, held for the length of the recovery: the steps
      * below tell a raised one from it by address, and an address is a name only
      * while the object it names is alive — userland that drops this one and
-     * throws another can be handed the same address back. */
+     * throws another can be handed the same address back. None for a caller
+     * that asked for the exception to be dropped, once the drop above has ended
+     * it; one the drop could not end is taken for the caller's, like one it
+     * came in with. */
     zend_object *ex_on_entry = EG(exception);
     if (ex_on_entry != NULL) {
         GC_ADDREF(ex_on_entry);
@@ -2166,9 +2286,9 @@ static void oxphp_recover(const oxphp_vm_stack_mark *mark, bool discard_pending)
      * What userland throws inside the walk is reported where it is thrown, not
      * left standing: the calls the walk makes run with no current frame beneath
      * them. The drop after it can still meet an Error the engine raised in C
-     * and returned with, or what a reported throw's __toString() threw:
-     * zend_exception_error() reports that one and leaves it in the slot before
-     * the bailout (8.4.27, 8.5.12). */
+     * and returned with. Not what a reported throw's __toString() throws: with
+     * no frame, that is reported in its turn and bailed out of with the slot
+     * empty (zend_throw_exception_internal(), 8.4.28, 8.5.13). */
     /* See the comment on this function. Left up when the bailout interrupted
      * a collection: the end of this function retires the worker for it. */
     bool collects_on_its_own = oxphp_gc_put_guard_back(false) && gc_enable(false);
@@ -2208,63 +2328,41 @@ static void oxphp_recover(const oxphp_vm_stack_mark *mark, bool discard_pending)
          * and looping on that would hand a handler that fatals every time the
          * power to keep this function from returning. An observer left thinking
          * a call is still open is a wrong number; a frame still named here is a
-         * pointer into the stack the next request runs on. */
+         * pointer into the stack the next request runs on.
+         *
+         * The drop goes before the emptying: it is the last userland this
+         * function runs, and a fatal in a destructor it runs leaves a head of
+         * its own. */
         zend_try {
             zend_observer_fcall_end_all();
         } zend_end_try();
+        oxphp_recovery_drop_raised(mark, ex_on_entry);
         EG(current_observed_frame) = NULL;
         oxphp_decorator_frames_abandon();
-        oxphp_recovery_drop_raised(mark, ex_on_entry);
     }
 
-    /* The caller's exception back to the reference count it came in with. Gone
-     * from the slot means a step consumed it — chained it under one it then
-     * dropped, or reported it — and the reference held here can be the last;
-     * its destructor then runs under the same protection as the steps above. */
+    /* The caller's exception back where it came in. The last drop above leaves
+     * the slot holding it, or empty because a step took it out: chained it
+     * under one that step then dropped, lost it with a C local that a bailout
+     * took — zend_objects_destroy_object() keeps a pending exception in one
+     * while it runs a destructor (8.4.27, 8.5.12) — or had the engine report it
+     * on the way into a fatal raised while it stood there, which the caller
+     * then reports a second time. Either way it is still the caller's, and the
+     * reference held here goes into the slot; a lost one stays counted, and the
+     * object is kept. Over another exception only where the drop could not end
+     * that one, which is left to leak: released here, outside every guard, it
+     * could run a destructor.
+     * SYNC: php-src/Zend/zend.c zend_error_zstr_at() */
     if (ex_on_entry != NULL) {
         if (EG(exception) == ex_on_entry) {
             GC_DELREF(ex_on_entry);
         } else {
-            zend_try {
-                OBJ_RELEASE(ex_on_entry);
-            } zend_end_try();
-            oxphp_recovery_put_back(mark);
+            EG(exception) = ex_on_entry;
         }
     }
 
-    /* Whatever the userland above installed as an exception handler is
-     * released before the thread's own goes back — with the slot still empty, so
-     * that a destructor throwing on the way is reported rather than handed to
-     * anything. A bailout out of one leaks the rest, as does whatever such a
-     * destructor installs in its turn; the thread's handler is put back either
-     * way. */
-    {
-        zval left;
-        ZVAL_COPY_VALUE(&left, &EG(user_exception_handler));
-        ZVAL_UNDEF(&EG(user_exception_handler));
-        zend_stack left_handlers = EG(user_exception_handlers);
-        zend_stack_init(&EG(user_exception_handlers), sizeof(zval));
-        zend_try {
-            zval_ptr_dtor(&left);
-            zend_stack_clean(&left_handlers, (void (*)(void *)) ZVAL_PTR_DTOR, true);
-        } zend_end_try();
-        ZVAL_COPY_VALUE(&EG(user_exception_handler), &saved_handler);
-        EG(user_exception_handlers) = saved_handlers;
-    }
+    oxphp_exception_handler_show(hid_handler);
 
-    /* The observer chain once more, for the two releases above, which come after
-     * the walk that closes it: a fatal in what they release leaves its frames on
-     * the chain, above the mark. Their ends are dropped rather than run, which
-     * would be one more round of userland with nothing after it to close what
-     * that round leaves. */
-    if (ZEND_OBSERVER_ENABLED) {
-        EG(current_observed_frame) = NULL;
-        oxphp_decorator_frames_abandon();
-    }
-
-    if (fiber != NULL && !oxphp_fatal_bailed) {
-        fiber->fatal_reported = fatal_reported;
-    }
     /* A fatal in here is one inside the recovery this one is nested in too. */
     oxphp_fatal_bailed = outer_fatal_bailed || oxphp_fatal_bailed;
 
@@ -2293,6 +2391,7 @@ static void oxphp_recover(const oxphp_vm_stack_mark *mark, bool discard_pending)
      * Not in a nested recovery: the one it is nested in has steps left. */
     if (oxphp_recovery_depth == 1) {
         oxphp_destructed_snapshot_restore();
+        oxphp_recovery_writes_since_ns = 0;
     }
 
     oxphp_recovery_depth--;
@@ -2380,9 +2479,9 @@ void oxphp_discard_pending_exception(void) {
             EG(exception) = NULL;
             GC_ADD_FLAGS(stuck, IS_OBJ_DESTRUCTOR_CALLED);
             OBJ_RELEASE(stuck);
-            php_log_err("oxphp: an exception destructor threw again on every "
-                        "attempt to discard it — the last one was dropped "
-                        "without running its destructor");
+            oxphp_log_server("oxphp: an exception destructor threw again on every "
+                             "attempt to discard it — the last one was dropped "
+                             "without running its destructor");
             return;
         }
         zend_clear_exception();
@@ -2546,7 +2645,8 @@ bool oxphp_serve_loop_collect_cycles(void) {
 
 /* The two steps of oxphp_serve_loop_window below that run userland only
  * through the destructors of what they release, each with the recovery that
- * function gives a fatal. False: a fatal got in the way. */
+ * function gives a fatal. False: a fatal got in the way. The recovery drops
+ * what the bailout left in the slot too: the caller asked for it to be empty. */
 static bool oxphp_serve_loop_drop_exception(oxphp_vm_stack_mark *mark) {
     bool completed = true;
     if (EG(exception)) {
@@ -2555,10 +2655,21 @@ static bool oxphp_serve_loop_drop_exception(oxphp_vm_stack_mark *mark) {
             oxphp_discard_pending_exception();
         } zend_catch {
             completed = false;
-            oxphp_recover_from_bailout(mark);
+            oxphp_recover(mark, true);
         } zend_end_try();
     }
     return completed;
+}
+
+/* For the reset a worker runs on its own stack before the next request, where
+ * a bailout has nothing to land on but the serve loop's caller. */
+void oxphp_serve_loop_discard_exception(void) {
+    if (EXPECTED(EG(exception) == NULL)) {
+        return;
+    }
+    oxphp_vm_stack_mark mark;
+    oxphp_vm_stack_save(&mark);
+    oxphp_serve_loop_drop_exception(&mark);
 }
 
 /* Give up the output handlers standing on the thread, the way
@@ -4810,15 +4921,12 @@ static void oxphp_ini_quiet_begin(oxphp_ini_quiet *q) {
 
 /* Say that a directive would not move, where an operator will look: the
  * documented consequence of a refusal is a value in the wrong place, and the
- * handler that refused may have said nothing. Through PHP's error log rather
- * than as a report, so the level held down above does not swallow it.
- *
- * SYNC: php-src/main/main.c php_log_err_with_severity() */
+ * handler that refused may have said nothing. Through the server log rather
+ * than as a report, so the level held down above does not swallow it. */
 static void oxphp_ini_log_refusal(const zend_string *name, const char *what) {
-    char *line;
-    zend_spprintf(&line, 0, "oxphp: ini directive %s %s", ZSTR_VAL(name), what);
-    php_log_err(line);
-    efree(line);
+    char line[512];
+    snprintf(line, sizeof(line), "oxphp: ini directive %s %s", ZSTR_VAL(name), what);
+    oxphp_log_server(line);
 }
 
 static inline void oxphp_ini_quiet_hold(void) {
@@ -5004,8 +5112,8 @@ static bool oxphp_ini_take_entry(zend_ini_entry *entry, oxphp_ini_pass *pass) {
  * collector: the loop ends on its next turn, and the requests still in flight
  * on the worker are ended as on any other scheduled exit. */
 static void oxphp_ini_retire_after_bailout(void) {
-    php_log_err("oxphp: a bailout interrupted moving a request's ini directives — "
-                "this worker is retiring and the pool will replace it");
+    oxphp_log_server("oxphp: a bailout interrupted moving a request's ini directives — "
+                     "this worker is retiring and the pool will replace it");
     oxphp_bridge_schedule_exit();
 }
 
@@ -5439,8 +5547,8 @@ static oxphp_cwd_outcome oxphp_cwd_call_chdir(const char *dir) {
         /* Not zend_vm_stack_free_call_frame(): it puts the top back on the page
          * current now, which need not be the frame's. */
         oxphp_vm_stack_rewind(&mark);
-        php_log_err("oxphp: a bailout interrupted moving a request's working directory — "
-                    "this worker is retiring and the pool will replace it");
+        oxphp_log_server("oxphp: a bailout interrupted moving a request's working directory — "
+                         "this worker is retiring and the pool will replace it");
         oxphp_bridge_schedule_exit();
         return OXPHP_CWD_BAILED;
     }
@@ -6746,11 +6854,11 @@ static void oxphp_reset_filter_input_storage(void) {
          * is not its own, which is the leak the reset exists to close, but the
          * frame holding the slot does not come back to freed memory. Not bumping
          * the generation keeps the resume side consistent with that choice. */
-        php_log_err("oxphp: ext/filter input storage still had a reader when a request "
-                    "started — a fiber parked inside filter_input_array() while fiber "
-                    "switching was blocked, which no suspend point should allow. The "
-                    "storage is left alone, so this request may read another request's "
-                    "query values, cookies or body fields through filter_input()");
+        oxphp_log_server("oxphp: ext/filter input storage still had a reader when a request "
+                         "started — a fiber parked inside filter_input_array() while fiber "
+                         "switching was blocked, which no suspend point should allow. The "
+                         "storage is left alone, so this request may read another request's "
+                         "query values, cookies or body fields through filter_input()");
         return;
     }
 
@@ -7746,6 +7854,22 @@ static void oxphp_forget_current_io_names(void) {
     }
 }
 
+/* What each step of oxphp_session_release_request_state() puts back when it
+ * bails out; the function's head says why each. */
+static void oxphp_session_release_caught(zend_fiber *active_fiber,
+                                         const oxphp_call_cells_mark *cells,
+                                         volatile bool *hid_handler,
+                                         volatile oxphp_bailout_site *held) {
+    oxphp_forget_current_io_names();
+    EG(active_fiber) = active_fiber;
+    oxphp_call_cells_return_to(cells);
+    *hid_handler = oxphp_exception_handler_hide() || *hid_handler;
+    if (held->frame == NULL) {
+        held->context = oxphp_bailout_frame.context;
+        held->frame = oxphp_bailout_frame.frame;
+    }
+}
+
 void oxphp_session_release_request_state(void) {
     /* Put back in every arm below. A bailout forwarded out of a fiber the save
      * handler started clears the engine's current fiber (zend_fiber_switch_to,
@@ -7757,6 +7881,21 @@ void oxphp_session_release_request_state(void) {
     zend_fiber *active_fiber = EG(active_fiber);
     oxphp_call_cells_mark cells;
     oxphp_call_cells_note(&cells);
+    /* And the thread's exception handler hidden from the first bailout on, for
+     * the steps after it: the bailout cleared the current frame, so a throw in
+     * a destructor one of them runs would be handed to whatever handler the
+     * thread holds — see oxphp_exception_handler_hide(). Shown again at the
+     * end, so nothing between the first catch and there may bail out: the one
+     * allocation the steps make outside a zend_try, the name of $_SESSION, is
+     * made here, before any of them. */
+    volatile bool hid_handler = false;
+    /* And the frame that first bailout left from, for the recovery the caller
+     * runs to give back what the save handler abandoned there. A throw with no
+     * frame in a later step is reported uncaught with the handler hidden, and
+     * the report records an empty frame over it. Kept only when there was one,
+     * as the discard step of oxphp_recover() keeps its. */
+    volatile oxphp_bailout_site held = {NULL, NULL};
+    zend_string *session_var_name = ZSTR_INIT_LITERAL("_SESSION", 0);
 
     /* The write first, and always, the way every other SAPI ends a request:
      * php_session_flush(1) both saves the data and closes the save handler, and
@@ -7766,9 +7905,7 @@ void oxphp_session_release_request_state(void) {
         zend_try {
             php_session_flush(1);
         } zend_catch {
-            oxphp_forget_current_io_names();
-            EG(active_fiber) = active_fiber;
-            oxphp_call_cells_return_to(&cells);
+            oxphp_session_release_caught(active_fiber, &cells, &hid_handler, &held);
         } zend_end_try();
     }
     /* Guarded, where upstream leaves it bare. Upstream reaches this after the
@@ -7782,9 +7919,7 @@ void oxphp_session_release_request_state(void) {
         zend_try {
             zval_ptr_dtor(&PS(http_session_vars));
         } zend_catch {
-            oxphp_forget_current_io_names();
-            EG(active_fiber) = active_fiber;
-            oxphp_call_cells_return_to(&cells);
+            oxphp_session_release_caught(active_fiber, &cells, &hid_handler, &held);
         } zend_end_try();
         ZVAL_UNDEF(&PS(http_session_vars));
     }
@@ -7803,9 +7938,7 @@ void oxphp_session_release_request_state(void) {
         zend_try {
             PS(mod)->s_close(&PS(mod_data));
         } zend_catch {
-            oxphp_forget_current_io_names();
-            EG(active_fiber) = active_fiber;
-            oxphp_call_cells_return_to(&cells);
+            oxphp_session_release_caught(active_fiber, &cells, &hid_handler, &held);
         } zend_end_try();
     }
     /* What the close leaves behind when it bails out, or when the handler
@@ -7872,13 +8005,10 @@ void oxphp_session_release_request_state(void) {
      * looks at any cookie.
      *
      * Last, because the array it names is the one the write above serialises, and
-     * this is the drop of its final reference. Under zend_try not because a
-     * destructor is expected here — the objects a request left in the session
-     * have already been destructed by the time a release runs, and the drop of
-     * the module's own reference above is unguarded for that reason — but
-     * because this is the one step with no counterpart in the upstream
-     * teardown, and because the two statements after it have to run whatever
-     * this one does.
+     * this is the drop of its final reference. Under zend_try because that drop
+     * runs the destructors of the objects a request left in the session, which
+     * a worker has not destructed by then, and because the two statements after
+     * it have to run whatever this one does.
      *
      * And hence zend_delete_global_variable() rather than the delete by key: the
      * two are the same hash delete, but on an INDIRECT bucket only this one
@@ -7889,23 +8019,26 @@ void oxphp_session_release_request_state(void) {
      * how the symbol table was built rather than of anything here, so the
      * question is left to the call that is right either way.
      *
-     * The name is built outside the zend_try and released after it, where a
-     * bailout lands, so neither outcome leaks it.
+     * The name is built at the top, outside every zend_try, and released after
+     * this one, where a bailout lands, so neither outcome leaks it.
      *
      * What a save handler leaves in EG(exception) is reported by the fiber
      * loop when it is the caller, and cleared by the step that follows the
      * call in the other two; PG(last_error_*) is reset for each request as it
      * starts.
      * SYNC: php-src/Zend/zend_hash.c zend_hash_del_ind() vs zend_hash_str_del_ind() */
-    zend_string *session_var_name = ZSTR_INIT_LITERAL("_SESSION", 0);
     zend_try {
         zend_delete_global_variable(session_var_name);
     } zend_catch {
-        oxphp_forget_current_io_names();
-        EG(active_fiber) = active_fiber;
-        oxphp_call_cells_return_to(&cells);
+        oxphp_session_release_caught(active_fiber, &cells, &hid_handler, &held);
     } zend_end_try();
     zend_string_release(session_var_name);
+
+    if (held.frame != NULL) {
+        oxphp_bailout_frame.context = held.context;
+        oxphp_bailout_frame.frame = held.frame;
+    }
+    oxphp_exception_handler_show(hid_handler);
 
     /* The write and the handler close above run PHP, each behind a zend_try, and
      * a zend_try swallows a bailout without undoing what raising it set: the
@@ -10067,8 +10200,8 @@ static uint32_t oxphp_io_collect_ready(oxphp_fiber_scheduler *sched,
              * true when two workers notice together. */
             static atomic_bool reported = false;
             if (!atomic_exchange(&reported, true)) {
-                php_log_err("oxphp: waiting on parked socket descriptors failed; hooked "
-                            "reads fall back to blocking the worker thread until it recovers");
+                oxphp_log_server("oxphp: waiting on parked socket descriptors failed; hooked "
+                                 "reads fall back to blocking the worker thread until it recovers");
             }
             for (oxphp_request_fiber *fiber = sched->fibers_head; fiber;
                  fiber = fiber->next) {
@@ -11160,7 +11293,7 @@ void oxphp_async_sched_release(int64_t fiber_id) {
         snprintf(msg, sizeof(msg),
                  "oxphp: async task fiber %llu is still suspended — not recycling it",
                  (unsigned long long)fiber->fiber_id);
-        php_log_err(msg);
+        oxphp_log_server(msg);
         return;
     }
 

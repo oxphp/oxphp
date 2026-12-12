@@ -1598,8 +1598,8 @@ ZEND_METHOD(OxPHP_Http_UploadedFile, type) {
         if (!zend_hash_str_exists(EG(function_table), ZEND_STRL("mime_content_type"))) {
             static atomic_flag logged = ATOMIC_FLAG_INIT;
             if (!atomic_flag_test_and_set(&logged)) {
-                php_log_err("oxphp: mime_content_type() is not available (ext/fileinfo is "
-                            "not loaded or the function is disabled); "
+                oxphp_log_server("oxphp: mime_content_type() is not available (ext/fileinfo is "
+                                 "not loaded or the function is disabled); "
                             "OxPHP\\Http\\UploadedFile::type() returns "
                             "application/octet-stream without detecting the type");
             }
@@ -2766,7 +2766,7 @@ static void oxphp_stream_claim_refused_log(int fd, const char *why)
      * descriptor and the reason — a short literal at every caller — add to it. */
     char msg[sizeof(OXPHP_STREAM_CLAIM_REFUSED_LOG) + 256];
     snprintf(msg, sizeof(msg), OXPHP_STREAM_CLAIM_REFUSED_LOG, fd, why);
-    php_log_err(msg);
+    oxphp_log_server(msg);
 }
 
 /* Whether the operation was going to wait at all. One that was not must not be
@@ -2902,8 +2902,8 @@ static oxphp_stream_claim_result oxphp_stream_claim(php_stream *stream,
          * say so once. */
         static atomic_flag warned = ATOMIC_FLAG_INIT;
         if (!atomic_flag_test_and_set(&warned)) {
-            php_log_err("oxphp: could not record which fiber holds a socket stream (out of "
-                        "memory); socket operations on it are no longer kept apart between "
+            oxphp_log_server("oxphp: could not record which fiber holds a socket stream (out of "
+                             "memory); socket operations on it are no longer kept apart between "
                         "concurrent fibers");
         }
     }
@@ -3509,8 +3509,8 @@ static int oxphp_hooked_sockop_close(php_stream *stream, int close_handle)
         /* Unreachable: this handler only sits in tables the capture recorded an
          * original for. Returning "closed" without closing would leak the
          * descriptor, so say what happened instead of pretending. */
-        php_log_err("oxphp: no original close handler recorded for a socket stream ops "
-                    "table; the connection is left open");
+        oxphp_log_server("oxphp: no original close handler recorded for a socket stream ops "
+                         "table; the connection is left open");
         return EOF;
     }
     return orig(stream, close_handle);
@@ -3702,8 +3702,8 @@ static const oxphp_patched_ops_entry *oxphp_net_entry(const php_stream *stream)
     if (entry == NULL) {
         static atomic_flag warned = ATOMIC_FLAG_INIT;
         if (!atomic_flag_test_and_set(&warned)) {
-            php_log_err("oxphp: a socket stream reached a hooked operation through a table "
-                        "with no recorded original; the operation fails");
+            oxphp_log_server("oxphp: a socket stream reached a hooked operation through a table "
+                             "with no recorded original; the operation fails");
         }
     }
     return entry;
@@ -3995,12 +3995,12 @@ static bool oxphp_ops_protect(const php_stream_ops *table, int prot)
 static void oxphp_ops_reprotect(const php_stream_ops *table, int prot)
 {
     if (prot < 0) {
-        php_log_err("oxphp: could not read the original memory protection of a stream "
-                    "ops table (/proc/self/maps unavailable); the page stays writable "
+        oxphp_log_server("oxphp: could not read the original memory protection of a stream "
+                         "ops table (/proc/self/maps unavailable); the page stays writable "
                     "after installing the socket hooks");
     } else if (!oxphp_ops_protect(table, prot)) {
-        php_log_err("oxphp: could not restore memory protection on a stream ops "
-                    "table after installing the socket hooks; the page stays writable");
+        oxphp_log_server("oxphp: could not restore memory protection on a stream ops "
+                         "table after installing the socket hooks; the page stays writable");
     }
 }
 
@@ -4138,10 +4138,10 @@ static void oxphp_capture_ops(const php_stream_ops *table)
         atomic_store_explicit(&oxphp_patch_ops_full, true, memory_order_relaxed);
         static atomic_flag warned_full = ATOMIC_FLAG_INIT;
         if (!atomic_flag_test_and_set(&warned_full)) {
-            php_log_err("oxphp: more socket transports are in use than the close hook has "
-                        "room for; on the streams of the transport that did not fit, a "
-                        "connection closed while another request is parked reading it frees "
-                        "memory that request goes on to use");
+            oxphp_log_server("oxphp: more socket transports are in use than the close hook has "
+                             "room for; on the streams of the transport that did not fit, a "
+                             "connection closed while another request is parked reading it frees "
+                             "memory that request goes on to use");
         }
     } else {
         int prot = oxphp_page_protection((uintptr_t) writable);
@@ -4159,10 +4159,10 @@ static void oxphp_capture_ops(const php_stream_ops *table)
         } else {
             static atomic_flag warned_ro = ATOMIC_FLAG_INIT;
             if (!atomic_flag_test_and_set(&warned_ro)) {
-                php_log_err("oxphp: a socket transport's stream ops table could not be made "
-                            "writable; on its streams, a connection closed while another "
-                            "request is parked reading it frees memory that request goes on "
-                            "to use");
+                oxphp_log_server("oxphp: a socket transport's stream ops table could not be made "
+                                 "writable; on its streams, a connection closed while another "
+                                 "request is parked reading it frees memory that request goes on "
+                                 "to use");
             }
         }
     }
@@ -4459,7 +4459,7 @@ static oxphp_stream_claim_result oxphp_db_await_owner(void *key, oxphp_request_f
                      "it is a close, and a mysqli close or connect that would free what that "
                      "fiber is still using; any other is handed to the client without "
                      "waiting (logged at most once a second on this thread)", key);
-            php_log_err(msg);
+            oxphp_log_server(msg);
         }
         return OXPHP_CLAIM_REFUSED;
     }
@@ -4473,7 +4473,7 @@ static oxphp_stream_claim_result oxphp_db_await_owner(void *key, oxphp_request_f
                      "running on it without holding it, is itself waiting in session_start() "
                      "for the session this request has open, so neither could go on. One connection is shared between "
                      "concurrent fibers (logged at most once a second on this thread)", key);
-            php_log_err(msg);
+            oxphp_log_server(msg);
         }
         return OXPHP_CLAIM_REFUSED;
     }
@@ -4489,7 +4489,7 @@ static oxphp_stream_claim_result oxphp_db_await_owner(void *key, oxphp_request_f
                      "fibers and one of them kept it for longer than this call's own "
                      "deadline (logged at most once a second on this thread)",
                      key, (long long) (budget_ns / 1000000000));
-            php_log_err(msg);
+            oxphp_log_server(msg);
         }
         return OXPHP_CLAIM_REFUSED;
     }
@@ -5626,17 +5626,17 @@ static oxphp_stream_claim_result oxphp_pdo_ctor_gate_await(oxphp_request_fiber *
         {
             static __thread int64_t last_ns = 0;
             if (oxphp_contended_log_ready(&last_ns)) {
-                php_log_err("oxphp: built a persistent PDO connection without waiting for the "
-                            "fiber that was building one to the same data source on this worker — "
-                            "or, where one side's DSN is a uri: or not a string, to any data "
-                            "source — it did not finish in time, or this "
-                            "context cannot be suspended cooperatively. Both may end up with a "
-                            "connection of their own, and the one registered second replaces the "
-                            "first in the pool. That frees the first while a "
-                            "PDO object still points at it: the fiber reading on it is ended by a "
-                            "fatal, and the object left holding the freed handle can take the "
-                            "whole worker down when it is destroyed (logged at most once a second "
-                            "on this thread)");
+                oxphp_log_server("oxphp: built a persistent PDO connection without waiting for the "
+                                 "fiber that was building one to the same data source on this worker — "
+                                 "or, where one side's DSN is a uri: or not a string, to any data "
+                                 "source — it did not finish in time, or this "
+                                 "context cannot be suspended cooperatively. Both may end up with a "
+                                 "connection of their own, and the one registered second replaces the "
+                                 "first in the pool. That frees the first while a "
+                                 "PDO object still points at it: the fiber reading on it is ended by a "
+                                 "fatal, and the object left holding the freed handle can take the "
+                                 "whole worker down when it is destroyed (logged at most once a second "
+                                 "on this thread)");
             }
         }
         return OXPHP_CLAIM_REFUSED;
@@ -6202,16 +6202,16 @@ static zend_result oxphp_pdo_check_liveness(pdo_dbh_t *dbh)
 
         static __thread int64_t last_ns = 0;
         if (oxphp_contended_log_ready(&last_ns)) {
-            php_log_err("oxphp: opened a second connection rather than share the pooled one "
-                        "another fiber is using, because adopting it would not have left it as "
-                        "it is. PDO writes a constructor's options onto the handle it adopts, "
-                        "and on a connection in use those writes are the holder's — an error "
-                        "mode or fetch mode changing under it, or, for an option the driver has "
-                        "to be told about such as PDO::ATTR_AUTOCOMMIT or "
-                        "PDO::ATTR_STRINGIFY_FETCHES, whatever that driver does with it, up to "
-                        "a command sent inside its exchange. To share one connection, construct "
-                        "it with the same values everywhere and with no option the driver has to "
-                        "be told about (logged at most once a second on this thread)");
+            oxphp_log_server("oxphp: opened a second connection rather than share the pooled one "
+                             "another fiber is using, because adopting it would not have left it as "
+                             "it is. PDO writes a constructor's options onto the handle it adopts, "
+                             "and on a connection in use those writes are the holder's — an error "
+                             "mode or fetch mode changing under it, or, for an option the driver has "
+                             "to be told about such as PDO::ATTR_AUTOCOMMIT or "
+                             "PDO::ATTR_STRINGIFY_FETCHES, whatever that driver does with it, up to "
+                             "a command sent inside its exchange. To share one connection, construct "
+                             "it with the same values everywhere and with no option the driver has to "
+                             "be told about (logged at most once a second on this thread)");
         }
         return FAILURE;
     }
@@ -6325,12 +6325,12 @@ static void oxphp_pdo_install_shadow(pdo_dbh_t *dbh)
          * rather than leave a silently unprotected handle. */
         static atomic_flag warned = ATOMIC_FLAG_INIT;
         if (!atomic_flag_test_and_set(&warned)) {
-            php_log_err("oxphp: too many PDO drivers with persistent connections to guard them "
-                        "all; a pooled connection opened through this driver is handed to the "
-                        "next constructor the way PDO hands it over — pinged while another "
-                        "fiber is mid-exchange on it and so read as dead and replaced rather "
-                        "than shared, or, where the driver has no ping of its own, adopted and "
-                        "written to while that fiber is using it");
+            oxphp_log_server("oxphp: too many PDO drivers with persistent connections to guard them "
+                             "all; a pooled connection opened through this driver is handed to the "
+                             "next constructor the way PDO hands it over — pinged while another "
+                             "fiber is mid-exchange on it and so read as dead and replaced rather "
+                             "than shared, or, where the driver has no ping of its own, adopted and "
+                             "written to while that fiber is using it");
         }
         return;
     }
@@ -6561,7 +6561,7 @@ static bool oxphp_hook_method_swap(const char *cls, const char *method,
         snprintf(msg, sizeof(msg),
                  "oxphp: %s::%s is not an internal method in this build, so calls to it are not "
                  "kept apart between concurrent fibers sharing one connection", cls, method);
-        php_log_err(msg);
+        oxphp_log_server(msg);
         return false;
     }
 
@@ -6623,10 +6623,10 @@ static void oxphp_hook_db_entries(void)
      * can only name the PDO object, and one persistent connection reached through
      * several objects is then several keys that never collide. */
     if (zend_hash_str_find_ptr(CG(class_table), "pdo", sizeof("pdo") - 1) != NULL) {
-        php_log_err("oxphp: built without PDO's headers, so a claim on a PDO connection names "
-                    "the PDO object rather than the connection itself; a connection opened "
-                    "with PDO::ATTR_PERSISTENT and reached through more than one object is "
-                    "not kept apart between concurrent fibers");
+        oxphp_log_server("oxphp: built without PDO's headers, so a claim on a PDO connection names "
+                         "the PDO object rather than the connection itself; a connection opened "
+                         "with PDO::ATTR_PERSISTENT and reached through more than one object is "
+                         "not kept apart between concurrent fibers");
     }
 #endif
 }
@@ -7087,7 +7087,7 @@ static ZEND_NAMED_FUNCTION(oxphp_redis_hook)
                      "was called outside any request fiber, where nothing can wait, while "
                      "the fiber holding the connection was in the middle of a command on it "
                      "(logged at most once a second on this thread)", ZSTR_VAL(name), busy);
-            php_log_err(msg);
+            oxphp_log_server(msg);
         }
         RETVAL_FALSE;
         ran = false;
@@ -7302,7 +7302,7 @@ static void oxphp_db_report_late_classes(void)
                  "loaded at startup, so this class came from somewhere else, such as an "
                  "extension under another name or a Zend extension",
                  cls, cls);
-        php_log_err(msg);
+        oxphp_log_server(msg);
     }
 }
 
@@ -7699,7 +7699,7 @@ static void oxphp_hooks_report_unknown_categories(void)
             snprintf(msg, sizeof(msg),
                      "oxphp: RUNTIME_HOOKS lists an unknown category \"%.*s\", which enables "
                      "nothing; known categories are sleep, streams, net and curl", (int) len, tok);
-            php_log_err(msg);
+            oxphp_log_server(msg);
         }
     }
 }
@@ -8216,6 +8216,120 @@ static void oxphp_session_gate_restore(void)
     oxphp_orig_session_start = NULL;
 }
 
+/* set_exception_handler() and the functions beside it, acting on the handler a
+ * worker hides from the user code it runs after a bailout while it is hidden
+ * (see oxphp_exception_handler_hide()), with upstream's semantics: a request
+ * that takes its handler off in a destructor still takes it off when a fatal is
+ * what runs that destructor. Elsewhere the builtins themselves. Swapped on the
+ * startup thread, as the session gate is.
+ * SYNC: php-src/Zend/zend_builtin_functions.c set_exception_handler(),
+ *       restore_exception_handler(), get_exception_handler() */
+static zif_handler oxphp_orig_set_exception_handler = NULL;
+static zif_handler oxphp_orig_restore_exception_handler = NULL;
+#if PHP_VERSION_ID >= 80500
+static zif_handler oxphp_orig_get_exception_handler = NULL;
+#endif
+
+static ZEND_NAMED_FUNCTION(oxphp_set_exception_handler_hook)
+{
+    zval *slot;
+    zend_stack *stack;
+    if (EXPECTED(!oxphp_exception_handler_state(&slot, &stack))) {
+        oxphp_orig_set_exception_handler(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+        return;
+    }
+
+    zend_fcall_info fci;
+    zend_fcall_info_cache fcc;
+    ZEND_PARSE_PARAMETERS_START(1, 1)
+        Z_PARAM_FUNC_OR_NULL(fci, fcc)
+    ZEND_PARSE_PARAMETERS_END();
+
+    /* Asked again: checking a callable can autoload, which is user code. */
+    if (!oxphp_exception_handler_state(&slot, &stack)) {
+        slot = &EG(user_exception_handler);
+        stack = &EG(user_exception_handlers);
+    }
+    if (!Z_ISUNDEF_P(slot)) {
+        ZVAL_COPY(return_value, slot);
+    }
+    zend_stack_push(stack, slot);
+    if (!ZEND_FCI_INITIALIZED(fci)) {
+        ZVAL_UNDEF(slot);
+        return;
+    }
+    ZVAL_COPY(slot, &fci.function_name);
+}
+
+static ZEND_NAMED_FUNCTION(oxphp_restore_exception_handler_hook)
+{
+    zval *slot;
+    zend_stack *stack;
+    if (EXPECTED(!oxphp_exception_handler_state(&slot, &stack))) {
+        oxphp_orig_restore_exception_handler(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+        return;
+    }
+
+    ZEND_PARSE_PARAMETERS_NONE();
+
+    /* The handler taken off is released last, with the slot already settled:
+     * releasing it can run a destructor, which can set a handler of its own. */
+    zval old;
+    ZVAL_COPY_VALUE(&old, slot);
+    zval *top = zend_stack_top(stack);
+    if (top == NULL) {
+        ZVAL_UNDEF(slot);
+    } else {
+        ZVAL_COPY_VALUE(slot, top);
+        zend_stack_del_top(stack);
+    }
+    zval_ptr_dtor(&old);
+    RETURN_TRUE;
+}
+
+#if PHP_VERSION_ID >= 80500
+static ZEND_NAMED_FUNCTION(oxphp_get_exception_handler_hook)
+{
+    zval *slot;
+    zend_stack *stack;
+    if (EXPECTED(!oxphp_exception_handler_state(&slot, &stack))) {
+        oxphp_orig_get_exception_handler(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+        return;
+    }
+
+    ZEND_PARSE_PARAMETERS_NONE();
+
+    if (!Z_ISUNDEF_P(slot)) {
+        RETURN_COPY(slot);
+    }
+}
+#endif
+
+static void oxphp_exception_handler_hooks_install(void)
+{
+    oxphp_hook_swap("set_exception_handler", sizeof("set_exception_handler") - 1,
+                    oxphp_set_exception_handler_hook, &oxphp_orig_set_exception_handler);
+    oxphp_hook_swap("restore_exception_handler", sizeof("restore_exception_handler") - 1,
+                    oxphp_restore_exception_handler_hook,
+                    &oxphp_orig_restore_exception_handler);
+#if PHP_VERSION_ID >= 80500
+    oxphp_hook_swap("get_exception_handler", sizeof("get_exception_handler") - 1,
+                    oxphp_get_exception_handler_hook, &oxphp_orig_get_exception_handler);
+#endif
+}
+
+static void oxphp_exception_handler_hooks_restore(void)
+{
+    oxphp_hook_restore("set_exception_handler", sizeof("set_exception_handler") - 1,
+                       oxphp_orig_set_exception_handler);
+    oxphp_hook_restore("restore_exception_handler", sizeof("restore_exception_handler") - 1,
+                       oxphp_orig_restore_exception_handler);
+#if PHP_VERSION_ID >= 80500
+    oxphp_hook_restore("get_exception_handler", sizeof("get_exception_handler") - 1,
+                       oxphp_orig_get_exception_handler);
+#endif
+}
+
 #ifdef HAVE_PUTENV
 /* putenv(), with the request that called it recorded against the name it set,
  * so that a worker can put the variable back when that request ends — see
@@ -8638,8 +8752,8 @@ static void oxphp_locale_capture_base(void)
 
     if (!base) {
         free(names);
-        php_log_err("oxphp: could not copy the startup locale; setlocale() in one "
-                    "request changes the locale of the requests on other threads");
+        oxphp_log_server("oxphp: could not copy the startup locale; setlocale() in one "
+                         "request changes the locale of the requests on other threads");
         return;
     }
     oxphp_locale_base_names = names;
@@ -9450,7 +9564,7 @@ static void oxphp_curl_guard_refuse(const oxphp_curl_guard *g, oxphp_claim_wait_
         char line[640];
         snprintf(line, sizeof(line),
                  "%s (cURL handle %p; logged at most once a second on this thread)", msg, handle);
-        php_log_err(line);
+        oxphp_log_server(line);
     }
     oxphp_throw_exception("OxPHP\\Async\\AsyncException", msg, 0);
 }
@@ -9656,7 +9770,7 @@ static bool oxphp_curl_deferred_drain(const void *multi)
                      "out after that call%s%s (logged at most once a second on this thread)",
                      e->g->name, ex != NULL ? ": " : "",
                      ex != NULL ? ZSTR_VAL(ex->ce->name) : "");
-            php_log_err(line);
+            oxphp_log_server(line);
         }
         zval_ptr_dtor(&rv);
         oxphp_curl_deferred_free(e);
@@ -9981,25 +10095,25 @@ static bool oxphp_curl_category_install(void)
      * this way, and each php process would say it. */
     if (oxphp_curl_bound_deep()) {
         if (armed == 0) (void) oxphp_bridge_set_curl_park_fn(NULL, NULL);
-        php_log_err("oxphp: curl hooks unavailable (ext/curl is a shared extension loaded "
-                    "with RTLD_DEEPBIND, so its libcurl does not call the poll() the bridge "
-                    "library defines); cURL transfers stay blocking");
+        oxphp_log_server("oxphp: curl hooks unavailable (ext/curl is a shared extension loaded "
+                         "with RTLD_DEEPBIND, so its libcurl does not call the poll() the bridge "
+                         "library defines); cURL transfers stay blocking");
         return false;
     }
     if (armed == -2) {
-        php_log_err("oxphp: curl hooks unavailable (libcurl's poll() is not the one the bridge "
-                    "library defines, so nothing can be intercepted); cURL transfers stay "
+        oxphp_log_server("oxphp: curl hooks unavailable (libcurl's poll() is not the one the bridge "
+                         "library defines, so nothing can be intercepted); cURL transfers stay "
                     "blocking");
         return false;
     }
     if (armed == -4) {
-        php_log_err("oxphp: curl hooks unavailable (libcurl is not a shared library of its "
-                    "own, so its waits cannot be told apart); cURL transfers stay blocking");
+        oxphp_log_server("oxphp: curl hooks unavailable (libcurl is not a shared library of its "
+                         "own, so its waits cannot be told apart); cURL transfers stay blocking");
         return false;
     }
     if (armed != 0) {
-        php_log_err("oxphp: curl hooks unavailable (libcurl's waits can only be intercepted on "
-                    "Linux); cURL transfers stay blocking");
+        oxphp_log_server("oxphp: curl hooks unavailable (libcurl's waits can only be intercepted on "
+                         "Linux); cURL transfers stay blocking");
         return false;
     }
 
@@ -10048,9 +10162,9 @@ static void oxphp_curl_category_restore(void)
  * natively, but for curl_multi_getcontent() where the curl category is installed,
  * which copies what a transfer in a multi handle has written while it may still
  * write. Within the streams category it is narrower still: the socket-read part
- * can be dropped on its own (the php_log_err below is the only signal for that,
- * and with PHP's error_log unset it reaches the server's log as a warn, which
- * LOG_LEVEL=error hides, and stderr under the CLI SAPIs) while stream_select()
+ * can be dropped on its own (the line logged below is the only signal for that,
+ * and it reaches the server's log as a warn, which LOG_LEVEL=error hides, and
+ * stderr under the CLI SAPIs) while stream_select()
  * and the database entry points stay hooked, and the category is reported either
  * way. */
 static void oxphp_runtime_hooks_install(void)
@@ -10077,9 +10191,9 @@ static void oxphp_runtime_hooks_install(void)
          * of one connection. Parking without them would be the unsafe half of the
          * pair, so the category stays off, loudly, rather than quietly turning
          * "streams" on. */
-        php_log_err("oxphp: RUNTIME_HOOKS lists net without streams; net parks waits on "
-                    "connections and is only safe together with the claims streams installs, "
-                    "so it stays off");
+        oxphp_log_server("oxphp: RUNTIME_HOOKS lists net without streams; net parks waits on "
+                         "connections and is only safe together with the claims streams installs, "
+                         "so it stays off");
         net_wanted = false;
     }
     if (oxphp_hooks_category_enabled("streams")) {
@@ -10097,12 +10211,12 @@ static void oxphp_runtime_hooks_install(void)
                  * and artisan included, and a line on stderr from each would be a
                  * fault report about something that is not one. */
             } else if (armed == -2) {
-                php_log_err("oxphp: net hooks unavailable (libphp's poll() is not the one the "
-                            "bridge library defines, so nothing can be intercepted); connects "
+                oxphp_log_server("oxphp: net hooks unavailable (libphp's poll() is not the one the "
+                                 "bridge library defines, so nothing can be intercepted); connects "
                             "and TLS waits stay blocking");
             } else if (!net_armed) {
-                php_log_err("oxphp: net hooks unavailable (libphp could not be told apart "
-                            "from the server's own code); connects and TLS waits stay "
+                oxphp_log_server("oxphp: net hooks unavailable (libphp could not be told apart "
+                                 "from the server's own code); connects and TLS waits stay "
                             "blocking");
             }
         }
@@ -10111,14 +10225,14 @@ static void oxphp_runtime_hooks_install(void)
              * part of the category was dropped, so it goes to the server log
              * rather than wherever error output happens to be pointed. The
              * stream_select() hook needs no writable page and stays installed. */
-            php_log_err("oxphp: socket stream hooks unavailable (the stream ops table "
-                        "could not be made writable); socket reads stay blocking");
+            oxphp_log_server("oxphp: socket stream hooks unavailable (the stream ops table "
+                             "could not be made writable); socket reads stay blocking");
             if (net_armed) {
                 /* No claim and no close watch, so nothing may park below them. */
                 oxphp_bridge_set_net_park_fn(NULL, NULL);
                 net_armed = false;
-                php_log_err("oxphp: net hooks unavailable without the socket stream hooks; "
-                            "connects and TLS waits stay blocking");
+                oxphp_log_server("oxphp: net hooks unavailable without the socket stream hooks; "
+                                 "connects and TLS waits stay blocking");
             }
         }
         oxphp_net_installed = net_armed;
@@ -10419,10 +10533,10 @@ static void oxphp_ini_keep_opcache_disabled(void) {
     static __thread bool said = false;
     if (!said) {
         said = true;
-        php_log_err("oxphp: opcache.enable was turned off by a request; this worker "
-                    "compiles every file from source for the rest of its life, because "
-                    "only OPcache's own request startup switches it back on and a "
-                    "worker runs that once, at boot");
+        oxphp_log_server("oxphp: opcache.enable was turned off by a request; this worker "
+                         "compiles every file from source for the rest of its life, because "
+                         "only OPcache's own request startup switches it back on and a "
+                         "worker runs that once, at boot");
     }
 
     oxphp_ini_adopt_value(entry);
@@ -10533,13 +10647,12 @@ static void oxphp_soft_reset(void) {
      * Without this, a leftover UnwindExit exception or unclean_shutdown flag
      * would corrupt subsequent requests. */
     CG(unclean_shutdown) = 0;
-    /* A core error has nothing to land in here: this runs on the worker's own
-     * stack between requests, and the one error target between it and
-     * oxphp_worker()'s caller re-raises. So an exception left pending by
-     * whatever the worker ran outside a request, whose class declares
-     * __destruct, has to leave the slot before it is released: released in
-     * place, its destructor is refused with a core error, which ends the serve
-     * loop.
+    /* A bailout has nothing to land in here: this runs on the worker's own
+     * stack between requests, and the one target between it and oxphp_worker()'s
+     * caller re-raises, ending the serve loop. Dropping an exception left pending
+     * by whatever the worker ran outside a request runs its destructor, which can
+     * fatal, so the drop runs with the recovery the serve loop's other windows
+     * give one.
      *
      * Draining matters more on this path than on any other, because nothing
      * behind it would catch what a throwing destructor left: the request that
@@ -10553,7 +10666,7 @@ static void oxphp_soft_reset(void) {
      * timer per thread, nothing arms it before the next request starts running,
      * and elsewhere step 5 below is what does — so this is the one discard with
      * no deadline over it at all. */
-    oxphp_discard_pending_exception();
+    oxphp_serve_loop_discard_exception();
 
     /* 1. Output: discard all buffers, re-activate clean.
      * Skip end_all if no output buffers exist (avoids iterating empty stack). */
@@ -10724,9 +10837,9 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
      * worker rather than letting the application discover it as vanished
      * configuration. */
     if (!PG(auto_globals_jit)) {
-        php_log_err("oxphp: auto_globals_jit=0 — worker mode cannot keep $_ENV across "
-                    "requests; values written there at bootstrap (.env loaders) are "
-                    "replaced by the process environment on every request");
+        oxphp_log_server("oxphp: auto_globals_jit=0 — worker mode cannot keep $_ENV across "
+                         "requests; values written there at bootstrap (.env loaders) are "
+                         "replaced by the process environment on every request");
     }
 
     /* Boot has returned — everything it configured through ini_set() becomes the
@@ -13578,11 +13691,12 @@ static int oxphp_mark_cancelled_bailout(oxphp_cancel_reason_t reason) {
      * Nor once the stream has been ended, for the destructors and the rest of
      * the user code the worker runs as it recovers from that: the loop the
      * client bounded is over, and what runs is the request's end (see
-     * oxphp_fiber_recovery_absorbs_writes()). Its time limit bounds that end as
-     * it bounds the rest of the request — under set_time_limit(0), which a
-     * stream usually calls, only the hard phase of a drain does — so a loop in
-     * there that only a failed write would end runs on, holding the thread;
-     * connection_aborted(), raised just below, is what can tell it to stop. */
+     * oxphp_fiber_recovery_absorbs_writes()). For a while only: under
+     * set_time_limit(0), which a stream usually calls, nothing else bounds that
+     * end short of the hard phase of a drain, so a loop in there that only a
+     * failed write would end has its writes fail past the grace that function
+     * gives. connection_aborted(), raised just below, is what can tell it to
+     * stop sooner. */
     if (reason == OXPHP_CANCEL_CLIENT_ABORT) {
         /* Before the verdict, not after it, which is also the order upstream
          * takes: connection_aborted() has to answer truthfully whichever way
@@ -14491,8 +14605,8 @@ PHP_MINIT_FUNCTION(oxphp_sapi)
         orig_OnUpdateTimeout = me_entry->on_modify;
         me_entry->on_modify = oxphp_OnUpdateTimeout;
     } else {
-        php_log_err("oxphp: max_execution_time directive not found at startup; "
-                    "set_time_limit() integration disabled");
+        oxphp_log_server("oxphp: max_execution_time directive not found at startup; "
+                         "set_time_limit() integration disabled");
         /* Continue startup — PHP's default OnUpdateTimeout still works. */
     }
 
@@ -14505,6 +14619,7 @@ PHP_MINIT_FUNCTION(oxphp_sapi)
     oxphp_request_parse_body_guard_install();
     oxphp_array_multisort_guard_install();
     oxphp_session_gate_install();
+    oxphp_exception_handler_hooks_install();
 #ifdef HAVE_PUTENV
     oxphp_putenv_hook_install();
 #endif
@@ -14542,6 +14657,7 @@ PHP_MSHUTDOWN_FUNCTION(oxphp_sapi)
     oxphp_request_body_hook_restore();
     oxphp_runtime_hooks_restore();
     oxphp_session_gate_restore();
+    oxphp_exception_handler_hooks_restore();
     oxphp_curl_hooks_restore();
     oxphp_define_hook_restore();
     oxphp_setlocale_hook_restore();

@@ -686,15 +686,17 @@ typedef struct _oxphp_request_fiber {
      * evidence a trip leaves is the recycle counter going up. Read only where
      * the count is incremented; NULL whenever handler_failed is false. */
     const char *failure_source;
-    /* A fatal error was reported for this request — E_ERROR and the four other
-     * types that end in a bailout, wherever they were raised. Set from the error
-     * callback the fiber module installs, which the engine runs before it
+    /* A fatal error was reported for this request — one of the types that end in
+     * a bailout (OXPHP_BAILOUT_ERROR_TYPES), wherever it was raised, and not the
+     * report of an uncaught exception, which carries E_DONT_BAIL. Set from the
+     * error callback the fiber module installs, which the engine runs before it
      * displays the message and before it bails out. That ordering is the point
      * of the flag: the display is itself a write, and the write path can end a
      * request of its own accord, so without something raised ahead of it a fatal
      * arrives at the cancellation mark looking exactly like an ordinary echo.
-     * Read there, and nowhere else. Guarded on oxphp_current_fiber, because the
-     * callback is global and fatals are raised outside request fibers too. */
+     * Read there, and where the claim that mark raises is turned into
+     * `cancelled`. Guarded on oxphp_current_fiber, because the callback is
+     * global and fatals are raised outside request fibers too. */
     bool fatal_reported;
     /* The bailout about to happen is a cancellation. Raised by the SAPI's mark
      * immediately before the bridge's write path bails out, and turned into
@@ -1022,9 +1024,10 @@ void oxphp_fiber_record_cancel_bailout_frame(void);
 void oxphp_fiber_forget_destructed_snapshot(void);
 
 /* Whether the thread is running the user code of a recovery after a bailout —
- * a destructor of what the abandoned frames held, a decorator's after() — with
- * no fatal raised there yet. The write path lets such a write through when its
- * client has left, where it would end a stream. */
+ * a destructor of what the abandoned frames held — with no fatal raised there
+ * yet, and not past the grace that recovery's dropped writes get. The write path
+ * lets such a write through when its client has left, where it would end a
+ * stream. */
 bool oxphp_fiber_recovery_absorbs_writes(void);
 
 /* Whether a bailout has gone through an internal function's frame since this
@@ -1494,6 +1497,21 @@ bool    oxphp_serve_loop_collect_cycles(void);
 /* Raise the plugins' thread_idle event from the serve loop, with the same
  * recovery for a fatal in the PHP it calls. False: retire the worker. */
 bool    oxphp_serve_loop_thread_idle(void);
+
+/* Drop the exception standing on the thread from the worker's own stack between
+ * requests, with the same recovery for a fatal in its destructor. */
+void    oxphp_serve_loop_discard_exception(void);
+
+/* While the thread's exception handler is hidden after a bailout, point at the
+ * slot and stack set_exception_handler() and the functions beside it act on, and
+ * answer true; false while it is not hidden. See the definition in
+ * oxphp_fiber.c. */
+bool    oxphp_exception_handler_state(zval **slot, zend_stack **stack);
+
+/* A line in the server log, through the SAPI's logger: allocates nothing from
+ * the request heap and is never redirected to the file error_log may name. See
+ * the definition in oxphp_fiber.c. */
+void    oxphp_log_server(const char *line);
 
 /* Destroy this thread's task scheduler (frees fiber C stacks + task payload).
  * Called from the extension RSHUTDOWN; a no-op if no task ever spawned. */
