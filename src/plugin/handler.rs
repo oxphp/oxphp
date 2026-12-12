@@ -224,6 +224,7 @@ pub struct PluginCompleteView<'a> {
     /// reasons `oxphp_admission_refused_total` is labelled with.
     pub shed_reason: Option<crate::executor::admission::ShedReason>,
     user_agent: Option<&'a HeaderValue>,
+    late_profile_tree: Option<&'a crate::profiling::LateSpanTree>,
 }
 
 impl<'a> PluginCompleteView<'a> {
@@ -261,6 +262,34 @@ impl<'a> PluginCompleteView<'a> {
             php_exec_us,
             shed_reason,
             user_agent,
+            late_profile_tree: None,
+        }
+    }
+
+    /// The view of a request whose response left before its script ended, so
+    /// its span tree is still to come.
+    pub(crate) fn with_late_profile_tree(
+        mut self,
+        late: Option<&'a crate::profiling::LateSpanTree>,
+    ) -> Self {
+        self.late_profile_tree = late;
+        self
+    }
+
+    /// The request's span tree: [`Self::profile_tree`] when the response left
+    /// with it, or the tree still to come when the response left before the
+    /// script ended — `oxphp_finish_request()`, a stream. A handler that
+    /// exports spans awaits the second off the completion path. `None` when the
+    /// response left with the script and no span was recorded. A response that
+    /// left early always has a tree to await, recorded or not, in a server
+    /// built with APM or the profiler: it resolves to `None` when nothing was.
+    pub fn span_tree(&self) -> Option<crate::profiling::CompletedSpanTree> {
+        match (self.profile_tree, self.late_profile_tree) {
+            (Some(tree), _) => Some(crate::profiling::CompletedSpanTree::Ready(
+                std::sync::Arc::clone(tree),
+            )),
+            (None, Some(late)) => Some(crate::profiling::CompletedSpanTree::Late(late.clone())),
+            (None, None) => None,
         }
     }
 

@@ -106,6 +106,7 @@ mod tests {
             metadata: Vec::new(),
             php_errors: Vec::new(),
             profile_tree: None,
+            late_profile_tree: None,
             queue_wait_us: None,
             php_exec_us: None,
             shed_reason: None,

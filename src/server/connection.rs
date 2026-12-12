@@ -475,6 +475,7 @@ pub async fn handle_request(
             metadata,
             php_errors: Vec::new(),
             profile_tree: None,
+            late_profile_tree: None,
             queue_wait_us: None,
             php_exec_us: None,
             shed_reason: None,
@@ -639,6 +640,7 @@ pub async fn handle_request(
         metadata,
         php_errors: std::mem::take(&mut php_exec.php_errors),
         profile_tree: php_exec.profile_tree.take(),
+        late_profile_tree: php_exec.late_profile_tree.take(),
         queue_wait_us: php_exec.queue_wait_us,
         php_exec_us: php_exec.php_exec_us,
         shed_reason: php_exec.shed_reason,
@@ -707,6 +709,7 @@ fn schedule_artifact(server: &Server, wanted: static_file::ArtifactWanted) {
 struct PhpExecData {
     php_errors: Vec<crate::types::PhpScriptError>,
     profile_tree: Option<std::sync::Arc<crate::profiling::SpanTree>>,
+    late_profile_tree: Option<crate::profiling::LateSpanTree>,
     queue_wait_us: Option<u64>,
     php_exec_us: Option<u64>,
     /// The cancel reason on the response the pool returned, for the abort
@@ -1218,6 +1221,7 @@ async fn dispatch_request(
             let exec_data = PhpExecData {
                 php_errors: std::mem::take(&mut script_response.errors),
                 profile_tree: script_response.profile_tree.take(),
+                late_profile_tree: script_response.late_profile_tree.take(),
                 cancel_reason: Some(script_response.cancel_reason),
                 shed_reason: script_response.shed_reason,
                 ..exec_data

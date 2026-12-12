@@ -28,7 +28,7 @@ use crate::plugin::{
     RequestScope,
 };
 
-use crate::profiling::{now_ns, SpanEvent, SpanEventKind, PROFILING_CONTEXT};
+use crate::profiling::{now_ns, CompletedSpanTree, SpanEvent, SpanEventKind, PROFILING_CONTEXT};
 
 // The per-attribute truncation helper is owned by the OTel plugin (which this
 // plugin depends on) so both the root-span and child-span exception-event paths
@@ -388,9 +388,10 @@ impl PluginCompleteHandler for ApmCompleteHandler {
         }
 
         // ── Export child spans off the hot path via tokio::spawn ──
-        let tree = match view.profile_tree {
-            Some(t) if !t.is_empty() => Arc::clone(t),
-            _ => return,
+        let tree = match view.span_tree() {
+            Some(CompletedSpanTree::Ready(t)) if t.is_empty() => return,
+            Some(tree) => tree,
+            None => return,
         };
         if self.provider.get().is_none() {
             return;
@@ -400,6 +401,11 @@ impl PluginCompleteHandler for ApmCompleteHandler {
         let request_id = view.request_id.to_string();
 
         tokio::spawn(async move {
+            // A response sent before its script ended: its spans are known
+            // once the script ends.
+            let Some(tree) = tree.get().await else {
+                return;
+            };
             let provider = provider.get().unwrap(); // safe: checked above
             let tracer = provider.tracer("oxphp-apm");
 
@@ -1098,6 +1104,7 @@ mod tests {
             root_span_id: "2222222222222222".into(),
             mode: ProfilingMode::ApmOnly,
             truncated: false,
+            depth_dropped: 0,
         });
 
         let handler = ApmCompleteHandler {

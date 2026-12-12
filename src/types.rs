@@ -308,6 +308,10 @@ pub struct ScriptResponse {
     /// Finalized span tree for the request. Produced by `ProfilingContext::finalize()` on the
     /// PHP worker thread. `None` when APM is disabled or no spans were created.
     pub profile_tree: Option<std::sync::Arc<crate::profiling::SpanTree>>,
+    /// The span tree of a response sent before its script ended
+    /// (`oxphp_finish_request()`, a stream), which is finalized only when the
+    /// script ends. `None` on every other response.
+    pub late_profile_tree: Option<crate::profiling::LateSpanTree>,
     /// Cancellation reason observed at response-send time, mirrored from
     /// the per-request `CancellationState`. 0 = no cancellation.
     ///
@@ -354,6 +358,7 @@ impl std::fmt::Debug for ScriptResponse {
             .field("streaming", &self.stream_rx.is_some())
             .field("errors_count", &self.errors.len())
             .field("has_profile_tree", &self.profile_tree.is_some())
+            .field("has_late_profile_tree", &self.late_profile_tree.is_some())
             .finish()
     }
 }
@@ -369,6 +374,7 @@ impl Default for ScriptResponse {
             stream_rx: None,
             errors: Vec::new(),
             profile_tree: None,
+            late_profile_tree: None,
             cancel_reason: 0,
             refused: false,
             shed_reason: None,

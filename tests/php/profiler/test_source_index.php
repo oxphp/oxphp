@@ -60,19 +60,19 @@ foreach ($probes as $probe => $expected_source) {
 }
 
 // 2. Each run carries a run_id of the documented shape —
-//    <ts_ms>-<request_id[:8]>-<rand4> — for every activation path, including
-//    the one with no trigger to mint it.
+//    <ts_ms>-<last 8 of request_id>-<rand, 8 hex> — for every activation
+//    path, including the one with no trigger to mint it.
 foreach (array_keys($probes) as $probe) {
     $run_id = (string) ($runs[$probe]['run_id'] ?? '');
     $request_id = (string) ($runs[$probe]['request_id'] ?? '');
     $t->assertMatch("$probe run_id has the documented shape",
-        $run_id, '/^\d{13,}-[0-9a-f]{8}-[0-9a-f]{4}$/');
+        $run_id, '/^\d{13,}-[0-9a-f]{8}-[0-9a-f]{8}$/');
     // The shape alone is satisfied by any well-formed id. These two tie it to
     // this request: the middle field is this run's own request id, and the
     // whole is not merely that id under a second name — which is exactly what
     // it was.
     $t->assertSame("$probe run_id embeds its own request id",
-        explode('-', $run_id)[1] ?? null, substr($request_id, 0, 8));
+        explode('-', $run_id)[1] ?? null, substr($request_id, -8));
     $t->assertTrue("$probe run_id is not a copy of the request id",
         $run_id !== '' && $run_id !== $request_id);
 }

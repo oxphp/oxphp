@@ -149,7 +149,8 @@ impl<H: PluginCompleteHandler + 'static> EventHandler<RequestComplete>
                 event.php_exec_us,
                 event.shed_reason,
                 event.user_agent.as_ref(),
-            );
+            )
+            .with_late_profile_tree(event.late_profile_tree.as_ref());
             self.handler.handle(&view);
         }));
 
@@ -269,6 +270,7 @@ mod tests {
             metadata: Vec::new(),
             php_errors: Vec::new(),
             profile_tree: None,
+            late_profile_tree: None,
             queue_wait_us: None,
             php_exec_us: None,
             shed_reason: None,
@@ -377,6 +379,7 @@ mod tests {
             metadata: Vec::new(),
             php_errors: Vec::new(),
             profile_tree: None,
+            late_profile_tree: None,
             queue_wait_us: None,
             php_exec_us: None,
             shed_reason: None,
@@ -419,6 +422,7 @@ mod tests {
             metadata: Vec::new(),
             php_errors: Vec::new(),
             profile_tree: None,
+            late_profile_tree: None,
             queue_wait_us: None,
             php_exec_us: None,
             shed_reason: Some(ShedReason::WaitingBytes),
@@ -458,6 +462,7 @@ mod tests {
             metadata: Vec::new(),
             php_errors: Vec::new(),
             profile_tree: None,
+            late_profile_tree: None,
             queue_wait_us: None,
             php_exec_us: None,
             shed_reason: None,

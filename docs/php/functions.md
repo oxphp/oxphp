@@ -984,7 +984,7 @@ OxPHP\Profile\start(): void
 
 Programmatically enables profile capture for the remainder of the current request, even if no trigger fired at RINIT. Sets profiling mode to `PROFILE_ALL` and undoes [`stop()`](#oxphpprofilestop).
 
-Does nothing while the profiler is disabled (`PROFILER_ENABLED`): the profiler records no function calls then, so the call neither turns capture on nor makes [`is_active()`](#oxphpprofileis_active) return `true`.
+Does nothing while the profiler is disabled (`PROFILER_ENABLED`): the profiler records no function calls then, so the call neither turns capture on nor makes [`is_active()`](#oxphpprofileis_active) return `true`. Does nothing inside a task started with [`oxphp_async()`](#oxphp_async) either: the task runs with no request of its own, so nothing would ever end a profile started there.
 
 If a profile was already active in a different mode, this call promotes it — any spans already collected in the lower mode are discarded so the captured profile is internally consistent. A request running in APM-only mode is the common case: `start()` discards the spans it has collected so far. A request that is already profiling keeps its tree, so [`stop()`](#oxphpprofilestop) followed by `start()` leaves a gap in it, not a reset. Use this when you want to opt a specific code path into profiling without relying on triggers.
 
@@ -1033,9 +1033,9 @@ non_profiled_work();
 OxPHP\Profile\mark(string $label, ?array $attrs = null): void
 ```
 
-Attaches a `Mark` event to the topmost open span, with an optional attribute bag. No-op when no span is open (e.g. profiling not active, or `mark()` called at request top-level outside any instrumented frame).
+Attaches a `Mark` event to the innermost open span, with an optional attribute bag. That is the span of the function that calls it, unless the profile left that call out — the event then goes to its nearest recorded caller, or to the request's span if there is none — or a call begun since that function was called is still open in a suspended `Fiber`: the latest such call then gets the event. No-op unless this request is being profiled — that is, unless [`is_active()`](#oxphpprofileis_active) returns `true`: spans APM records on its own, without the profiler, get no event.
 
-Attribute keys and values are coerced to strings; non-string values become an empty string.
+Attribute keys and values are converted to strings: a number to its decimal form (`42`, `1.5`, and `NaN`, `inf` or `-inf` for those floats), `true`, `false` and `null` to those words, and an array or object to an empty string.
 
 Events are in neither export file format; [What a captured span contains](../features/profiling-reference.md#what-a-captured-span-contains) says where they can be read.
 
@@ -1068,7 +1068,7 @@ function load_user(int $id): array {
 OxPHP\Profile\metric(string $name, float $value): void
 ```
 
-Appends a `metric.<name>` attribute to the current open span. No-op when no span is open.
+Appends a `metric.<name>` attribute to the innermost open span: the span [`mark()`](#oxphpprofilemark) would attach its event to. No-op unless this request is being profiled, as for [`mark()`](#oxphpprofilemark).
 
 Unlike [`mark()`](#oxphpprofilemark) (which creates a discrete event), `metric()` writes a plain key-value pair, with no timestamp, onto the existing span's attribute set — useful for recording numeric observations tied to the surrounding operation (rows fetched, bytes processed, retry count). Like events, attributes are in neither export file format; see [What a captured span contains](../features/profiling-reference.md#what-a-captured-span-contains).
 

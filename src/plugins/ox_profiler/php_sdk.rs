@@ -2,12 +2,12 @@
 //!
 //! Registered unconditionally — when the profiler is
 //! disabled or no profile is active for the current request,
-//! the functions degrade to safe no-ops returning sentinel
-//! values (`is_active() === false`; mutators / writers are silent
-//! no-ops because the bridge mode flag is OFF and `current_mut()`
-//! returns `None`).
+//! the functions degrade to safe no-ops: `is_active() === false`,
+//! and `mark()` / `metric()` record nothing, as
+//! `ProfilingContext::attach_mark_on_current` checks the mode.
 
 use crate::bridge::call::NativeCall;
+use crate::bridge::types::ValType;
 use crate::plugin::types::{PhpType, PhpValue};
 use crate::plugin::PluginContext;
 use crate::profiling::flush::PROFILING_MODE_PROFILE_ALL_RAW;
@@ -47,10 +47,19 @@ pub fn register_functions(
     // observer is registered only under PROFILER_ENABLED, so the
     // profiler would capture nothing, and raising the mode anyway
     // would make is_active() report a profile that does not exist.
+    //
+    // A no-op inside an async task too: the pool thread runs tasks with
+    // no request around them, so nothing would ever finalize a profile
+    // started there or put the mode back, and every later task on that
+    // thread would run profiled.
     ctx.function("OxPHP\\Profile\\start")
         .returns(PhpType::Void)
         .handler(move |_call: &mut NativeCall| {
             if !enabled {
+                return Ok(());
+            }
+            #[cfg(feature = "php")]
+            if crate::php::sapi::is_async_worker() {
                 return Ok(());
             }
             set_profiling_mode(ProfilingMode::ProfileAll);
@@ -66,10 +75,10 @@ pub fn register_functions(
             Ok(())
         })?;
 
-    // OxPHP\Profile\stop(): void — disable further capture. Open
-    // spans close naturally as PHP returns from them (the C end
-    // callback intentionally ignores the paused flag so open_stack
-    // stays balanced).
+    // OxPHP\Profile\stop(): void — disable further capture. Calls
+    // already recorded still close when they return; the observer
+    // counts the calls begun meanwhile against the innermost recorded
+    // one, so their returns close nothing.
     ctx.function("OxPHP\\Profile\\stop")
         .returns(PhpType::Void)
         .handler(|_call: &mut NativeCall| {
@@ -78,8 +87,8 @@ pub fn register_functions(
         })?;
 
     // OxPHP\Profile\mark(string $label, ?array $attrs = null): void —
-    // attach a Mark event to the topmost open span. No-op when no
-    // span is open.
+    // attach a Mark event to the call running now. No-op when this
+    // request is not being profiled.
     ctx.function("OxPHP\\Profile\\mark")
         .param("label", PhpType::String)
         .optional_param("attrs", PhpType::Array, PhpValue::Null)
@@ -87,15 +96,13 @@ pub fn register_functions(
         .handler(|call: &mut NativeCall| {
             let label = call.arg_str(0).unwrap_or("").to_string();
             let attrs = read_string_attrs(call, 1);
-            PROFILING_CONTEXT.with(|cell| {
-                cell.borrow_mut().attach_mark_on_current(label, attrs);
-            });
+            crate::profiling::attach_mark(label, attrs);
             Ok(())
         })?;
 
     // OxPHP\Profile\metric(string $name, float $value): void —
-    // append "metric.<name>" = "<value>" to the current span's
-    // attributes. No-op when no span is open.
+    // append "metric.<name>" = "<value>" to the attributes of the call
+    // running now. No-op when this request is not being profiled.
     ctx.function("OxPHP\\Profile\\metric")
         .param("name", PhpType::String)
         .param("value", PhpType::Float)
@@ -103,9 +110,7 @@ pub fn register_functions(
         .handler(|call: &mut NativeCall| {
             let name = call.arg_str(0).unwrap_or("").to_string();
             let value = call.arg_double(1).unwrap_or(0.0);
-            PROFILING_CONTEXT.with(|cell| {
-                cell.borrow_mut().attach_metric_on_current(&name, value);
-            });
+            crate::profiling::attach_metric(&name, value);
             Ok(())
         })?;
 
@@ -113,9 +118,10 @@ pub fn register_functions(
 }
 
 /// Read an optional PHP array argument as `Vec<(String, String)>`.
-/// Mirrors the pattern used by `ox_apm::php_sdk` — string-coerces
-/// keys, falls back to `""` for non-string values. Missing / null
-/// argument yields the empty vec.
+/// Keys and scalar values become strings the way `ox_apm::php_sdk`
+/// writes a mixed attribute value (`true`, `false`, `null`, numbers in
+/// Rust's notation); an array or object value becomes `""`. Missing /
+/// null argument yields the empty vec.
 fn read_string_attrs(
     call: &mut NativeCall,
     idx: u32,
@@ -132,7 +138,15 @@ fn read_string_attrs(
             crate::bridge::call::ArrayKey::Str(s) => std::sync::Arc::from(s),
             crate::bridge::call::ArrayKey::Int(i) => std::sync::Arc::from(i.to_string()),
         };
-        let val: std::sync::Arc<str> = std::sync::Arc::from(v.as_str().unwrap_or(""));
+        let val: std::sync::Arc<str> = match v.val_type() {
+            ValType::String => std::sync::Arc::from(v.as_str().unwrap_or("")),
+            ValType::Long => std::sync::Arc::from(v.as_long().to_string()),
+            ValType::Double => std::sync::Arc::from(v.as_double().to_string()),
+            ValType::True => std::sync::Arc::from("true"),
+            ValType::False => std::sync::Arc::from("false"),
+            ValType::Null => std::sync::Arc::from("null"),
+            _ => std::sync::Arc::from(""),
+        };
         attrs.push((key, val));
     });
     attrs

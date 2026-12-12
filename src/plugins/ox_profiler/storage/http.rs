@@ -1,7 +1,8 @@
 //! HTTP push for captured profiles. Single PROFILER_EXPORT_URL +
 //! PROFILER_EXPORT_FORMAT. Shared reqwest::Client (rustls-tls).
-//! Bearer auth via PROFILER_EXPORT_AUTH_TOKEN. 3× retry with
-//! exponential backoff (100/200/400 ms), 5-second wallclock cap.
+//! Bearer auth via PROFILER_EXPORT_AUTH_TOKEN. Up to 3 attempts, 100 ms
+//! and then 200 ms apart (±20% jitter), 5-second wallclock cap, for a
+//! network error or a status that may pass on its own.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -47,9 +48,11 @@ impl HttpPusher {
         })
     }
 
-    /// Render + push the chosen format. Retries up to 3 times with
-    /// exponential backoff, capped at 5 s total wallclock. Failures
-    /// are logged and the profile is dropped (does not block).
+    /// Render + push the chosen format. A network error, a 5xx, `408` or
+    /// `429` is retried, up to 3 attempts with exponential backoff
+    /// capped at 5 s total wallclock; any other status is the
+    /// collector's answer and is not. Failures are logged and the
+    /// profile is dropped (does not block).
     pub async fn push(self: &Arc<Self>, meta: &RunMeta, tree: &Arc<SpanTree>) {
         let bytes = self.format.render(tree);
         // Wrap the rendered payload in `Bytes` once so retries are
@@ -80,6 +83,17 @@ impl HttpPusher {
                         status = resp.status().as_u16(),
                         "http push ok"
                     );
+                    return;
+                }
+                Ok(resp) if !is_transient(resp.status()) => {
+                    tracing::error!(
+                        plugin = "profiler",
+                        run_id = %meta.run_id,
+                        attempt,
+                        status = resp.status().as_u16(),
+                        "http push refused by the collector; dropping"
+                    );
+                    self.metrics.inc_http_push_failure();
                     return;
                 }
                 Ok(resp) => {
@@ -119,6 +133,14 @@ impl HttpPusher {
             tokio::time::sleep(delay).await;
         }
     }
+}
+
+/// A status another attempt may not get: the collector failed or asked to
+/// be retried. A request it refused is refused again.
+fn is_transient(status: reqwest::StatusCode) -> bool {
+    status.is_server_error()
+        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
 }
 
 fn content_type_for(fmt: OutputFormat) -> &'static str {

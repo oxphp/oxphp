@@ -52,9 +52,7 @@ impl Decorator for MarkDecorator {
             Some(l) => l.to_string(),
             None => ctx.target.to_string(),
         };
-        PROFILING_CONTEXT.with(|cell| {
-            cell.borrow_mut().attach_mark_on_current(label, vec![]);
-        });
+        crate::profiling::attach_mark(label, vec![]);
         DecoratorAction::Continue
     }
 

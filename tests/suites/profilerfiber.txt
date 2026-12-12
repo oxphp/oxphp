@@ -15,3 +15,20 @@ profilerfiber/test_cap_stays_with_its_request | GET | -H "X-OxPHP-Profile: test-
 
 # Reads back what the probes above wrote. Untriggered, so it adds no run.
 profilerfiber/test_runs_are_separate
+
+# The probes of the profiler profile that depend on how a request ends or on
+# fibers, run here in worker mode, where every request is itself a fiber and
+# finalize runs in the worker's send path. Read back by the same readers.
+profiler/test_paused_leak_finish | GET | | 200 | content-type:~text/plain
+profiler/test_paused_leak_next | GET | -H "X-OxPHP-Profile: test-token" | 200
+profiler/test_finish_request_profiled | GET | -H "X-OxPHP-Profile: test-token" | 200 | content-type:~text/plain
+profiler/test_stream_profiled | GET | -H "X-OxPHP-Profile: test-token" | 200 | transfer-encoding:chunked
+profiler/test_early_send_index
+profiler/test_userland_fiber_profiled | GET | -H "X-OxPHP-Profile: test-token" | 200
+profiler/test_userland_fiber_started
+profiler/test_stop_in_recursion | GET | -H "X-OxPHP-Profile: test-token" | 200
+profiler/test_observer_mirror_index
+
+# start() inside an async task does nothing: nothing would ever end a profile
+# started on a pool thread.
+profilerfiber/test_start_in_async_task

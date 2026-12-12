@@ -32,7 +32,7 @@ const KIND_END: u8 = profiling::flush::SPAN_EVENT_KIND_END;
 fn ev(kind: u8, seq: u64, ts_ns: u64, name: &'static [u8]) -> OxSpanEvent {
     OxSpanEvent {
         kind,
-        reserved0: 0,
+        parent_kind: 0,
         name_len: name.len() as u16,
         reserved1: 0,
         seq,
@@ -41,7 +41,7 @@ fn ev(kind: u8, seq: u64, ts_ns: u64, name: &'static [u8]) -> OxSpanEvent {
         mem: 1024 * (seq as i64),
         mem_peak: 2048 * (seq as i64),
         name_ptr: name.as_ptr() as *const std::os::raw::c_char,
-        reserved2: 0,
+        parent_seq: 0,
     }
 }
 

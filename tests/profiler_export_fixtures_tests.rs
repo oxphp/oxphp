@@ -92,6 +92,7 @@ fn make_fixture_tree() -> SpanTree {
         root_span_id: "root-fixture".into(),
         mode: ProfilingMode::ProfileAll,
         truncated: false,
+        depth_dropped: 0,
     }
 }
 

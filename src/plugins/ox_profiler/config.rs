@@ -21,6 +21,10 @@ pub struct ProfilerConfig {
     pub sample_rate: f64,
     pub max_spans: u32,
     pub max_depth: u16,
+    /// `PROFILER_CAPTURE_MEM` / `PROFILER_CAPTURE_CPU`: whether the observer
+    /// reads the Zend heap and the thread CPU clock on every call.
+    pub capture_mem: bool,
+    pub capture_cpu: bool,
     pub output_dir: PathBuf,
     pub output_formats: Vec<String>,
     pub disk_max_per_sec: u32,
@@ -45,6 +49,8 @@ impl Default for ProfilerConfig {
             sample_rate: 0.0,
             max_spans: 50_000,
             max_depth: 0,
+            capture_mem: true,
+            capture_cpu: true,
             output_dir: PathBuf::from("/tmp/oxphp-profiles"),
             output_formats: vec!["xhprof".into(), "collapsed".into()],
             disk_max_per_sec: 10,
@@ -78,18 +84,27 @@ impl ProfilerConfig {
 
         let sample_rate = parse_f64(ctx.config("SAMPLE_RATE").as_deref(), 0.0).clamp(0.0, 1.0);
         let max_spans = parse_u32(ctx.config("MAX_SPANS").as_deref(), 50_000);
-        // 0 = no cap. The ceiling is the observer's open-frame limit,
-        // not an arbitrary number: the engine hook fires on deeper
-        // frames too, but the observer can no longer pair a return
-        // with them, so a cap above it would admit calls whose spans
-        // never close.
+        let capture_mem = parse_bool_opt(
+            "PROFILER_CAPTURE_MEM",
+            ctx.config("CAPTURE_MEM").as_deref(),
+            true,
+        )
+        .map_err(|e| PluginError::Config(e.to_string()))?;
+        let capture_cpu = parse_bool_opt(
+            "PROFILER_CAPTURE_CPU",
+            ctx.config("CAPTURE_CPU").as_deref(),
+            true,
+        )
+        .map_err(|e| PluginError::Config(e.to_string()))?;
+        // 0 = no cap. The ceiling is the observer's open-call limit: it
+        // records no call past it, so a larger cap is never reached.
         let max_depth_requested = parse_u32(ctx.config("MAX_DEPTH").as_deref(), 0);
         let max_depth_limit = u32::from(crate::profiling::flush::OBSERVER_OPEN_FRAMES_MAX);
         let max_depth = max_depth_requested.min(max_depth_limit) as u16;
         // Only worth saying when the cap will actually be installed:
         // with the plugin off the aggregator is never told about it,
-        // and a warning naming an effective depth of 32 would describe
-        // a limit that is not in force.
+        // and a warning naming the effective depth would describe a
+        // limit that is not in force.
         if enabled && max_depth_requested > max_depth_limit {
             tracing::warn!(
                 plugin = "profiler",
@@ -146,6 +161,8 @@ impl ProfilerConfig {
             sample_rate,
             max_spans,
             max_depth,
+            capture_mem,
+            capture_cpu,
             output_dir,
             output_formats,
             disk_max_per_sec,

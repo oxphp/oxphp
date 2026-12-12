@@ -185,6 +185,10 @@ thread_local! {
     /// Streaming body chunk sender — the PHP thread sends chunks through `flush_stream_chunk()`.
     /// Created lazily in `send_streaming_headers()` to avoid heap alloc for non-streaming requests.
     static STREAM_TX: RefCell<Option<StreamSender<StreamChunk>>> = const { RefCell::new(None) };
+    /// The sending half of the span tree of a request whose response already
+    /// left (`oxphp_finish_request()`, a stream). Set when the response leaves,
+    /// taken when the request's script ends and its profile is finalized.
+    static LATE_TREE_TX: RefCell<Option<crate::profiling::LateSpanTreeSender>> = const { RefCell::new(None) };
     /// Worker mode: channel receiver for incoming requests.
     static WORKER_RX: RefCell<Option<handoff::Receiver<WorkerIncomingRequest>>> = const { RefCell::new(None) };
     /// Worker mode: the end of this thread's `PhpThreadWaker` the wait for the
@@ -210,8 +214,8 @@ thread_local! {
     static PENDING_REQUEST: RefCell<Option<WorkerIncomingRequest>> = const { RefCell::new(None) };
     /// Worker mode: whether the current request started with profiling enabled
     /// (mode != Off at RINIT). Captured by `setup_request_tls` and read by
-    /// `worker_send_callback` to drive the `do_finalize` formula — mirrors
-    /// the `profiling_active` local in `traditional.rs` across the split
+    /// `worker_send_callback` for `finalize_request_profiling` — the
+    /// `profiling_active` local of `traditional.rs`, carried across the split
     /// RINIT/RSHUTDOWN callbacks that worker mode uses.
     static PROFILING_WAS_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -330,6 +334,73 @@ pub fn take_stream_tx() -> Option<StreamSender<StreamChunk>> {
 /// Restore a fiber's streaming chunk sender (counterpart of `take_stream_tx`).
 pub fn restore_stream_tx(tx: Option<StreamSender<StreamChunk>>) {
     STREAM_TX.with(|s| *s.borrow_mut() = tx);
+}
+
+/// Take the span-tree sender of a request whose response already left
+/// (per-fiber save): another request finishing on this thread while it is
+/// parked would hand its own tree to this one's response.
+pub(crate) fn take_late_tree_tx() -> Option<crate::profiling::LateSpanTreeSender> {
+    LATE_TREE_TX.with(|s| s.borrow_mut().take())
+}
+
+/// Restore a fiber's span-tree sender (counterpart of `take_late_tree_tx`).
+pub(crate) fn restore_late_tree_tx(tx: Option<crate::profiling::LateSpanTreeSender>) {
+    LATE_TREE_TX.with(|s| *s.borrow_mut() = tx);
+}
+
+/// The receiving half of the span tree for a response leaving before its
+/// script ends. The sending half stays on this thread until the script ends;
+/// see [`finalize_request_profiling`].
+fn open_late_profile_tree() -> Option<crate::profiling::LateSpanTree> {
+    #[cfg(any(feature = "plugin-apm", feature = "plugin-profiler"))]
+    {
+        let (tx, tree) = crate::profiling::LateSpanTree::channel();
+        LATE_TREE_TX.with(|s| *s.borrow_mut() = Some(tx));
+        Some(tree)
+    }
+    #[cfg(not(any(feature = "plugin-apm", feature = "plugin-profiler")))]
+    None
+}
+
+/// End the request's profile at the end of its script: drain what the
+/// observer still buffers, finalize the span context and put the bridge back
+/// to `Off`. Both executors call this once per request, whether the response
+/// is still to be sent — the tree then goes with it — or already left, when
+/// the tree goes to the [`crate::profiling::LateSpanTree`] that response
+/// carries.
+///
+/// `profiling_active` is whether the request started with a mode other than
+/// `Off`; the bridge's own mode covers a request `OxPHP\Profile\start()`
+/// raised mid-way.
+#[cfg(any(feature = "plugin-apm", feature = "plugin-profiler"))]
+pub(crate) fn finalize_request_profiling(
+    profiling_active: bool,
+) -> Option<Arc<crate::profiling::SpanTree>> {
+    #[cfg(feature = "plugin-profiler")]
+    let do_finalize = profiling_active
+        || crate::profiling::get_profiling_mode()
+            != crate::profiling::flush::PROFILING_MODE_OFF_RAW;
+    #[cfg(not(feature = "plugin-profiler"))]
+    let do_finalize = profiling_active;
+    if !do_finalize {
+        return None;
+    }
+    #[cfg(feature = "plugin-profiler")]
+    crate::profiling::profiler_rshutdown_flush();
+    let tree = crate::profiling::PROFILING_CONTEXT.with(|ctx| ctx.borrow_mut().finalize_nonempty());
+    // After finalize, which reads the bridge's truncation flag that this
+    // clears.
+    #[cfg(feature = "plugin-profiler")]
+    crate::profiling::set_profiling_mode(crate::profiling::ProfilingMode::Off);
+    tree
+}
+
+/// Hand a finalized tree to the response that left without it. Nothing to do
+/// when the response did not leave early.
+pub(crate) fn send_late_profile_tree(tree: Option<Arc<crate::profiling::SpanTree>>) {
+    if let Some(tx) = LATE_TREE_TX.with(|s| s.borrow_mut().take()) {
+        tx.send(tree);
+    }
 }
 
 /// Pop a worker-mode unhandled-exception capture (set by the fiber catch site in
@@ -808,7 +879,8 @@ pub fn try_early_send() -> bool {
                 execution_time_us: start.elapsed().as_micros() as u64,
                 stream_rx: None,
                 errors: take_request_errors(),
-                profile_tree: None, // early response — spans not finished yet
+                profile_tree: None,
+                late_profile_tree: open_late_profile_tree(),
                 cancel_reason: unsafe { bindings::oxphp_bridge_get_cancel_reason() },
                 refused: false,
                 shed_reason: None,
@@ -866,7 +938,8 @@ pub fn send_streaming_headers() -> bool {
                 // fatal thrown after these headers is a documented streaming
                 // boundary, not attached to the root span.
                 errors: Vec::new(),
-                profile_tree: None, // streaming — spans not finished yet
+                profile_tree: None,
+                late_profile_tree: open_late_profile_tree(),
                 cancel_reason: 0,
                 refused: false,
                 shed_reason: None,
@@ -2495,6 +2568,11 @@ pub fn clear_buffers() {
     STREAM_TX.with(|slot| {
         slot.borrow_mut().take();
     });
+    // A tree sender still here belongs to a request that ended without
+    // finalizing its profile; dropped, its response's tree resolves to `None`.
+    LATE_TREE_TX.with(|slot| {
+        slot.borrow_mut().take();
+    });
     // Clear captured PHP errors from previous request. A streaming request's
     // errors accumulated here after the header-time snapshot are dropped, not
     // delivered — a documented streaming boundary (see `ScriptResponse::errors`).
@@ -3491,29 +3569,12 @@ fn answer_departed_client(req: WorkerIncomingRequest, expired: bool) {
 /// # Safety
 /// Called from C code via function pointer.
 unsafe extern "C" fn worker_send_callback() -> std::os::raw::c_int {
-    // Read the captured RINIT profiling flag once up front — mirrors the
-    // `profiling_active` local in traditional.rs across the split
-    // RINIT/RSHUTDOWN callbacks that worker mode uses. Only referenced
-    // when at least one profiling plugin is compiled in.
+    // The script has ended, so its profile is complete whichever way the
+    // response goes below.
     #[cfg(any(feature = "plugin-apm", feature = "plugin-profiler"))]
-    let profiling_active = PROFILING_WAS_ACTIVE.with(|f| f.get());
-
-    // On the early-response paths below we skip full finalize (the response
-    // has already been sent, so profile data can't be attached), but the
-    // bridge may still be in ProfileAll/ApmOnly. Drain and reset it so the
-    // next request on this worker thread starts clean — otherwise the C
-    // observer would keep firing for requests with `profiling_mode=Off`
-    // whose `setup_request_tls` skipped `set_profiling_mode`.
-    #[cfg(feature = "plugin-profiler")]
-    let reset_profiler_bridge_if_dirty = || {
-        if profiling_active
-            || crate::profiling::get_profiling_mode()
-                != crate::profiling::flush::PROFILING_MODE_OFF_RAW
-        {
-            crate::profiling::profiler_rshutdown_flush();
-            crate::profiling::set_profiling_mode(crate::profiling::ProfilingMode::Off);
-        }
-    };
+    let profile_tree = finalize_request_profiling(PROFILING_WAS_ACTIVE.with(|f| f.get()));
+    #[cfg(not(any(feature = "plugin-apm", feature = "plugin-profiler")))]
+    let profile_tree: Option<std::sync::Arc<crate::profiling::SpanTree>> = None;
 
     // Async promise cleanup happens before this callback runs: the finishing
     // request fiber's end drains its own promises via
@@ -3574,8 +3635,7 @@ unsafe extern "C" fn worker_send_callback() -> std::os::raw::c_int {
         ));
         // If early TX was already consumed by streaming headers, we're done
         if was_early_sent() {
-            #[cfg(feature = "plugin-profiler")]
-            reset_profiler_bridge_if_dirty();
+            send_late_profile_tree(profile_tree);
             worker_request_teardown();
             return 0;
         }
@@ -3583,8 +3643,7 @@ unsafe extern "C" fn worker_send_callback() -> std::os::raw::c_int {
 
     // If response was already sent early (finish_request), we're done
     if was_early_sent() {
-        #[cfg(feature = "plugin-profiler")]
-        reset_profiler_bridge_if_dirty();
+        send_late_profile_tree(profile_tree);
         worker_request_teardown();
         return 0;
     }
@@ -3592,39 +3651,6 @@ unsafe extern "C" fn worker_send_callback() -> std::os::raw::c_int {
     // Take accumulated response and send via oneshot. Any handler-body throw was
     // already pulled into REQUEST_ERRORS (and forced the status) at the top.
     let (body, headers, status, spool) = take_response();
-
-    // Finalize APM / profiler spans on the PHP worker thread before sending
-    // the response. Mirrors the traditional executor's RSHUTDOWN logic: drain
-    // the C-side ring buffer, finalize the PROFILING_CONTEXT, and reset the
-    // bridge mode so the next request on this worker starts clean. Gated on
-    // the bridge mode (not the initial request mode) so mid-request SDK
-    // promotion via `OxPHP\Profile\start()` is still captured.
-    #[cfg(any(feature = "plugin-apm", feature = "plugin-profiler"))]
-    let profile_tree = {
-        #[cfg(feature = "plugin-profiler")]
-        let do_finalize = profiling_active
-            || crate::profiling::get_profiling_mode()
-                != crate::profiling::flush::PROFILING_MODE_OFF_RAW;
-        #[cfg(not(feature = "plugin-profiler"))]
-        let do_finalize = profiling_active;
-
-        if do_finalize {
-            #[cfg(feature = "plugin-profiler")]
-            crate::profiling::profiler_rshutdown_flush();
-
-            let tree = crate::profiling::PROFILING_CONTEXT
-                .with(|ctx| ctx.borrow_mut().finalize_nonempty());
-
-            #[cfg(feature = "plugin-profiler")]
-            crate::profiling::set_profiling_mode(crate::profiling::ProfilingMode::Off);
-
-            tree
-        } else {
-            None
-        }
-    };
-    #[cfg(not(any(feature = "plugin-apm", feature = "plugin-profiler")))]
-    let profile_tree: Option<std::sync::Arc<crate::profiling::SpanTree>> = None;
 
     let cancel_reason = bindings::oxphp_bridge_get_cancel_reason();
     // Work the pool spent on nobody: a client that left while this handler was
@@ -3655,6 +3681,7 @@ unsafe extern "C" fn worker_send_callback() -> std::os::raw::c_int {
                 stream_rx: None,
                 errors: take_request_errors(),
                 profile_tree,
+                late_profile_tree: None,
                 cancel_reason,
                 refused: false,
                 shed_reason: None,
@@ -3861,16 +3888,17 @@ fn setup_request_tls(req: WorkerIncomingRequest) {
     // profiler observer mode — mirrors the traditional executor's RINIT
     // logic. Worker mode reuses a single `php_request_startup` for the
     // worker's lifetime, so this is the only place per-request profiling
-    // TLS can be initialized. Skip entirely when the request's mode is
-    // Off so the common case pays no FFI cost.
+    // TLS can be initialized.
     //
-    // Stash the initial `profiling_active` flag in TLS so the
-    // `worker_send_callback` RSHUTDOWN path can match the
-    // `profiling_active || bridge_mode != OFF` formula used by
-    // `traditional.rs`. Always updated, even when the branch below is
-    // skipped, so a prior request's value can't leak into this one.
+    // Always updated, so a prior request's value can't leak into this one.
     PROFILING_WAS_ACTIVE
         .with(|f| f.set(req.script.profiling_mode != crate::profiling::ProfilingMode::Off));
+    // Every request on this thread that is parked took its observer state
+    // with it, so what stands here belongs to none of them — only to a request
+    // that ended without reaching its finalize, and that must not reach this
+    // one.
+    #[cfg(feature = "plugin-profiler")]
+    crate::profiling::set_profiling_mode(crate::profiling::ProfilingMode::Off);
     #[cfg(any(feature = "plugin-apm", feature = "plugin-profiler"))]
     if req.script.profiling_mode != crate::profiling::ProfilingMode::Off {
         crate::profiling::PROFILING_CONTEXT.with(|s| {

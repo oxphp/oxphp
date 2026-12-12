@@ -138,6 +138,9 @@ pub struct RequestComplete {
     pub php_errors: Vec<crate::types::PhpScriptError>,
     /// Finalized span tree for the request. `None` when APM is disabled or no spans.
     pub profile_tree: Option<std::sync::Arc<crate::profiling::SpanTree>>,
+    /// The span tree of a response that left before its script ended, still
+    /// to be finalized when this event fires. `None` on every other response.
+    pub late_profile_tree: Option<crate::profiling::LateSpanTree>,
     /// Time spent waiting in the worker queue (microseconds).
     pub queue_wait_us: Option<u64>,
     /// PHP script execution time (microseconds).

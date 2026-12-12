@@ -50,15 +50,24 @@ impl PluginInternalHandler for RouterHandler {
 
 impl ProfilerRouter {
     fn dispatch(&self, req: &PluginInternalRequest) -> Response<ResponseBody> {
-        if let Some(bad) = self.check_auth(req) {
-            return bad;
+        // HEAD is answered as GET with the body left out. hyper leaves it
+        // out on HTTP/1 by itself and not on HTTP/2, which this server also
+        // accepts.
+        let head = req.method == http::Method::HEAD;
+        let method = if head { "GET" } else { req.method.as_str() };
+        let mut resp = match self.check_auth(req) {
+            Some(bad) => bad,
+            None => match (method, req.path) {
+                ("GET", path::CONFIG) => self.config_page(),
+                ("GET", path::RUNS) => self.list_runs(req.query),
+                _ if req.path.starts_with(path::RUNS_PREFIX) => self.per_run(method, req),
+                _ => text(StatusCode::NOT_FOUND, "404 not found"),
+            },
+        };
+        if head {
+            *resp.body_mut() = full_body(bytes::Bytes::new());
         }
-        match (req.method.as_str(), req.path) {
-            ("GET", path::CONFIG) => self.config_page(),
-            ("GET", path::RUNS) => self.list_runs(req.query),
-            _ if req.path.starts_with(path::RUNS_PREFIX) => self.per_run(req),
-            _ => text(StatusCode::NOT_FOUND, "404 not found"),
-        }
+        resp
     }
 
     fn check_auth(&self, req: &PluginInternalRequest) -> Option<Response<ResponseBody>> {
@@ -131,13 +140,13 @@ impl ProfilerRouter {
         json_response(StatusCode::OK, body.to_string())
     }
 
-    fn per_run(&self, req: &PluginInternalRequest) -> Response<ResponseBody> {
+    fn per_run(&self, method: &str, req: &PluginInternalRequest) -> Response<ResponseBody> {
         let tail = &req.path[path::RUNS_PREFIX.len()..];
         let (run_id, modifier) = split_run_id_modifier(tail);
         if !super::storage::disk::run_id_is_safe(run_id) {
             return text(StatusCode::BAD_REQUEST, "400 invalid run_id");
         }
-        match (req.method.as_str(), modifier) {
+        match (method, modifier) {
             ("GET", RunModifier::None) => self.run_metadata_json(run_id),
             ("GET", RunModifier::Format(ext)) => self.run_format_bytes(run_id, ext),
             _ => text(StatusCode::METHOD_NOT_ALLOWED, "405 method not allowed"),

@@ -30,6 +30,11 @@ pub struct RunMeta {
     pub error_count: u16,
     pub leaked_count: u16,
     pub truncated: bool,
+    /// Calls not recorded because they were nested deeper than
+    /// `PROFILER_MAX_DEPTH` or the observer's open-call limit. Absent
+    /// from index lines written before the field existed.
+    #[serde(default)]
+    pub depth_dropped: u32,
     pub oxphp_version: String,
     /// Set of formats this run was actually written in (the index
     /// entry uses this; storage may write a subset of the
@@ -49,6 +54,7 @@ mod tests {
             );
             let meta: RunMeta = serde_json::from_str(&line).expect(source);
             assert_eq!(meta.source, ActivationSource::Header, "{source}");
+            assert_eq!(meta.depth_dropped, 0, "{source}");
         }
     }
 }

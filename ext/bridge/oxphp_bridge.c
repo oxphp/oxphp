@@ -7275,7 +7275,6 @@ int oxphp_apm_hook_count_installed(void) {
  */
 
 #define OXPHP_PROF_BUF_DEPTH        256
-#define OXPHP_PROF_OPEN_STACK_MAX    32
 #define OXPHP_PROF_NAME_ARENA_BYTES 8192
 #define OXPHP_PROF_NAME_MAX_BYTES     64
 
@@ -7299,44 +7298,33 @@ static __thread struct {
     uint8_t  mode;
     uint8_t  paused;            /* set/cleared by oxphp_bridge_set_profiling_paused */
     uint8_t  open_depth;
+    /* Set once a call under PROFILE_ALL went unrecorded for the span cap
+     * or a full mirror; oxphp_bridge_snapshot_open_stack then reports no
+     * path. */
     uint8_t  open_stack_overflow;
     /* Set once the per-request span cap is reached and no further
-     * spans are recorded. Distinct from open_stack_overflow, which
-     * also fires when the 32-entry open-stack mirror runs out — on
-     * any call chain deeper than 32 *recorded* frames, which ordinary
-     * code reaches. That case costs the heap hook its attribution
-     * path and leaves every frame past the mirror unclosed: the BEGIN
-     * was emitted, the matching END is not (oxphp_profiler_end finds
-     * an outer fn_id on top and bails), so Rust force-closes those
-     * spans at finalize and marks them `leaked`. Their duration is
-     * not usable either — the force-close stamps the end from the
-     * wall clock while the observer stamped the start from
-     * CLOCK_MONOTONIC — but the span is there. What the mirror does
-     * not do is lose a span, which is what the cap does — hence two
-     * flags. Rust reports this one as the run's `truncated` flag. */
+     * spans are recorded. Rust reports it as the run's `truncated` flag. */
     uint8_t  spans_truncated;
     uint16_t buf_len;
     uint16_t name_arena_used;
 
-    uint64_t next_seq;          /* incremented on every BEGIN */
+    uint64_t next_seq;          /* incremented on every BEGIN emitted */
+
+    /* Calls not recorded because the mirror was full or they were made
+     * inside such a call, so their spans are absent from the run rather
+     * than open in it. Rust adds it to the run's dropped-depth count. */
+    uint32_t depth_skipped;
 
     uint8_t  capture_mem;
     uint8_t  capture_cpu;
 
     ox_span_event_t buf[OXPHP_PROF_BUF_DEPTH];
 
-    /* Open-stack mirror: 32-bit BEGIN seq tags from root → current.
-     * The heap hook will read this; currently only written by the
-     * observer begin/end callbacks. */
-    uint32_t open_stack[OXPHP_PROF_OPEN_STACK_MAX];
-
-    /* Parallel to open_stack: records the zend_function* whose BEGIN
-     * actually pushed the entry. The end callback compares this
-     * against execute_data->func and only pops when they match: end
-     * fires for every frame, including one whose begin ran while
-     * capture was off. Without the check, end would unbalance a span
-     * that belongs to a different (outer) function. */
-    uintptr_t open_fn_stack[OXPHP_PROF_OPEN_STACK_MAX];
+    /* The recorded calls that have not returned, oldest first. Calls of
+     * several fiber contexts interleave here: a fiber suspended inside a
+     * call leaves its frames open while the context that resumed it goes
+     * on calling and returning. */
+    oxphp_prof_frame_t open[OXPHP_PROF_OPEN_STACK_MAX];
 
     /* Per-flush string arena. Reset whenever buf_len returns to 0. */
     char     name_arena[OXPHP_PROF_NAME_ARENA_BYTES];
@@ -7347,34 +7335,18 @@ static __thread struct {
  * 0 means "no cap" (we map it to UINT32_MAX internally). */
 static uint32_t g_prof_max_spans_cap = UINT32_MAX;
 
-/* Sticky flag — stays 1 once a request was seen with mode==PROFILE_ALL.
- * Used by oxphp_profiler_end so end events for begins captured under
- * the previous mode still drain (avoids unbalanced open_stack at the
- * request boundary). Cleared in oxphp_bridge_set_profiling_mode(OFF). */
-static __thread uint8_t oxphp_prof_was_active = 0;
-
 _Static_assert(sizeof(ox_span_event_t) == 64,
                "ox_span_event_t must be exactly 64 bytes (one cache line)");
 
-/* Process-wide capture toggles. Read once from env at library load;
- * each thread copies them into g_prof on first set_profiling_mode. */
+/* Process-wide capture toggles, set once at plugin init by
+ * oxphp_bridge_set_profiler_capture; each thread copies them into g_prof
+ * on set_profiling_mode. */
 static uint8_t oxphp_prof_capture_mem_default = 1;
 static uint8_t oxphp_prof_capture_cpu_default = 1;
 
-static uint8_t oxphp_prof_parse_env_bool(const char *val, uint8_t dflt) {
-    if (val == NULL) return dflt;
-    if (val[0] == '\0') return dflt;
-    if (strcmp(val, "true") == 0 || strcmp(val, "1") == 0) return 1;
-    if (strcmp(val, "false") == 0 || strcmp(val, "0") == 0) return 0;
-    return dflt;
-}
-
-__attribute__((constructor))
-static void oxphp_prof_init_env(void) {
-    oxphp_prof_capture_mem_default =
-        oxphp_prof_parse_env_bool(getenv("PROFILER_CAPTURE_MEM"), 1);
-    oxphp_prof_capture_cpu_default =
-        oxphp_prof_parse_env_bool(getenv("PROFILER_CAPTURE_CPU"), 1);
+void oxphp_bridge_set_profiler_capture(uint8_t mem, uint8_t cpu) {
+    oxphp_prof_capture_mem_default = mem ? 1 : 0;
+    oxphp_prof_capture_cpu_default = cpu ? 1 : 0;
 }
 
 /* --- internal helpers ----------------------------------------- */
@@ -7410,8 +7382,8 @@ void oxphp_bridge_set_profiling_mode(uint8_t mode) {
         g_prof.open_stack_overflow = 0;
         g_prof.spans_truncated = 0;
         g_prof.next_seq = 0;
+        g_prof.depth_skipped = 0;
         g_prof.paused = 0;          /* Fresh request starts unpaused */
-        oxphp_prof_was_active = 0;
     }
 }
 
@@ -7419,8 +7391,8 @@ uint8_t oxphp_bridge_get_profiling_mode(void) {
     return g_prof.mode;
 }
 
-_Static_assert(OXPHP_PROF_OPEN_STACK_MAX == 32,
-               "oxphp_prof_parked_t mirrors open_stack/open_fn_stack at 32 entries");
+_Static_assert(OXPHP_PROF_OPEN_STACK_MAX <= UINT8_MAX,
+               "open_depth counts mirror entries in a uint8_t");
 
 void oxphp_bridge_profiler_park(oxphp_prof_parked_t *dst) {
     if (dst == NULL) return;
@@ -7439,10 +7411,11 @@ void oxphp_bridge_profiler_park(oxphp_prof_parked_t *dst) {
     dst->open_depth          = g_prof.open_depth;
     dst->open_stack_overflow = g_prof.open_stack_overflow;
     dst->spans_truncated     = g_prof.spans_truncated;
-    dst->was_active          = oxphp_prof_was_active;
     dst->next_seq            = g_prof.next_seq;
-    memcpy(dst->open_stack, g_prof.open_stack, sizeof(g_prof.open_stack));
-    memcpy(dst->open_fn_stack, g_prof.open_fn_stack, sizeof(g_prof.open_fn_stack));
+    dst->depth_skipped       = g_prof.depth_skipped;
+    /* Only the occupied entries: a request parks at every await and
+     * hooked read, and its mirror is rarely deep. */
+    memcpy(dst->open, g_prof.open, (size_t)g_prof.open_depth * sizeof(g_prof.open[0]));
 
     /* What stays behind is what a thread serving nobody looks like — the same
      * fields the OFF branch of set_profiling_mode clears, for the same reason.
@@ -7457,9 +7430,9 @@ void oxphp_bridge_profiler_park(oxphp_prof_parked_t *dst) {
     g_prof.open_stack_overflow = 0;
     g_prof.spans_truncated     = 0;
     g_prof.next_seq            = 0;
+    g_prof.depth_skipped       = 0;
     g_prof.buf_len             = 0;
     g_prof.name_arena_used     = 0;
-    oxphp_prof_was_active      = 0;
 }
 
 void oxphp_bridge_profiler_unpark(const oxphp_prof_parked_t *src) {
@@ -7479,17 +7452,18 @@ void oxphp_bridge_profiler_unpark(const oxphp_prof_parked_t *src) {
     g_prof.open_stack_overflow = src->open_stack_overflow;
     g_prof.spans_truncated     = src->spans_truncated;
     g_prof.next_seq            = src->next_seq;
-    memcpy(g_prof.open_stack, src->open_stack, sizeof(g_prof.open_stack));
-    memcpy(g_prof.open_fn_stack, src->open_fn_stack, sizeof(g_prof.open_fn_stack));
-    oxphp_prof_was_active      = src->was_active;
+    g_prof.depth_skipped       = src->depth_skipped;
+    memcpy(g_prof.open, src->open, (size_t)src->open_depth * sizeof(g_prof.open[0]));
 }
 
 uint8_t oxphp_bridge_snapshot_open_stack(uint32_t *dst, uint8_t max_depth) {
     if (g_prof.open_stack_overflow) return 255;
-    uint8_t n = g_prof.open_depth;
-    if (n > max_depth) n = max_depth;
-    if (dst != NULL && n > 0) {
-        memcpy(dst, g_prof.open_stack, (size_t)n * sizeof(uint32_t));
+    uintptr_t ctx = (uintptr_t)EG(current_fiber_context);
+    uint8_t n = 0;
+    for (uint8_t i = 0; i < g_prof.open_depth && n < max_depth; i++) {
+        if (g_prof.open[i].ctx != ctx) continue;
+        if (dst != NULL) dst[n] = g_prof.open[i].seq;
+        n++;
     }
     return n;
 }
@@ -7500,6 +7474,10 @@ void oxphp_bridge_profiler_rshutdown_flush(void) {
 
 uint8_t oxphp_bridge_profiler_was_truncated(void) {
     return g_prof.spans_truncated;
+}
+
+uint32_t oxphp_bridge_profiler_depth_skipped(void) {
+    return g_prof.depth_skipped;
 }
 
 /* ── Profiler paused flag ───────────────────────────── */
@@ -7640,6 +7618,7 @@ int oxphp_bridge_read_attr_arg_variant(
 
 #include "Zend/zend_observer.h"
 #include "Zend/zend_compile.h"
+#include "Zend/zend_fibers.h"
 /* zend_attributes.h is included higher up alongside the other PHP
  * headers. */
 
@@ -7716,34 +7695,91 @@ static inline uint64_t oxphp_prof_clock_cpu_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
+/* Index of the innermost recorded call of fiber context `ctx`, or -1. Without
+ * userland fibers that is the last entry, so the scan stops at once. */
+static inline int oxphp_prof_innermost_of(uintptr_t ctx) {
+    for (int i = (int)g_prof.open_depth - 1; i >= 0; i--) {
+        if (g_prof.open[i].ctx == ctx) return i;
+    }
+    return -1;
+}
+
+/* Index of the call a fiber's first frame hangs under: the innermost recorded
+ * call of the context that resumed the fiber, or of the one that resumed that,
+ * and so on out to the main context. -1 when none of them has one.
+ *
+ * zend_fiber_resume_internal sets fiber->caller before it switches in and a
+ * running fiber's caller stays set until it suspends; the main context is the
+ * only one whose kind is not zend_ce_fiber (php-src 8.4.27, 8.5.12, 8.6.0,
+ * Zend/zend_fibers.c). */
+static int oxphp_prof_innermost_of_callers(uintptr_t ctx) {
+    zend_fiber *fiber = EG(active_fiber);
+    while (fiber != NULL && (uintptr_t)&fiber->context == ctx && fiber->caller != NULL) {
+        zend_fiber_context *caller = fiber->caller;
+        int i = oxphp_prof_innermost_of((uintptr_t)caller);
+        if (i >= 0) return i;
+        if (caller->kind != zend_ce_fiber) return -1;
+        ctx = (uintptr_t)caller;
+        fiber = zend_fiber_from_context(caller);
+    }
+    return -1;
+}
+
+/* A call that begins and is not recorded. Counted on the innermost recorded
+ * call of its own context, so that its return is told apart from that call's;
+ * with none, nothing of its context is open for its return to be taken for. */
+static inline void oxphp_prof_skip(int innermost) {
+    if (innermost >= 0) g_prof.open[innermost].unrecorded++;
+}
+
 static void oxphp_profiler_begin(zend_execute_data *execute_data) {
-    if (UNEXPECTED(g_prof.paused)) return;
     if (g_prof.mode != OXPHP_PROFILING_MODE_PROFILE_ALL) return;
 
-    uintptr_t fn_id = (uintptr_t)execute_data->func;
+    uintptr_t ctx = (uintptr_t)EG(current_fiber_context);
+    int innermost = oxphp_prof_innermost_of(ctx);
 
-    /* Per-request span cap. next_seq grows monotonically under
-     * PROFILE_ALL, the only mode past the gate above; once the cap
-     * is reached we stop emitting new
-     * span events. A sentinel (fn_id=0) is still pushed to
-     * open_fn_stack so the matching end pops in LIFO order — this
-     * is required for correctness under recursion, where the
-     * outer fn_id on the stack equals the inner fn_id and the
-     * plain fn_id-mismatch guard would otherwise mis-pop an
-     * outer frame. zend_function* is never NULL, so 0 is a safe
-     * sentinel value. */
+    if (UNEXPECTED(g_prof.paused)) {
+        oxphp_prof_skip(innermost);
+        return;
+    }
+    /* The per-request span cap. A skipped call takes no seq, so next_seq
+     * counts the BEGINs emitted. */
     if (UNEXPECTED(g_prof.next_seq >= g_prof_max_spans_cap)) {
-        g_prof.spans_truncated = 1;      /* signal truncation to Rust */
-        g_prof.open_stack_overflow = 1;  /* sentinel frames carry no seq */
-        if (g_prof.open_depth < OXPHP_PROF_OPEN_STACK_MAX) {
-            g_prof.open_stack[g_prof.open_depth] = 0;
-            g_prof.open_fn_stack[g_prof.open_depth] = 0;
-            g_prof.open_depth++;
+        g_prof.spans_truncated = 1;
+        g_prof.open_stack_overflow = 1;
+        oxphp_prof_skip(innermost);
+        return;
+    }
+    int parent = innermost >= 0 ? innermost : oxphp_prof_innermost_of_callers(ctx);
+    /* A call the full mirror kept out is cut with everything it calls, as
+     * Rust cuts a call past PROFILER_MAX_DEPTH: once a suspended fiber's
+     * calls return and free entries, a call made in it would otherwise be
+     * recorded under the cut call's caller. The cut is carried by the
+     * innermost recorded call of the cut call's own context; with none open
+     * (a fiber's first call, code that began before profiling did) nothing
+     * carries it, and what the call makes once entries are free is recorded
+     * under whoever resumed the fiber, or at the top. */
+    if (UNEXPECTED(g_prof.open_depth == OXPHP_PROF_OPEN_STACK_MAX
+                   || (parent >= 0 && g_prof.open[parent].cut_at != 0))) {
+        if (g_prof.depth_skipped < UINT32_MAX) g_prof.depth_skipped++;
+        g_prof.open_stack_overflow = 1;
+        oxphp_prof_skip(innermost);
+        if (innermost >= 0 && g_prof.open[innermost].cut_at == 0) {
+            g_prof.open[innermost].cut_at = g_prof.open[innermost].unrecorded;
         }
         return;
     }
 
-    oxphp_prof_was_active = 1;
+    /* The parent's seq goes with every kind that has one, so Rust can tell a
+     * parent it kept out by depth from one it holds. */
+    uint8_t  parent_kind = OXPHP_SPAN_PARENT_LAST;
+    uint64_t parent_seq  = 0;
+    if (parent >= 0) {
+        parent_seq = g_prof.open[parent].seq;
+        if (parent != (int)g_prof.open_depth - 1) parent_kind = OXPHP_SPAN_PARENT_SEQ;
+    } else if (g_prof.open_depth > 0) {
+        parent_kind = OXPHP_SPAN_PARENT_NONE;
+    }
 
     if (UNEXPECTED(g_prof.buf_len == OXPHP_PROF_BUF_DEPTH)) {
         oxphp_prof_flush_buffer();
@@ -7756,7 +7792,7 @@ static void oxphp_profiler_begin(zend_execute_data *execute_data) {
     uint64_t seq = ++g_prof.next_seq;
     ox_span_event_t *ev = &g_prof.buf[g_prof.buf_len++];
     ev->kind        = OXPHP_SPAN_EVENT_KIND_BEGIN;
-    ev->reserved0   = 0;
+    ev->parent_kind = parent_kind;
     ev->name_len    = arena_name ? (uint16_t)name_len : 0;
     ev->reserved1   = 0;
     ev->seq         = seq;
@@ -7765,79 +7801,48 @@ static void oxphp_profiler_begin(zend_execute_data *execute_data) {
     ev->mem         = g_prof.capture_mem ? (int64_t)zend_memory_usage(0) : 0;
     ev->mem_peak    = g_prof.capture_mem ? (int64_t)zend_memory_peak_usage(0) : 0;
     ev->name_ptr    = arena_name;
-    ev->reserved2   = 0;
+    ev->parent_seq  = parent_seq;
 
-    /* Mirror open-span stack for the heap hook. seq tags are
-     * 64-bit but we only keep the low 32 bits in the mirror — heap
-     * attribution doesn't need them to be unique across the whole
-     * process, only within a request, and 32 bits is enough for any
-     * realistic per-request span count.
-     *
-     * open_fn_stack mirrors fn_id at the same depth so the end
-     * callback can distinguish "my begin pushed" from "my begin was
-     * skipped but an outer span is still open". */
-    if (g_prof.open_depth < OXPHP_PROF_OPEN_STACK_MAX) {
-        g_prof.open_stack[g_prof.open_depth] = (uint32_t)(seq & 0xFFFFFFFFu);
-        g_prof.open_fn_stack[g_prof.open_depth] = fn_id;
-        g_prof.open_depth++;
-    } else {
-        g_prof.open_stack_overflow = 1;
-    }
+    oxphp_prof_frame_t *frame = &g_prof.open[g_prof.open_depth++];
+    frame->seq        = (uint32_t)seq;
+    frame->unrecorded = 0;
+    frame->cut_at     = 0;
+    frame->fn         = (uintptr_t)execute_data->func;
+    frame->ctx        = ctx;
 }
 
 static void oxphp_profiler_end(zend_execute_data *execute_data, zval *retval) {
     (void)retval;
-    /* Allow drain when mode just flipped from PROFILE_ALL to OFF
-     * (oxphp_prof_was_active stays 1 until the next set_profiling_mode
-     * call). Without this, end events for begins captured under the
-     * previous mode would be lost and Rust would mark them leaked. */
-    if (EXPECTED(g_prof.mode != OXPHP_PROFILING_MODE_PROFILE_ALL)
-        && !oxphp_prof_was_active) {
+    if (EXPECTED(g_prof.mode != OXPHP_PROFILING_MODE_PROFILE_ALL)) {
         return;
     }
 
-    if (g_prof.open_depth == 0) return;
-
-    /* Correctness guard: if the begin for THIS function did not push
-     * (capture was off when it ran), open_fn_stack top belongs to an
-     * outer span of another function, and popping would unbalance it.
-     * Skip silently.
-     *
-     * The guard compares functions, not calls. A recursive call begun
-     * while capture was off finds its own function on top and takes
-     * the outer call's slot: that span ends early, and the outer
-     * call's own end finds its slot gone. Pushes and pops still pair
-     * up, so the stack stays balanced.
-     *
-     * The check uses execute_data->func which is the same pointer the
-     * observer API keyed the handler-pair cache on, so equality with
-     * the value begin stored is guaranteed for well-formed recursion. */
-    uintptr_t fn_id = (uintptr_t)(execute_data ? execute_data->func : NULL);
-    uintptr_t top_fn = g_prof.open_fn_stack[g_prof.open_depth - 1];
-
-    /* Sentinel path: begin was dropped because max_spans cap was
-     * reached. Consume the slot silently; do not emit an END event.
-     * Under recursion the outer fn_id equals the dropped begin's
-     * fn_id, so this LIFO sentinel is the only way to keep begin/end
-     * pairs aligned. */
-    if (top_fn == 0) {
-        g_prof.open_depth--;
+    /* Within one fiber context calls return in the reverse order they began,
+     * so a return belongs to the innermost recorded call of its context, to a
+     * call begun inside it that was not recorded, or to a call begun before
+     * recording did. Another context's calls are not looked at: a fiber
+     * suspended inside a call leaves it open while its resumer goes on. */
+    int i = oxphp_prof_innermost_of((uintptr_t)EG(current_fiber_context));
+    if (i < 0) return;
+    oxphp_prof_frame_t *frame = &g_prof.open[i];
+    if (frame->unrecorded > 0) {
+        if (frame->unrecorded == frame->cut_at) frame->cut_at = 0;
+        frame->unrecorded--;
         return;
     }
-    if (top_fn != fn_id) {
-        return;
-    }
+    if (frame->fn != (uintptr_t)execute_data->func) return;
+
+    uint64_t seq = frame->seq;
+    memmove(frame, frame + 1, (size_t)(g_prof.open_depth - 1 - i) * sizeof(*frame));
+    g_prof.open_depth--;
 
     if (UNEXPECTED(g_prof.buf_len == OXPHP_PROF_BUF_DEPTH)) {
         oxphp_prof_flush_buffer();
     }
 
-    g_prof.open_depth--;
-    uint64_t seq = (uint64_t)g_prof.open_stack[g_prof.open_depth];
-
     ox_span_event_t *ev = &g_prof.buf[g_prof.buf_len++];
     ev->kind        = OXPHP_SPAN_EVENT_KIND_END;
-    ev->reserved0   = 0;
+    ev->parent_kind = OXPHP_SPAN_PARENT_LAST;
     ev->name_len    = 0;
     ev->reserved1   = 0;
     ev->seq         = seq;
@@ -7846,7 +7851,7 @@ static void oxphp_profiler_end(zend_execute_data *execute_data, zval *retval) {
     ev->mem         = g_prof.capture_mem ? (int64_t)zend_memory_usage(0) : 0;
     ev->mem_peak    = g_prof.capture_mem ? (int64_t)zend_memory_peak_usage(0) : 0;
     ev->name_ptr    = NULL;
-    ev->reserved2   = 0;
+    ev->parent_seq  = 0;
 }
 
 /* Set the per-request span cap. 0 is interpreted as "unlimited" and

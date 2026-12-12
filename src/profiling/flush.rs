@@ -22,19 +22,21 @@ use std::sync::Arc;
 pub const SPAN_EVENT_KIND_BEGIN: u8 = 1;
 pub const SPAN_EVENT_KIND_END: u8 = 2;
 
-/// Size of the observer's open-frame mirror. Must match
-/// `OXPHP_PROF_OPEN_STACK_MAX` in `ext/bridge/oxphp_bridge.c`.
+/// Recorded calls the observer keeps open at once. Must match
+/// `OXPHP_PROF_OPEN_STACK_MAX` in `ext/bridge/oxphp_bridge.h`.
 ///
-/// It is the number of open frames the observer can still pair a
-/// return with: a BEGIN emitted while the mirror is full gets no slot,
-/// so no END carrying its seq is ever emitted and the span stays open
-/// for the rest of the request. (A return from such a frame is not
-/// always silent — where a function recurses into itself the observer
-/// attributes it to a shallower frame of the same function — but it
-/// never closes the frame that made it.) Anything on the Rust side
-/// that has to reason about how many frames are reliably paired is
-/// bounded by this number.
-pub const OBSERVER_OPEN_FRAMES_MAX: u16 = 32;
+/// A call begun while all are taken emits no BEGIN, and neither does any
+/// call made inside it while it is open, as long as a recorded call of its
+/// own fiber context is open to carry the cut; they are counted in
+/// [`profiler_depth_skipped`] instead. A BEGIN that reaches Rust gets its
+/// END unless the call is still open when the profile is finalized.
+pub const OBSERVER_OPEN_FRAMES_MAX: u16 = 128;
+
+/// Where a BEGIN's span hangs (`OxSpanEvent::parent_kind`). Must match
+/// `OXPHP_SPAN_PARENT_*` in `ext/bridge/oxphp_bridge.h`.
+pub const SPAN_PARENT_LAST: u8 = 0;
+pub const SPAN_PARENT_SEQ: u8 = 1;
+pub const SPAN_PARENT_NONE: u8 = 2;
 
 /// Profiling-mode raw byte values. Mirror `OXPHP_PROFILING_MODE_*`
 /// in `ext/bridge/oxphp_bridge.h` and the discriminants of
@@ -48,7 +50,7 @@ pub const PROFILING_MODE_PROFILE_ALL_RAW: u8 = 2;
 #[derive(Debug, Clone, Copy)]
 pub struct OxSpanEvent {
     pub kind: u8,
-    pub reserved0: u8,
+    pub parent_kind: u8,
     pub name_len: u16,
     pub reserved1: u32,
     pub seq: u64,
@@ -57,7 +59,7 @@ pub struct OxSpanEvent {
     pub mem: i64,
     pub mem_peak: i64,
     pub name_ptr: *const std::os::raw::c_char,
-    pub reserved2: u64,
+    pub parent_seq: u64,
 }
 
 // SAFETY: OxSpanEvent is never shared across threads — the slice
@@ -171,10 +173,10 @@ pub fn get_profiling_mode() -> u8 {
     }
 }
 
-/// Snapshot the per-thread open-span seq mirror from the C bridge.
-/// Returns the depth (capped at `dst.len()`) or `255` if the real
-/// depth overflowed the C-side 32-entry array. The heap hook is the
-/// primary consumer.
+/// Snapshot the seqs of the running fiber context's recorded calls that
+/// have not returned, root → current. Returns the depth (capped at
+/// `dst.len()`), or `255` once a call of this request went unrecorded
+/// for the span cap or a full mirror.
 pub fn snapshot_open_stack(dst: &mut [u32]) -> u8 {
     #[cfg(feature = "php")]
     unsafe {
@@ -200,9 +202,9 @@ pub fn profiler_rshutdown_flush() {
 }
 
 /// Set the per-thread paused flag in the C bridge. PHP's
-/// `OxPHP\Profile\stop()` / `start()` toggle this. When paused,
-/// `oxphp_profiler_begin` early-returns; `end` still pops so open
-/// spans close cleanly.
+/// `OxPHP\Profile\stop()` / `start()` toggle this. While paused, calls
+/// that begin are not recorded; recorded calls still close when they
+/// return.
 pub fn set_profiling_paused(paused: bool) {
     #[cfg(feature = "php")]
     unsafe {
@@ -246,6 +248,23 @@ pub fn profiler_was_truncated() -> bool {
     }
 }
 
+/// Calls of this request the observer did not record because its
+/// open-call mirror was full. Read on the PHP worker thread at
+/// `ProfilingContext::finalize`, for the reason given on
+/// [`profiler_was_truncated`].
+pub fn profiler_depth_skipped() -> u32 {
+    #[cfg(feature = "php")]
+    // SAFETY: a plain read of this thread's bridge state; no pointer
+    // crosses the boundary.
+    unsafe {
+        crate::php::bindings::oxphp_bridge_profiler_depth_skipped()
+    }
+    #[cfg(not(feature = "php"))]
+    {
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,7 +280,7 @@ mod tests {
     fn unnamed_event_falls_back() {
         let ev = OxSpanEvent {
             kind: SPAN_EVENT_KIND_BEGIN,
-            reserved0: 0,
+            parent_kind: 0,
             name_len: 0,
             reserved1: 0,
             seq: 1,
@@ -270,7 +289,7 @@ mod tests {
             mem: 0,
             mem_peak: 0,
             name_ptr: std::ptr::null(),
-            reserved2: 0,
+            parent_seq: 0,
         };
         assert_eq!(read_name(&ev).as_ref(), "<unnamed>");
     }
@@ -280,7 +299,7 @@ mod tests {
         let name = b"App\\Service::run";
         let ev = OxSpanEvent {
             kind: SPAN_EVENT_KIND_BEGIN,
-            reserved0: 0,
+            parent_kind: 0,
             name_len: name.len() as u16,
             reserved1: 0,
             seq: 1,
@@ -289,7 +308,7 @@ mod tests {
             mem: 0,
             mem_peak: 0,
             name_ptr: name.as_ptr() as *const std::os::raw::c_char,
-            reserved2: 0,
+            parent_seq: 0,
         };
         assert_eq!(read_name(&ev).as_ref(), "App\\Service::run");
     }
@@ -299,7 +318,7 @@ mod tests {
         let name = b"Shared::name";
         let ev = OxSpanEvent {
             kind: SPAN_EVENT_KIND_BEGIN,
-            reserved0: 0,
+            parent_kind: 0,
             name_len: name.len() as u16,
             reserved1: 0,
             seq: 1,
@@ -308,7 +327,7 @@ mod tests {
             mem: 0,
             mem_peak: 0,
             name_ptr: name.as_ptr() as *const std::os::raw::c_char,
-            reserved2: 0,
+            parent_seq: 0,
         };
         let a = read_name(&ev);
         let b = read_name(&ev);
@@ -318,7 +337,7 @@ mod tests {
     fn read_name_for_test(bytes: &[u8]) -> Arc<str> {
         let ev = OxSpanEvent {
             kind: SPAN_EVENT_KIND_BEGIN,
-            reserved0: 0,
+            parent_kind: 0,
             name_len: bytes.len() as u16,
             reserved1: 0,
             seq: 1,
@@ -327,7 +346,7 @@ mod tests {
             mem: 0,
             mem_peak: 0,
             name_ptr: bytes.as_ptr() as *const std::os::raw::c_char,
-            reserved2: 0,
+            parent_seq: 0,
         };
         read_name(&ev)
     }

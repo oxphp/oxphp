@@ -7,14 +7,19 @@ pub mod export;
 pub mod flush;
 
 pub use flush::{
-    get_profiling_mode, is_profiling_paused, profiler_rshutdown_flush, profiler_was_truncated,
-    set_profiling_mode, set_profiling_paused, snapshot_open_stack, OxSpanEvent,
+    get_profiling_mode, is_profiling_paused, profiler_depth_skipped, profiler_rshutdown_flush,
+    profiler_was_truncated, set_profiling_mode, set_profiling_paused, snapshot_open_stack,
+    OxSpanEvent,
 };
 
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use futures_util::future::Shared;
+use futures_util::FutureExt;
+use tokio::sync::oneshot;
 
 /// Process-wide cap on the nesting depth of observer-recorded calls
 /// (`PROFILER_MAX_DEPTH`). `0` means "no cap".
@@ -23,14 +28,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// [`ProfilingContext::reset`] into each request's context, so the hot
 /// path reads a plain field rather than an atomic.
 ///
-/// Never larger than [`flush::OBSERVER_OPEN_FRAMES_MAX`] — the setter
-/// below clamps it, and the reason is not cosmetic. The observer mirrors
-/// only its first 32 open frames and can pair a return with nothing
-/// else: a call made while that mirror is full still emits a BEGIN,
-/// but its END never arrives. Every path that skips the BEGIN skips
-/// the mirror push with it, so the count kept below stays in step
-/// with the observer's own; refusing to record past 32 is what keeps
-/// every span this side opens one the observer can still close.
+/// Never larger than [`flush::OBSERVER_OPEN_FRAMES_MAX`]: the setter
+/// below clamps it, as the observer records no call past that many open
+/// ones and a larger cap would be reported but never reached.
 static MAX_SPAN_DEPTH: AtomicU16 = AtomicU16::new(0);
 
 /// Install the process-wide call-depth cap. `0` disables it. Values
@@ -187,6 +187,12 @@ pub struct SpanTree {
     /// graph. Carried on the tree because the bridge flag that
     /// reports it is visible only on the PHP worker thread.
     pub truncated: bool,
+
+    /// Calls not recorded because they were nested past
+    /// `PROFILER_MAX_DEPTH`, begun while the observer held its limit of open
+    /// calls ([`flush::OBSERVER_OPEN_FRAMES_MAX`]), or made inside a call
+    /// that was. Their time is in their nearest recorded caller's.
+    pub depth_dropped: u32,
 }
 
 impl SpanTree {
@@ -206,6 +212,67 @@ impl SpanTree {
     }
 }
 
+/// The span tree of a request whose response left before its script ended —
+/// `oxphp_finish_request()`, or a stream whose headers went out with its first
+/// flush. `RequestComplete` fires with that response, while the tree is only
+/// finalized when the script ends; this resolves to it then.
+///
+/// Resolves to `None` when the request recorded no span, and when its script
+/// never reached the point where requests are finalized, so the sender was
+/// dropped unsent. Cloned for each consumer; every clone resolves to the same
+/// tree.
+#[derive(Clone)]
+pub struct LateSpanTree(Shared<oneshot::Receiver<Option<Arc<SpanTree>>>>);
+
+/// The sending half of a [`LateSpanTree`], kept on the PHP worker thread with
+/// the request.
+pub struct LateSpanTreeSender(oneshot::Sender<Option<Arc<SpanTree>>>);
+
+impl LateSpanTree {
+    /// A connected pair: the sender stays with the request, the tree travels
+    /// with its early response.
+    pub fn channel() -> (LateSpanTreeSender, LateSpanTree) {
+        let (tx, rx) = oneshot::channel();
+        (LateSpanTreeSender(tx), LateSpanTree(rx.shared()))
+    }
+
+    /// Wait for the request's script to end and take its tree.
+    pub async fn get(self) -> Option<Arc<SpanTree>> {
+        self.0.await.ok().flatten()
+    }
+}
+
+impl LateSpanTreeSender {
+    /// Hand over the finalized tree. A receiver that is gone is not an error:
+    /// nothing asked for the tree.
+    pub fn send(self, tree: Option<Arc<SpanTree>>) {
+        let _ = self.0.send(tree);
+    }
+}
+
+impl std::fmt::Debug for LateSpanTree {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LateSpanTree")
+    }
+}
+
+/// A request's span tree as a completion handler gets it: finished with the
+/// response, or still to come because the response left first.
+pub enum CompletedSpanTree {
+    Ready(Arc<SpanTree>),
+    Late(LateSpanTree),
+}
+
+impl CompletedSpanTree {
+    /// The tree, once the request's script has ended.
+    pub async fn get(self) -> Option<Arc<SpanTree>> {
+        match self {
+            Self::Ready(tree) => Some(tree),
+            Self::Late(late) => late.get().await,
+        }
+    }
+}
+
 /// Thread-local stack of open spans plus a finished-spans buffer.
 ///
 /// The `spans` Vec acts as a stack: the last element is the "current" span
@@ -219,25 +286,23 @@ pub struct ProfilingContext {
     number: u32,
     trace_id: Arc<str>,
     root_span_id: Arc<str>,
-    /// Map from C-side BEGIN seq to the Rust SpanLocalId returned
-    /// by `push()`. Drained by matching END events arriving via
-    /// `apply_events`. Inline-allocated for the common 0–32 open
-    /// spans case (deeper recursion just heap-allocates and keeps
-    /// working).
-    seq_to_local: smallvec::SmallVec<[(u64, SpanLocalId); 32]>,
+    /// The open calls the observer recorded: C-side BEGIN seq, the local
+    /// id of its span, and its depth in the call chain — 1 for a call with
+    /// no recorded caller. Drained by matching END events arriving via
+    /// `apply_events`. Inline-allocated for the common 0–32 open calls.
+    seq_to_local: smallvec::SmallVec<[(u64, SpanLocalId, u16); 32]>,
     /// Snapshot of [`max_span_depth`] taken at [`reset`](Self::reset).
     /// `0` = no cap. Read on every observer BEGIN, so it is a field
     /// rather than an atomic load per event.
     max_depth: u16,
-    /// How many observer-recorded calls are open right now — the
-    /// nesting depth `max_depth` is compared against.
-    ///
-    /// Counted separately from `spans.len()` because that stack also
-    /// holds decorator spans (`push`, `push_with_metrics` from APM),
-    /// which sit at their own depth and must neither consume the
-    /// budget nor release it. This counter moves in step with the
-    /// observer's own open-frame count instead.
-    observer_open: u16,
+    /// Observer BEGINs the depth cap kept out of this request.
+    depth_dropped: u32,
+    /// Unix time minus `CLOCK_MONOTONIC`, read when the context was last
+    /// reset. The observer stamps events on the monotonic clock and
+    /// exporters read span times as Unix time; every span edge and mark this
+    /// context stamps is the monotonic clock plus this, so a wall-clock step
+    /// during the request moves none of its spans against the others.
+    clock_offset_ns: u64,
 }
 
 impl Default for ProfilingContext {
@@ -262,7 +327,8 @@ impl ProfilingContext {
             root_span_id: Arc::default(),
             seq_to_local: smallvec::SmallVec::new(),
             max_depth: 0,
-            observer_open: 0,
+            depth_dropped: 0,
+            clock_offset_ns: clock_offset_ns(),
         }
     }
 
@@ -287,7 +353,8 @@ impl ProfilingContext {
             root_span_id: Arc::default(),
             seq_to_local: smallvec::SmallVec::new(),
             max_depth: 0,
-            observer_open: 0,
+            depth_dropped: 0,
+            clock_offset_ns: clock_offset_ns(),
         }
     }
 
@@ -303,14 +370,18 @@ impl ProfilingContext {
         self.trace_id = trace_id;
         self.root_span_id = root_span_id;
         self.max_depth = max_span_depth();
-        self.observer_open = 0;
+        self.depth_dropped = 0;
+        self.clock_offset_ns = clock_offset_ns();
     }
 
-    /// Push a new child span onto the stack with full metric capture.
-    /// The observer-driven path (`apply_events`) calls this
-    /// with the BEGIN event's `ts_ns` / `cpu_ns` / `mem` / `mem_peak`.
-    /// APM and other decorator-driven paths use the thin wrapper
-    /// `push`, which resolves `start_ns` from `now_ns()`.
+    /// Now, on the scale this context dates its spans by.
+    fn now(&self) -> u64 {
+        monotonic_ns().wrapping_add(self.clock_offset_ns)
+    }
+
+    /// Push a new child span of the topmost open span, with full metric
+    /// capture. `start_ns` is on this context's scale: Unix nanoseconds as
+    /// the monotonic clock advances them (see `clock_offset_ns`).
     ///
     /// `name` is an already-interned `Arc<str>` — the observer hot
     /// path reuses names from the thread-local `read_name` cache, so
@@ -326,17 +397,38 @@ impl ProfilingContext {
         mem_enter: i64,
         mem_peak_enter: i64,
     ) -> SpanLocalId {
-        let local_id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1);
-        if self.next_id == 0 {
-            self.next_id = 1;
-        }
-
         let parent_span_id = self
             .spans
             .last()
             .map(|s| Arc::clone(&s.span_id))
             .unwrap_or_else(|| Arc::clone(&self.root_span_id));
+        self.push_under(
+            parent_span_id,
+            name,
+            attributes,
+            start_ns,
+            cpu_start_ns,
+            mem_enter,
+            mem_peak_enter,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_under(
+        &mut self,
+        parent_span_id: Arc<str>,
+        name: Arc<str>,
+        attributes: Vec<(Arc<str>, Arc<str>)>,
+        start_ns: u64,
+        cpu_start_ns: u64,
+        mem_enter: i64,
+        mem_peak_enter: i64,
+    ) -> SpanLocalId {
+        let local_id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        if self.next_id == 0 {
+            self.next_id = 1;
+        }
 
         let span_id = generate_span_id();
 
@@ -364,15 +456,11 @@ impl ProfilingContext {
     /// The parent is the topmost open span, or `root_span_id` if the stack
     /// is empty. Returns the local ID assigned to the new span.
     ///
-    /// Thin wrapper around `push_with_metrics` that samples `now_ns()`
-    /// for the start timestamp and zero-inits the CPU / memory fields.
-    /// Callers (APM, decorators, manual SDK) that don't have observer
-    /// metric values use this; the observer-driven `apply_events` path
-    /// uses `push_with_metrics` directly so the C-side monotonic
-    /// timestamp flows through without a second syscall.
+    /// Starts now and zero-inits the CPU / memory fields.
     #[inline]
     pub fn push(&mut self, name: Arc<str>, attributes: Vec<(Arc<str>, Arc<str>)>) -> SpanLocalId {
-        self.push_with_metrics(name, attributes, now_ns(), 0, 0, 0)
+        let now = self.now();
+        self.push_with_metrics(name, attributes, now, 0, 0, 0)
     }
 
     /// Pop a span by local ID with full metric capture.
@@ -381,14 +469,13 @@ impl ProfilingContext {
     /// `mem_peak = max(peak_enter, peak_exit)` on the resulting
     /// FinishedSpan.
     ///
-    /// `end_ns` comes from the observer event's `ts_ns` (monotonic)
-    /// in the C-driven path; the thin wrapper `pop` resolves it
-    /// from `now_ns()` for decorator / APM paths.
+    /// `end_ns` is on this context's scale, as `start_ns` is for
+    /// [`Self::push_with_metrics`].
     ///
     /// Fast-path: when the topmost open span is the one being popped
     /// (the LIFO common case) this is O(1). Out-of-order closes fall
     /// back to a linear scan + shift which is O(depth) — capped by the
-    /// observer's 32-deep open stack.
+    /// observer's open-call limit.
     ///
     /// Returns `None` if no span with the given `local_id` is found.
     pub fn pop_with_metrics(
@@ -432,12 +519,11 @@ impl ProfilingContext {
     ///
     /// Returns `None` if no span with the given `local_id` is found.
     ///
-    /// Thin wrapper around `pop_with_metrics` that samples `now_ns()`
-    /// for the end timestamp and zero-inits CPU / memory. Use from APM
-    /// / decorator paths that don't have observer-captured end values.
+    /// Ends now and zero-inits CPU / memory.
     #[inline]
     pub fn pop(&mut self, local_id: SpanLocalId) -> Option<()> {
-        self.pop_with_metrics(local_id, now_ns(), 0, 0, 0)
+        let now = self.now();
+        self.pop_with_metrics(local_id, now, 0, 0, 0)
     }
 
     /// Returns a mutable reference to the topmost open span.
@@ -472,13 +558,12 @@ impl ProfilingContext {
     /// Returns the number of spans that were force-closed.
     pub fn force_close_all(&mut self) -> usize {
         let count = self.spans.len();
-        let now = now_ns();
+        let now = self.now();
         // Nothing is open once this returns, so the observer-frame
         // accounting is settled too. Clearing it here rather than
-        // leaving it to `reset` keeps the depth cap from carrying a
-        // finished request's open frames into whatever runs next on
-        // this thread, on any path where `reset` does not run first.
-        self.observer_open = 0;
+        // leaving it to `reset` keeps a finished request's open frames
+        // from being named as parents by whatever runs next on this
+        // thread, on any path where `reset` does not run first.
         self.seq_to_local.clear();
         for pending in self.spans.drain(..) {
             self.finished.push(FinishedSpan {
@@ -505,29 +590,86 @@ impl ProfilingContext {
         count
     }
 
+    /// Whether a mark or metric has a profile to go to: under `ApmOnly`
+    /// the open spans are APM's, and after `stop()` they are calls the
+    /// profile is no longer following.
+    fn profiling_now(&self) -> bool {
+        self.mode == ProfilingMode::ProfileAll && !is_profiling_paused()
+    }
+
     /// Attach a `Mark`-kind event to the topmost open span. No-op
-    /// when no span is open. Used by the `OxPHP\Profile\mark()` PHP
-    /// SDK and the `#[Mark]` attribute.
+    /// when no span is open or this request is not being profiled;
+    /// see [`attach_mark`] for the call that also drains the observer.
     pub fn attach_mark_on_current(&mut self, name: String, attributes: Vec<(Arc<str>, Arc<str>)>) {
+        if !self.profiling_now() {
+            return;
+        }
+        let now = self.now();
         if let Some(span) = self.current_mut() {
             span.events.push(SpanEvent {
                 name,
                 attributes,
-                timestamp_ns: now_ns(),
+                timestamp_ns: now,
                 kind: SpanEventKind::Mark,
             });
         }
     }
 
     /// Attach a metric attribute (`metric.<name>` = `<value>`) to
-    /// the topmost open span. No-op when no span is open. Value is
-    /// rendered with the default `{value}` formatter so integers
-    /// print as `1234` and floats as `9.99`.
+    /// the topmost open span. No-op when no span is open or this
+    /// request is not being profiled. Value is rendered with the
+    /// default `{value}` formatter so integers print as `1234` and
+    /// floats as `9.99`.
     pub fn attach_metric_on_current(&mut self, name: &str, value: f64) {
+        if !self.profiling_now() {
+            return;
+        }
         if let Some(span) = self.current_mut() {
             let key: Arc<str> = Arc::from(format!("metric.{name}"));
             let val: Arc<str> = Arc::from(format!("{value}"));
             span.attributes.push((key, val));
+        }
+    }
+
+    /// The span an observer BEGIN hangs under, as the observer placed it,
+    /// and the chain depth of the recorded call it was made in (0 for
+    /// none). `None` when that call was not recorded here: the BEGIN is
+    /// inside a subtree the depth cap kept out.
+    fn observer_parent(&self, ev: &OxSpanEvent) -> Option<(Arc<str>, u16)> {
+        let open = |seq: u64| {
+            self.seq_to_local
+                .iter()
+                .rfind(|&&(s, _, _)| s == seq)
+                .map(|&(_, local_id, depth)| (local_id, depth))
+        };
+        let span_or_root = |span: Option<&PendingSpan>| {
+            span.map_or_else(
+                || Arc::clone(&self.root_span_id),
+                |s| Arc::clone(&s.span_id),
+            )
+        };
+        let depth_of_parent = || match ev.parent_seq {
+            0 => Some(0),
+            seq => open(seq).map(|(_, depth)| depth),
+        };
+        match ev.parent_kind {
+            flush::SPAN_PARENT_SEQ => {
+                let (local_id, depth) = open(ev.parent_seq)?;
+                let span = self.spans.iter().find(|s| s.local_id == local_id)?;
+                Some((Arc::clone(&span.span_id), depth))
+            }
+            flush::SPAN_PARENT_NONE => Some((
+                span_or_root(
+                    self.spans
+                        .iter()
+                        .rev()
+                        .find(|s| !self.seq_to_local.iter().any(|&(_, l, _)| l == s.local_id)),
+                ),
+                0,
+            )),
+            // The parent is the newest call the observer recorded, and a
+            // span opened since — a decorator's — sits between the two.
+            _ => Some((span_or_root(self.spans.last()), depth_of_parent()?)),
         }
     }
 
@@ -552,85 +694,49 @@ impl ProfilingContext {
         for ev in events {
             match ev.kind {
                 flush::SPAN_EVENT_KIND_BEGIN => {
-                    // PROFILER_MAX_DEPTH. A call nested deeper than
-                    // the cap is not recorded, and — except where a
-                    // function recurses into itself past the
-                    // observer's 32-frame mirror, where a return is
-                    // attributed to a shallower frame of the same
-                    // function and frees a level early — neither is
-                    // anything it calls; the parent's exclusive time
-                    // absorbs the subtree. Checked before `read_name` so a
-                    // dropped frame costs nothing here beyond the
-                    // compare. No seq goes into `seq_to_local`, so the
-                    // matching END — if the observer emits one at all —
-                    // falls through the unmatched-END path below and
-                    // leaves the counter where it is. The call has
-                    // already been charged against `PROFILER_MAX_SPANS`
-                    // by then: that budget is spent where the observer
-                    // emits the event, which is upstream of here.
-                    if self.max_depth != 0 && self.observer_open >= self.max_depth {
+                    // PROFILER_MAX_DEPTH. A call nested deeper than the cap
+                    // is not recorded, and neither is anything it calls:
+                    // their parent is not open here. The parent's exclusive
+                    // time absorbs the subtree. The call has already been
+                    // charged against `PROFILER_MAX_SPANS` by then, upstream
+                    // in the observer; `depth_dropped` is what accounts for
+                    // it. Depth runs along the call chain, a fiber's first
+                    // call one below the call that started or resumed it, so
+                    // a suspended fiber's open calls take no level from the
+                    // context that resumes it.
+                    let parent = self
+                        .observer_parent(ev)
+                        .filter(|&(_, depth)| self.max_depth == 0 || depth < self.max_depth);
+                    let Some((parent_span_id, parent_depth)) = parent else {
+                        self.depth_dropped = self.depth_dropped.saturating_add(1);
                         continue;
-                    }
+                    };
                     let name = flush::read_name(ev);
-                    // Propagate ts_ns / cpu_ns / mem / mem_peak from the
-                    // C-side BEGIN event so exporters (collapsed,
-                    // xhprof, …) have real wall, CPU and memory figures.
-                    // Using `ev.ts_ns` here (monotonic, already sampled
-                    // by the observer) avoids a second clock read.
-                    let local_id = self.push_with_metrics(
+                    let local_id = self.push_under(
+                        parent_span_id,
                         name,
                         Vec::new(),
-                        ev.ts_ns,
+                        ev.ts_ns.wrapping_add(self.clock_offset_ns),
                         ev.cpu_ns,
                         ev.mem,
                         ev.mem_peak,
                     );
-                    self.seq_to_local.push((ev.seq, local_id));
-                    // Saturating for the same reason as the decrement
-                    // below, from the other end: with no cap in force
-                    // nothing bounds this counter, and a frame past
-                    // the observer's mirror never gets the END that
-                    // would bring it back down. A request that opens
-                    // more than `u16::MAX` such frames — reachable
-                    // only with the span cap lifted — would otherwise
-                    // overflow here, which in a debug build is a panic
-                    // unwinding out of an `extern "C"` flush.
-                    self.observer_open = self.observer_open.saturating_add(1);
-                    // Bounded safety net — should never fire under
-                    // normal use (32-deep open-span recursion). It can
-                    // only be reached with no cap in force: under a cap
-                    // at most `max_depth` entries are open at once, and
-                    // each of those has a return the observer can still
-                    // pair. That matters because a drained entry turns
-                    // its END into an unmatched one, which would leave
-                    // `observer_open` counting a call that has already
-                    // returned.
-                    if self.seq_to_local.len() > 4096 {
-                        self.seq_to_local.drain(..2048);
-                    }
+                    // Saturating: an overflow would unwind out of the
+                    // `extern "C"` flush.
+                    self.seq_to_local
+                        .push((ev.seq, local_id, parent_depth.saturating_add(1)));
                 }
                 flush::SPAN_EVENT_KIND_END => {
                     if ev.seq == 0 {
-                        // C-side emitted an unmatched END (open_stack
-                        // was empty). Drop silently.
+                        // Names no call: the bridge numbers calls from 1.
                         continue;
                     }
-                    if let Some(pos) = self.seq_to_local.iter().rposition(|&(s, _)| s == ev.seq) {
-                        let (_, local_id) = self.seq_to_local.swap_remove(pos);
-                        // Each seq is recorded once and matched once,
-                        // so this mirrors the increment above; saturate
-                        // rather than trust that across a drain of the
-                        // seq map (see the bound below).
-                        self.observer_open = self.observer_open.saturating_sub(1);
-                        // Propagate ts_ns / cpu_end / mem / mem_peak
-                        // from END event; pop_with_metrics computes
-                        // the cpu delta and stores everything. Using
-                        // `ev.ts_ns` skips a second clock read and
-                        // keeps start/end on the same clock source
-                        // as BEGIN.
+                    if let Some(pos) = self.seq_to_local.iter().rposition(|&(s, _, _)| s == ev.seq)
+                    {
+                        let (_, local_id, _) = self.seq_to_local.swap_remove(pos);
                         let _ = self.pop_with_metrics(
                             local_id,
-                            ev.ts_ns,
+                            ev.ts_ns.wrapping_add(self.clock_offset_ns),
                             ev.cpu_ns,
                             ev.mem,
                             ev.mem_peak,
@@ -680,6 +786,8 @@ impl ProfilingContext {
             // `set_profiling_mode(Off)`, which clears it, immediately
             // after.
             truncated: crate::profiling::profiler_was_truncated(),
+            depth_dropped: std::mem::take(&mut self.depth_dropped)
+                .saturating_add(crate::profiling::profiler_depth_skipped()),
         })
     }
 
@@ -748,15 +856,13 @@ pub fn take_profiling_context() -> Option<ProfilingContext> {
 }
 
 /// Put a parked request's profiling context back on the thread. A `None` —
-/// which [`take_profiling_context`] does not produce in a build that can run
-/// PHP — leaves the thread's context alone rather than installing an empty one,
-/// so a fiber parked with nothing resumes onto whatever stands there.
+/// a fiber that parked with nothing to take — installs an empty context:
+/// whatever stands on the thread belongs to another request.
 pub fn restore_profiling_context(ctx: Option<ProfilingContext>) {
-    if let Some(ctx) = ctx {
-        PROFILING_CONTEXT.with(|cell| {
-            *cell.borrow_mut() = ctx;
-        });
-    }
+    let ctx = ctx.unwrap_or_else(ProfilingContext::parked_placeholder);
+    PROFILING_CONTEXT.with(|cell| {
+        *cell.borrow_mut() = ctx;
+    });
 }
 
 /// Return the current time as Unix epoch nanoseconds.
@@ -765,6 +871,26 @@ pub fn now_ns() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos() as u64
+}
+
+/// `CLOCK_MONOTONIC` in nanoseconds: the clock the bridge observer stamps
+/// its events with.
+fn monotonic_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid, writable timespec for the duration of the
+    // call, and CLOCK_MONOTONIC exists on every target this builds for.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    (ts.tv_sec as u64)
+        .wrapping_mul(1_000_000_000)
+        .wrapping_add(ts.tv_nsec as u64)
+}
+
+/// What to add to a `CLOCK_MONOTONIC` reading to get Unix time.
+fn clock_offset_ns() -> u64 {
+    now_ns().wrapping_sub(monotonic_ns())
 }
 
 /// Draw a fresh 64-bit seed from the OS RNG. Called once per thread
@@ -834,6 +960,22 @@ fn next_context_number() -> u32 {
         last.set(last.get().wrapping_add(1));
         last.get()
     })
+}
+
+/// Attach a `Mark` event to the topmost open span, for `OxPHP\Profile\mark()`
+/// and `#[Mark]`. The observer buffers its events, so it is drained first:
+/// otherwise the top of the stack is the last call it flushed, not the
+/// innermost one open now. Not to be called with [`PROFILING_CONTEXT`] borrowed,
+/// as the drain borrows it.
+pub fn attach_mark(name: String, attributes: Vec<(Arc<str>, Arc<str>)>) {
+    profiler_rshutdown_flush();
+    PROFILING_CONTEXT.with(|cell| cell.borrow_mut().attach_mark_on_current(name, attributes));
+}
+
+/// [`attach_mark`]'s counterpart for `OxPHP\Profile\metric()`.
+pub fn attach_metric(name: &str, value: f64) {
+    profiler_rshutdown_flush();
+    PROFILING_CONTEXT.with(|cell| cell.borrow_mut().attach_metric_on_current(name, value));
 }
 
 thread_local! {
@@ -1195,7 +1337,7 @@ mod tests {
     fn ev(kind: u8, seq: u64, name: &'static [u8]) -> OxSpanEvent {
         OxSpanEvent {
             kind,
-            reserved0: 0,
+            parent_kind: 0,
             name_len: name.len() as u16,
             reserved1: 0,
             seq,
@@ -1204,7 +1346,7 @@ mod tests {
             mem: 0,
             mem_peak: 0,
             name_ptr: name.as_ptr() as *const std::os::raw::c_char,
-            reserved2: 0,
+            parent_seq: 0,
         }
     }
 
@@ -1341,8 +1483,8 @@ mod tests {
         // fit under the cap.
         let events = [
             ev(flush::SPAN_EVENT_KIND_BEGIN, 1, b"d1"),
-            ev(flush::SPAN_EVENT_KIND_BEGIN, 2, b"d2"),
-            ev(flush::SPAN_EVENT_KIND_BEGIN, 3, b"d3"),
+            begin_under(2, b"d2", flush::SPAN_PARENT_LAST, 1),
+            begin_under(3, b"d3", flush::SPAN_PARENT_LAST, 2),
             ev(flush::SPAN_EVENT_KIND_END, 3, b""),
             ev(flush::SPAN_EVENT_KIND_END, 2, b""),
             ev(flush::SPAN_EVENT_KIND_END, 1, b""),
@@ -1396,8 +1538,8 @@ mod tests {
 
         let events = [
             ev(flush::SPAN_EVENT_KIND_BEGIN, 1, b"d1"),
-            ev(flush::SPAN_EVENT_KIND_BEGIN, 2, b"d2"),
-            ev(flush::SPAN_EVENT_KIND_BEGIN, 3, b"d3"),
+            begin_under(2, b"d2", flush::SPAN_PARENT_LAST, 1),
+            begin_under(3, b"d3", flush::SPAN_PARENT_LAST, 2),
             ev(flush::SPAN_EVENT_KIND_END, 3, b""),
             ev(flush::SPAN_EVENT_KIND_END, 2, b""),
             ev(flush::SPAN_EVENT_KIND_END, 1, b""),
@@ -1412,142 +1554,242 @@ mod tests {
     }
 
     #[test]
-    fn unmatched_end_does_not_release_depth_budget() {
-        // An END whose BEGIN was never recorded belongs to a call the
-        // cap dropped. Crediting it would let the next sibling in at a
-        // level the cap had already closed off.
-        let _cap = DepthCap::set(1);
+    fn an_end_naming_no_open_call_closes_nothing() {
+        // An END Rust never saw the BEGIN of, such as one of a call the depth
+        // cap dropped, must not close the call that is open instead.
+        let at = |ts_ns, e: OxSpanEvent| OxSpanEvent { ts_ns, ..e };
         let mut ctx = ProfilingContext::new();
         ctx.reset(ProfilingMode::ProfileAll, "trace".into(), "root".into());
 
         ctx.apply_events(&[
-            ev(flush::SPAN_EVENT_KIND_BEGIN, 1, b"outer"),
-            ev(flush::SPAN_EVENT_KIND_END, 99, b""),
-            ev(flush::SPAN_EVENT_KIND_BEGIN, 2, b"inner"),
+            at(100, ev(flush::SPAN_EVENT_KIND_BEGIN, 1, b"outer")),
+            at(200, ev(flush::SPAN_EVENT_KIND_END, 99, b"")),
+            at(300, begin_under(2, b"inner", flush::SPAN_PARENT_LAST, 1)),
+            at(400, ev(flush::SPAN_EVENT_KIND_END, 2, b"")),
+            at(900, ev(flush::SPAN_EVENT_KIND_END, 1, b"")),
+        ]);
+
+        assert!(ctx.seq_to_local.is_empty());
+        let tree = ctx.finalize();
+        let outer = tree
+            .finished
+            .iter()
+            .find(|s| s.name.as_ref() == "outer")
+            .unwrap();
+        assert_eq!(outer.end_ns - outer.start_ns, 800);
+        assert_eq!(parent_name(&tree, "inner"), "outer");
+        assert!(tree.finished.iter().all(|s| !s.leaked));
+        assert_eq!(tree.depth_dropped, 0);
+    }
+
+    fn begin_under(seq: u64, name: &'static [u8], parent_kind: u8, parent_seq: u64) -> OxSpanEvent {
+        OxSpanEvent {
+            parent_kind,
+            parent_seq,
+            ..ev(flush::SPAN_EVENT_KIND_BEGIN, seq, name)
+        }
+    }
+
+    fn parent_name<'a>(tree: &'a SpanTree, name: &str) -> &'a str {
+        let span = tree
+            .finished
+            .iter()
+            .find(|s| s.name.as_ref() == name)
+            .unwrap_or_else(|| panic!("no span {name}"));
+        tree.finished
+            .iter()
+            .find(|s| s.span_id == span.parent_span_id)
+            .map_or("<root>", |p| p.name.as_ref())
+    }
+
+    #[test]
+    fn begin_naming_its_parent_hangs_under_it_past_a_suspended_fibers_calls() {
+        // A fiber suspended inside `inner` leaves `closure` and `inner` open
+        // above `outer`; the calls its resumer makes meanwhile belong under
+        // the resumer's own calls, which the observer names.
+        let _cap = DepthCap::set(0);
+        let mut ctx = ProfilingContext::new();
+        ctx.reset(ProfilingMode::ProfileAll, "trace".into(), "root".into());
+        ctx.apply_events(&[
+            ev(flush::SPAN_EVENT_KIND_BEGIN, 1, b"main"),
+            begin_under(2, b"outer", flush::SPAN_PARENT_LAST, 1),
+            begin_under(3, b"closure", flush::SPAN_PARENT_LAST, 2),
+            begin_under(4, b"inner", flush::SPAN_PARENT_LAST, 3),
+            begin_under(5, b"helper", flush::SPAN_PARENT_SEQ, 2),
+            ev(flush::SPAN_EVENT_KIND_END, 5, b""),
+            ev(flush::SPAN_EVENT_KIND_END, 2, b""),
+            begin_under(6, b"after", flush::SPAN_PARENT_SEQ, 1),
+            ev(flush::SPAN_EVENT_KIND_END, 6, b""),
+            begin_under(7, b"tail", flush::SPAN_PARENT_LAST, 4),
+            ev(flush::SPAN_EVENT_KIND_END, 7, b""),
+            ev(flush::SPAN_EVENT_KIND_END, 4, b""),
+            ev(flush::SPAN_EVENT_KIND_END, 3, b""),
+            ev(flush::SPAN_EVENT_KIND_END, 1, b""),
+        ]);
+        let tree = ctx.finalize();
+        assert!(tree.finished.iter().all(|s| !s.leaked));
+        assert_eq!(parent_name(&tree, "helper"), "outer");
+        assert_eq!(parent_name(&tree, "after"), "main");
+        assert_eq!(parent_name(&tree, "tail"), "inner");
+        assert_eq!(parent_name(&tree, "closure"), "outer");
+    }
+
+    #[test]
+    fn begin_with_no_recorded_parent_hangs_under_the_span_the_observer_did_not_open() {
+        let _cap = DepthCap::set(0);
+        let mut ctx = ProfilingContext::new();
+        ctx.reset(ProfilingMode::ProfileAll, "trace".into(), "root".into());
+        let manual = ctx.push(Arc::from("manual"), vec![]);
+        ctx.apply_events(&[
+            ev(flush::SPAN_EVENT_KIND_BEGIN, 1, b"suspended"),
+            begin_under(2, b"later", flush::SPAN_PARENT_NONE, 0),
             ev(flush::SPAN_EVENT_KIND_END, 2, b""),
             ev(flush::SPAN_EVENT_KIND_END, 1, b""),
         ]);
-
-        assert_eq!(ctx.observer_open, 0);
+        ctx.pop(manual).expect("manual span pops");
+        ctx.apply_events(&[
+            ev(flush::SPAN_EVENT_KIND_BEGIN, 3, b"suspended2"),
+            begin_under(4, b"later2", flush::SPAN_PARENT_NONE, 0),
+            ev(flush::SPAN_EVENT_KIND_END, 4, b""),
+            ev(flush::SPAN_EVENT_KIND_END, 3, b""),
+        ]);
         let tree = ctx.finalize();
-        let names: Vec<&str> = tree.finished.iter().map(|s| s.name.as_ref()).collect();
-        assert_eq!(names, vec!["outer"]);
+        assert_eq!(parent_name(&tree, "later"), "manual");
+        let later2 = tree
+            .finished
+            .iter()
+            .find(|s| s.name.as_ref() == "later2")
+            .unwrap();
+        assert_eq!(later2.parent_span_id.as_ref(), "root");
     }
 
     #[test]
-    fn max_depth_survives_a_chain_deeper_than_the_observer_mirror() {
-        // The observer mirrors only its first
-        // `OBSERVER_OPEN_FRAMES_MAX` open frames; a call made while
-        // that mirror is full still emits a BEGIN, but never an END.
-        // Those unclosable frames must stay out of the tree: if they
-        // were recorded, the
-        // first deep chain would exhaust the budget and everything the
-        // request did afterwards would go unrecorded at any depth.
-        // Ask for a cap far above the mirror — the shape an operator
-        // reaches for against runaway recursion. What is installed is
-        // the mirror's limit.
-        let limit = flush::OBSERVER_OPEN_FRAMES_MAX;
-        let _cap = DepthCap::set(256);
-        assert_eq!(max_span_depth(), limit);
+    fn depth_dropped_counts_every_call_the_depth_cap_kept_out() {
+        // A call under a dropped one is dropped with it, also when calls of
+        // another fiber returned meanwhile and freed a level: its parent was
+        // never recorded. `too_deep` is a fiber's first call; the fiber it
+        // starts suspends in `nested_first`, which is then the mirror's last
+        // entry, so the bridge names `too_deep` by seq.
+        let _cap = DepthCap::set(2);
         let mut ctx = ProfilingContext::new();
         ctx.reset(ProfilingMode::ProfileAll, "trace".into(), "root".into());
-
-        // One chain 8 frames deeper than the mirror, as the observer
-        // emits it for a plain chain of unfiltered calls: a BEGIN for
-        // each, an END only for the frames that got a mirror slot,
-        // innermost-first.
-        let chain = |first_seq: u64| {
-            let depth = u64::from(limit) + 8;
-            let mut events: Vec<OxSpanEvent> = (0..depth)
-                .map(|i| ev(flush::SPAN_EVENT_KIND_BEGIN, first_seq + i, b"f"))
-                .collect();
-            events.extend(
-                (0..u64::from(limit))
-                    .rev()
-                    .map(|i| ev(flush::SPAN_EVENT_KIND_END, first_seq + i, b"")),
-            );
-            events
-        };
-
-        // Two such chains, one after the other, inside one request.
-        ctx.apply_events(&chain(1));
-        assert_eq!(
-            ctx.observer_open, 0,
-            "the chain returned; nothing it opened is still counted"
-        );
-        assert_eq!(
-            ctx.seq_to_local.len(),
-            usize::from(ctx.observer_open),
-            "the seq map and the counter are written and cleared together"
-        );
-        ctx.apply_events(&chain(1_000));
-
+        ctx.apply_events(&[
+            ev(flush::SPAN_EVENT_KIND_BEGIN, 1, b"d1"),
+            begin_under(2, b"d2", flush::SPAN_PARENT_LAST, 1),
+            begin_under(3, b"too_deep", flush::SPAN_PARENT_LAST, 2),
+            ev(flush::SPAN_EVENT_KIND_END, 2, b""),
+            begin_under(4, b"under_dropped", flush::SPAN_PARENT_LAST, 3),
+            ev(flush::SPAN_EVENT_KIND_END, 4, b""),
+            begin_under(5, b"nested_first", flush::SPAN_PARENT_LAST, 3),
+            begin_under(6, b"under_dropped_too", flush::SPAN_PARENT_SEQ, 3),
+            ev(flush::SPAN_EVENT_KIND_END, 6, b""),
+            ev(flush::SPAN_EVENT_KIND_END, 3, b""),
+            ev(flush::SPAN_EVENT_KIND_END, 1, b""),
+        ]);
         let tree = ctx.finalize();
-        assert_eq!(
-            tree.finished.len(),
-            2 * usize::from(limit),
-            "both chains recorded to the full depth the observer can pair"
-        );
-        assert!(
-            tree.finished.iter().all(|s| !s.leaked),
-            "no unclosable frame reached the tree"
-        );
+        let names: Vec<&str> = tree.finished.iter().map(|s| s.name.as_ref()).collect();
+        assert_eq!(names, vec!["d2", "d1"]);
+        assert!(tree.finished.iter().all(|s| !s.leaked));
+        assert_eq!(tree.depth_dropped, 4);
     }
 
     #[test]
-    fn uncapped_open_frames_saturate_rather_than_overflow() {
-        // With no cap in force nothing bounds `observer_open`, and a
-        // frame the observer could not mirror never sends the END
-        // that would bring it back down. The span cap normally stops
-        // the observer long before that matters, but it can be lifted
-        // — `PROFILER_MAX_SPANS=0` maps to `UINT32_MAX` inside the
-        // bridge — and then one request can open more frames than a
-        // `u16` holds. Overflowing here panics in a debug build, and
-        // the panic unwinds out of the `extern "C"` flush that called
-        // us, which has no `catch_unwind` above it: the process goes,
-        // not the profile.
+    fn a_suspended_fibers_calls_take_no_depth_from_the_context_that_resumes_it() {
+        // main → {closure} → inner, suspended; main → a → b, which resumes
+        // the fiber and then calls c. Depth runs along each call chain: a
+        // and b fit under a cap of 3 although the fiber held three levels
+        // open, and c, at the fourth level, is not recorded.
+        let _cap = DepthCap::set(3);
+        let mut ctx = ProfilingContext::new();
+        ctx.reset(ProfilingMode::ProfileAll, "trace".into(), "root".into());
+        ctx.apply_events(&[
+            ev(flush::SPAN_EVENT_KIND_BEGIN, 1, b"main"),
+            begin_under(2, b"closure", flush::SPAN_PARENT_LAST, 1),
+            begin_under(3, b"inner", flush::SPAN_PARENT_LAST, 2),
+            begin_under(4, b"a", flush::SPAN_PARENT_SEQ, 1),
+            begin_under(5, b"b", flush::SPAN_PARENT_LAST, 4),
+            ev(flush::SPAN_EVENT_KIND_END, 3, b""),
+            ev(flush::SPAN_EVENT_KIND_END, 2, b""),
+            begin_under(6, b"c", flush::SPAN_PARENT_LAST, 5),
+            ev(flush::SPAN_EVENT_KIND_END, 6, b""),
+            ev(flush::SPAN_EVENT_KIND_END, 5, b""),
+            ev(flush::SPAN_EVENT_KIND_END, 4, b""),
+            ev(flush::SPAN_EVENT_KIND_END, 1, b""),
+        ]);
+        let tree = ctx.finalize();
+        assert_eq!(parent_name(&tree, "a"), "main");
+        assert_eq!(parent_name(&tree, "b"), "a");
+        assert!(tree.finished.iter().all(|s| s.name.as_ref() != "c"));
+        assert_eq!(tree.depth_dropped, 1);
+    }
+
+    #[test]
+    fn reset_clears_depth_dropped() {
+        let _cap = DepthCap::set(1);
+        let mut ctx = ProfilingContext::new();
+        ctx.reset(ProfilingMode::ProfileAll, "trace".into(), "root".into());
+        ctx.apply_events(&[
+            ev(flush::SPAN_EVENT_KIND_BEGIN, 1, b"d1"),
+            begin_under(2, b"d2", flush::SPAN_PARENT_LAST, 1),
+        ]);
+        assert_eq!(ctx.depth_dropped, 1);
+        ctx.reset(ProfilingMode::ProfileAll, "trace".into(), "root".into());
+        assert_eq!(ctx.finalize().depth_dropped, 0);
+    }
+
+    #[test]
+    fn uncapped_chain_depth_saturates_rather_than_overflows() {
+        // With no cap in force nothing on this side bounds a chain's
+        // depth: the observer's mirror does, and that bound is the
+        // bridge's to keep. An overflow here would panic in a debug build
+        // and unwind out of the `extern "C"` flush that called us, which
+        // has no `catch_unwind` above it: the process goes, not the profile.
         let _cap = DepthCap::set(0);
         let mut ctx = ProfilingContext::new();
         ctx.reset(ProfilingMode::ProfileAll, "trace".into(), "root".into());
 
         let events: Vec<OxSpanEvent> = (1..=u64::from(u16::MAX) + 16)
-            .map(|seq| ev(flush::SPAN_EVENT_KIND_BEGIN, seq, b"f"))
+            .map(|seq| begin_under(seq, b"f", flush::SPAN_PARENT_LAST, seq - 1))
             .collect();
         ctx.apply_events(&events);
 
         assert_eq!(
-            ctx.observer_open,
-            u16::MAX,
-            "the counter stops at its ceiling instead of wrapping"
+            ctx.seq_to_local.last().map(|&(_, _, depth)| depth),
+            Some(u16::MAX),
+            "the depth stops at its ceiling instead of wrapping"
         );
     }
 
     #[test]
-    fn finalize_settles_the_depth_budget_without_a_reset() {
-        // `reset` is the ordinary place the per-request counter goes
-        // back to zero, but a build is free not to reach it: without
-        // the APM plugin nothing forces a profiling mode at RINIT, so
-        // the reset is skipped and a request started from the PHP SDK
-        // inherits whatever the last one left. Closing out a request
-        // has to settle the budget by itself, or the next one on this
-        // thread begins with the previous one's unclosable frames
-        // already counted against the cap.
+    fn finalize_forgets_the_open_calls_without_a_reset() {
+        // `reset` is the ordinary place the open-call map is emptied, but
+        // a build is free not to reach it: without the APM plugin nothing
+        // forces a profiling mode at RINIT, so the reset is skipped and a
+        // request started from the PHP SDK inherits whatever the last one
+        // left. Closing out a request has to forget its open calls by
+        // itself, or they pile up across the requests of this thread.
         let limit = flush::OBSERVER_OPEN_FRAMES_MAX;
         let _cap = DepthCap::set(limit);
         let mut ctx = ProfilingContext::new();
         ctx.reset(ProfilingMode::ProfileAll, "trace".into(), "root".into());
 
         // A chain that never returns: every recorded frame stays open.
-        let events: Vec<OxSpanEvent> = (0..u64::from(limit))
-            .map(|i| ev(flush::SPAN_EVENT_KIND_BEGIN, i + 1, b"f"))
+        let events: Vec<OxSpanEvent> = (1..=u64::from(limit))
+            .map(|seq| begin_under(seq, b"f", flush::SPAN_PARENT_LAST, seq - 1))
             .collect();
         ctx.apply_events(&events);
-        assert_eq!(ctx.observer_open, limit, "the whole budget is taken");
+        assert_eq!(
+            ctx.open_count(),
+            usize::from(limit),
+            "the whole chain is recorded"
+        );
 
         let tree = ctx.finalize();
         assert!(tree.finished.iter().all(|s| s.leaked));
-        assert_eq!(ctx.observer_open, 0, "closing out the request frees it");
-        assert!(ctx.seq_to_local.is_empty());
+        assert!(
+            ctx.seq_to_local.is_empty(),
+            "closing out the request forgets them"
+        );
 
         // Deliberately no `reset` here.
         ctx.apply_events(&[
@@ -1654,6 +1896,94 @@ mod tests {
         assert_eq!(ctx.finished_count(), 0);
     }
 
+    #[test]
+    fn attach_mark_and_metric_outside_a_profile_are_noops() {
+        // An APM-only request has spans of its own, and a mark or metric meant
+        // for a profile must not land on them.
+        let mut ctx = ProfilingContext::new();
+        ctx.reset(ProfilingMode::ApmOnly, "t".into(), "r".into());
+        let id = ctx.push("apm-span".into(), vec![]);
+        ctx.attach_mark_on_current("checkpoint".into(), vec![]);
+        ctx.attach_metric_on_current("rows", 1.0);
+        let span = ctx.get_mut(id).expect("span open");
+        assert!(span.events.is_empty(), "mark landed on an APM span");
+        assert!(span.attributes.is_empty(), "metric landed on an APM span");
+    }
+
+    // ── one clock for every span edge ──
+
+    #[test]
+    fn observer_spans_are_dated_on_the_wall_clock() {
+        // The observer stamps CLOCK_MONOTONIC; what leaves the context is read
+        // as Unix time by every exporter, APM included.
+        let _cap = DepthCap::set(0);
+        let mut ctx = ProfilingContext::new();
+        ctx.reset(ProfilingMode::ProfileAll, "t".into(), "r".into());
+        let t0 = monotonic_ns();
+        let mut begin = ev(flush::SPAN_EVENT_KIND_BEGIN, 1, b"f");
+        begin.ts_ns = t0;
+        let mut end = ev(flush::SPAN_EVENT_KIND_END, 1, b"");
+        end.ts_ns = t0 + 1_000;
+        ctx.apply_events(&[begin, end]);
+        let tree = ctx.finalize();
+        let s = &tree.finished[0];
+        let wall = now_ns();
+        assert!(
+            wall.abs_diff(s.start_ns) < 60_000_000_000,
+            "start {} is not near the wall clock {wall}",
+            s.start_ns
+        );
+        assert_eq!(s.end_ns - s.start_ns, 1_000);
+    }
+
+    #[test]
+    fn force_closed_observer_span_lasts_until_finalize() {
+        let _cap = DepthCap::set(0);
+        let mut ctx = ProfilingContext::new();
+        ctx.reset(ProfilingMode::ProfileAll, "t".into(), "r".into());
+        let mut begin = ev(flush::SPAN_EVENT_KIND_BEGIN, 1, b"never-returns");
+        begin.ts_ns = monotonic_ns();
+        ctx.apply_events(&[begin]);
+        let tree = ctx.finalize();
+        let s = &tree.finished[0];
+        assert!(s.leaked);
+        assert!(
+            s.end_ns >= s.start_ns && s.end_ns - s.start_ns < 60_000_000_000,
+            "leaked span runs {}..{}",
+            s.start_ns,
+            s.end_ns
+        );
+    }
+
+    #[test]
+    fn every_span_edge_keeps_the_clock_of_the_request_start_when_the_wall_clock_steps() {
+        // An offset of 0 is a wall clock stepped back to the monotonic reading
+        // since `reset`: the spans opened and closed in Rust must stay on the
+        // observer's scale, not jump to the new wall time.
+        let _cap = DepthCap::set(0);
+        let mut ctx = ProfilingContext::new();
+        ctx.reset(ProfilingMode::ProfileAll, "t".into(), "r".into());
+        ctx.clock_offset_ns = 0;
+        let t0 = monotonic_ns();
+        let mut begin = ev(flush::SPAN_EVENT_KIND_BEGIN, 1, b"observed");
+        begin.ts_ns = t0;
+        ctx.apply_events(&[begin]);
+        let pushed = ctx.push("pushed".into(), vec![]);
+        ctx.pop(pushed);
+        ctx.push("left-open".into(), vec![]);
+        let tree = ctx.finalize();
+        for s in &tree.finished {
+            for edge in [s.start_ns, s.end_ns] {
+                assert!(
+                    edge >= t0 && edge - t0 < 60_000_000_000,
+                    "{} has an edge {edge} off the request's clock (t0 {t0})",
+                    s.name
+                );
+            }
+        }
+        assert_eq!(tree.finished.len(), 3);
+    }
+
     // ── data model extension (cpu_ns + mem fields) ──
 
     #[test]
@@ -1714,7 +2044,7 @@ mod tests {
 
         let begin = OxSpanEvent {
             kind: flush::SPAN_EVENT_KIND_BEGIN,
-            reserved0: 0,
+            parent_kind: 0,
             name_len: 4,
             reserved1: 0,
             seq: 1,
@@ -1723,11 +2053,11 @@ mod tests {
             mem: 1000,
             mem_peak: 2000,
             name_ptr: b"work".as_ptr() as *const std::os::raw::c_char,
-            reserved2: 0,
+            parent_seq: 0,
         };
         let end = OxSpanEvent {
             kind: flush::SPAN_EVENT_KIND_END,
-            reserved0: 0,
+            parent_kind: 0,
             name_len: 0,
             reserved1: 0,
             seq: 1,
@@ -1736,15 +2066,13 @@ mod tests {
             mem: 1200,
             mem_peak: 2500,
             name_ptr: std::ptr::null(),
-            reserved2: 0,
+            parent_seq: 0,
         };
         ctx.apply_events(&[begin, end]);
         let tree = ctx.finalize();
         assert_eq!(tree.finished.len(), 1);
         let s = &tree.finished[0];
-        // Wall times flow through from ev.ts_ns — no second clock read.
-        assert_eq!(s.start_ns, 100);
-        assert_eq!(s.end_ns, 500);
+        assert_eq!(s.end_ns - s.start_ns, 400);
         assert_eq!(s.cpu_ns, 150);
         assert_eq!(s.mem_enter, 1000);
         assert_eq!(s.mem_exit, 1200);
@@ -1864,21 +2192,39 @@ mod tests {
         assert_eq!(parked.mode, ProfilingMode::ProfileAll);
     }
 
+    #[tokio::test]
+    async fn late_tree_reaches_every_consumer_and_none_when_the_request_ended_unfinalized() {
+        let (tx, late) = LateSpanTree::channel();
+        let other = late.clone();
+        let tree = Arc::new(ProfilingContext::new().finalize());
+        tx.send(Some(Arc::clone(&tree)));
+        assert!(Arc::ptr_eq(&late.get().await.expect("sent"), &tree));
+        assert!(Arc::ptr_eq(&other.get().await.expect("sent"), &tree));
+
+        let (tx, late) = LateSpanTree::channel();
+        drop(tx);
+        assert!(late.get().await.is_none());
+    }
+
     #[test]
-    fn restore_profiling_context_leaves_the_thread_alone_for_an_unprofiled_request() {
+    fn restore_profiling_context_of_a_fiber_that_parked_nothing_hands_it_nothing() {
+        // Whatever stands on the thread when a fiber resumes belongs to some
+        // other request. A fiber that parked no context of its own must not
+        // go on recording into that one.
         PROFILING_CONTEXT.with(|cell| {
             let mut ctx = cell.borrow_mut();
-            ctx.reset(ProfilingMode::ProfileAll, "mine".into(), "root".into());
-            ctx.push("mine".into(), vec![]);
+            ctx.reset(ProfilingMode::ProfileAll, "neighbour".into(), "root".into());
+            ctx.push("neighbour-open".into(), vec![]);
         });
 
         restore_profiling_context(None);
 
         PROFILING_CONTEXT.with(|cell| {
             let ctx = cell.borrow();
-            assert_eq!(ctx.mode, ProfilingMode::ProfileAll);
-            assert_eq!(ctx.trace_id(), "mine");
-            assert_eq!(ctx.open_count(), 1);
+            assert_eq!(ctx.mode, ProfilingMode::Off);
+            assert_eq!(ctx.trace_id(), "");
+            assert_eq!(ctx.open_count(), 0);
+            assert_eq!(ctx.finished_count(), 0);
         });
     }
 }

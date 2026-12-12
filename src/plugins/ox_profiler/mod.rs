@@ -19,7 +19,7 @@ use crate::plugin::handler::{
     PluginRequestView,
 };
 use crate::plugin::{Plugin, PluginContext, PluginDeps, PluginError, PluginHealth};
-use crate::profiling::ProfilingMode;
+use crate::profiling::{CompletedSpanTree, ProfilingMode};
 
 use self::config::ProfilerConfig;
 use self::trigger::should_profile;
@@ -153,7 +153,10 @@ const HTTP_SPAWN_LIMIT: usize = 64;
 /// drops so a backend outage doesn't spam the log at ingress rate.
 const SATURATED_WARN_EVERY: u64 = 100;
 
-struct ProfilerCompleteHandler {
+struct ProfilerCompleteHandler(std::sync::Arc<RunDispatch>);
+
+/// Where a finished run goes: counted, cached, written, pushed.
+struct RunDispatch {
     storage: std::sync::Arc<storage::Storage>,
     output_formats: Vec<storage::OutputFormat>,
     disk_spawn_sem: std::sync::Arc<tokio::sync::Semaphore>,
@@ -162,16 +165,43 @@ struct ProfilerCompleteHandler {
 
 impl PluginCompleteHandler for ProfilerCompleteHandler {
     fn handle(&self, view: &PluginCompleteView) {
-        let tree = match view.profile_tree {
-            Some(t) => t,
-            None => return,
-        };
-        if tree.mode != ProfilingMode::ProfileAll {
-            return;
+        match view.span_tree() {
+            Some(CompletedSpanTree::Ready(tree)) => {
+                if tree.mode != ProfilingMode::ProfileAll {
+                    return;
+                }
+                let meta = run_meta_for(view, &tree);
+                self.0.dispatch(meta, tree);
+            }
+            // The response left before the script ended, and the run is the
+            // whole script: it is stored once the script ends.
+            Some(CompletedSpanTree::Late(late)) => {
+                let seed = run_seed_for(view);
+                let answered = std::time::Instant::now();
+                let dispatch = std::sync::Arc::clone(&self.0);
+                tokio::spawn(async move {
+                    let Some(tree) = late.get().await else {
+                        return;
+                    };
+                    if tree.mode != ProfilingMode::ProfileAll {
+                        return;
+                    }
+                    let meta = seed.into_meta(&tree, answered.elapsed());
+                    dispatch.dispatch(meta, tree);
+                });
+            }
+            None => {}
         }
+    }
 
-        let meta = run_meta_for(view, tree);
+    fn priority(&self) -> Priority {
+        // Between apm (-70) and metrics-collection priority band.
+        -65
+    }
+}
 
+impl RunDispatch {
+    fn dispatch(&self, meta: storage::RunMeta, tree: std::sync::Arc<crate::profiling::SpanTree>) {
         // Counter bumps before the fan-out so metrics reflect every
         // dispatched run regardless of disk/http success.
         self.storage.metrics.inc_runs(meta.source);
@@ -184,7 +214,7 @@ impl PluginCompleteHandler for ProfilerCompleteHandler {
         // tree without waiting for the async disk write.
         self.storage
             .cache
-            .put(meta.run_id.clone(), std::sync::Arc::clone(tree));
+            .put(meta.run_id.clone(), std::sync::Arc::clone(&tree));
 
         if let Some(disk) = self.storage.disk.clone() {
             // Admission gate: try_acquire_owned returns immediately.
@@ -194,7 +224,7 @@ impl PluginCompleteHandler for ProfilerCompleteHandler {
             match std::sync::Arc::clone(&self.disk_spawn_sem).try_acquire_owned() {
                 Ok(permit) => {
                     let m = meta.clone();
-                    let t = std::sync::Arc::clone(tree);
+                    let t = std::sync::Arc::clone(&tree);
                     let formats = self.output_formats.clone();
                     tokio::spawn(async move {
                         // `_permit` is intentionally unused — its Drop
@@ -222,7 +252,7 @@ impl PluginCompleteHandler for ProfilerCompleteHandler {
             match std::sync::Arc::clone(&self.http_spawn_sem).try_acquire_owned() {
                 Ok(permit) => {
                     let m = meta.clone();
-                    let t = std::sync::Arc::clone(tree);
+                    let t = std::sync::Arc::clone(&tree);
                     tokio::spawn(async move {
                         let _permit = permit;
                         http.push(&m, &t).await;
@@ -246,15 +276,10 @@ impl PluginCompleteHandler for ProfilerCompleteHandler {
         tracing::info!(
             plugin = "profiler",
             run_id = %meta.run_id,
-            request_id = view.request_id,
+            request_id = %meta.request_id,
             spans = tree.len(),
             "profile dispatched to storage"
         );
-    }
-
-    fn priority(&self) -> Priority {
-        // Between apm (-70) and metrics-collection priority band.
-        -65
     }
 }
 
@@ -280,7 +305,16 @@ fn source_from_metadata(view: &PluginCompleteView) -> ActivationSource {
         .unwrap_or(ActivationSource::Sdk)
 }
 
-/// Assemble the stored run's metadata from what survives to completion.
+/// The stored run's metadata for a request whose tree came with its response.
+fn run_meta_for(
+    view: &PluginCompleteView,
+    tree: &std::sync::Arc<crate::profiling::SpanTree>,
+) -> storage::RunMeta {
+    run_seed_for(view).into_meta(tree, std::time::Duration::ZERO)
+}
+
+/// Read what a stored run keeps of the completed request: its name and the
+/// trigger that admitted it, besides the request's own fields.
 ///
 /// The one place the two facts are decided, so that the handler and its tests
 /// cannot drift apart: a test that reached them by repeating these calls would
@@ -291,61 +325,107 @@ fn source_from_metadata(view: &PluginCompleteView) -> ActivationSource {
 /// `OTEL_ENABLED=true`, `ox_otel` replaces it with one derived from the trace
 /// context, from a handler that runs after this plugin's. Minting once per
 /// stored run also keeps one name shape on disk whatever turned profiling on.
-fn run_meta_for(
-    view: &PluginCompleteView,
-    tree: &std::sync::Arc<crate::profiling::SpanTree>,
-) -> storage::RunMeta {
+fn run_seed_for(view: &PluginCompleteView) -> RunSeed {
     let source = source_from_metadata(view);
     let run_id = trigger::generate_run_id(view.request_id, &mut rand::rng());
-    build_run_meta(view, tree, &run_id, source)
+    debug_assert!(
+        storage::disk::run_id_is_safe(&run_id),
+        "run id {run_id} names no file the disk writer accepts"
+    );
+    RunSeed::new(view, run_id, source)
 }
 
+/// What a stored run takes from the completed request, read while the view is
+/// alive: a run whose response left before its script ended is stored only
+/// once the script ends.
+struct RunSeed {
+    run_id: String,
+    request_id: String,
+    method: String,
+    url: String,
+    status: u16,
+    duration: std::time::Duration,
+    user_agent: Option<String>,
+    client_ip: String,
+    source: ActivationSource,
+}
+
+impl RunSeed {
+    fn new(view: &PluginCompleteView, run_id: String, source: ActivationSource) -> Self {
+        Self {
+            run_id,
+            request_id: view.request_id.to_string(),
+            method: view.method.to_string(),
+            url: view.path.to_string(),
+            status: view.status,
+            duration: view.duration,
+            user_agent: view.user_agent().map(std::borrow::Cow::into_owned),
+            client_ip: view.remote_addr.ip().to_string(),
+            source,
+        }
+    }
+
+    /// `after_response` is how long the script ran past a response that left
+    /// before it ended; the run's duration is the script's.
+    fn into_meta(
+        self,
+        tree: &std::sync::Arc<crate::profiling::SpanTree>,
+        after_response: std::time::Duration,
+    ) -> storage::RunMeta {
+        let trace_id = if tree.trace_id.is_empty() {
+            None
+        } else {
+            Some(tree.trace_id.to_string())
+        };
+        let span_count = tree.finished.len() as u32;
+        let event_count: u32 = tree.finished.iter().map(|s| s.events.len() as u32).sum();
+        let error_count = tree
+            .finished
+            .iter()
+            .filter(|s| s.status_code == 2)
+            .count()
+            .min(u16::MAX as usize) as u16;
+        let leaked_count = tree
+            .finished
+            .iter()
+            .filter(|s| s.leaked)
+            .count()
+            .min(u16::MAX as usize) as u16;
+
+        storage::RunMeta {
+            run_id: self.run_id,
+            request_id: self.request_id,
+            trace_id,
+            timestamp_ms: now_ms(),
+            duration_ms: (self.duration + after_response)
+                .as_millis()
+                .min(u32::MAX as u128) as u32,
+            method: self.method,
+            url: self.url,
+            status: self.status,
+            user_agent: self.user_agent,
+            client_ip: Some(self.client_ip),
+            source: self.source,
+            span_count,
+            event_count,
+            error_count,
+            leaked_count,
+            truncated: tree.truncated,
+            depth_dropped: tree.depth_dropped,
+            oxphp_version: env!("CARGO_PKG_VERSION").into(),
+            formats: vec![],
+        }
+    }
+}
+
+#[cfg(test)]
 fn build_run_meta(
     view: &PluginCompleteView,
     tree: &std::sync::Arc<crate::profiling::SpanTree>,
     run_id: &str,
     source: ActivationSource,
 ) -> storage::RunMeta {
-    let trace_id = if tree.trace_id.is_empty() {
-        None
-    } else {
-        Some(tree.trace_id.to_string())
-    };
-    let span_count = tree.finished.len() as u32;
-    let event_count: u32 = tree.finished.iter().map(|s| s.events.len() as u32).sum();
-    let error_count = tree
-        .finished
-        .iter()
-        .filter(|s| s.status_code == 2)
-        .count()
-        .min(u16::MAX as usize) as u16;
-    let leaked_count = tree
-        .finished
-        .iter()
-        .filter(|s| s.leaked)
-        .count()
-        .min(u16::MAX as usize) as u16;
-
-    storage::RunMeta {
-        run_id: run_id.to_string(),
-        request_id: view.request_id.to_string(),
-        trace_id,
-        timestamp_ms: now_ms(),
-        duration_ms: view.duration.as_millis().min(u32::MAX as u128) as u32,
-        method: view.method.to_string(),
-        url: view.path.to_string(),
-        status: view.status,
-        user_agent: view.user_agent().map(std::borrow::Cow::into_owned),
-        client_ip: Some(view.remote_addr.ip().to_string()),
-        source,
-        span_count,
-        event_count,
-        error_count,
-        leaked_count,
-        truncated: tree.truncated,
-        oxphp_version: env!("CARGO_PKG_VERSION").into(),
-        formats: vec![],
-    }
+    RunSeed::new(view, run_id.to_string(), source).into_meta(tree, std::time::Duration::ZERO)
 }
 
 impl Plugin for ProfilerPlugin {
@@ -428,8 +508,14 @@ impl Plugin for ProfilerPlugin {
         // ever captured and the cap is moot. 0 → unlimited (mapped
         // to UINT32_MAX inside the bridge).
         #[cfg(feature = "php")]
+        // SAFETY: plain value setters on the bridge's process-wide profiler
+        // settings, called at init before any worker thread records a span.
         unsafe {
             crate::php::bindings::oxphp_bridge_set_profiler_max_spans(self.config.max_spans);
+            crate::php::bindings::oxphp_bridge_set_profiler_capture(
+                u8::from(self.config.capture_mem),
+                u8::from(self.config.capture_cpu),
+            );
         }
 
         // Apply the span-depth cap to the Rust aggregator. Unlike
@@ -528,6 +614,8 @@ impl Plugin for ProfilerPlugin {
             "sample_rate": self.config.sample_rate,
             "max_spans": self.config.max_spans,
             "max_depth": self.config.max_depth,
+            "capture_mem": self.config.capture_mem,
+            "capture_cpu": self.config.capture_cpu,
             "output_dir": self.config.output_dir.display().to_string(),
             "output_formats": self.config.output_formats.clone(),
             "disk_max_per_sec": self.config.disk_max_per_sec,
@@ -552,12 +640,12 @@ impl Plugin for ProfilerPlugin {
             storage_for_metrics.metrics.collect(out, in_memory);
         });
 
-        ctx.on_complete(ProfilerCompleteHandler {
+        ctx.on_complete(ProfilerCompleteHandler(std::sync::Arc::new(RunDispatch {
             storage,
             output_formats,
             disk_spawn_sem: std::sync::Arc::new(tokio::sync::Semaphore::new(DISK_SPAWN_LIMIT)),
             http_spawn_sem: std::sync::Arc::new(tokio::sync::Semaphore::new(HTTP_SPAWN_LIMIT)),
-        });
+        })));
 
         // Decorator attributes; they act on spans that already exist.
         {
@@ -686,6 +774,8 @@ mod tests {
     /// unrelated `init`.
     const BOOL_VARS: &[&str] = &[
         "PROFILER_ENABLED",
+        "PROFILER_CAPTURE_MEM",
+        "PROFILER_CAPTURE_CPU",
         "PROFILER_EXPORT_URL",
         "PROFILER_EXPORT_FORMAT",
     ];
@@ -763,9 +853,9 @@ mod tests {
         });
     }
 
-    /// A cap the observer cannot honour must not be installed as
-    /// written: past its open-frame mirror the observer stops pairing
-    /// returns, so anything recorded there would never close.
+    /// A cap the observer cannot reach must not be installed as written:
+    /// it records no call past its open-call limit, so the config view and
+    /// the startup log would report a depth no run is cut at.
     #[test]
     fn init_clamps_max_depth_to_what_the_observer_can_track() {
         with_env(
@@ -805,6 +895,103 @@ mod tests {
         });
     }
 
+    /// Collects what the formatter writes, so a test can read the log lines
+    /// an `init` produced.
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+        type Writer = Captured;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    fn logged_by<F: FnOnce()>(f: F) -> String {
+        let captured = Captured::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(captured.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        let out = captured.0.lock().unwrap().clone();
+        String::from_utf8(out).unwrap()
+    }
+
+    /// The clamp warning names the depth the aggregator runs with, and a
+    /// disabled plugin installs none: the warning is written only when the
+    /// plugin is on.
+    #[test]
+    fn clamp_warning_is_written_only_when_the_cap_is_installed() {
+        for (enabled, expect_warning) in [("true", true), ("false", false)] {
+            let logged = with_env(
+                &[
+                    ("PROFILER_ENABLED", enabled),
+                    ("PROFILER_MAX_DEPTH", "100000"),
+                ],
+                || {
+                    let saved = crate::profiling::max_span_depth();
+                    let logged = logged_by(|| {
+                        let mut plugin = ProfilerPlugin::new();
+                        let _ = init_profiler_plugin(&mut plugin);
+                    });
+                    crate::profiling::set_max_span_depth(saved);
+                    logged
+                },
+            );
+            assert_eq!(
+                logged.contains("PROFILER_MAX_DEPTH is above"),
+                expect_warning,
+                "PROFILER_ENABLED={enabled}: {logged}"
+            );
+        }
+    }
+
+    /// The config view reports the cap that would be in force, whether or not
+    /// the plugin is on.
+    #[test]
+    fn max_depth_is_clamped_in_the_config_when_disabled_too() {
+        with_env(
+            &[
+                ("PROFILER_ENABLED", "false"),
+                ("PROFILER_MAX_DEPTH", "100000"),
+            ],
+            || {
+                let mut plugin = ProfilerPlugin::new();
+                let _ = init_profiler_plugin(&mut plugin);
+                assert_eq!(
+                    plugin.config.max_depth,
+                    crate::profiling::flush::OBSERVER_OPEN_FRAMES_MAX
+                );
+            },
+        );
+    }
+
+    /// A typo in a capture switch is refused at startup like every other
+    /// boolean the plugin reads, rather than read as "off".
+    #[test]
+    fn capture_switches_refuse_a_value_that_is_not_a_boolean() {
+        for var in ["PROFILER_CAPTURE_MEM", "PROFILER_CAPTURE_CPU"] {
+            let result = with_env(&[(var, "yse")], || {
+                let mut plugin = ProfilerPlugin::new();
+                try_init_profiler_plugin(&mut plugin).map(|_| ())
+            });
+            assert!(result.is_err(), "{var}=yse must refuse to start");
+        }
+    }
+
     #[test]
     fn test_profiler_plugin_disabled_by_default() {
         with_env(&[], || {
@@ -840,13 +1027,14 @@ mod tests {
 
         let addr: std::net::SocketAddr = "127.0.0.1:8080".parse().unwrap();
 
-        for truncated in [false, true] {
+        for (truncated, depth_dropped) in [(false, 0), (true, 7)] {
             let tree = Arc::new(SpanTree {
                 finished: vec![],
                 trace_id: "aaaaaaaaaaaaaaaabbbbbbbbbbbbbbbb".into(),
                 root_span_id: "2222222222222222".into(),
                 mode: ProfilingMode::ProfileAll,
                 truncated,
+                depth_dropped,
             });
             let view = PluginCompleteView::new(
                 "req-1",
@@ -871,6 +1059,7 @@ mod tests {
                 meta.truncated, truncated,
                 "run meta must mirror the tree's truncated flag"
             );
+            assert_eq!(meta.depth_dropped, depth_dropped);
         }
     }
 
@@ -883,6 +1072,7 @@ mod tests {
             root_span_id: "".into(),
             mode: ProfilingMode::ProfileAll,
             truncated: false,
+            depth_dropped: 0,
         })
     }
 
@@ -929,7 +1119,7 @@ mod tests {
             // Two fields, two facts: the request id in full, and a run id of
             // the documented shape minted from it.
             assert_eq!(meta.request_id, "6aad6572c21c00000014");
-            assert_eq!(meta.run_id.split('-').nth(1), Some("6aad6572"));
+            assert_eq!(meta.run_id.split('-').nth(1), Some("00000014"));
         }
     }
 
@@ -950,7 +1140,7 @@ mod tests {
             meta.run_id
         );
         assert_eq!(
-            parts[1], "6aad6572",
+            parts[1], "00000014",
             "run_id should embed this request's id"
         );
         assert!(storage::disk::run_id_is_safe(&meta.run_id));

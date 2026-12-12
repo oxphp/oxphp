@@ -184,7 +184,7 @@ Full guide: [Profiling](docs/features/profiling.md).
 - **PHP SDK** — 5 functions (`OxPHP\Profile\{start, stop, mark, metric, is_active}`) + 3 decorator attributes (`#[Mark]` / `#[SlowThreshold]` / `#[MemoryThreshold]`)
 - **Shared tree with APM** — both plugins read one `Arc<SpanTree>`; no double collection; APM continues to export only explicit spans to OTel while the profiler keeps the full tree
 - **In-memory LRU + disk retention** — last `PROFILER_RETENTION_COUNT` runs always retrievable, token-bucket rate-limited writes, 5 s atomic-rename background trimmer
-- **HTTP push** — ship profiles to any collector; 3× exponential backoff (100/200/400 ms) with 5 s wallclock cap
+- **HTTP push** — ship profiles to any collector; a push that meets a network error, `5xx`, `408` or `429` is tried up to 3 times, waiting 100 ms, then 200 ms, between attempts, within a 5 s wallclock cap
 - **Internal HTTP routes** at `/__profiler/` — 4 endpoints (list / metadata / raw / config) with optional bearer-token auth and path-traversal validation
 - **Prometheus metrics** — 8 counters + 1 gauge (runs, spans, bytes, disk drops, disk/HTTP saturation drops, push failures, truncated, in-memory runs) via `/metrics`
 
