@@ -500,9 +500,15 @@ fn execute_request(
     // observer init callback and the first begin() see the right
     // mode. APM does not use this flag (its hooks have their own
     // state), so the gate is plugin-profiler only.
+    //
+    // Off first, unconditionally: a request that returned before its
+    // finalize below leaves its mode, pause and counters on the thread.
     #[cfg(feature = "plugin-profiler")]
-    if profiling_active {
-        crate::profiling::set_profiling_mode(request.profiling_mode);
+    {
+        crate::profiling::set_profiling_mode(crate::profiling::ProfilingMode::Off);
+        if profiling_active {
+            crate::profiling::set_profiling_mode(request.profiling_mode);
+        }
     }
     // Streaming channel is created lazily in send_streaming_headers() — no alloc
     // for the vast majority of non-streaming requests.
@@ -593,6 +599,13 @@ fn execute_request(
     }
     drop(request_open);
 
+    // The script has ended, so its profile is complete whichever way the
+    // response goes below.
+    #[cfg(any(feature = "plugin-apm", feature = "plugin-profiler"))]
+    let profile_tree = sapi::finalize_request_profiling(profiling_active);
+    #[cfg(not(any(feature = "plugin-apm", feature = "plugin-profiler")))]
+    let profile_tree: Option<std::sync::Arc<crate::profiling::SpanTree>> = None;
+
     // If the response was already sent early (finish_request or streaming), we're done,
     // once a stream has its last chunk — what the script wrote after its last flush —
     // and its end, complete or cut.
@@ -601,6 +614,7 @@ fn execute_request(
             request.cancel_state.get() as u8,
             sapi::request_failed(),
         ));
+        sapi::send_late_profile_tree(profile_tree);
         sapi::clear_buffers();
         return Ok(None);
     }
@@ -611,49 +625,6 @@ fn execute_request(
     // Single batched TLS lookup for all response data.
     let (body, headers, status, spool) = sapi::take_response();
 
-    // Finalize the profiling context if any mode-aware plugin is compiled in —
-    // mirrors the reset() guard above. Without this, `plugin-profiler` alone
-    // would reach `reset(ProfileAll, …)` at RINIT but never call `finalize()`,
-    // so `ProfilerCompleteHandler` would always see `profile_tree: None`.
-    //
-    // If profiling was Off at RINIT we skip the flush/finalize trio entirely,
-    // UNLESS the PHP SDK (`OxPHP\Profile\start()`) promoted the bridge mode
-    // mid-request — in which case `get_profiling_mode()` reports non-Off and
-    // we must still flush so spans the C observer captured make it out.
-    #[cfg(any(feature = "plugin-apm", feature = "plugin-profiler"))]
-    let profile_tree = {
-        #[cfg(feature = "plugin-profiler")]
-        let do_finalize = profiling_active
-            || crate::profiling::get_profiling_mode()
-                != crate::profiling::flush::PROFILING_MODE_OFF_RAW;
-        #[cfg(not(feature = "plugin-profiler"))]
-        let do_finalize = profiling_active;
-
-        if do_finalize {
-            // Drain any partial ring buffer left by the C observer so all
-            // events make it into PROFILING_CONTEXT before we finalize.
-            // Idempotent — a second call when the buffer is empty is a
-            // no-op.
-            #[cfg(feature = "plugin-profiler")]
-            crate::profiling::profiler_rshutdown_flush();
-
-            let tree = crate::profiling::PROFILING_CONTEXT
-                .with(|ctx| ctx.borrow_mut().finalize_nonempty());
-
-            // Reset the C-side mode so the next request on this worker
-            // thread starts cleanly. Also clears the sticky was-active
-            // flag and the open_stack mirror.
-            #[cfg(feature = "plugin-profiler")]
-            crate::profiling::set_profiling_mode(crate::profiling::ProfilingMode::Off);
-
-            tree
-        } else {
-            None
-        }
-    };
-    #[cfg(not(any(feature = "plugin-apm", feature = "plugin-profiler")))]
-    let profile_tree: Option<std::sync::Arc<crate::profiling::SpanTree>> = None;
-
     Ok(Some(ScriptResponse {
         status,
         headers,
@@ -663,6 +634,7 @@ fn execute_request(
         stream_rx: None,
         errors: sapi::take_request_errors(),
         profile_tree,
+        late_profile_tree: None,
         cancel_reason: request.cancel_state.get() as u8,
         refused: false,
         shed_reason: None,

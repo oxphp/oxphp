@@ -2240,23 +2240,30 @@ int oxphp_apm_hook_count_installed(void);
 #define OXPHP_SPAN_EVENT_KIND_BEGIN 1
 #define OXPHP_SPAN_EVENT_KIND_END   2
 
+/* Where a BEGIN's span hangs. The span opened last is its parent unless
+ * a suspended fiber left its own calls open on top: then the parent is
+ * named, or is none of the recorded calls. parent_seq names the recorded
+ * call it was made in for both LAST and SEQ, 0 when there is none. */
+#define OXPHP_SPAN_PARENT_LAST 0   /* the span opened last              */
+#define OXPHP_SPAN_PARENT_SEQ  1   /* the span whose BEGIN carried parent_seq */
+#define OXPHP_SPAN_PARENT_NONE 2   /* no recorded call: the innermost span
+                                    * the observer did not open          */
+
 /* Ring-buffer event. Sized to fit one cache line (64 bytes). Field
  * order is load-bearing — Rust mirrors it via #[repr(C)] in
- * src/profiling/flush.rs. The two reserved fields keep the struct
- * a clean 64-byte multiple and leave room for future extensions
- * (span_id back-reference, allocator tag, etc.). */
+ * src/profiling/flush.rs. */
 typedef struct ox_span_event_s {
     uint8_t  kind;             /* OXPHP_SPAN_EVENT_KIND_*               */
-    uint8_t  reserved0;        /* keep zero — alignment / future flags  */
+    uint8_t  parent_kind;      /* OXPHP_SPAN_PARENT_*, BEGIN only       */
     uint16_t name_len;         /* bytes in name_ptr (0 if anonymous)    */
     uint32_t reserved1;        /* keep zero — alignment / future flags  */
     uint64_t seq;              /* monotonic per-thread BEGIN counter    */
-    uint64_t ts_ns;            /* CLOCK_MONOTONIC_RAW                   */
+    uint64_t ts_ns;            /* CLOCK_MONOTONIC                       */
     uint64_t cpu_ns;           /* CLOCK_THREAD_CPUTIME_ID               */
     int64_t  mem;              /* zend_memory_usage(0)                  */
     int64_t  mem_peak;         /* zend_memory_peak_usage(0)             */
     const char *name_ptr;      /* points into g_prof.name_arena         */
-    uint64_t reserved2;        /* keep zero — pads to 64 bytes          */
+    uint64_t parent_seq;       /* the call it was made in, BEGIN only   */
 } ox_span_event_t;
 
 /* Set the per-thread profiling mode. Called from Rust at RINIT,
@@ -2270,16 +2277,13 @@ void oxphp_bridge_set_profiling_mode(uint8_t mode);
  * observer init callback to decide whether to attach handlers. */
 uint8_t oxphp_bridge_get_profiling_mode(void);
 
-/* Snapshot the per-thread open-span stack (BEGIN events without a
- * matching END yet). The heap hook reads this to attribute
- * allocations to the current span path.
+/* Snapshot the recorded calls of the running fiber context that have
+ * not returned yet, for attributing an allocation to a call path.
  *
  * Writes up to `max_depth` u32 seq tags into `dst`, root → current.
- * Returns the actual depth, OR 255 if the mirror holds no usable
- * path — either the real depth overflowed its 32 entries, or the
- * span cap left sentinel frames on it that carry no seq. The caller
- * has no attribution path for the allocation in that case; it is not
- * the run-level truncation flag, which
+ * Returns the depth, OR 255 once a call of this request went
+ * unrecorded for the span cap or a full mirror: the path may then
+ * miss calls. That is not the run-level truncation flag, which
  * oxphp_bridge_profiler_was_truncated reports. */
 uint8_t oxphp_bridge_snapshot_open_stack(uint32_t *dst, uint8_t max_depth);
 
@@ -2291,44 +2295,65 @@ void oxphp_bridge_profiler_rshutdown_flush(void);
 /* Read the per-thread "span cap was reached" flag: 1 once a request
  * hit the cap set by oxphp_bridge_set_profiler_max_spans and stopped
  * recording spans, 0 otherwise. Cleared by set_profiling_mode(OFF),
- * which both executors call after finalizing a profiled request —
- * except on the traditional executor's early-send path
- * (finish_request()/streaming), which returns before that trio and
- * leaves this flag standing along with the rest of the per-request
- * profiler state, the seq counter included. Rust reads it in
+ * which both executors call after finalizing a request and again
+ * before starting the next one. Rust reads it in
  * ProfilingContext::finalize — on the PHP worker thread, which is the
  * only one that can see this thread-local state — and carries it out
  * on the SpanTree. */
 uint8_t oxphp_bridge_profiler_was_truncated(void);
 
+/* Read how many calls of this request went unrecorded because the
+ * open-call mirror (OXPHP_PROF_OPEN_STACK_MAX) was full, or because they
+ * were made inside such a call. Saturates at UINT32_MAX. Cleared by
+ * set_profiling_mode(OFF); Rust reads it in ProfilingContext::finalize,
+ * next to oxphp_bridge_profiler_was_truncated. */
+uint32_t oxphp_bridge_profiler_depth_skipped(void);
+
 /* Set the per-thread "paused" flag for the profiler observer.
- * When 1, the begin callback early-returns
- * without pushing a span; the end callback still pops the
- * open_stack so already-open spans close naturally. Default 0
- * (not paused). Cleared on set_profiling_mode(OFF). */
+ * When 1, calls that begin are not recorded; calls already recorded
+ * still close when they return. Default 0 (not paused). Cleared on
+ * set_profiling_mode(OFF). */
 void oxphp_bridge_set_profiling_paused(uint8_t paused);
 
 /* Read the per-thread paused flag. */
 uint8_t oxphp_bridge_is_profiling_paused(void);
 
+/* Recorded calls the observer can keep open at once. A call begun while
+ * all are taken is not recorded, and is counted instead
+ * (oxphp_bridge_profiler_depth_skipped). Rust's PROFILER_MAX_DEPTH clamp
+ * mirrors it as OBSERVER_OPEN_FRAMES_MAX in src/profiling/flush.rs. */
+#define OXPHP_PROF_OPEN_STACK_MAX 128
+
+/* One recorded call that has not returned. */
+typedef struct {
+    uint32_t  seq;        /* its BEGIN's seq: the span cap, a uint32_t,
+                           * keeps every seq below 2^32 */
+    uint32_t  unrecorded; /* calls begun in the same fiber context while
+                           * this was its innermost recorded call, not
+                           * recorded, and not yet returned */
+    uint32_t  cut_at;     /* 0, or the `unrecorded` count at which the
+                           * outermost of those calls the full mirror kept
+                           * out sits: while it is open, every call made in
+                           * it is kept out too */
+    uintptr_t fn;         /* execute_data->func at BEGIN */
+    uintptr_t ctx;        /* EG(current_fiber_context) at BEGIN */
+} oxphp_prof_frame_t;
+
 /* One request's share of the observer state, moved off the thread while
  * that request is parked. The buffers are deliberately absent: park drains
  * the ring buffer into the request's own span stack before it travels, so
- * only the counters and the open-frame mirror have to be carried, and the
- * struct stays a few hundred bytes rather than the 24 KiB the buffers add.
- *
- * The mirror widths track OXPHP_PROF_OPEN_STACK_MAX in oxphp_bridge.c; a
- * static assert there pins them together. */
+ * only the counters and the open-call mirror have to be carried — about
+ * 4 KiB rather than the 24 KiB the buffers add. Park and unpark copy only
+ * the occupied part of `open`. */
 typedef struct {
     uint8_t   mode;
     uint8_t   paused;
     uint8_t   open_depth;
     uint8_t   open_stack_overflow;
     uint8_t   spans_truncated;
-    uint8_t   was_active;
+    uint32_t  depth_skipped;
     uint64_t  next_seq;
-    uint32_t  open_stack[32];
-    uintptr_t open_fn_stack[32];
+    oxphp_prof_frame_t open[OXPHP_PROF_OPEN_STACK_MAX];
 } oxphp_prof_parked_t;
 
 /* Move this thread's observer state into `dst` and leave the thread in the
@@ -2422,6 +2447,11 @@ int oxphp_bridge_read_attr_arg_variant(
  * oxphp_bridge_profiler_was_truncated reports, which Rust carries
  * out on the SpanTree as `truncated`. */
 void oxphp_bridge_set_profiler_max_spans(uint32_t cap);
+
+/* Whether the observer reads the Zend heap (mem, mem_peak) and the thread
+ * CPU clock (cpu_ns) on every call. Process-wide, set once at plugin init
+ * from PROFILER_CAPTURE_MEM / PROFILER_CAPTURE_CPU; both default to 1. */
+void oxphp_bridge_set_profiler_capture(uint8_t mem, uint8_t cpu);
 
 /* ─── Shareable interface ───────────────────
  *

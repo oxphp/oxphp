@@ -62,6 +62,7 @@ fn meta(run_id: &str, ts: u64, formats: &[&str]) -> RunMeta {
         error_count: 0,
         leaked_count: 0,
         truncated: false,
+        depth_dropped: 0,
         oxphp_version: "0.2.0".into(),
         formats: formats.iter().map(|s| (*s).into()).collect(),
     }
@@ -173,6 +174,7 @@ fn run_format_cache_wins_over_disk() {
         root_span_id: "r".into(),
         mode: ProfilingMode::ProfileAll,
         truncated: false,
+        depth_dropped: 0,
     });
     storage.cache.put("abc".into(), Arc::clone(&tree));
     let router = build_router(storage, None);
@@ -314,4 +316,53 @@ fn path_traversal_run_id_rejected() {
         None,
     );
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+/// `curl -I` and uptime probes ask with HEAD: every route that answers GET
+/// answers HEAD with the same status and headers.
+#[test]
+fn head_is_answered_wherever_get_is() {
+    let tmp = TempDir::new().unwrap();
+    write_index(tmp.path(), &[meta("abc", 1, &["collapsed"])]);
+    std::fs::write(tmp.path().join("abc.collapsed"), b"main;inner 42\n").unwrap();
+    let storage = storage_with_disk(tmp.path());
+    let router = build_router(storage, None);
+    for path in [
+        "/__profiler/config",
+        "/__profiler/runs",
+        "/__profiler/runs/abc",
+        "/__profiler/runs/abc.collapsed",
+        "/__profiler/runs/missing.collapsed",
+    ] {
+        let get = issue(&*router, &http::Method::GET, path, None, None);
+        let head = issue(&*router, &http::Method::HEAD, path, None, None);
+        assert_eq!(head.status(), get.status(), "HEAD {path}");
+        assert_eq!(
+            head.headers().get(http::header::CONTENT_TYPE),
+            get.headers().get(http::header::CONTENT_TYPE),
+            "HEAD {path}"
+        );
+        // The admin server speaks h2c too, where hyper sends whatever body
+        // the route gives a HEAD.
+        assert!(body_to_bytes(head).is_empty(), "HEAD {path} has a body");
+    }
+}
+
+/// A refused HEAD gets the GET's status, without the body either.
+#[test]
+fn head_refused_for_a_missing_token_has_no_body() {
+    let tmp = TempDir::new().unwrap();
+    let storage = storage_with_disk(tmp.path());
+    let router = build_router(storage, Some("s3cret"));
+    let get = issue(&*router, &http::Method::GET, "/__profiler/runs", None, None);
+    let head = issue(
+        &*router,
+        &http::Method::HEAD,
+        "/__profiler/runs",
+        None,
+        None,
+    );
+    assert_eq!(get.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(head.status(), StatusCode::UNAUTHORIZED);
+    assert!(body_to_bytes(head).is_empty());
 }

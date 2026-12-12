@@ -134,7 +134,7 @@ impl StorageMetrics {
         );
         let _ = writeln!(
             out,
-            "# HELP oxphp_profiler_http_push_failures_total HTTP push failures after all retries."
+            "# HELP oxphp_profiler_http_push_failures_total HTTP pushes that failed: refused by the collector, or failing after every retry."
         );
         let _ = writeln!(
             out,

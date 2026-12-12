@@ -44,6 +44,32 @@ async fn spawn_mock_server() -> (u16, Arc<AtomicUsize>, Arc<tokio::sync::Mutex<S
     (port, hits, captured)
 }
 
+/// Spin a mock HTTP server that answers every request with `status`.
+/// Returns (port, hits_counter).
+async fn spawn_status_server(status: &'static str) -> (u16, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h_clone = Arc::clone(&hits);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let h = Arc::clone(&h_clone);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                let _ = sock.read(&mut buf).await;
+                h.fetch_add(1, Ordering::SeqCst);
+                let resp = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    (port, hits)
+}
+
 fn empty_tree() -> Arc<SpanTree> {
     Arc::new(SpanTree {
         finished: vec![],
@@ -51,6 +77,7 @@ fn empty_tree() -> Arc<SpanTree> {
         root_span_id: "r".into(),
         mode: ProfilingMode::ProfileAll,
         truncated: false,
+        depth_dropped: 0,
     })
 }
 
@@ -79,6 +106,7 @@ fn one_span_tree() -> Arc<SpanTree> {
         root_span_id: "r".into(),
         mode: ProfilingMode::ProfileAll,
         truncated: false,
+        depth_dropped: 0,
     })
 }
 
@@ -100,6 +128,7 @@ fn empty_meta() -> RunMeta {
         error_count: 0,
         leaked_count: 0,
         truncated: false,
+        depth_dropped: 0,
         oxphp_version: "0.2.0".into(),
         formats: vec![],
     }
@@ -194,5 +223,53 @@ async fn http_push_content_type_follows_format() {
         pusher.push(&empty_meta(), &empty_tree()).await;
         let req = captured.lock().await.to_lowercase();
         assert!(req.contains(expected), "{format:?}: {req}");
+    }
+}
+
+/// A 4xx other than 408 / 429 says the request itself is wrong — a bad token,
+/// a payload the collector refuses — and sending it again cannot change the
+/// answer.
+#[tokio::test]
+async fn http_push_does_not_retry_a_client_error() {
+    for status in [
+        "400 Bad Request",
+        "401 Unauthorized",
+        "413 Payload Too Large",
+    ] {
+        let (port, hits) = spawn_status_server(status).await;
+        let pusher = Arc::new(
+            HttpPusher::new(
+                format!("http://127.0.0.1:{port}/"),
+                OutputFormat::Collapsed,
+                None,
+                StorageMetrics::new(),
+            )
+            .unwrap(),
+        );
+        pusher.push(&empty_meta(), &empty_tree()).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "{status} was retried");
+    }
+}
+
+/// A server error, a timeout answer and a rate limit are transient: retried.
+#[tokio::test]
+async fn http_push_retries_a_transient_status() {
+    for status in [
+        "503 Service Unavailable",
+        "429 Too Many Requests",
+        "408 Request Timeout",
+    ] {
+        let (port, hits) = spawn_status_server(status).await;
+        let pusher = Arc::new(
+            HttpPusher::new(
+                format!("http://127.0.0.1:{port}/"),
+                OutputFormat::Collapsed,
+                None,
+                StorageMetrics::new(),
+            )
+            .unwrap(),
+        );
+        pusher.push(&empty_meta(), &empty_tree()).await;
+        assert!(hits.load(Ordering::SeqCst) > 1, "{status} was not retried");
     }
 }

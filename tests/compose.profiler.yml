@@ -44,12 +44,11 @@ services:
       PHP_WORKERS: "1"
       # Low enough that a test can reach it in a fraction of a second
       # (test_truncated_over_cap), high enough that every other test in
-      # this profile stays far under it. Measured across a full suite
-      # run, the busiest profiled request is test_truncated_deep_stack
-      # at 45 spans — a probe's span
-      # count runs well above its own call count because the TestCase
-      # assertion helpers are observed too. Tenfold margin, so nothing
-      # else in the suite is truncated by this.
+      # this profile stays far under it. The busiest profiled request is
+      # test_truncated_deep_stack: the 128 frames of its chain that the
+      # observer records, plus the root span and the TestCase assertion
+      # helpers, which are observed too. More than three times that, so
+      # nothing else in the suite is truncated by this.
       PROFILER_MAX_SPANS: "500"
       # On so that the request id is replaced part-way through the request,
       # which is what makes test_source_index's "run_id embeds its own

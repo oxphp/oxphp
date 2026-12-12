@@ -35,6 +35,7 @@ impl ScriptExecutor for StubExecutor {
             stream_rx: None,
             errors: Vec::new(),
             profile_tree: None,
+            late_profile_tree: None,
             cancel_reason: 0,
             refused: false,
             shed_reason: None,

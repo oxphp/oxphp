@@ -2555,7 +2555,9 @@ namespace OxPHP\Profile {
      *
      * No-op while the profiler is disabled (`PROFILER_ENABLED`): the profiler
      * records nothing then, so it does not make {@see is_active()} return
-     * true.
+     * true. No-op inside a task started with {@see \oxphp_async()} as well:
+     * the task runs with no request of its own, so nothing would ever end a
+     * profile started there.
      */
     function start(): void {}
 
@@ -2566,11 +2568,16 @@ namespace OxPHP\Profile {
     function stop(): void {}
 
     /**
-     * Attach a named marker event to the topmost open span.
+     * Attach a named marker event to the innermost open span: the calling
+     * function's, unless the profile left that call out (the event then
+     * goes to its nearest recorded caller, or to the request's span) or a
+     * call begun since the function was called is still open in a suspended
+     * Fiber (the latest such call then gets the event).
      *
-     * No-op when no span is open. Visible in tracing UIs as a point event
-     * on the span timeline — use for significant moments (cache miss,
-     * retry attempt, validation step).
+     * No-op unless this request is being profiled ({@see is_active()}):
+     * spans APM records on its own get no marker. Visible in tracing UIs as
+     * a point event on the span timeline — use for significant moments
+     * (cache miss, retry attempt, validation step).
      *
      * @param string                   $label Marker name ("cache.miss", "retry.attempt")
      * @param array<string,mixed>|null $attrs Optional key/value attributes (string-coerced)
@@ -2578,10 +2585,12 @@ namespace OxPHP\Profile {
     function mark(string $label, ?array $attrs = null): void {}
 
     /**
-     * Append `metric.<name> = <value>` to the current span's attributes.
+     * Append `metric.<name> = <value>` to the attributes of the span
+     * {@see mark()} would attach its event to.
      *
-     * No-op when no span is open. Use for span-scoped measurements:
-     * payload size, cache hit ratio, queue depth at entry.
+     * No-op unless this request is being profiled ({@see is_active()}).
+     * Use for span-scoped measurements: payload size, cache hit ratio,
+     * queue depth at entry.
      */
     function metric(string $name, float $value): void {}
 }

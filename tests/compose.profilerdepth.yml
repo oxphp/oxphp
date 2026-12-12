@@ -1,0 +1,38 @@
+# Traditional mode with the profiler on and PROFILER_MAX_DEPTH set. The cap
+# counts depth along a call chain, so a userland Fiber suspended deep in its
+# own calls must take no level from the code that resumes it. No other
+# profile sets the cap: it would cut the deeper probes of `profiler`.
+#
+# Standalone usage:
+#   docker compose -f compose.yml -f compose.profilerdepth.yml up
+services:
+  oxphp-profilerdepth:
+    build:
+      context: ..
+      dockerfile: docker/dev/Dockerfile
+      args:
+        PHP_VERSION:
+        BASE_IMAGE:
+        CARGO_FEATURES: "plugin-apm,plugin-async,plugin-profiler"
+    ports:
+      - "80"
+    networks: [test-net]
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9090/health"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+      start_period: 5s
+    environment:
+      LOG_LEVEL: error
+      INTERNAL_ADDR: 0.0.0.0:9090
+      PHP_WORKERS: "1"
+      PROFILER_ENABLED: "true"
+      PROFILER_AUTH_TOKEN: "test-token"
+      PROFILER_OUTPUT_DIR: "/tmp/oxphp-profiles"
+      PROFILER_OUTPUT_FORMATS: "collapsed"
+      PROFILER_MAX_DEPTH: "3"
+    volumes:
+      - ../www:/var/www/html
+      - ./php:/var/www/html/public/tests

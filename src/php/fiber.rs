@@ -205,6 +205,12 @@ struct FiberTlsSlot {
     /// this request's later chunks would flow to the other client's body channel.
     #[cfg(feature = "php")]
     stream_tx: Option<super::stream_wait::StreamSender<crate::types::StreamChunk>>,
+    /// The span-tree sender of a request whose response already left
+    /// (`LATE_TREE_TX`). Thread-global like the rest: another request ending on
+    /// this thread while this one is parked would hand its tree to this
+    /// request's response.
+    #[cfg(feature = "php")]
+    late_tree_tx: Option<crate::profiling::LateSpanTreeSender>,
     /// This request's SAPI data (`REQUEST_DATA`): its path, headers, cookies,
     /// query, body and the strings `SG(request_info)` points at. Thread-global
     /// like the rest, and rewritten by every request the scheduler accepts — so
@@ -250,6 +256,7 @@ pub fn save_fiber_tls(fiber_id: u64) {
         let cancel_state = super::sapi::take_worker_cancel_state();
         let request_errors = super::sapi::take_request_errors();
         let stream_tx = super::sapi::take_stream_tx();
+        let late_tree_tx = super::sapi::take_late_tree_tx();
         let request_data = super::sapi::take_request_data();
         let profiling = crate::profiling::take_profiling_context();
         let profiling_was_active = super::sapi::take_profiling_was_active();
@@ -263,6 +270,7 @@ pub fn save_fiber_tls(fiber_id: u64) {
                     cancel_state,
                     request_errors,
                     stream_tx,
+                    late_tree_tx,
                     request_data,
                     profiling,
                     profiling_was_active,
@@ -294,6 +302,7 @@ pub fn restore_fiber_tls(fiber_id: u64) {
             super::sapi::restore_worker_cancel_state(slot.cancel_state);
             super::sapi::restore_request_errors(slot.request_errors);
             super::sapi::restore_stream_tx(slot.stream_tx);
+            super::sapi::restore_late_tree_tx(slot.late_tree_tx);
             super::sapi::restore_request_data(slot.request_data);
             crate::profiling::restore_profiling_context(slot.profiling);
             super::sapi::restore_profiling_was_active(slot.profiling_was_active);
@@ -509,6 +518,8 @@ mod tests {
             #[cfg(feature = "php")]
             stream_tx: None,
             #[cfg(feature = "php")]
+            late_tree_tx: None,
+            #[cfg(feature = "php")]
             request_data: RequestData::new(),
             #[cfg(feature = "php")]
             profiling: None,
@@ -537,6 +548,8 @@ mod tests {
             request_errors: Vec::new(),
             #[cfg(feature = "php")]
             stream_tx: None,
+            #[cfg(feature = "php")]
+            late_tree_tx: None,
             #[cfg(feature = "php")]
             request_data: RequestData::new(),
             #[cfg(feature = "php")]
@@ -598,6 +611,8 @@ mod tests {
             request_errors: Vec::new(),
             #[cfg(feature = "php")]
             stream_tx: None,
+            #[cfg(feature = "php")]
+            late_tree_tx: None,
             #[cfg(feature = "php")]
             request_data: RequestData::new(),
             #[cfg(feature = "php")]

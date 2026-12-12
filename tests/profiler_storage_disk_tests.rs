@@ -33,6 +33,7 @@ fn fixture_tree() -> Arc<SpanTree> {
         root_span_id: "root".into(),
         mode: ProfilingMode::ProfileAll,
         truncated: false,
+        depth_dropped: 0,
     })
 }
 
@@ -54,6 +55,7 @@ fn fixture_meta(run_id: &str) -> RunMeta {
         error_count: 0,
         leaked_count: 0,
         truncated: false,
+        depth_dropped: 0,
         oxphp_version: "0.2.0".into(),
         formats: vec![],
     }

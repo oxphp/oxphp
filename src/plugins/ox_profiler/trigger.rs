@@ -99,18 +99,19 @@ pub fn should_profile<R: Rng + ?Sized>(
     None
 }
 
+// Bytes rather than `to_str()`: a header value may carry obs-text, and a
+// token that is not ASCII arrives as its UTF-8 bytes.
 fn header_token_matches(req: &PluginRequestView, cfg: &ProfilerConfig) -> bool {
     req.header("x-oxphp-profile")
-        .and_then(|h| h.to_str().ok())
-        .is_some_and(|v| validate_token(v, cfg))
+        .is_some_and(|v| validate_token(v.as_bytes(), cfg))
 }
 
-fn validate_token(provided: &str, cfg: &ProfilerConfig) -> bool {
+fn validate_token(provided: &[u8], cfg: &ProfilerConfig) -> bool {
     match &cfg.auth_token {
         None => !provided.is_empty(),
         Some(expected) => {
             // Constant-time compare. Different lengths are rejected without byte-comparing.
-            let a = provided.as_bytes();
+            let a = provided;
             let b = expected.as_bytes();
             if a.len() != b.len() {
                 return false;
@@ -144,7 +145,7 @@ fn path_excluded(uri: &http::Uri, cfg: &ProfilerConfig) -> bool {
 }
 
 /// Mint the identifier a stored run is filed under:
-/// `<ts_ms>-<request_id[:8]>-<rand4>`.
+/// `<ts_ms>-<request_id, last 8 characters>-<8 hex random>`.
 ///
 /// Called once per stored run, from the complete handler, and never from the
 /// trigger. The request id is only final after every `RequestReceived` handler
@@ -152,30 +153,29 @@ fn path_excluded(uri: &http::Uri, cfg: &ProfilerConfig) -> bool {
 /// from the trace context — so minting at admission would embed an id that is
 /// not the one the run is filed under.
 ///
-/// The id doubles as the stored file's name, so it has to survive
-/// `run_id_is_safe`. It does for both ids the server produces on its own — the
-/// twenty hex characters of a plain request id, and the `<trace_id>-<span_id>`
-/// prefixes `ox_otel` substitutes, whose first eight are hex too — and for any
-/// inbound override whose first eight characters are alphanumerics, `-` or
-/// `_`. It does not when one of those eight is a
-/// `.`, which the inbound `X-Request-ID` check admits and the disk writer
-/// refuses. Only the *disk copy* is lost, and only there is anything logged:
-/// by that point the run has already been counted in `runs_total`, put in the
-/// in-memory cache under that same name — where `/__profiler/runs/{id}` will
-/// not fetch it, because the route screens the id against this alphabet too
-/// and answers `400` — and, on a separate branch, pushed to an external
-/// collector, which does not screen it at all. Only the prefix is at stake:
-/// a `.` past the eighth character no longer reaches the name, where naming
-/// the file after the request id outright put the whole id at risk.
+/// The last eight characters are the ones that tell requests apart: the
+/// per-process counter of an id the server mints, the span id of one `ox_otel`
+/// derives. The id doubles as the stored file's name, so a character outside
+/// the alphabet `run_id_is_safe` admits becomes `_`.
 pub fn generate_run_id<R: Rng + ?Sized>(request_id: &str, rng: &mut R) -> String {
     let ts_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
 
-    let req_id_prefix: String = request_id.chars().take(8).collect();
-    let rand4: u16 = rng.random();
-    format!("{ts_ms}-{req_id_prefix}-{rand4:04x}")
+    let tail_start = request_id.char_indices().rev().nth(7).map_or(0, |(i, _)| i);
+    let tail: String = request_id[tail_start..]
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let rand: u32 = rng.random();
+    format!("{ts_ms}-{tail}-{rand:08x}")
 }
 
 #[cfg(test)]
@@ -480,19 +480,18 @@ mod tests {
     }
 
     #[test]
-    fn test_a_dot_in_the_first_eight_characters_yields_an_unstorable_run_id() {
+    fn test_a_dot_anywhere_in_the_request_id_still_yields_a_storable_run_id() {
         // `X-Request-ID: v1.2.3` passes the inbound check, which allows `.`,
-        // and the disk writer's alphabet does not. Only the prefix reaches the
-        // name, so a dot past the eighth character is harmless — both halves
-        // pinned here so neither is mistaken for the other.
+        // and the disk writer's alphabet does not.
         let mut rng = StdRng::seed_from_u64(7);
         let safe = crate::plugins::ox_profiler::storage::disk::run_id_is_safe;
-
-        let in_prefix = generate_run_id("v1.2.3", &mut rng);
-        assert!(!safe(&in_prefix), "{in_prefix} should not be storable");
-
-        let past_prefix = generate_run_id("deadbeef.v2", &mut rng);
-        assert!(safe(&past_prefix), "{past_prefix} should be storable");
+        for request_id in ["v1.2.3", "deadbeef.v2", "a.b.c.d.e.f.g.h.i", "........"] {
+            let run_id = generate_run_id(request_id, &mut rng);
+            assert!(
+                safe(&run_id),
+                "{run_id} from {request_id:?} should be storable"
+            );
+        }
     }
 
     #[test]
@@ -500,12 +499,105 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(1234);
         // Use a request_id with no hyphens so split('-') is unambiguous.
         let run_id = generate_run_id("req1234abcdef", &mut rng);
-        // Format: <ts_ms>-<req_id[:8]>-<rand[:4 hex]>
+        // Format: <ts_ms>-<request_id, last 8>-<rand, 8 hex>
         let parts: Vec<&str> = run_id.split('-').collect();
         assert_eq!(parts.len(), 3);
-        assert_eq!(parts[1], "req1234a");
-        assert_eq!(parts[2].len(), 4);
-        // Random part is a hex u16.
-        assert!(u16::from_str_radix(parts[2], 16).is_ok());
+        assert_eq!(parts[1], "34abcdef");
+        assert_eq!(parts[2].len(), 8);
+        assert!(u32::from_str_radix(parts[2], 16).is_ok());
+    }
+
+    #[test]
+    fn test_run_id_suffix_draws_all_32_bits() {
+        let mut rng = StdRng::seed_from_u64(5);
+        let high_half_used = (0..64).any(|_| {
+            let run_id = generate_run_id("r", &mut rng);
+            let rand = u32::from_str_radix(run_id.rsplit('-').next().unwrap(), 16).unwrap();
+            rand > u32::from(u16::MAX)
+        });
+        assert!(high_half_used);
+    }
+
+    #[test]
+    fn test_requests_minted_in_one_second_differ_in_the_middle() {
+        // A server-minted id is `<unix secs:08x><pid:04x><counter:08x>`: its
+        // first eight characters are the same for every request of one second,
+        // its last eight are a per-process counter.
+        let mut rng = StdRng::seed_from_u64(9);
+        let a = generate_run_id("6aad6572c21c00000014", &mut rng);
+        let b = generate_run_id("6aad6572c21c00000015", &mut rng);
+        assert_eq!(a.split('-').nth(1), Some("00000014"));
+        assert_eq!(b.split('-').nth(1), Some("00000015"));
+    }
+
+    #[test]
+    fn test_characters_outside_the_file_name_alphabet_become_underscores() {
+        let mut rng = StdRng::seed_from_u64(3);
+        let run_id = generate_run_id("trace/café.v1", &mut rng);
+        let middle = run_id
+            .strip_prefix(|c: char| c.is_ascii_digit())
+            .map(|r| r.trim_start_matches(|c: char| c.is_ascii_digit()))
+            .and_then(|r| r.strip_prefix('-'))
+            .and_then(|r| r.rsplit_once('-'))
+            .map(|(m, _)| m);
+        assert_eq!(middle, Some("_caf__v1"));
+    }
+
+    proptest::proptest! {
+        // Whatever reaches the complete handler as the request id — an inbound
+        // `X-Request-ID` that passed its check, or an override a plugin set —
+        // the run id minted from it names a file the disk writer will write.
+        #[test]
+        fn prop_run_id_is_storable_for_any_inbound_request_id(
+            request_id in "[A-Za-z0-9._-]{1,64}",
+        ) {
+            let mut rng = StdRng::seed_from_u64(0);
+            let run_id = generate_run_id(&request_id, &mut rng);
+            proptest::prop_assert!(
+                crate::plugins::ox_profiler::storage::disk::run_id_is_safe(&run_id),
+                "{} from {:?}", run_id, request_id
+            );
+        }
+
+        #[test]
+        fn prop_run_id_is_storable_for_any_plugin_override(
+            request_id in "[A-Za-z0-9._/ :é€\u{1F600}-]{0,24}",
+        ) {
+            let mut rng = StdRng::seed_from_u64(0);
+            let run_id = generate_run_id(&request_id, &mut rng);
+            proptest::prop_assert!(
+                crate::plugins::ox_profiler::storage::disk::run_id_is_safe(&run_id),
+                "{} from {:?}", run_id, request_id
+            );
+        }
+    }
+
+    #[test]
+    fn test_header_with_non_ascii_bytes_activates_without_token() {
+        // Any non-empty value turns profiling on when no token is configured;
+        // obs-text bytes are a legal header value.
+        let cfg = base_config(true);
+        let mut rng = StdRng::seed_from_u64(0);
+        let mut h = HeaderMap::new();
+        h.insert(
+            "x-oxphp-profile",
+            http::HeaderValue::from_bytes(b"caf\xc3\xa9").unwrap(),
+        );
+        let fx = ViewFixture::new("/", h, "");
+        assert!(should_profile(&fx.view(), &cfg, &mut rng).is_some());
+    }
+
+    #[test]
+    fn test_non_ascii_token_matches_its_utf8_header() {
+        let mut cfg = base_config(true);
+        cfg.auth_token = Some(Arc::<str>::from("café"));
+        let mut rng = StdRng::seed_from_u64(0);
+        let mut h = HeaderMap::new();
+        h.insert(
+            "x-oxphp-profile",
+            http::HeaderValue::from_bytes("café".as_bytes()).unwrap(),
+        );
+        let fx = ViewFixture::new("/", h, "");
+        assert!(should_profile(&fx.view(), &cfg, &mut rng).is_some());
     }
 }

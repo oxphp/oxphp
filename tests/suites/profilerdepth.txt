@@ -1,0 +1,7 @@
+# profile: profilerdepth
+# description: PROFILER_MAX_DEPTH counts depth along each call chain, across a suspended Fiber too
+
+profilerdepth/test_fiber_depth | GET | -H "X-OxPHP-Profile: test-token" | 200
+
+# Reads back the run above. Untriggered, so it adds no run.
+profilerdepth/test_fiber_depth_index

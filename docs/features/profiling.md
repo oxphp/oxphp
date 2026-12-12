@@ -269,7 +269,7 @@ nothing else about it.
 
 | Attribute | Effect |
 |---|---|
-| `#[Mark(label?)]` | Emit a `Mark` event on function entry. Without a label, the event takes the function's name. |
+| `#[Mark(label?)]` | Emit a `Mark` event on function entry, when the request is being profiled. Without a label, the event takes the function's name. |
 | `#[SlowThreshold(ms)]` | Emit a `Slow` event when wall-time ≥ `ms`. |
 | `#[MemoryThreshold(kb)]` | Emit a `MemorySpike` event when net allocation ≥ `kb`. |
 

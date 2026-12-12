@@ -14,6 +14,7 @@ fn empty_tree() -> Arc<SpanTree> {
         root_span_id: "r".into(),
         mode: ProfilingMode::ProfileAll,
         truncated: false,
+        depth_dropped: 0,
     })
 }
 

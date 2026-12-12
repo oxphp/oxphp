@@ -149,6 +149,7 @@ mod tests {
             error_count: 0,
             leaked_count: 0,
             truncated: false,
+            depth_dropped: 0,
             oxphp_version: "0.2.0".into(),
             formats: vec!["collapsed".into()],
         }

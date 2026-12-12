@@ -26,8 +26,6 @@ fn wall_ns(span: &FinishedSpan) -> u64 {
 pub fn export_collapsed(tree: &SpanTree) -> Vec<u8> {
     let idx = index_by_span_id(tree);
 
-    // Saturating: a force-closed span reads as decades long, its end taken
-    // from another clock, and a dozen of them under one caller overflow u64.
     let mut callees_ns: HashMap<&str, u64> = HashMap::with_capacity(tree.finished.len());
     for span in &tree.finished {
         let sum = callees_ns.entry(span.parent_span_id.as_ref()).or_insert(0);

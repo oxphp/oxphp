@@ -57,6 +57,7 @@ mod tests {
             root_span_id: "r".into(),
             mode: ProfilingMode::ProfileAll,
             truncated: false,
+            depth_dropped: 0,
         })
     }
 

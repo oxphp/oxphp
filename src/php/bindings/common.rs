@@ -221,6 +221,7 @@ extern "C" {
     pub fn oxphp_bridge_snapshot_open_stack(dst: *mut u32, max_depth: u8) -> u8;
     pub fn oxphp_bridge_profiler_rshutdown_flush();
     pub fn oxphp_bridge_profiler_was_truncated() -> u8;
+    pub fn oxphp_bridge_profiler_depth_skipped() -> u32;
     pub fn oxphp_bridge_set_profiling_paused(paused: u8);
     pub fn oxphp_bridge_is_profiling_paused() -> u8;
     pub fn oxphp_bridge_get_memory_usage_bytes() -> i64;
@@ -265,6 +266,7 @@ extern "C" {
     /// Process-wide span cap for the profiler observer. 0 = unlimited.
     /// Set once at plugin init from `ProfilerConfig.max_spans`.
     pub fn oxphp_bridge_set_profiler_max_spans(cap: u32);
+    pub fn oxphp_bridge_set_profiler_capture(mem: u8, cpu: u8);
 
     pub fn oxphp_execute_script_safe(file_handle: *mut c_void) -> c_int;
 
