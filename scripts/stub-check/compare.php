@@ -121,7 +121,8 @@ function shown(?string $v): string
 /**
  * Compares two Function (or Method) entries. $an/$bn name the sides in the
  * details; on the bridge, parameter types are not compared (the runtime does
- * not have them) and a return the runtime lacks is not either.
+ * not have them), and neither is a return type the definitions mark as one the
+ * bridge cannot pass (`return_bridged` false).
  */
 function compare_function(Mismatches $m, string $sym, array $a, string $an, array $b, string $bn, bool $bridge, ?string $self = null): void
 {
@@ -160,7 +161,7 @@ function compare_function(Mismatches $m, string $sym, array $a, string $an, arra
             $m->add("$id.default", "$an " . shown($x['default']) . ", $bn " . shown($y['default']));
         }
     }
-    if (!($bridge && $b['return'] === null)) {
+    if (!$bridge || ($a['return_bridged'] ?? true)) {
         $xr = norm_type($a['return'], false, $self);
         $yr = norm_type($b['return'], false, $self);
         if ($xr !== $yr) {
