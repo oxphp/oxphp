@@ -78,6 +78,33 @@ if (!class_exists('OxphpWriteCancelProbe', false)) {
          */
         public static bool $filterClosed = false;
 
+        /**
+         * With ?in=stream-writing-loop, when the destructor that loops on its
+         * writes started, and how many writes it made.
+         */
+        public static ?float $loopStartedAt = null;
+        public static int $loopWrites = 0;
+
+        /**
+         * With ?in=stream-restoring-handler, whether the destructor that takes
+         * the request's exception handler off ran.
+         */
+        public static bool $handlerRestored = false;
+
+        /**
+         * With ?in=stream-passthru-under-throw, the pipe its destructor copies
+         * to the output, for the test to close.
+         *
+         * @var resource|null
+         */
+        public static $pipe = null;
+
+        /**
+         * Whether the fixture installed an error handler it leaves on the
+         * thread for the outer request to take off.
+         */
+        public static bool $errorHandlerLeft = false;
+
         public static function reset(): void
         {
             self::$stage = null;
@@ -94,6 +121,11 @@ if (!class_exists('OxphpWriteCancelProbe', false)) {
             self::$nextDestructed = false;
             self::$destructorFiberRan = false;
             self::$filterClosed = false;
+            self::$loopStartedAt = null;
+            self::$loopWrites = 0;
+            self::$handlerRestored = false;
+            self::$pipe = null;
+            self::$errorHandlerLeft = false;
         }
 
         /** Whether what the fixture's frame was holding is gone. */

@@ -14,14 +14,14 @@ require_once __DIR__ . '/recovery_probe.php';
 // the same worker while the inner one runs, so getting to its assertions on the
 // worker it started on is what says the worker kept serving.
 
-$t = new TestCase('recovery_after_handler_throw_keeps_the_worker', 'fibers');
+$t = new TestCase('recovery_skips_a_decorators_throwing_after', 'fibers');
 
 $worker = OxPHP\Server\Worker::current();
 $started = $worker->startTime();
 $served = $worker->requestCount();
 
 OxphpRecoveryProbe::reset();
-$sock = recovery_inner_send('/tests/fibers/fixture_recovery_after_handler.php?case=throw');
+$sock = recovery_inner_send('/tests/fibers/fixture_recovery_skips_decorator_after.php?case=throw');
 $t->assertTrue('inner request socket connected', $sock !== false);
 
 if ($sock !== false) {

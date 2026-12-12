@@ -17,10 +17,10 @@ require_once __DIR__ . '/recovery_probe.php';
 // This request polls while the inner one recovers, and seeing after() mid-sleep
 // would be the thread having been handed over.
 
-$t = new TestCase('recovery_after_handler_holds_the_worker', 'fibers');
+$t = new TestCase('recovery_skips_a_decorators_sleeping_after', 'fibers');
 
 OxphpRecoveryProbe::reset();
-$sock = recovery_inner_send('/tests/fibers/fixture_recovery_after_handler.php?case=sleep');
+$sock = recovery_inner_send('/tests/fibers/fixture_recovery_skips_decorator_after.php?case=sleep');
 $t->assertTrue('inner request socket connected', $sock !== false);
 
 if ($sock !== false) {

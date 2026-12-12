@@ -29,6 +29,7 @@ fibers/test_shared_pool_rearmed_after_its_creator_exits >> ?action=check
 fibers/test_write_cancel_releases_frames
 fibers/test_write_cancel_release_runs_past_a_destructor_that_writes
 fibers/test_write_cancel_release_lets_a_destructor_start_a_fiber
+fibers/test_write_cancel_release_destructors
 # Compiles OPcache leaves to the engine, one ending in a compile error and one
 # in a fatal while its errors are reported, then a warning on the same thread:
 # from PHP 8.5 the engine records a compile's errors and reports them after it.
@@ -119,13 +120,18 @@ fibers/test_fatal_in_after_releases_the_set_aside_exception
 fibers/test_exit_inside_a_decorated_function_keeps_the_worker
 # Application code around a worker's recovery from a fatal: a decorator's
 # after() is not called for the call the fatal ended, a throw with no frame to
-# unwind into is not handed to another request's exception handler, and what a
-# session's release runs after a fatal in a fiber of its save handler runs in
-# the request's fiber.
-fibers/test_recovery_after_handler_holds_the_worker
+# unwind into is not handed to another request's exception handler — in the
+# recovery or in a session's release after a bailout — what a session's release
+# runs after a fatal in a fiber of its save handler runs in the request's fiber,
+# and an exception left between two requests whose destructor fatals as the
+# worker drops it does not cost the worker.
+fibers/test_recovery_skips_a_decorators_sleeping_after
 fibers/test_recovery_keeps_another_requests_exception_handler
-fibers/test_recovery_after_handler_throw_keeps_the_worker
+fibers/test_recovery_skips_a_decorators_throwing_after
 fibers/test_session_release_after_a_fiber_fatal_keeps_the_request_fiber
+fibers/test_session_release_throw_after_a_bailout_skips_another_requests_handler
+fibers/test_exception_left_between_requests_fatals_on_drop >> ?action=arm
+fibers/test_exception_left_between_requests_fatals_on_drop >> ?action=check
 fibers/test_fatal_inside_a_userland_fiber_keeps_the_worker
 fibers/test_fatal_in_a_generator_in_a_fiber_keeps_the_server | GET | | 500 |
 fibers/test_fatal_in_a_generator_in_a_fiber_keeps_the_server_probe

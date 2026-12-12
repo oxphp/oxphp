@@ -101,6 +101,21 @@ declare(strict_types=1);
 // asks for has a destructor of its own to call; what it saw goes to the file
 // fibers/test_collection_while_releasing_frames_keeps_the_worker_probe reads.
 //
+// ?in=stream-sleeping-destructor holds the object whose destructor sleeps, on a
+// stream, so that it runs while the worker gives the frames back.
+//
+// ?in=stream-writing-loop asks for no time limit, as a stream is told to, and
+// holds an object whose destructor writes in a loop that only a failed write
+// ends.
+//
+// ?in=stream-passthru-under-throw asks for no time limit too, and holds an
+// object whose destructor copies a pipe that never ends to the output through an
+// output handler that throws: the copy goes on writing with the exception
+// pending, as nothing in fpassthru()'s loop looks for one.
+//
+// ?in=stream-restoring-handler installs an exception handler and holds an
+// object whose destructor takes it off again with restore_exception_handler().
+//
 // ?in=destructor holds an object with a destructor instead. The destructor now
 // runs at the function's own return, as part of the request, because the
 // request gets to reach that return. It sleeps there, which under the runtime
@@ -184,6 +199,51 @@ if (!class_exists('OxphpWriteCancelStartsFiberOnDestruct', false)) {
                 OxphpWriteCancelProbe::$destructorFiberRan = true;
             }))->start();
             OxphpWriteCancelProbe::$stage = 'destructor-returned';
+        }
+    }
+}
+
+if (!class_exists('OxphpWriteCancelWritesInALoop', false)) {
+    final class OxphpWriteCancelWritesInALoop
+    {
+        public function __destruct()
+        {
+            OxphpWriteCancelProbe::$stageAtDestruct = OxphpWriteCancelProbe::$stage;
+            OxphpWriteCancelProbe::$loopStartedAt = microtime(true);
+            for (;;) {
+                echo "data: nobody is left to read this loop\n\n";
+                oxphp_stream_flush();
+                OxphpWriteCancelProbe::$loopWrites++;
+                usleep(10_000);
+            }
+        }
+    }
+}
+
+if (!class_exists('OxphpWriteCancelPassesThroughUnderThrow', false)) {
+    final class OxphpWriteCancelPassesThroughUnderThrow
+    {
+        public function __destruct()
+        {
+            OxphpWriteCancelProbe::$stageAtDestruct = OxphpWriteCancelProbe::$stage;
+            OxphpWriteCancelProbe::$loopStartedAt = microtime(true);
+            OxphpWriteCancelProbe::$pipe = popen('yes', 'r');
+            ob_start(static function (string $buffer): string {
+                throw new \RuntimeException('thrown by the output handler');
+            }, 4096);
+            fpassthru(OxphpWriteCancelProbe::$pipe);
+        }
+    }
+}
+
+if (!class_exists('OxphpWriteCancelRestoresHandler', false)) {
+    final class OxphpWriteCancelRestoresHandler
+    {
+        public function __destruct()
+        {
+            OxphpWriteCancelProbe::$stageAtDestruct = OxphpWriteCancelProbe::$stage;
+            restore_exception_handler();
+            OxphpWriteCancelProbe::$handlerRestored = true;
         }
     }
 }
@@ -387,6 +447,9 @@ if (!function_exists('oxphp_write_after_client_left')) {
             'fiber-fataling-when-destroyed' => oxphp_write_cancel_fiber_fataling_when_destroyed(),
             'releases-fataling-fiber' => new OxphpWriteCancelReleasesFatalingFiber(),
             'collects' => new OxphpWriteCancelCollects(),
+            'writes-in-a-loop' => new OxphpWriteCancelWritesInALoop(),
+            'restores-handler' => new OxphpWriteCancelRestoresHandler(),
+            'passes-through-under-throw' => new OxphpWriteCancelPassesThroughUnderThrow(),
             'filtered-stream' => new OxphpWriteCancelHoldsFilteredStream(),
             default => new \ArrayObject([str_repeat('x', 1 << 16)]),
         };
@@ -494,6 +557,13 @@ if ($stream) {
     }
 }
 
+if ($in === 'stream-writing-loop' || $in === 'stream-passthru-under-throw') {
+    set_time_limit(0);
+} elseif ($in === 'stream-restoring-handler') {
+    set_exception_handler(static function (\Throwable $e): void {
+    });
+}
+
 if ($in === 'timeout') {
     oxphp_spin_until_time_limit();
 } elseif ($in === 'stream-decorated') {
@@ -511,6 +581,10 @@ if ($in === 'timeout') {
             'stream-writing-destructor' => 'writes-then-records',
             'stream-fiber-starting-destructor' => 'starts-fiber',
             'stream-collects' => 'collects',
+            'stream-sleeping-destructor' => 'destructs',
+            'stream-writing-loop' => 'writes-in-a-loop',
+            'stream-restoring-handler' => 'restores-handler',
+            'stream-passthru-under-throw' => 'passes-through-under-throw',
             default => 'plain',
         },
         $stream,
