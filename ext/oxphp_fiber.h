@@ -1410,6 +1410,27 @@ void oxphp_request_body_forget(void);
 bool oxphp_multipart_parse_running(void);
 void oxphp_multipart_parse_abandon(void);
 
+/* A request-body parse running on this thread — the worker's input build or a
+ * request_parse_body() call — from its post reader to the end of its post
+ * handler. php-src reads the body there across the application's error handler:
+ * the reader rewinds SG(request_info).request_body after a warning without
+ * checking it (main/SAPI.c sapi_read_standard_form_data), and
+ * php_std_post_handler goes on reading the stream it took from SG() before one.
+ * `body` is that stream, set once the reader has run; a nested call puts another
+ * body in SG() while the enclosing handler still reads its own. Parses nest
+ * only with fiber switching blocked, so they end in the order they began. */
+typedef struct oxphp_body_parse {
+    php_stream *body;
+    struct oxphp_body_parse *outer;
+} oxphp_body_parse;
+
+void oxphp_body_parse_enter(oxphp_body_parse *parse);
+void oxphp_body_parse_leave(oxphp_body_parse *parse);
+/* Forget every frame, after a bailout caught where no parse encloses the catch. */
+void oxphp_body_parse_abandon(void);
+/* Whether a running parse reads `stream`, which must then not be closed. */
+bool oxphp_body_parse_holds(const php_stream *stream);
+
 /* fclose() or pclose() is about to close `stream` — the stream it was given,
  * or the one enclosing it. When that is a request body, SG() stops naming it
  * and the php://input streams reading through it are retired, so that neither

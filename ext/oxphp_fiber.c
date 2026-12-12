@@ -4035,6 +4035,43 @@ static size_t oxphp_read_post_owning(char *buffer, size_t count_bytes) {
  * through the SAPI, since nothing has read it. */
 static void (*oxphp_orig_default_post_reader)(void) = NULL;
 
+static __thread oxphp_body_parse *oxphp_body_parse_top = NULL;
+
+void oxphp_body_parse_enter(oxphp_body_parse *parse) {
+    parse->body = NULL;
+    parse->outer = oxphp_body_parse_top;
+    oxphp_body_parse_top = parse;
+}
+
+void oxphp_body_parse_leave(oxphp_body_parse *parse) {
+    ZEND_ASSERT(oxphp_body_parse_top == parse);
+    oxphp_body_parse_top = parse->outer;
+}
+
+void oxphp_body_parse_abandon(void) {
+    oxphp_body_parse_top = NULL;
+}
+
+bool oxphp_body_parse_holds(const php_stream *stream) {
+    const oxphp_body_parse *parse = oxphp_body_parse_top;
+    if (parse == NULL) {
+        return false;
+    }
+    if (stream == SG(request_info).request_body) {
+        return true;
+    }
+    for (; parse != NULL; parse = parse->outer) {
+        if (parse->body == stream) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Also the point between a parse's reader and its handler: no PHP code runs
+ * between this return and the handler taking SG(request_info).request_body
+ * (main/SAPI.c sapi_handle_post(), ext/standard/http.c request_parse_body()), so
+ * what stands there now is the body the handler reads. */
 static void oxphp_default_post_reader_bodied(void) {
     oxphp_orig_default_post_reader();
 
@@ -4044,6 +4081,9 @@ static void oxphp_default_post_reader_bodied(void) {
         SG(request_info).request_body =
             php_stream_temp_create_ex(TEMP_STREAM_DEFAULT, SAPI_POST_BLOCK_SIZE, PG(upload_tmp_dir));
         oxphp_adopt_request_body();
+    }
+    if (oxphp_body_parse_top != NULL) {
+        oxphp_body_parse_top->body = SG(request_info).request_body;
     }
 }
 
@@ -6647,8 +6687,10 @@ static ZEND_NAMED_FUNCTION(oxphp_fiber_loop_handler) {
                 zend_fiber_switch_unblock();
             }
             /* And a multipart parse it cut short leaves the table rfc1867 keeps
-             * its upload names in, on a heap no request end frees. */
+             * its upload names in, on a heap no request end frees; any parse it
+             * cut short, a frame on the stack the jump left. */
             oxphp_multipart_parse_abandon();
+            oxphp_body_parse_abandon();
             /* The exception left standing goes with the rest: not every bailout
              * caught here has been through php_error_cb — a write to a cancelled
              * request makes a bare one, with nothing flagged — so it can still
@@ -8040,6 +8082,8 @@ void oxphp_reset_request_body_globals(void) {
          * empty for every request a worker ever served, silently: the callback
          * still ran, found no reader registered, and left the empty array it had
          * just created. */
+        oxphp_body_parse parse;
+        oxphp_body_parse_enter(&parse);
         sapi_read_post_data();
 
         /* And the claim on what it produced, taken here rather than left to the
@@ -8057,6 +8101,7 @@ void oxphp_reset_request_body_globals(void) {
          * rfc1867 fills the slot from inside the _POST callback and this is what
          * binds the name back to what it filled. */
         oxphp_refire_auto_global(ZEND_STRL("_POST"));
+        oxphp_body_parse_leave(&parse);
         oxphp_refire_auto_global(ZEND_STRL("_FILES"));
     }
 

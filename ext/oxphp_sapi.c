@@ -7988,14 +7988,16 @@ static void oxphp_filter_checks_restore(void)
  * the earlier parse's without freeing them; the body and hash are kept for the
  * end of the request (struct oxphp_superseded_parse), the copy is freed below.
  *
- * Switching is blocked for the whole call, as for the request's own parse
- * (oxphp_fiber_loop_handler): the parse runs the application's error handler
- * for a body over a limit, and post_entry, content_type_dup and the rfc1867
- * protected-variable table it works through are one per thread and do not
- * travel with a parked request.
+ * Switching is blocked for the whole call in every mode, as for the request's
+ * own parse (oxphp_fiber_loop_handler): the parse runs the application's error
+ * handler for a body over a limit, and post_entry, content_type_dup, the rfc1867
+ * protected-variable table and the record of the body being read
+ * (oxphp_body_parse) are one per thread. None of them travels with a parked
+ * request, and two parses a Fiber switch interleaved would not end in the order
+ * they began.
  *
- * Outside a request fiber it neither blocks nor supersedes: the classic mode and
- * the CLI have a request shutdown of their own, and an async task has no body.
+ * Outside a request fiber it does not supersede: the classic mode and the CLI
+ * have a request shutdown of their own, and an async task has no body.
  * That shutdown closes every body with the resource list but unlinks the files
  * of the last upload hash only, so the hashes a call parses in place of are
  * kept for the module's post-deactivate. A worker runs that once, so there a
@@ -8062,33 +8064,32 @@ static ZEND_NAMED_FUNCTION(oxphp_guarded_request_parse_body)
     }
 
     oxphp_request_fiber *self = oxphp_current_fiber;
-    if (self == NULL || self->task_mode) {
-        oxphp_keep_classic_parse_files();
-        zend_try {
-            oxphp_orig_request_parse_body(INTERNAL_FUNCTION_PARAM_PASSTHRU);
-        } zend_catch {
-            oxphp_settle_parse_type_copy(before, taken, outer_taken);
-            oxphp_request_parse_body_unwound();
-            zend_bailout();
-        } zend_end_try();
-        oxphp_settle_parse_type_copy(before, taken, outer_taken);
-        return;
-    }
+    bool in_request = self != NULL && !self->task_mode;
+    oxphp_body_parse parse;
 
     zend_fiber_switch_block();
+    oxphp_body_parse_enter(&parse);
     zend_try {
-        oxphp_supersede_request_body_parse();
+        if (in_request) {
+            oxphp_supersede_request_body_parse();
+        } else {
+            oxphp_keep_classic_parse_files();
+        }
         oxphp_orig_request_parse_body(INTERNAL_FUNCTION_PARAM_PASSTHRU);
-        oxphp_keep_request_body_parse_files();
+        if (in_request) {
+            oxphp_keep_request_body_parse_files();
+        }
     } zend_catch {
         /* A fatal error in the error handler, a timeout among them, jumps over
          * the unblock and the free below, and a block left up keeps this worker
          * from ever parking again. */
+        oxphp_body_parse_leave(&parse);
         zend_fiber_switch_unblock();
         oxphp_settle_parse_type_copy(before, taken, outer_taken);
         oxphp_request_parse_body_unwound();
         zend_bailout();
     } zend_end_try();
+    oxphp_body_parse_leave(&parse);
     zend_fiber_switch_unblock();
     oxphp_settle_parse_type_copy(before, taken, outer_taken);
 }
@@ -8126,6 +8127,12 @@ static void oxphp_request_parse_body_guard_restore(void)
  * open would read it. oxphp_body_closing() takes the body out of SG() and
  * retires those readers before the close.
  *
+ * Neither closes a body a parse running on the thread reads
+ * (oxphp_body_parse_holds()): php-src reads it on once the application's error
+ * handler returns, through SG() or a pointer of its own. That close is refused
+ * the way fclose() refuses a stream marked PHP_STREAM_FLAG_NO_FCLOSE, with a
+ * warning and false — -1 from pclose().
+ *
  * Every internal function whose handler is fclose()'s or pclose()'s is
  * covered, gzclose() (ext/zlib) among them. Any other argument passes straight
  * through. */
@@ -8157,6 +8164,10 @@ static ZEND_NAMED_FUNCTION(oxphp_fclose_hooked)
 
     php_stream *enclosing = stream->enclosing_stream;
     php_stream *target = enclosing != NULL && enclosing->res != NULL ? enclosing : stream;
+    if (oxphp_body_parse_holds(target)) {
+        php_error_docref(NULL, E_WARNING, "Cannot close the request body while it is being parsed");
+        RETURN_FALSE;
+    }
     if (!(target->flags & PHP_STREAM_FLAG_NO_FCLOSE)) {
         oxphp_body_closing(target);
     }
@@ -8190,7 +8201,12 @@ static ZEND_NAMED_FUNCTION(oxphp_pclose_hooked)
      * enclosing stream itself. */
     php_stream *stream = oxphp_close_call_stream(execute_data);
     if (stream != NULL) {
-        oxphp_body_closing(stream->enclosing_stream != NULL ? stream->enclosing_stream : stream);
+        php_stream *target = stream->enclosing_stream != NULL ? stream->enclosing_stream : stream;
+        if (oxphp_body_parse_holds(target)) {
+            php_error_docref(NULL, E_WARNING, "Cannot close the request body while it is being parsed");
+            RETURN_LONG(-1);
+        }
+        oxphp_body_closing(target);
     }
     oxphp_orig_pclose(INTERNAL_FUNCTION_PARAM_PASSTHRU);
 }
