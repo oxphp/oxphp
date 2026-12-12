@@ -10,7 +10,7 @@ use oxphp::events::EventDispatcher;
 use oxphp::plugin::builders::definitions::{
     PhpConstantDef, PhpDefinitions, PhpMethodDef, PhpParamDef, PhpPropertyDef,
 };
-use oxphp::plugin::types::PhpType;
+use oxphp::plugin::types::{PhpType, BRIDGE_RT_NONE};
 use oxphp::plugin::{MagicMethod, Modifiers, PluginManager, Visibility};
 use serde_json::{json, Map, Value};
 
@@ -94,6 +94,15 @@ fn function(fqn: &str, ps: &[PhpParamDef], ret: &Option<PhpType>) -> Map<String,
     f.insert("name".into(), json!(name(fqn)));
     f.insert("params".into(), params(ps));
     f.insert("return".into(), json!(ret.as_ref().map(php_type)));
+    // Where the bridge has no tag for the return type, Zend's arginfo, and so
+    // Reflection, shows none: the check compares the return with the runtime
+    // only where this is true.
+    f.insert(
+        "return_bridged".into(),
+        json!(ret
+            .as_ref()
+            .is_none_or(|t| t.to_bridge_tag().0 != BRIDGE_RT_NONE)),
+    );
     f
 }
 
@@ -148,6 +157,7 @@ fn add_magic_methods<T>(methods: &mut Value, handlers: &[Option<T>]) {
         f.insert("name".into(), json!(magic.php_name()));
         f.insert("params".into(), json!([]));
         f.insert("return".into(), json!(ret));
+        f.insert("return_bridged".into(), json!(true));
         f.insert("visibility".into(), json!("public"));
         f.insert("static".into(), json!(false));
         f.insert("abstract".into(), json!(false));
@@ -364,6 +374,28 @@ mod tests {
             modifiers: Modifiers::empty(),
             default: None,
         }
+    }
+
+    #[test]
+    fn model_marks_the_returns_the_bridge_passes_to_zend() {
+        let bridged = |ret: Option<PhpType>| function("f", &[], &ret)["return_bridged"].clone();
+        assert_eq!(bridged(None), json!(true));
+        assert_eq!(bridged(Some(PhpType::Int)), json!(true));
+        assert_eq!(
+            bridged(Some(PhpType::Nullable(Box::new(PhpType::Bool)))),
+            json!(true)
+        );
+        assert_eq!(bridged(Some(PhpType::Class("A\\B".into()))), json!(false));
+        assert_eq!(
+            bridged(Some(PhpType::Nullable(Box::new(PhpType::Class(
+                "A".into()
+            ))))),
+            json!(false)
+        );
+        assert_eq!(
+            bridged(Some(PhpType::Union(vec![PhpType::Int, PhpType::String]))),
+            json!(false)
+        );
     }
 
     #[test]

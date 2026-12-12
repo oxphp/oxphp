@@ -1,0 +1,26 @@
+{
+    "source": "runtime",
+    "functions": {
+        "oxphp_b": {
+            "name": "oxphp_b",
+            "params": [
+                {
+                    "name": "a",
+                    "type": null,
+                    "optional": false,
+                    "variadic": false,
+                    "byref": false,
+                    "default": null
+                }
+            ],
+            "return": null
+        },
+        "oxphp_c": {
+            "name": "oxphp_c",
+            "params": [],
+            "return": null
+        }
+    },
+    "classes": {},
+    "constants": {}
+}
