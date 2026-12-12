@@ -353,8 +353,9 @@ function oxphp_worker(callable $handler): bool {}
  * via `use` and arguments passed via ...$args are serialized on the source thread
  * and deserialized on the async worker thread (independent copies).
  *
- * Supported argument types: null, bool, int, float, string, array.
- * Resources and objects are rejected with E_WARNING.
+ * Arguments and `use` variables may be null, bool, int, float, string, array
+ * or OxPHP\Shared\* instances. A resource or any other object among them
+ * throws AsyncException.
  *
  * Requires ASYNC_WORKERS > 0. Throws if the async pool is disabled or the
  * task cannot be dispatched.
@@ -362,7 +363,7 @@ function oxphp_worker(callable $handler): bool {}
  * @param \Closure $fn The closure to execute asynchronously
  * @param mixed ...$args Arguments serialized to the async worker thread
  * @return int Promise ID (positive integer)
- * @throws \OxPHP\Async\AsyncException If the pool is disabled or the task cannot be dispatched
+ * @throws \OxPHP\Async\AsyncException If the pool is disabled, the task cannot be dispatched, or an argument or `use` variable is a resource or an object other than OxPHP\Shared\*
  *
  * @example
  * $p = oxphp_async(function(int $x, int $y): int {
