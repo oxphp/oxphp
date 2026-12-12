@@ -3620,9 +3620,13 @@ static void oxphp_set_aside_body_res(zend_resource **slot) {
  * request — userland request_parse_body() — makes reachable, and a php://input
  * handle opened before it goes on reading the replaced body.
  *
- * Worker mode only. In the classic mode the engine's own request shutdown
- * closes the body and destroys the resource list, so there is no hand close to
- * make safe — and no counterpart to give this reference back.
+ * In the classic mode the engine's request shutdown closes the bodies with the
+ * resource list and then frees every zend_resource in it whatever references
+ * it holds (Zend/zend_list.c list_entry_destructor, 8.4.28 / 8.5.13 / 8.6.0).
+ * There the claim only tells a closed body from one that is not
+ * (oxphp_forget_closed_body()): the one standing as the request ends is
+ * forgotten rather than given back, and a body it moves off is left to that
+ * shutdown.
  *
  * The order of the tests below is the whole of the care this needs. Reading
  * body->res is a dereference, and SG(request_info).request_body is exactly the
@@ -3637,10 +3641,6 @@ static bool oxphp_keep_superseded_parse(struct oxphp_superseded_parse **kept_lis
                                         zend_resource *res, HashTable *files);
 
 static void oxphp_adopt_request_body(void) {
-    if (!oxphp_bridge_is_worker_mode()) {
-        return;
-    }
-
     php_stream *body = SG(request_info).request_body;
     if (body == NULL) {
         return;
@@ -3666,11 +3666,13 @@ static void oxphp_adopt_request_body(void) {
          * and the stream it put there was made by the call this runs inside.
          * Ours is kept here rather than only when that call starts: it can
          * have been made since, by the call or by code its error handler ran. */
-        oxphp_request_fiber *self = oxphp_body_owner();
-        if (self != NULL) {
-            oxphp_keep_superseded_parse(&self->superseded_parses, oxphp_owned_body_res, NULL);
-        } else {
-            oxphp_set_aside_body_res(&oxphp_owned_body_res);
+        if (oxphp_bridge_is_worker_mode()) {
+            oxphp_request_fiber *self = oxphp_body_owner();
+            if (self != NULL) {
+                oxphp_keep_superseded_parse(&self->superseded_parses, oxphp_owned_body_res, NULL);
+            } else {
+                oxphp_set_aside_body_res(&oxphp_owned_body_res);
+            }
         }
     }
 
@@ -4110,31 +4112,45 @@ static const php_stream_wrapper_ops *oxphp_orig_php_wops = NULL;
 static php_stream_wrapper_ops oxphp_php_wops;
 static php_stream_wrapper oxphp_php_wrapper;
 
+/* A claim on a body that has been closed, and SG(request_info).request_body
+ * still naming the freed stream wherever the close did not take it down.
+ * fclose() and pclose() do (oxphp_body_closing()), but only for the running
+ * request: a paused request whose body another request closed gets it back on
+ * resume. And the classic mode's request shutdown closes the body with the
+ * resource list, newest first, while a filter on an older stream can still
+ * run PHP. The php:// opener rewinds what SG() names and a parse's handler
+ * reads it, so both clear it first, here, and php://input or the parse makes
+ * a body of its own.
+ *
+ * The dead claim goes where its request keeps what it has parsed in place of
+ * — also when that request's state stands with none running — since a record
+ * can name it already, and a body released by two calls would lose a
+ * reference that is not ours. With no request it is released here; releasing
+ * a dead one runs no PHP. In the classic mode it is only dropped: the
+ * request's resource list frees it. */
+void oxphp_forget_closed_body(void) {
+    zend_resource *owned = oxphp_owned_body_res;
+    if (owned == NULL || oxphp_live_body_of(owned) != NULL) {
+        return;
+    }
+    SG(request_info).request_body = NULL;
+    if (!oxphp_bridge_is_worker_mode()) {
+        oxphp_drop_body_res(&oxphp_owned_body_res);
+        return;
+    }
+    oxphp_request_fiber *self = oxphp_body_owner();
+    if (self != NULL && oxphp_keep_superseded_parse(&self->superseded_parses, owned, NULL)) {
+        oxphp_drop_body_res(&oxphp_owned_body_res);
+    } else {
+        oxphp_release_body(&oxphp_owned_body_res);
+    }
+}
+
 static php_stream *oxphp_php_wrapper_opener(
         php_stream_wrapper *wrapper, const char *path, const char *mode,
         int options, zend_string **opened_path,
         php_stream_context *context STREAMS_DC) {
-    /* A claim on a body userland has closed. fclose() and pclose() take the
-     * body out of SG() as they close it (oxphp_body_closing()), but only out of
-     * the running request's: a paused request whose body another request
-     * closed gets back on resume an SG() naming the freed stream, which the
-     * opener rewinds. Cleared first, so that php://input makes a body of its
-     * own. The dead claim goes where its request keeps what it has parsed in
-     * place of — also when that request's state stands with none running —
-     * since a record can name it already, and a body released by two calls
-     * would lose a reference that is not ours. With no request it is released
-     * here; releasing a dead one runs no PHP. */
-    zend_resource *owned = oxphp_owned_body_res;
-    if (owned != NULL && oxphp_live_body_of(owned) == NULL) {
-        oxphp_request_fiber *self = oxphp_body_owner();
-        SG(request_info).request_body = NULL;
-        if (self != NULL
-            && oxphp_keep_superseded_parse(&self->superseded_parses, owned, NULL)) {
-            oxphp_drop_body_res(&oxphp_owned_body_res);
-        } else {
-            oxphp_release_body(&oxphp_owned_body_res);
-        }
-    }
+    oxphp_forget_closed_body();
 
     /* Only the transition is interesting, and asking for it costs a compare:
      * the opener creates a body exactly when the request has none. */
@@ -4354,28 +4370,14 @@ void oxphp_supersede_request_body_parse(void) {
     oxphp_request_fiber *self = oxphp_current_fiber;
     ZEND_ASSERT(self != NULL && !self->task_mode);
 
-    /* A claim on a body userland has closed: SG() still names the freed stream,
-     * and oxphp_adopt_request_body() refuses to claim the body the new parse
-     * puts there while the dead claim stands. */
-    zend_resource *res = oxphp_owned_body_res;
-    bool dead_claim = res != NULL && oxphp_live_body_of(res) == NULL;
-
     /* Kept to the end of the request rather than released now — php-fpm does
      * not release them before then either: a php://input handle opened before
      * this call goes on reading the current body, and $_FILES, which the call
      * leaves as it was, goes on naming the files the current hash registers. A
      * call that exits before replacing either leaves the same body and hash
      * standing for the next one, which must not keep them twice. */
-    if (!oxphp_keep_superseded_parse(&self->superseded_parses, res, SG(rfc1867_uploaded_files))) {
-        return;
-    }
-
-    /* Now recorded, the dead claim is cleared so that the new body is claimed
-     * like any other. */
-    if (dead_claim) {
-        SG(request_info).request_body = NULL;
-        oxphp_drop_body_res(&oxphp_owned_body_res);
-    }
+    oxphp_keep_superseded_parse(&self->superseded_parses, oxphp_owned_body_res,
+                                SG(rfc1867_uploaded_files));
 }
 
 void oxphp_keep_request_body_parse_files(void) {
@@ -4450,10 +4452,17 @@ void oxphp_request_body_forget(void) {
     oxphp_owned_body_res = NULL;
     oxphp_installed_fiber = NULL;
     oxphp_stray_body_res = NULL;
-    free(oxphp_foreign_input_handles.items);
-    oxphp_foreign_input_handles = (oxphp_stream_handles) {0};
-    free(oxphp_read_bodies.items);
-    oxphp_read_bodies = (oxphp_stream_handles) {0};
+    /* The buffers are kept for the next request outside worker mode, which
+     * ends a request here each time; a worker ends here once. */
+    if (oxphp_bridge_is_worker_mode()) {
+        free(oxphp_foreign_input_handles.items);
+        oxphp_foreign_input_handles = (oxphp_stream_handles) {0};
+        free(oxphp_read_bodies.items);
+        oxphp_read_bodies = (oxphp_stream_handles) {0};
+    } else {
+        oxphp_foreign_input_handles.count = 0;
+        oxphp_read_bodies.count = 0;
+    }
     oxphp_multipart_parse_open = false;
 
     struct oxphp_superseded_parse *kept = oxphp_classic_superseded;
