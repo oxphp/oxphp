@@ -9,6 +9,7 @@
 
 use std::convert::Infallible;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -18,8 +19,17 @@ use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
+use oxphp::server::write_progress::{ProgressIo, WriteProgress};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
+
+/// An accepted socket as the server serves HTTP/1 on it: counted, with the
+/// counts its responses wait on before a cut.
+fn counted(stream: TcpStream) -> (TokioIo<ProgressIo<TcpStream>>, Arc<WriteProgress>) {
+    let progress = WriteProgress::new();
+    let io = TokioIo::new(ProgressIo::new(stream, Arc::clone(&progress)));
+    (io, progress)
+}
 
 /// Serves one connection with a handler that never answers, and returns what
 /// `serve_connection` ended with once `abort` has run against it.
@@ -265,20 +275,28 @@ async fn a_cut_response_closes_without_the_last_chunk_and_is_not_a_fault() {
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
-        let service = service_fn(|_req: Request<Incoming>| async move {
-            let (chunks, body) = tokio::sync::mpsc::channel(2);
-            chunks
-                .send(Ok(Bytes::from_static(b"partial")))
-                .await
-                .unwrap();
-            chunks
-                .send(Err(oxphp::types::ResponseCut::error()))
-                .await
-                .unwrap();
-            Ok::<_, Infallible>(Response::new(oxphp::types::stream_body(Bytes::new(), body)))
+        let (io, progress) = counted(stream);
+        let service = service_fn(move |_req: Request<Incoming>| {
+            let progress = Arc::clone(&progress);
+            async move {
+                let (chunks, body) = tokio::sync::mpsc::channel(2);
+                chunks
+                    .send(Ok(Bytes::from_static(b"partial")))
+                    .await
+                    .unwrap();
+                chunks
+                    .send(Err(oxphp::types::ResponseCut::error()))
+                    .await
+                    .unwrap();
+                Ok::<_, Infallible>(Response::new(oxphp::types::stream_body(
+                    Bytes::new(),
+                    body,
+                    Some(progress),
+                )))
+            }
         });
         let result = hyper::server::conn::http1::Builder::new()
-            .serve_connection(TokioIo::new(stream), service)
+            .serve_connection(io, service)
             .await;
         let _ = tx.send(result);
     });
@@ -319,7 +337,7 @@ async fn a_cut_response_closes_without_the_last_chunk_and_is_not_a_fault() {
 /// turn: a cut handed over there closes the connection with the chunk still in
 /// the write buffer (hyper 1.12 `Dispatcher::poll_write`).
 struct TailOnFirstWrite {
-    io: TokioIo<TcpStream>,
+    io: TokioIo<ProgressIo<TcpStream>>,
     chunks: Option<tokio::sync::mpsc::Sender<oxphp::types::StreamChunk>>,
 }
 
@@ -389,19 +407,22 @@ async fn the_chunk_before_a_cut_arriving_mid_write_still_goes_out() {
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
+        let (io, progress) = counted(stream);
         let (chunks, body) = tokio::sync::mpsc::channel(2);
         let body = std::sync::Mutex::new(Some(body));
         let service = service_fn(move |_req: Request<Incoming>| {
             let body = body.lock().unwrap().take().unwrap();
+            let progress = Arc::clone(&progress);
             async move {
                 Ok::<_, Infallible>(Response::new(oxphp::types::stream_body(
                     Bytes::from_static(b"head"),
                     body,
+                    Some(progress),
                 )))
             }
         });
         let io = TailOnFirstWrite {
-            io: TokioIo::new(stream),
+            io,
             chunks: Some(chunks),
         };
         let _ = hyper::server::conn::http1::Builder::new()
@@ -451,7 +472,11 @@ async fn a_cut_response_resets_its_http2_stream_after_the_data_before_it() {
                     .await
                     .unwrap();
             }
-            Ok::<_, Infallible>(Response::new(oxphp::types::stream_body(Bytes::new(), body)))
+            Ok::<_, Infallible>(Response::new(oxphp::types::stream_body(
+                Bytes::new(),
+                body,
+                None,
+            )))
         });
         let _ = hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
             .serve_connection(TokioIo::new(stream), service)
@@ -506,11 +531,8 @@ fn large_last_chunk() -> Bytes {
         .into()
 }
 
-/// hyper's one flush before the cut gets out what the socket's send buffer
-/// takes at once: a prefix of this chunk on a macOS loopback, all of it where
-/// the buffer is larger. Whatever arrives, the client still sees the cut
-/// rather than a complete end, and nothing but the chunk as hyper frames it,
-/// in order.
+/// Such a chunk still reaches a client that reads whole and ahead of the cut,
+/// and the client still sees the cut rather than a complete end.
 #[tokio::test]
 async fn a_cut_after_a_large_last_chunk_still_closes_without_the_last_chunk() {
     use tokio::io::AsyncReadExt;
@@ -522,8 +544,10 @@ async fn a_cut_after_a_large_last_chunk_still_closes_without_the_last_chunk() {
     let chunk = sent.clone();
     tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
+        let (io, progress) = counted(stream);
         let service = service_fn(move |_req: Request<Incoming>| {
             let chunk = chunk.clone();
+            let progress = Arc::clone(&progress);
             async move {
                 let (chunks, body) = tokio::sync::mpsc::channel(2);
                 chunks.send(Ok(chunk)).await.unwrap();
@@ -531,11 +555,15 @@ async fn a_cut_after_a_large_last_chunk_still_closes_without_the_last_chunk() {
                     .send(Err(oxphp::types::ResponseCut::error()))
                     .await
                     .unwrap();
-                Ok::<_, Infallible>(Response::new(oxphp::types::stream_body(Bytes::new(), body)))
+                Ok::<_, Infallible>(Response::new(oxphp::types::stream_body(
+                    Bytes::new(),
+                    body,
+                    Some(progress),
+                )))
             }
         });
         let result = hyper::server::conn::http1::Builder::new()
-            .serve_connection(TokioIo::new(stream), service)
+            .serve_connection(io, service)
             .await;
         let _ = tx.send(result);
     });
@@ -560,15 +588,11 @@ async fn a_cut_after_a_large_last_chunk_still_closes_without_the_last_chunk() {
     let framed = [size_line.as_bytes(), &sent[..], b"\r\n"].concat();
     let body = &received[head_end..];
     assert!(
-        body.len() > size_line.len(),
-        "nothing of the chunk arrived: {} bytes after the head",
-        body.len()
-    );
-    assert!(
-        framed.starts_with(body),
-        "what arrived is not a prefix of the chunk: {} bytes of {}",
+        body == framed,
+        "what arrived is not the whole chunk: {} bytes of {}, a prefix: {}",
         body.len(),
-        framed.len()
+        framed.len(),
+        framed.starts_with(body)
     );
     assert!(
         !received.ends_with(b"0\r\n\r\n"),
@@ -605,7 +629,11 @@ async fn a_cut_after_a_large_last_chunk_still_resets_its_http2_stream() {
                     .send(Err(oxphp::types::ResponseCut::error()))
                     .await
                     .unwrap();
-                Ok::<_, Infallible>(Response::new(oxphp::types::stream_body(Bytes::new(), body)))
+                Ok::<_, Infallible>(Response::new(oxphp::types::stream_body(
+                    Bytes::new(),
+                    body,
+                    None,
+                )))
             }
         });
         let _ = hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())

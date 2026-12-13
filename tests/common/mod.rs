@@ -72,12 +72,40 @@ pub async fn start_test_server_with_executor(
     h2: &H2Config,
     entry_file: Option<&str>,
     metrics: Arc<Metrics>,
+    dispatcher: EventDispatcher,
+    compression: oxphp::server::compression::Levels,
+    executor: Arc<dyn oxphp::executor::ScriptExecutor>,
+) -> (SocketAddr, Arc<Server>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    start_test_server_on(
+        listener,
+        None,
+        document_root,
+        h2,
+        entry_file,
+        metrics,
+        dispatcher,
+        compression,
+        executor,
+    )
+    .await
+}
+
+/// Same again, on a listener the test set up — for suites that size the
+/// socket buffers of the connections it accepts — and over TLS with `tls`.
+#[allow(clippy::too_many_arguments)]
+pub async fn start_test_server_on(
+    listener: TcpListener,
+    tls: Option<tokio_rustls::TlsAcceptor>,
+    document_root: &Path,
+    h2: &H2Config,
+    entry_file: Option<&str>,
+    metrics: Arc<Metrics>,
     mut dispatcher: EventDispatcher,
     compression: oxphp::server::compression::Levels,
     executor: Arc<dyn oxphp::executor::ScriptExecutor>,
 ) -> (SocketAddr, Arc<Server>) {
     let config = ServerConfig::new("127.0.0.1:0".to_string(), document_root.to_path_buf());
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
     dispatcher.freeze();
@@ -88,7 +116,7 @@ pub async fn start_test_server_with_executor(
         executor,
         metrics,
         Arc::new(dispatcher),
-        None, // no TLS — cleartext
+        tls,
         compression,
         512 * 1024, // max_query_body: 512 KB
         entry_file.map(|name| document_root.join(name)),

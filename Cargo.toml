@@ -191,7 +191,7 @@ proptest = { version = "1", default-features = false, features = ["std"] }
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
 reqwest = { version = "0.13", features = ["json"] }
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }
 
 [[bench]]
 name = "compression_offload"

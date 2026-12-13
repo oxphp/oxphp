@@ -17,6 +17,7 @@ use crate::php::worker_registry::cancel_request;
 use crate::server::compression;
 use crate::server::response::static_file;
 use crate::server::routing::RouteResult;
+use crate::server::write_progress::WriteProgress;
 use crate::server::Server;
 use crate::types::{full_body, ResponseBody, ScriptRequest};
 
@@ -420,6 +421,7 @@ pub async fn handle_request(
     server: &Server,
     remote_addr: SocketAddr,
     mut closed_rx: tokio::sync::watch::Receiver<bool>,
+    write_progress: Option<std::sync::Arc<WriteProgress>>,
 ) -> Result<Response<ResponseBody>, Infallible> {
     let start = Instant::now();
     let (mut parts, body) = req.into_parts();
@@ -520,6 +522,7 @@ pub async fn handle_request(
             profiling_mode,
             cancel_state.clone(),
             accepted.artifact(),
+            write_progress,
         );
 
         // Drop guard fires cancel_request(ClientAbort) if the dispatch future
@@ -854,6 +857,7 @@ async fn dispatch_request(
     profiling_mode_override: Option<crate::profiling::ProfilingMode>,
     cancel_state: std::sync::Arc<crate::bridge::cancel::CancellationState>,
     coding: Option<compression::Coding>,
+    write_progress: Option<std::sync::Arc<WriteProgress>>,
 ) -> Result<(Response<ResponseBody>, usize, PhpExecData), crate::types::BoxError> {
     // Before `host_from_authority`, which puts the host of an absolute-form
     // target in place of the `Host` the client sent.
@@ -1233,6 +1237,7 @@ async fn dispatch_request(
                     script_response.spool,
                     script_response.body,
                     script_response.stream_rx,
+                    write_progress,
                 ))
                 .unwrap();
             *response.headers_mut() = script_response.headers;
