@@ -8,6 +8,8 @@ use http::{HeaderMap, HeaderName, HeaderValue, Method, Uri, Version};
 use http_body_util::{combinators::BoxBody, BodyExt, Full, StreamBody};
 use hyper::body::{Body, Frame, SizeHint};
 
+use crate::server::write_progress::WriteProgress;
+
 /// Convenience alias for a boxed error that is Send + Sync.
 /// Used throughout the codebase for fallible operations.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -36,36 +38,110 @@ impl ResponseCut {
     }
 }
 
-/// The chunks a streamed body receives, its cut held back for two polls.
+/// The chunks a streamed body receives, its cut held back until the client can
+/// have what was written before it.
 ///
 /// hyper drops what it has not written yet when a body fails: HTTP/1.1 closes
 /// the connection without flushing its write buffer, and HTTP/2's reset
 /// discards the stream's frames still queued (hyper 1.12, h2 0.4.17). A cut
 /// sent right behind a stream's last chunk would take that chunk with it.
-/// Over HTTP/1.1 the body is polled by the connection's own loop, which
-/// flushes what it has buffered after every poll that finds the body pending.
-/// That flush is a single attempt and writes what the socket takes at once: a
-/// chunk that fits arrives whole, and of a larger one, or of output a slow
-/// client has not yet read, the rest is lost with the cut. Over HTTP/2 the body is polled by a
-/// task of its own, and the reset drops every frame of the stream still
+///
+/// With the connection's `write_progress`, which HTTP/1 connections give, the
+/// cut waits for the next flush to complete: hyper flushes its IO only once
+/// its write buffer is empty, so by then every chunk before the cut is in the
+/// socket. A client that stops reading holds that flush up for as long as it
+/// stops, so the cut also goes once a whole [`CUT_STALL_LIMIT`] passes in which
+/// the socket took nothing, and what it had not taken by then is lost.
+///
+/// Without it the cut waits two pending polls. Over HTTP/2 the body is polled
+/// by a task of its own, and the reset drops every frame of the stream still
 /// queued, its response headers included: the two polls yield to the scheduler
 /// twice, which on an idle runtime lets the connection's task write the headers
-/// and the first DATA frame, and on a busy one need not. The cut is only
-/// delayed, never dropped.
+/// and the first DATA frame, and on a busy one need not.
+///
+/// The cut is only delayed, never dropped.
 pub fn receive_chunks(
     rx: tokio::sync::mpsc::Receiver<StreamChunk>,
+    write_progress: Option<Arc<WriteProgress>>,
 ) -> impl futures_util::Stream<Item = StreamChunk> + Send + Unpin + 'static {
     HeldBackCut {
         chunks: tokio_stream::wrappers::ReceiverStream::new(rx),
+        write_progress,
         cut: None,
     }
 }
+
+/// A cut waiting on a connection goes anyway at the end of a window this long
+/// in which the socket took nothing.
+pub const CUT_STALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 type Turns = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + Sync>>;
 
 struct HeldBackCut {
     chunks: tokio_stream::wrappers::ReceiverStream<StreamChunk>,
-    cut: Option<(std::io::Error, Turns)>,
+    write_progress: Option<Arc<WriteProgress>>,
+    cut: Option<(std::io::Error, Hold)>,
+}
+
+enum Hold {
+    Turns(Turns),
+    Flush {
+        progress: Arc<WriteProgress>,
+        /// The count as the cut arrived: any flush past it found hyper's
+        /// buffer empty.
+        flushed: u64,
+        /// The count as the current stall window began.
+        written: u64,
+        stall: std::pin::Pin<Box<tokio::time::Sleep>>,
+    },
+}
+
+impl Hold {
+    fn new(write_progress: Option<Arc<WriteProgress>>) -> Self {
+        match write_progress {
+            Some(progress) => Hold::Flush {
+                flushed: progress.flushed(),
+                written: progress.written(),
+                progress,
+                stall: Box::pin(tokio::time::sleep(CUT_STALL_LIMIT)),
+            },
+            None => Hold::Turns(Box::pin(async {
+                tokio::task::yield_now().await;
+                tokio::task::yield_now().await;
+            })),
+        }
+    }
+
+    /// Ready once the cut may go.
+    fn poll(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        match self {
+            Hold::Turns(turns) => turns.as_mut().poll(cx),
+            Hold::Flush {
+                progress,
+                flushed,
+                written,
+                stall,
+            } => {
+                // Before reading the count, so that a flush completing in
+                // between still wakes this task.
+                progress.wake_on_flush(cx.waker());
+                if progress.flushed() != *flushed {
+                    return std::task::Poll::Ready(());
+                }
+                loop {
+                    std::task::ready!(std::future::Future::poll(stall.as_mut(), cx));
+                    let now = progress.written();
+                    if now == *written {
+                        return std::task::Poll::Ready(());
+                    }
+                    *written = now;
+                    stall
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + CUT_STALL_LIMIT);
+                }
+            }
+        }
+    }
 }
 
 impl futures_util::Stream for HeldBackCut {
@@ -75,22 +151,17 @@ impl futures_util::Stream for HeldBackCut {
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<StreamChunk>> {
-        loop {
-            if let Some((_, turns)) = &mut self.cut {
-                std::task::ready!(turns.as_mut().poll(cx));
-                return std::task::Poll::Ready(self.cut.take().map(|(cut, _)| Err(cut)));
-            }
-            match std::task::ready!(std::pin::Pin::new(&mut self.chunks).poll_next(cx)) {
-                Some(Err(cut)) => {
-                    let two_pending_polls = async {
-                        tokio::task::yield_now().await;
-                        tokio::task::yield_now().await;
-                    };
-                    self.cut = Some((cut, Box::pin(two_pending_polls)));
-                }
+        let this = &mut *self;
+        if this.cut.is_none() {
+            match std::task::ready!(std::pin::Pin::new(&mut this.chunks).poll_next(cx)) {
+                Some(Err(cut)) => this.cut = Some((cut, Hold::new(this.write_progress.take()))),
                 other => return std::task::Poll::Ready(other),
             }
         }
+        if let Some((_, hold)) = &mut this.cut {
+            std::task::ready!(hold.poll(cx));
+        }
+        std::task::Poll::Ready(this.cut.take().map(|(cut, _)| Err(cut)))
     }
 }
 
@@ -154,12 +225,13 @@ pub fn full_body(bytes: Bytes) -> ResponseBody {
 /// Create a streaming `ResponseBody` from an optional first chunk and an mpsc receiver.
 /// The first chunk (if non-empty) is sent before draining the channel.
 /// The stream ends when the channel is closed (sender dropped), or cut short
-/// at the first `Err` it carries.
+/// at the first `Err` it carries, as [`receive_chunks`] holds it back.
 pub fn stream_body(
     first_chunk: Bytes,
     rx: tokio::sync::mpsc::Receiver<StreamChunk>,
+    write_progress: Option<Arc<WriteProgress>>,
 ) -> ResponseBody {
-    let rx_stream = receive_chunks(rx);
+    let rx_stream = receive_chunks(rx, write_progress);
 
     if first_chunk.is_empty() {
         ResponseBody::boxed(StreamBody::new(
@@ -463,7 +535,7 @@ mod tests {
         tx.send(Ok(Bytes::from_static(b"chunk2"))).await.unwrap();
         drop(tx);
 
-        let body = stream_body(Bytes::from_static(b"chunk1"), rx);
+        let body = stream_body(Bytes::from_static(b"chunk1"), rx, None);
         let collected = body.collect().await.unwrap().to_bytes();
         assert_eq!(&collected[..], b"chunk1chunk2");
     }
@@ -474,7 +546,7 @@ mod tests {
         tx.send(Ok(Bytes::from_static(b"only"))).await.unwrap();
         drop(tx);
 
-        let body = stream_body(Bytes::new(), rx);
+        let body = stream_body(Bytes::new(), rx, None);
         let collected = body.collect().await.unwrap().to_bytes();
         assert_eq!(&collected[..], b"only");
     }
@@ -484,7 +556,7 @@ mod tests {
         let (_tx, rx) = tokio::sync::mpsc::channel::<StreamChunk>(4);
         drop(_tx);
 
-        let body = stream_body(Bytes::new(), rx);
+        let body = stream_body(Bytes::new(), rx, None);
         let collected = body.collect().await.unwrap().to_bytes();
         assert!(collected.is_empty());
     }

@@ -1089,7 +1089,7 @@ mod tests {
         let response = Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "text/html")
-            .body(crate::types::stream_body(Bytes::new(), rx))
+            .body(crate::types::stream_body(Bytes::new(), rx, None))
             .unwrap();
 
         let result = maybe_compress(response, Coding::Br, 4).await;
@@ -1108,7 +1108,11 @@ mod tests {
         let response = Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "text/html")
-            .body(crate::types::stream_body(Bytes::from_static(b"first"), rx))
+            .body(crate::types::stream_body(
+                Bytes::from_static(b"first"),
+                rx,
+                None,
+            ))
             .unwrap();
 
         let result = tokio::time::timeout(

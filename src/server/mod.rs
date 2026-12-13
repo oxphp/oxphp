@@ -7,6 +7,7 @@ pub mod rate_limit;
 pub mod response;
 pub mod routing;
 pub mod tls;
+pub mod write_progress;
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,6 +27,7 @@ use crate::executor::ScriptExecutor;
 use crate::metrics::Metrics;
 use crate::server::response::static_file::FileCache;
 use crate::server::routing::RouteConfig;
+use crate::server::write_progress::{ProgressIo, WriteProgress};
 
 /// What ended a connection, to the extent that decides how loudly to say so.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -276,13 +278,27 @@ impl Server {
         // HTTP/1.1 between-request closes proactively cancel the worker.
         let (closed_tx, closed_rx) = tokio::sync::watch::channel(false);
 
+        // Read by a response cut short, so that its client can take what the
+        // connection still holds for it before the cut.
+        let write_progress = WriteProgress::new();
+
         let server = Arc::clone(self); // 1 Arc clone for the connection
         let service = service_fn({
             let closed_rx = closed_rx.clone();
-            move |req| {
+            let write_progress = Arc::clone(&write_progress);
+            move |req: hyper::Request<hyper::body::Incoming>| {
                 let server = Arc::clone(&server); // 1 Arc clone per request (was 10)
                 let closed_rx = closed_rx.clone();
-                async move { connection::handle_request(req, &server, remote_addr, closed_rx).await }
+                // HTTP/1 only: an HTTP/2 connection flushes for all its
+                // streams at once, so a flush says nothing about the frames
+                // one stream still has queued, and its streams end in tasks
+                // of their own, more than one at a time.
+                let write_progress =
+                    (req.version() < http::Version::HTTP_2).then(|| Arc::clone(&write_progress));
+                async move {
+                    connection::handle_request(req, &server, remote_addr, closed_rx, write_progress)
+                        .await
+                }
             }
         });
 
@@ -290,6 +306,7 @@ impl Server {
         // landed between accept and this subscribe is still observed — no
         // accept→subscribe race.
         let mut drain_rx = self.drain_tx.subscribe();
+        let socket = ProgressIo::new(stream, write_progress);
         let result = if let Some(ref acceptor) = self.tls_acceptor {
             // The handshake itself must also observe the drain latch: rustls
             // has no handshake timeout, and a client that connects and then
@@ -300,7 +317,7 @@ impl Server {
             // otherwise store it in its output enum, making the whole
             // connection future non-spawnable.
             let tls_stream = tokio::select! {
-                accepted = acceptor.accept(stream) => accepted?,
+                accepted = acceptor.accept(socket) => accepted?,
                 _ = async { drain_rx.wait_for(|&draining| draining).await.ok(); } => {
                     // Deliberate wind-down, not a failure: an Err here would
                     // surface as a Connection-error log line on every deploy.
@@ -311,7 +328,7 @@ impl Server {
             let io = TokioIo::new(tls_stream);
             self.serve_with_drain(io, service, &mut drain_rx).await
         } else {
-            let io = TokioIo::new(stream);
+            let io = TokioIo::new(socket);
             self.serve_with_drain(io, service, &mut drain_rx).await
         };
 

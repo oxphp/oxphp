@@ -30,7 +30,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::task::{ready, Context, Poll};
 
 use bytes::Bytes;
@@ -40,6 +40,7 @@ use http_body_util::StreamBody;
 use hyper::body::{Body, Frame, SizeHint};
 use tokio::io::{AsyncRead, ReadBuf};
 
+use crate::server::write_progress::WriteProgress;
 use crate::types::{full_body, stream_body, ResponseBody};
 
 /// Output a response holds in memory before it is spooled (`RESPONSE_BUFFER_BYTES`).
@@ -304,15 +305,18 @@ pub fn refusal() -> (Bytes, HeaderMap, u16) {
 
 /// The response body: the spool file, if there is one, then `tail` — the
 /// output kept in memory, which [`Spooled::take`] leaves empty when there is a
-/// spool — then, for a stream, the chunks arriving on `rx`.
+/// spool — then, for a stream, the chunks arriving on `rx`. A cut of the stream
+/// waits on `write_progress`, the connection's, as
+/// [`crate::types::receive_chunks`] describes.
 pub fn body(
     spool: Option<Box<Spool>>,
     tail: Bytes,
     rx: Option<tokio::sync::mpsc::Receiver<crate::types::StreamChunk>>,
+    write_progress: Option<Arc<WriteProgress>>,
 ) -> ResponseBody {
     let Some(spool) = spool else {
         return match rx {
-            Some(rx) => stream_body(tail, rx),
+            Some(rx) => stream_body(tail, rx, write_progress),
             None => full_body(tail),
         };
     };
@@ -336,7 +340,10 @@ pub fn body(
         .chain(futures_util::stream::iter(
             (!tail.is_empty()).then_some(Ok(tail)),
         ))
-        .chain(futures_util::stream::iter(rx).flat_map(crate::types::receive_chunks))
+        .chain(
+            futures_util::stream::iter(rx)
+                .flat_map(move |rx| crate::types::receive_chunks(rx, write_progress.clone())),
+        )
         .map(|chunk| chunk.map(Frame::data));
     ResponseBody::boxed(SpooledBody {
         inner: ResponseBody::boxed(StreamBody::new(frames)),
@@ -635,7 +642,7 @@ mod tests {
         append(&mut spooled, &mut output, b"ab", &config);
 
         let spool = spooled.take(&mut output, &config);
-        let body = body(spool, Bytes::from(output), None);
+        let body = body(spool, Bytes::from(output), None, None);
         assert_eq!(body.size_hint().exact(), Some(12));
         assert_eq!(collect(body).await, b"0123456789ab");
         assert_eq!(settled_in_use(config.budget).await, 0);
@@ -649,7 +656,7 @@ mod tests {
         append(&mut spooled, &mut output, b"0123456789", &config);
         let spool = spooled.take(&mut output, &config);
 
-        let body = body(spool, Bytes::from_static(b"ab"), None);
+        let body = body(spool, Bytes::from_static(b"ab"), None, None);
         assert_eq!(body.size_hint().exact(), Some(12));
         assert_eq!(collect(body).await, b"0123456789ab");
     }
@@ -666,7 +673,7 @@ mod tests {
         drop(tx);
 
         let spool = spooled.take(&mut output, &config);
-        let body = body(spool, Bytes::from(output), Some(rx));
+        let body = body(spool, Bytes::from(output), Some(rx), None);
         assert_eq!(body.size_hint().exact(), None);
         assert_eq!(collect(body).await, b"0123456789abcd");
     }
@@ -681,7 +688,7 @@ mod tests {
         tx.send(Ok(Bytes::from_static(b"cd"))).await.unwrap();
 
         let spool = spooled.take(&mut output, &config);
-        let mut body = body(spool, Bytes::new(), Some(rx));
+        let mut body = body(spool, Bytes::new(), Some(rx), None);
         let mut read = 0;
         while read < 102 {
             let frame = body.frame().await.unwrap().unwrap();
@@ -699,7 +706,7 @@ mod tests {
         append(&mut spooled, &mut output, &[1u8; 100], &config);
 
         let spool = spooled.take(&mut output, &config);
-        let body = body(spool, Bytes::new(), None);
+        let body = body(spool, Bytes::new(), None, None);
         assert_eq!(config.budget.in_use(), 100);
         drop(body);
         assert_eq!(settled_in_use(config.budget).await, 0);
@@ -717,7 +724,7 @@ mod tests {
 
     #[tokio::test]
     async fn body_without_a_spool_is_the_in_memory_output() {
-        let body = body(None, Bytes::from_static(b"hello"), None);
+        let body = body(None, Bytes::from_static(b"hello"), None, None);
         assert_eq!(body.size_hint().exact(), Some(5));
         assert_eq!(collect(body).await, b"hello");
     }
