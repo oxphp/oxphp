@@ -20,18 +20,95 @@ require_once __DIR__ . '/../test_helper.php';
 // ?via=filter_fclose and ?via=filter_pclose close the body from a user filter
 // on the memory stream inside it, as the reader's first read runs the filter:
 // freeing the body there would free that memory stream under the filter and
-// the reader under its own read. The close is refused with the warning
-// fclose() gives for a stream it must not close on the PHP version running
-// (ext/standard/file.c), and the reader reads the whole body.
+// the reader under its own read. ?via=filter_bare does the fclose() from a
+// filter class that does not extend php_user_filter, which
+// stream_filter_register() accepts as well. The close is refused with the
+// warning fclose() gives for a stream it must not close on the PHP version
+// running (ext/standard/file.c), and the reader reads the whole body.
+//
+// ?via=parse_on_open: opening php://input rewinds the body, which runs the
+// body's write filters, and one calls request_parse_body(), which puts a body
+// of its own in the request. The php://input stream still reads the body it
+// was opened on, and closing that body leaves it reading nothing, as above.
 
 $t = new TestCase('php_input_reader_after_body_closed', 'input');
 
 $via = (string) ($_GET['via'] ?? 'fclose');
 $t->meta('via', $via);
 
+if (!function_exists('oxphp_newest_body')) {
+    /** @return array{0: ?int, 1: mixed} the newest TEMP stream with no URI, the body */
+    function oxphp_newest_body(): array
+    {
+        $found = [null, null];
+        foreach (get_resources('stream') as $id => $res) {
+            $meta = stream_get_meta_data($res);
+            if ($meta['stream_type'] === 'TEMP' && !isset($meta['uri']) && ($found[0] === null || $id > $found[0])) {
+                $found = [$id, $res];
+            }
+        }
+        return $found;
+    }
+}
+
+if ($via === 'parse_on_open') {
+    if (!class_exists('OxphpBodyParseOnFlush', false)) {
+        final class OxphpBodyParseOnFlush extends php_user_filter
+        {
+            public static bool $armed = false;
+            public static mixed $parsed = null;
+
+            public function filter($in, $out, &$consumed, bool $closing): int
+            {
+                while ($bucket = stream_bucket_make_writeable($in)) {
+                    $consumed += $bucket->datalen;
+                    stream_bucket_append($out, $bucket);
+                }
+                if (self::$armed) {
+                    self::$armed = false;
+                    try {
+                        self::$parsed = request_parse_body();
+                    } catch (\Throwable $e) {
+                        self::$parsed = get_class($e) . ': ' . $e->getMessage();
+                    }
+                }
+                return PSFS_PASS_ON;
+            }
+        }
+    }
+    if (!in_array('oxphp.body_parse_on_flush', stream_get_filters(), true)) {
+        stream_filter_register('oxphp.body_parse_on_flush', OxphpBodyParseOnFlush::class);
+    }
+    [$bodyId, $body] = oxphp_newest_body();
+    $t->assertNotNull('the request body is reachable as a stream resource', $bodyId);
+    if ($bodyId !== null) {
+        stream_filter_append($body, 'oxphp.body_parse_on_flush', STREAM_FILTER_WRITE);
+        OxphpBodyParseOnFlush::$armed = true;
+        $reader = fopen('php://input', 'r');
+        $t->meta('parsed', is_array(OxphpBodyParseOnFlush::$parsed) ? 'array' : OxphpBodyParseOnFlush::$parsed);
+        $t->assertFalse('opening php://input ran the filter', OxphpBodyParseOnFlush::$armed);
+        $t->assertTrue('which parsed the body', is_array(OxphpBodyParseOnFlush::$parsed));
+        $t->assertTrue('and made a body of its own', oxphp_newest_body()[0] > $bodyId);
+        $t->assertSame('the reader reads the body it was opened on', fread($reader, 6), 'probe=');
+        fclose($body);
+        unset($body);
+        $fillers = [];
+        for ($i = 0; $i < 8; $i++) {
+            $filler = fopen('php://temp', 'w+');
+            fwrite($filler, 'FILLER-MARK-7f3a');
+            $fillers[] = $filler;
+        }
+        rewind($reader);
+        $rest = stream_get_contents($reader);
+        $t->meta('rest', is_string($rest) ? substr($rest, 0, 64) : $rest);
+        $t->assertSame('and nothing once that body is closed', $rest, '');
+    }
+    $t->done();
+}
+
 $reader = fopen('php://input', 'r');
 
-if ($via === 'filter_fclose' || $via === 'filter_pclose') {
+if ($via === 'filter_fclose' || $via === 'filter_pclose' || $via === 'filter_bare') {
     if (!class_exists('OxphpBodyCloseFromFilter', false)) {
         final class OxphpBodyCloseFromFilter extends php_user_filter
         {
@@ -42,6 +119,11 @@ if ($via === 'filter_fclose' || $via === 'filter_pclose') {
             public static ?string $warning = null;
 
             public function filter($in, $out, &$consumed, bool $closing): int
+            {
+                return self::run($in, $out, $consumed);
+            }
+
+            public static function run($in, $out, ?int &$consumed): int
             {
                 while ($bucket = stream_bucket_make_writeable($in)) {
                     $consumed += $bucket->datalen;
@@ -64,18 +146,23 @@ if ($via === 'filter_fclose' || $via === 'filter_pclose') {
             }
         }
     }
-    if (!in_array('oxphp.body_close_from_filter', stream_get_filters(), true)) {
-        stream_filter_register('oxphp.body_close_from_filter', OxphpBodyCloseFromFilter::class);
-    }
-    $body = null;
-    $bodyId = null;
-    foreach (get_resources('stream') as $id => $res) {
-        $meta = stream_get_meta_data($res);
-        if ($meta['stream_type'] === 'TEMP' && !isset($meta['uri']) && ($bodyId === null || $id > $bodyId)) {
-            [$bodyId, $body] = [$id, $res];
+    if (!class_exists('OxphpBodyCloseFromBareFilter', false)) {
+        final class OxphpBodyCloseFromBareFilter
+        {
+            public string $filtername = '';
+            public mixed $params = '';
+
+            public function filter($in, $out, &$consumed, bool $closing): int
+            {
+                return OxphpBodyCloseFromFilter::run($in, $out, $consumed);
+            }
         }
     }
-    unset($res);
+    if (!in_array('oxphp.body_close_from_filter', stream_get_filters(), true)) {
+        stream_filter_register('oxphp.body_close_from_filter', OxphpBodyCloseFromFilter::class);
+        stream_filter_register('oxphp.body_close_from_bare_filter', OxphpBodyCloseFromBareFilter::class);
+    }
+    [$bodyId, $body] = oxphp_newest_body();
     // php://temp makes its memory stream right after itself.
     $inner = $bodyId !== null ? (get_resources('stream')[$bodyId + 1] ?? null) : null;
     $t->assertSame(
@@ -87,7 +174,8 @@ if ($via === 'filter_fclose' || $via === 'filter_pclose') {
         $call = $via === 'filter_pclose' ? 'pclose' : 'fclose';
         OxphpBodyCloseFromFilter::$call = $call;
         OxphpBodyCloseFromFilter::$body = $body;
-        stream_filter_append($inner, 'oxphp.body_close_from_filter', STREAM_FILTER_READ);
+        $filter = $via === 'filter_bare' ? 'oxphp.body_close_from_bare_filter' : 'oxphp.body_close_from_filter';
+        stream_filter_append($inner, $filter, STREAM_FILTER_READ);
         $read = stream_get_contents($reader);
         $t->meta('result', OxphpBodyCloseFromFilter::$result);
         $t->meta('warning', OxphpBodyCloseFromFilter::$warning);

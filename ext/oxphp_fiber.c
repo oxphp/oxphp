@@ -4164,9 +4164,11 @@ static php_stream *oxphp_php_wrapper_opener(
         oxphp_adopt_request_body();
     }
     /* "Input" is php_stream_input_ops' label and unique in php-src. The body
-     * it reads through is SG()'s, which the opener has just rewound or made. */
+     * it reads through is taken from its state, not from SG(): the opener
+     * rewinds SG()'s, which flushes the body's write filters, and one of them
+     * can put another body there with request_parse_body(). */
     if (stream != NULL && stream->ops->label != NULL && strcmp(stream->ops->label, "Input") == 0) {
-        php_stream *read_body = SG(request_info).request_body;
+        php_stream *read_body = ((oxphp_php_input_state *) stream->abstract)->body;
         if (read_body != NULL && read_body->res != NULL) {
             oxphp_note_read_body(read_body);
         }

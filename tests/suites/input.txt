@@ -43,6 +43,21 @@ input/test_temp_inner_stream_fclose >> ?via=closing_pclose
 input/test_temp_inner_stream_fclose >> ?via=closing_unset
 input/test_temp_inner_stream_fclose >> ?via=unrelated
 
+# The same for php://temp and data: streams closed from other code of a filter
+# on the inner stream: filter() of a class not extending php_user_filter, a
+# filter() a Fiber has suspended, onClose() as a write frees the inner stream,
+# and onCreate() as the filter is attached — refused, while a close beside an
+# idle filter goes through.
+input/test_enclosing_stream_close_from_filter_code >> ?via=bare_fclose
+input/test_enclosing_stream_close_from_filter_code >> ?via=bare_pclose
+input/test_enclosing_stream_close_from_filter_code >> ?via=data_fclose
+input/test_enclosing_stream_close_from_filter_code >> ?via=fiber_fclose
+input/test_enclosing_stream_close_from_filter_code >> ?via=onclose_fclose
+input/test_enclosing_stream_close_from_filter_code >> ?via=oncreate_outer
+input/test_enclosing_stream_close_from_filter_code >> ?via=oncreate_self
+input/test_enclosing_stream_close_from_filter_code >> ?via=oncreate_pclose
+input/test_enclosing_stream_close_from_filter_code >> ?via=idle_filter
+
 # The request body closed from the script: php://input opened after the close
 # reads a body of its own, and one opened before reads nothing more.
 input/test_php_input_after_body_closed | POST | -H "Content-Type: application/x-www-form-urlencoded" -d "probe=closed-body" | |
@@ -51,6 +66,8 @@ input/test_php_input_reader_after_body_closed >> ?via=pclose | POST | -H "Conten
 input/test_php_input_reader_after_body_closed >> ?via=inner | POST | -H "Content-Type: application/x-www-form-urlencoded" -d "probe=closed-reader" | |
 input/test_php_input_reader_after_body_closed >> ?via=filter_fclose | POST | -H "Content-Type: application/x-www-form-urlencoded" -d "probe=closed-reader" | |
 input/test_php_input_reader_after_body_closed >> ?via=filter_pclose | POST | -H "Content-Type: application/x-www-form-urlencoded" -d "probe=closed-reader" | |
+input/test_php_input_reader_after_body_closed >> ?via=filter_bare | POST | -H "Content-Type: application/x-www-form-urlencoded" -d "probe=closed-reader" | |
+input/test_php_input_reader_after_body_closed >> ?via=parse_on_open | POST | -H "Content-Type: application/x-www-form-urlencoded" -d "probe=closed-reader" | |
 
 # The application's error handler cannot close a body request_parse_body() is
 # reading: PHP reads it on once the handler returns. One line per place it does —
