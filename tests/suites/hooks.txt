@@ -438,6 +438,8 @@ input/test_php_input_after_body_closed | POST | -H "Content-Type: application/x-
 input/test_php_input_reader_after_body_closed | POST | -H "Content-Type: application/x-www-form-urlencoded" -d "probe=closed-reader" | |
 input/test_php_input_reader_after_body_closed >> ?via=pclose | POST | -H "Content-Type: application/x-www-form-urlencoded" -d "probe=closed-reader" | |
 input/test_php_input_reader_after_body_closed >> ?via=inner | POST | -H "Content-Type: application/x-www-form-urlencoded" -d "probe=closed-reader" | |
+input/test_php_input_reader_after_body_closed >> ?via=filter_fclose | POST | -H "Content-Type: application/x-www-form-urlencoded" -d "probe=closed-reader" | |
+input/test_php_input_reader_after_body_closed >> ?via=filter_pclose | POST | -H "Content-Type: application/x-www-form-urlencoded" -d "probe=closed-reader" | |
 hooks/test_php_input_after_parked_body_closed | POST | -H "Content-Type: application/x-www-form-urlencoded" -d "probe=parked-body" | |
 # A request whose body another request closed while it was parked, and which
 # calls request_parse_body() from a filter's onClose() as it ends. Pairs, in order.
