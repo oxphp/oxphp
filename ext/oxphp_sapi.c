@@ -22,6 +22,7 @@
 #include "ext/session/php_session.h"
 #include "main/php_network.h"
 #include "main/php_variables.h"
+#include "main/php_memory_streams.h"
 /* PDO's own header, so that a claim can name the connection rather than the PHP
  * object holding it: PDO::ATTR_PERSISTENT reuses one pdo_dbh_t for every object
  * built from the same DSN, and an object address is recycled by the allocator
@@ -8124,18 +8125,21 @@ static void oxphp_request_parse_body_guard_restore(void)
  * 8.5.13). The enclosing stream then goes on using the freed one, and frees it
  * a second time when it is closed itself. So fclose() of an enclosed stream
  * closes the stream that encloses it, as the resource destructor and pclose()
- * already do: by calling fclose() with that stream, which keeps fclose()'s
- * refusal of a stream marked PHP_STREAM_FLAG_NO_FCLOSE and its return value.
- * From 8.6.0 php_stream_encloses() marks every enclosed stream so, and fclose()
- * refuses it.
+ * already do. From 8.6.0 php_stream_encloses() marks every enclosed stream
+ * PHP_STREAM_FLAG_NO_FCLOSE, and fclose() refuses it.
  *
- * A stream so marked is refused before anything is done for it, by fclose()
- * itself: a user filter's callback marks the stream it runs on
- * (ext/standard/user_filters.c), and closing the stream that encloses it would
- * free it under the running filter. pclose() refuses such a stream itself only
- * from 8.4.29 / 8.5.14 / 8.6.1 (ext/standard/file.c), after what is done below
- * for a closing body would already be done, so it is refused here on every
- * version, and so is an enclosed stream whose enclosing one is marked.
+ * Neither call frees a stream a user filter's callback runs on, by closing it
+ * or the stream that encloses it. A callback marks the stream it runs on
+ * (ext/standard/user_filters.c) — the enclosing stream too while its own close
+ * flushes it, its resource closed by then (Zend/zend_list.c
+ * zend_resource_dtor()) — and fclose() refuses a stream so marked; pclose()
+ * does only from 8.4.29 / 8.5.14 / 8.6.1 (ext/standard/file.c), after what is
+ * done below for a closing body would already be done. The mark is not put on
+ * the enclosing stream by a callback on the enclosed one, and on 8.6 every
+ * enclosed stream carries it, so such a callback is looked for on the stack —
+ * this fiber's: a callback another request is parked in is not seen. Each close
+ * is refused before anything is done for it, with fclose()'s warning for a
+ * marked stream and false, -1 from pclose().
  *
  * And the stream either call closes can be the request body, which PHP goes on
  * naming in SG(request_info).request_body and which every php://input stream
@@ -8158,6 +8162,85 @@ static void oxphp_request_parse_body_guard_restore(void)
  * through. */
 static zif_handler oxphp_orig_fclose = NULL;
 static zif_handler oxphp_orig_pclose = NULL;
+static zend_class_entry *oxphp_user_filter_ce = NULL;
+
+/* fclose()'s warning for a stream it must not close (ext/standard/file.c,
+ * 8.4.28 / 8.5.13 / 8.6.0), which pclose() gives too from 8.4.29 / 8.5.14 /
+ * 8.6.1. */
+static void oxphp_refuse_close(const php_stream *stream)
+{
+#if PHP_VERSION_ID >= 80500
+    (void) stream;
+    php_error_docref(NULL, E_WARNING, "cannot close the provided stream, as it must not be manually closed");
+#else
+    php_error_docref(NULL, E_WARNING, ZEND_LONG_FMT " is not a valid stream resource", stream->res->handle);
+#endif
+}
+
+/* The stream `stream` encloses, or NULL: php://temp keeps it in private data
+ * (main/streams/memory.c), and registers it like any other stream. */
+static const php_stream *oxphp_enclosed_stream(const php_stream *stream)
+{
+    zval *zv;
+    ZEND_HASH_FOREACH_VAL(&EG(regular_list), zv) {
+        const zend_resource *res = Z_RES_P(zv);
+        if (res->ptr != NULL && (res->type == php_file_le_stream() || res->type == php_file_le_pstream())
+            && ((const php_stream *) res->ptr)->enclosing_stream == stream) {
+            return (const php_stream *) res->ptr;
+        }
+    } ZEND_HASH_FOREACH_END();
+    return NULL;
+}
+
+/* The user filter whose method a frame runs, or NULL. */
+static const zend_object *oxphp_user_filter_of_frame(const zend_execute_data *ex)
+{
+    return Z_TYPE(ex->This) == IS_OBJECT && instanceof_function(Z_OBJCE(ex->This), oxphp_user_filter_ce)
+               ? Z_OBJ(ex->This)
+               : NULL;
+}
+
+/* A user filter holds its object in `abstract`, a filter of C code a bare
+ * pointer (main/streams/filter.c, ext/standard/user_filters.c). */
+static bool oxphp_stream_has_filter(const php_stream *stream, const zend_object *obj)
+{
+    const php_stream_filter *filter;
+    for (filter = stream->readfilters.head; filter != NULL; filter = filter->next) {
+        if (Z_TYPE(filter->abstract) == IS_OBJECT && Z_OBJ(filter->abstract) == obj) {
+            return true;
+        }
+    }
+    for (filter = stream->writefilters.head; filter != NULL; filter = filter->next) {
+        if (Z_TYPE(filter->abstract) == IS_OBJECT && Z_OBJ(filter->abstract) == obj) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Whether a callback of a user filter on the stream `stream` encloses runs on
+ * this stack. php-src encloses a stream only in php://temp. */
+static bool oxphp_enclosed_stream_filtering(const php_stream *stream)
+{
+    if (stream->ops != &php_stream_temp_ops || oxphp_user_filter_ce == NULL) {
+        return false;
+    }
+    const zend_execute_data *ex = EG(current_execute_data);
+    while (ex != NULL && oxphp_user_filter_of_frame(ex) == NULL) {
+        ex = ex->prev_execute_data;
+    }
+    const php_stream *enclosed = ex != NULL ? oxphp_enclosed_stream(stream) : NULL;
+    if (enclosed == NULL) {
+        return false;
+    }
+    for (; ex != NULL; ex = ex->prev_execute_data) {
+        const zend_object *filter = oxphp_user_filter_of_frame(ex);
+        if (filter != NULL && oxphp_stream_has_filter(enclosed, filter)) {
+            return true;
+        }
+    }
+    return false;
+}
 
 /* The open stream a one-argument call was given, or NULL. */
 static php_stream *oxphp_close_call_stream(zend_execute_data *execute_data)
@@ -8183,19 +8266,16 @@ static ZEND_NAMED_FUNCTION(oxphp_fclose_hooked)
         return;
     }
 
-    /* An enclosing stream whose resource is closed is being closed itself,
-     * and is closing this one: the call is fclose()'s own to answer. */
-    php_stream *enclosing = stream->enclosing_stream;
-    php_stream *target = enclosing != NULL && enclosing->res != NULL && enclosing->res->ptr != NULL
-                             ? enclosing
-                             : stream;
+    php_stream *target = stream->enclosing_stream != NULL ? stream->enclosing_stream : stream;
+    if ((target->flags & PHP_STREAM_FLAG_NO_FCLOSE) || oxphp_enclosed_stream_filtering(target)) {
+        oxphp_refuse_close(stream);
+        RETURN_FALSE;
+    }
     if (oxphp_body_parse_holds(target)) {
         php_error_docref(NULL, E_WARNING, "Cannot close the request body while it is being parsed");
         RETURN_FALSE;
     }
-    if (!(target->flags & PHP_STREAM_FLAG_NO_FCLOSE)) {
-        oxphp_body_closing(target);
-    }
+    oxphp_body_closing(target);
     if (target == stream) {
         oxphp_orig_fclose(INTERNAL_FUNCTION_PARAM_PASSTHRU);
         return;
@@ -8227,9 +8307,9 @@ static ZEND_NAMED_FUNCTION(oxphp_pclose_hooked)
     php_stream *stream = oxphp_close_call_stream(execute_data);
     if (stream != NULL) {
         php_stream *target = stream->enclosing_stream != NULL ? stream->enclosing_stream : stream;
-        if ((stream->flags | target->flags) & PHP_STREAM_FLAG_NO_FCLOSE) {
-            php_error_docref(NULL, E_WARNING, ZEND_LONG_FMT " is not a valid stream resource",
-                             stream->res->handle);
+        if (((stream->flags | target->flags) & PHP_STREAM_FLAG_NO_FCLOSE)
+            || oxphp_enclosed_stream_filtering(target)) {
+            oxphp_refuse_close(stream);
             RETURN_LONG(-1);
         }
         if (oxphp_body_parse_holds(target)) {
@@ -8276,6 +8356,7 @@ static void oxphp_close_hook_restore(zif_handler *orig, zif_handler hooked)
 
 static void oxphp_fclose_hook_install(void)
 {
+    oxphp_user_filter_ce = zend_hash_str_find_ptr(CG(class_table), ZEND_STRL("php_user_filter"));
     oxphp_close_hook_install(ZEND_STRL("fclose"), &oxphp_orig_fclose, oxphp_fclose_hooked);
     oxphp_close_hook_install(ZEND_STRL("pclose"), &oxphp_orig_pclose, oxphp_pclose_hooked);
 }
@@ -8284,6 +8365,7 @@ static void oxphp_fclose_hook_restore(void)
 {
     oxphp_close_hook_restore(&oxphp_orig_pclose, oxphp_pclose_hooked);
     oxphp_close_hook_restore(&oxphp_orig_fclose, oxphp_fclose_hooked);
+    oxphp_user_filter_ce = NULL;
 }
 
 /* ─── array_multisort() must not switch fibers mid-call ──
