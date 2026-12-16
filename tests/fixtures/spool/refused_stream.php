@@ -5,7 +5,9 @@
 // began and connection_status() in /tmp/refused-stream.
 $pass = 0;
 register_shutdown_function(static function () use (&$pass): void {
-    file_put_contents('/tmp/refused-stream', $pass . ' ' . connection_status());
+    // Whole or not at all, for a reader that may look while it is written.
+    file_put_contents('/tmp/refused-stream.part', $pass . ' ' . connection_status());
+    rename('/tmp/refused-stream.part', '/tmp/refused-stream');
 });
 oxphp_stream_start();
 readfile('/tmp/mid.bin');

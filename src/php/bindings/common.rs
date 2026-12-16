@@ -182,6 +182,9 @@ extern "C" {
     pub fn oxphp_bridge_set_request_time(time: f64);
     pub fn oxphp_bridge_get_request_time() -> f64;
     pub fn oxphp_bridge_is_finished() -> bool;
+    /// Whether `oxphp_finish_request()` has begun: up for every flush it
+    /// makes, those of the output buffers it closes included.
+    pub fn oxphp_bridge_is_finishing() -> bool;
     pub fn oxphp_bridge_set_finished(finished: bool);
     pub fn oxphp_bridge_is_streaming() -> bool;
     pub fn oxphp_bridge_set_stream_mode(mode: bool);

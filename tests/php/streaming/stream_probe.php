@@ -56,6 +56,16 @@ function stream_probe_fetch(string $path, int $httpVersion, ?callable $onBody = 
 }
 
 /**
+ * Writes $content to $file whole: under another name first, then renamed, so
+ * a reader waiting for the file never finds it empty.
+ */
+function stream_probe_write(string $file, string $content): void
+{
+    file_put_contents("$file.part", $content);
+    rename("$file.part", $file);
+}
+
+/**
  * Waits up to $seconds for $file to exist, parking the request between looks
  * where it can be parked. Whether it appeared.
  */
