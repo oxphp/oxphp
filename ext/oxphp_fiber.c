@@ -6277,6 +6277,22 @@ static void oxphp_fiber_late_release(oxphp_request_fiber *fiber,
 
 static void task_capture_fatal(oxphp_request_fiber *fiber);
 
+/* What a request or task leaves on the fiber it ran on about how it ended, and
+ * whether the server ended it. A fiber is reused, from the free list or by its
+ * own loop, and the next request or task it runs must start with none of it. */
+static void oxphp_fiber_reset_outcome(oxphp_request_fiber *fiber)
+{
+    fiber->completed = false;
+    fiber->handler_failed = false;
+    fiber->failure_source = NULL;
+    fiber->fatal_reported = false;
+    fiber->cancel_bailout_pending = false;
+    fiber->handler_threw = false;
+    fiber->cancelled = false;
+    fiber->cancel_delivered = OXPHP_UNWOUND_NONE;
+    fiber->drain_kill = false;
+}
+
 /* The loop every fiber runs, as the body of the fabricated callable the engine
  * starts it with. Its C stack is allocated once by zend_fiber_start and reused
  * for every request or task assigned to this fiber: after each one the loop
@@ -6672,6 +6688,9 @@ static ZEND_NAMED_FUNCTION(oxphp_fiber_loop_handler) {
             if (oxphp_engine_reported_oom()) {
                 zend_bailout();
             }
+            /* After the OOM check: a request that ran out is filed as the fatal
+             * it was, whatever drain is also pending. */
+            oxphp_bridge_settle_drain_interrupt();
         } zend_catch {
             oxphp_fiber_forget_io_names(fiber);
             fiber->handler_failed = true;
@@ -7111,14 +7130,7 @@ static ZEND_NAMED_FUNCTION(oxphp_fiber_loop_handler) {
         /* ── HANDED THE NEXT REQUEST ─────────────────────────
          * A start, not a resume: nothing was restored from php_state, and this
          * request's own prep has already run (oxphp_scheduler_start_fiber). */
-        fiber->completed = false;
-        fiber->handler_failed = false;
-        fiber->failure_source = NULL;
-        fiber->fatal_reported = false;
-        fiber->cancel_bailout_pending = false;
-        fiber->handler_threw = false;
-        fiber->cancelled = false;
-        fiber->cancel_delivered = OXPHP_UNWOUND_NONE;
+        oxphp_fiber_reset_outcome(fiber);
     }
 }
 
@@ -7171,16 +7183,8 @@ oxphp_request_fiber *oxphp_scheduler_create_fiber(
     fiber->fci = fci;
     fiber->fcc = fcc;
     oxphp_fiber_clear_suspend(fiber);
-    fiber->handler_failed = false;
-    fiber->failure_source = NULL;
-    fiber->fatal_reported = false;
-    fiber->cancel_bailout_pending = false;
-    fiber->handler_threw = false;
-    fiber->cancelled = false;
-    fiber->cancel_delivered = OXPHP_UNWOUND_NONE;
-    fiber->completed = false;
+    oxphp_fiber_reset_outcome(fiber);
     fiber->consecutive_errors = 0;
-    fiber->drain_kill = false;
     /* Capture this request's cancel cell here, in the one place both request
      * paths share: the Rust prep (setup_request_tls) installed it into the
      * bridge ctx immediately before this call — via worker_wait on the fast
@@ -7462,6 +7466,11 @@ void oxphp_fiber_save_php_state(oxphp_request_fiber *fiber) {
      * destructor an ini handler drops, must raise into no operation of this
      * request. */
     oxphp_stream_errors_park(fiber);
+
+    /* Its cancel cell leaves with it, so nothing the worker runs before the
+     * next resume — a collection, a destructor — reads this request's reason as
+     * its own. The resume puts it back from request_cancel_ptr. */
+    oxphp_bridge_set_cancel_ptr(NULL);
 
     /* ORDERING IS CRITICAL:
      * 1. Park the output buffers this request has open — before the Rust TLS
@@ -9487,6 +9496,16 @@ void oxphp_scheduler_resume_fiber(oxphp_fiber_scheduler *sched, oxphp_request_fi
     void *saved_stack_limit = EG(stack_limit);
     oxphp_fiber_install_stack_limits(fiber);
 
+    /* The hard drain's kick is one raise of the thread's interrupt, and PHP run
+     * on the scheduler's frame — the releases above — passes it on there. Raised
+     * again for every request resumed past the deadline, so none runs on with
+     * nothing to end it, until its own unwind has been reached by one. */
+    if (fiber->request_cancel_ptr != NULL
+        && fiber->cancel_delivered != OXPHP_UNWOUND_HARD
+        && oxphp_bridge_is_drain_hard()) {
+        zend_atomic_bool_store_ex(&EG(vm_interrupt), true);
+    }
+
     oxphp_exec_timer_enter(fiber);
     oxphp_fiber_enter(fiber, value);
     oxphp_exec_timer_leave(fiber);
@@ -9731,8 +9750,8 @@ void oxphp_scheduler_finalize_fiber(oxphp_fiber_scheduler *sched, oxphp_request_
  * going away on its own account does it too, instead of leaving the requests to
  * a teardown that cannot.
  *
- * Bounded, because a shutdown function may park again on the way out: the mark
- * stays set, so every pass forces such a fiber one suspend point further, and a
+ * Bounded, because a shutdown function may park again on the way out: every pass
+ * marks such a fiber again and forces it one suspend point further, and a
  * handler that parks in a loop stops holding the worker's exit open after the
  * cap. Whatever is still parked then is destroy's to unwind, as before. */
 #define OXPHP_RETIRE_MAX_PASSES 4
@@ -10926,10 +10945,12 @@ int oxphp_scheduler_tick(oxphp_fiber_scheduler *sched) {
      * is being completed or is complete, and its remaining background work is
      * ordinary. An ordinary request
      * suspended in a short await/sleep is left alone; it resumes normally and
-     * gets the whole drain window to finish with a real response. Hard phase
-     * (is_drain_hard, latched at the drain deadline): unwind EVERY suspended
-     * fiber — the broadcast vm_interrupt kick only reaches running code, so
-     * this sweep is the only thing that can end a suspended straggler.
+     * gets the whole drain window to finish with a real response. So is a
+     * stream already unwound for a cancellation, this sweep's or any other:
+     * what parks then is its shutdown functions, which end on their own.
+     * Hard phase (is_drain_hard, latched at the drain deadline): unwind EVERY
+     * suspended fiber — the broadcast vm_interrupt kick only reaches running
+     * code, so this sweep is the only thing that can end a suspended straggler.
      * For each victim: mark drain_kill and resume; the suspend point sees the
      * mark and bails uncatchably via zend_error_noreturn — a user try/catch
      * cannot swallow it, and registered shutdown functions still run. Covers
@@ -10944,10 +10965,11 @@ int oxphp_scheduler_tick(oxphp_fiber_scheduler *sched) {
         oxphp_request_fiber *fiber = sched->fibers_head;
         while (fiber) {
             oxphp_request_fiber *next = fiber->next;
-            bool open_stream = fiber->php_state.bridge_stream_mode
-                            && !fiber->php_state.bridge_finishing;
+            bool stream_to_end = fiber->php_state.bridge_stream_mode
+                            && !fiber->php_state.bridge_finishing
+                            && fiber->cancel_delivered == OXPHP_UNWOUND_NONE;
             if (!fiber->completed && fiber->suspend_reason != OXPHP_SUSPEND_NONE
-                && (drain_hard || open_stream)) {
+                && (drain_hard || stream_to_end)) {
                 oxphp_bridge_set_cancel_reason_at(fiber->request_cancel_ptr,
                                                   OXPHP_CANCEL_SHUTDOWN);
                 fiber->drain_kill = true;
@@ -11307,16 +11329,8 @@ int64_t oxphp_async_sched_spawn(void *op_array, void *static_vars,
     fiber->await_deadline_ns = 0;
     fiber->cancel_cell = (_Atomic(uint8_t) *)cancel_cell;
     fiber->request_cancel_ptr = NULL; /* task fibers carry no HTTP request cell */
-    fiber->drain_kill = false;
     oxphp_fiber_clear_suspend(fiber);
-    fiber->completed = false;
-    fiber->handler_failed = false;
-    fiber->failure_source = NULL;
-    fiber->fatal_reported = false;
-    fiber->cancel_bailout_pending = false;
-    fiber->handler_threw = false;
-    fiber->cancelled = false;
-    fiber->cancel_delivered = OXPHP_UNWOUND_NONE;
+    oxphp_fiber_reset_outcome(fiber);
     fiber->consecutive_errors = 0;
     fiber->task_args = NULL;
     fiber->task_argc = 0;

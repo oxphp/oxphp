@@ -159,21 +159,22 @@ oxphp_worker(function () {
             // unreachable
 
         case '/awaitcleanup': // stream ended by the soft drain whose shutdown
-                              // function then awaits a promise that has already
-                              // settled. The drain's mark is still set, so the
-                              // await is unwound again at its resume — after the
-                              // scheduler's poll has fetched the result for it,
-                              // and before the await takes it.
+                              // functions then park: two sleeps and an await
+                              // of a promise that has already settled. Ending
+                              // the stream is all the drain does to it before
+                              // its deadline, so the cleanup runs to its end,
+                              // and the shutdown function after it runs too.
             $p = oxphp_async(function (): string {
                 return 'settled';
             });
             register_shutdown_function(function () use ($p) {
                 error_log('awaitcleanup-start');
-                // Native wait: the task settles before the await below parks,
-                // so the next scheduler tick finds it ready.
-                usleep(300000);
-                oxphp_async_await($p);
-                error_log('awaitcleanup-done');
+                oxphp_sleep(0.2);
+                oxphp_sleep(0.2);
+                error_log('awaitcleanup-done ' . oxphp_async_await($p));
+            });
+            register_shutdown_function(function () {
+                error_log('awaitcleanup-second');
             });
             header('Content-Type: text/event-stream');
             for ($i = 0; ; $i++) {
@@ -187,14 +188,38 @@ oxphp_worker(function () {
             require __DIR__ . '/ending.php';
             return;
 
-        case '/split': // stream the soft drain ends at a write, with no error
+        case '/split': // stream that writes after the drain found it, before
+                       // the interrupt ends it with the drain's error
             require __DIR__ . '/split.php';
+            return;
+
+        case '/splitend': // stream whose last statements are writes made after
+                          // the drain found it, with nothing after them
+            require __DIR__ . '/split_end.php';
             return;
 
         case '/flood': // stream for a client that reads nothing: its flush
                        // waits for room in its queue, and the soft drain must
                        // end it there
             require __DIR__ . '/flood.php';
+            return;
+
+        case '/exitlater': // ordinary request that recycles its worker once
+                           // it is done, after a native wait the drain begins in
+            \OxPHP\Server\Worker::current()->scheduleExit();
+            usleep((int)($_GET['ms'] ?? 3000) * 1000);
+            echo 'exitlater-done';
+            return;
+
+        case '/awaitblock': // ordinary request awaiting a task that sits in a
+                            // native wait past the drain deadline
+            $ms = (int)($_GET['ms'] ?? 15000);
+            $p = oxphp_async(static function () use ($ms): string {
+                usleep($ms * 1000);
+                return 'awaitblock-done';
+            });
+            error_log('awaitblock-started');
+            echo oxphp_async_await($p);
             return;
 
         case '/short': // ordinary request: native blocking sleep, no flush

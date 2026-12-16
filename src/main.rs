@@ -290,8 +290,31 @@ fn main() -> Result<(), types::BoxError> {
     // runtime first releases every task-held clone while this thread still
     // owns one strong reference, so the executor's Drop is guaranteed to fire
     // below, on the main thread.
-    drop(runtime);
-    drop(executor);
+    //
+    // Unless the async pool left a thread behind: it still runs a task, the
+    // pool never counts itself stopped, and the waits on that task's answer
+    // poll this runtime's timer until it does (`block_on_answer`). Shut down
+    // under them, the timer panics inside a PHP callback and aborts the
+    // process; it exits below instead, with both left as they are.
+    if executor::thread_exit::left_behind() == 0 {
+        drop(runtime);
+        drop(executor);
+    }
+
+    let left_behind = executor::thread_exit::left_behind();
+    if left_behind > 0 {
+        tracing::error!(
+            threads = left_behind,
+            "Exiting with threads still running: the PHP engine was not shut down"
+        );
+        // Flush the log writer, which `_exit` would not.
+        drop(_log_guard);
+        // SAFETY: `_exit` ends the process without running anything further.
+        // That is what it is for here: returning from `main` calls `exit`,
+        // which runs the exit handlers the C libraries registered, under
+        // threads still inside PHP.
+        unsafe { libc::_exit(1) };
+    }
 
     result
 }
@@ -655,8 +678,8 @@ async fn async_main(
         // logged and counted before parking.
         let permit = match semaphore.clone().try_acquire_owned() {
             Ok(permit) => permit,
-            Err(tokio::sync::TryAcquireError::Closed) => break, // shutting down
-            Err(tokio::sync::TryAcquireError::NoPermits) => {
+            // Nothing closes the semaphore, so this is always no permits.
+            Err(_) => {
                 metrics.accept_stall_begin();
                 let parked_at = std::time::Instant::now();
                 // A line per waiting connection would make the log its own
@@ -674,31 +697,39 @@ async fn async_main(
                             .saturating_sub(parked_at.saturating_duration_since(warned_at))
                     })
                     .filter(|remaining| !remaining.is_zero());
-                let acquire = semaphore.clone().acquire_owned();
-                tokio::pin!(acquire);
-                let acquired = match suppressed_for {
-                    Some(remaining) => tokio::select! {
-                        permit = &mut acquire => Some(permit),
-                        _ = tokio::time::sleep(remaining) => None,
-                    },
-                    None => None,
-                };
-                let permit = match acquired {
-                    Some(permit) => permit,
-                    None => {
-                        tracing::warn!(
-                            max_connections = config.max_connections,
-                            "MAX_CONNECTIONS exhausted, accept loop parked until a connection closes"
-                        );
-                        last_stall_warn = Some(std::time::Instant::now());
-                        stall_warned = true;
-                        acquire.await
-                    }
+                // Raced against the signal: the permit comes free only when a
+                // connection holding one ends, which can take as long as its
+                // request does, and until the loop stops the drain has not
+                // begun and no deadline is counting.
+                let permit = tokio::select! {
+                    permit = async {
+                        let acquire = semaphore.clone().acquire_owned();
+                        tokio::pin!(acquire);
+                        let acquired = match suppressed_for {
+                            Some(remaining) => tokio::select! {
+                                permit = &mut acquire => Some(permit),
+                                _ = tokio::time::sleep(remaining) => None,
+                            },
+                            None => None,
+                        };
+                        match acquired {
+                            Some(permit) => permit,
+                            None => {
+                                tracing::warn!(
+                                    max_connections = config.max_connections,
+                                    "MAX_CONNECTIONS exhausted, accept loop parked until a connection closes"
+                                );
+                                last_stall_warn = Some(std::time::Instant::now());
+                                stall_warned = true;
+                                acquire.await
+                            }
+                        }
+                    } => permit.ok(),
+                    _ = shutdown_notify.notified() => None,
                 };
                 metrics.accept_stall_end();
-                let permit = match permit {
-                    Ok(permit) => permit,
-                    Err(_) => break, // semaphore closed — shutting down
+                let Some(permit) = permit else {
+                    break;
                 };
                 // Written where the stall ends rather than on the next accept.
                 // An overload usually subsides because the load went away, so
@@ -753,11 +784,24 @@ async fn async_main(
         });
     }
 
+    // Closed before the drain rather than with the process: left open, the
+    // kernel goes on completing handshakes into its backlog, and those clients
+    // wait unanswered for the whole drain. Closed, on Linux, what is queued
+    // there is reset and what comes after is refused. Connections already
+    // accepted have sockets of their own and are not touched.
+    drop(listener);
+
     // Graceful drain: wait for in-flight connections to finish. Two phases:
     // until the deadline, in-flight requests run undisturbed (streams were
     // already cancelled by the drain latch); at the deadline, everything
     // still running is hard-cancelled and given a short beat to unwind its
     // bailout (shutdown handlers, final bytes) before the process exits.
+    let drain_deadline =
+        tokio::time::Instant::now() + std::time::Duration::from_secs(config.drain_timeout_seconds);
+    let hard_exit = drain_deadline + std::time::Duration::from_secs(2);
+    // Also bounds what runs after the drain: a worker thread inside a blocking
+    // call at the deadline is not waited for past it (see `thread_exit`).
+    executor::thread_exit::set_deadline(hard_exit.into_std());
     let active = server.active_connections();
     let active_in_flight = oxphp::php::worker_registry::total_in_flight();
     if active + active_in_flight > 0 {
@@ -766,9 +810,6 @@ async fn async_main(
             in_flight_requests = active_in_flight,
             "Draining in-flight connections"
         );
-        let drain_deadline = tokio::time::Instant::now()
-            + std::time::Duration::from_secs(config.drain_timeout_seconds);
-        let hard_exit = drain_deadline + std::time::Duration::from_secs(2);
         let mut hard_cancelled = false;
         loop {
             let remaining = server.active_connections();

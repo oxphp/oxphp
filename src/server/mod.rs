@@ -316,13 +316,9 @@ impl Server {
             // has no handshake timeout, and a client that connects and then
             // stalls mid-handshake would otherwise pin active_connections()
             // for the whole drain window.
-            // The extra async block discards `wait_for`'s `Ref` return value —
-            // it holds a read guard that is not `Send`, and `select!` would
-            // otherwise store it in its output enum, making the whole
-            // connection future non-spawnable.
             let tls_stream = tokio::select! {
                 accepted = acceptor.accept(socket) => accepted?,
-                _ = async { drain_rx.wait_for(|&draining| draining).await.ok(); } => {
+                _ = await_drain(&mut drain_rx) => {
                     // Deliberate wind-down, not a failure: an Err here would
                     // surface as a Connection-error log line on every deploy.
                     tracing::debug!("TLS handshake abandoned: server draining");
@@ -373,12 +369,67 @@ impl Server {
         tokio::pin!(conn);
         tokio::select! {
             res = conn.as_mut() => res,
-            // async block: drop wait_for's non-Send `Ref` before yielding.
-            _ = async { drain_rx.wait_for(|&draining| draining).await.ok(); } => {
+            _ = await_drain(drain_rx) => {
                 // GOAWAY (h2) / Connection: close (h1), then finish in-flight work.
                 conn.as_mut().graceful_shutdown();
-                conn.as_mut().await
+                let res = conn.as_mut().await;
+                if res.as_ref().is_err_and(|e| is_unread_connection_cancelled(e.as_ref())) {
+                    // Deliberate wind-down, not a failure: an Err here would
+                    // surface as a Connection-error log line on every deploy.
+                    tracing::debug!("Connection closed before its first bytes were read: server draining");
+                    return Ok(());
+                }
+                res
             }
+        }
+    }
+}
+
+/// Resolves once the drain latch is set. The value `wait_for` returns holds a
+/// read guard that is not `Send`; dropped here, it is never stored in the
+/// `select!` that awaits this, which would make the whole connection future
+/// non-spawnable.
+async fn await_drain(drain_rx: &mut tokio::sync::watch::Receiver<bool>) {
+    let _ = drain_rx.wait_for(|&draining| draining).await;
+}
+
+/// Whether `err` is how a connection ends whose graceful shutdown began before
+/// its first bytes were read. `hyper_util`'s auto builder reads them to tell
+/// HTTP/1 from HTTP/2 before serving anything, and a shutdown begun during that
+/// read ends it with this error and nothing else (hyper-util 0.1.20,
+/// `server/conn/auto`). Nothing on the connection was read or answered: what
+/// the client had sent, if anything, goes unanswered with it.
+fn is_unread_connection_cancelled(err: &(dyn std::error::Error + 'static)) -> bool {
+    err.downcast_ref::<std::io::Error>()
+        .is_some_and(|io| io.kind() == std::io::ErrorKind::Interrupted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Error, ErrorKind};
+
+    fn boxed(err: Error) -> Box<dyn std::error::Error + Send + Sync> {
+        Box::new(err)
+    }
+
+    #[test]
+    fn a_version_read_cancelled_by_the_drain_is_a_wind_down() {
+        // What hyper-util's auto builder ends such a connection with.
+        let err = boxed(Error::new(ErrorKind::Interrupted, "Cancelled"));
+        assert!(is_unread_connection_cancelled(err.as_ref()));
+    }
+
+    #[test]
+    fn other_io_failures_during_a_drain_are_not() {
+        for kind in [
+            ErrorKind::ConnectionReset,
+            ErrorKind::UnexpectedEof,
+            ErrorKind::TimedOut,
+            ErrorKind::Other,
+        ] {
+            let err = boxed(Error::new(kind, "x"));
+            assert!(!is_unread_connection_cancelled(err.as_ref()), "{kind:?}");
         }
     }
 }

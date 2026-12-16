@@ -40,7 +40,7 @@ Workers scale up and down based on demand. Specify a minimum and maximum count s
 PHP_WORKERS=2:16    # start with 2, scale up to 16 under load
 ```
 
-When all current workers are busy, OxPHP spawns new workers up to the maximum. When a worker has been idle for longer than `PHP_WORKERS_IDLE_SECONDS` (default: 30 seconds), it is retired back down toward the minimum. Because the worker that finished last takes the next request, light load stays on a few workers and the rest reach that limit.
+When all current workers are busy, OxPHP spawns new workers up to the maximum, until a [graceful shutdown](../operations/graceful-shutdown.md) begins. When a worker has been idle for longer than `PHP_WORKERS_IDLE_SECONDS` (default: 30 seconds), it is retired back down toward the minimum. Because the worker that finished last takes the next request, light load stays on a few workers and the rest reach that limit.
 
 Retirement is taken at a moment when the worker has nothing in flight, so a request it is still serving always runs to its own response. The same rule sets the boundary: a worker holding a request that never ends — an open stream, a read from a peer that stops answering — never reaches such a moment, and so is not retired while it holds it.
 
@@ -176,7 +176,7 @@ OxPHP provides several guarantees to keep your application running reliably in p
 - **Automatic worker respawn** — OxPHP monitors the health of all PHP workers and replaces one that dies unexpectedly, without manual intervention. A static pool refills to its configured count, so the replacement is one-for-one; a dynamic pool refills only to its minimum, and a worker lost above that is regained by ordinary scale-up. The exception is a bug in OxPHP itself that brings down a worker, or an `oxphp_async()` pool thread, while a PHP request is open on it: that stops the whole server, because the request cannot be shut down safely, and restarting it is left to the container runtime or process supervisor.
 - **Backpressure protection** — the bounded request queue prevents overload. When the server is at capacity, new requests receive a 529 response with a `Retry-After` header rather than queueing indefinitely and causing cascading timeouts.
 - **Path traversal protection** — all URL paths are sanitized before filesystem access. Percent-encoded traversal attempts, `..` segments, and paths that escape the document root are blocked.
-- **Graceful shutdown** — on SIGTERM or SIGINT (Ctrl+C), OxPHP stops taking new connections (the listening socket stays open until the process exits — see [Graceful Shutdown](../operations/graceful-shutdown.md)) and waits for in-flight requests to complete (up to a configurable drain timeout) before exiting.
+- **Graceful shutdown** — on SIGTERM or SIGINT (Ctrl+C), OxPHP closes its listening socket, so new connections fail at once (see [Graceful Shutdown](../operations/graceful-shutdown.md)), and waits for in-flight requests to complete (up to a configurable drain timeout) before exiting.
 
 ## See Also
 

@@ -8,6 +8,7 @@ pub(crate) mod idle_clock;
 #[cfg(feature = "php")]
 pub mod sapi;
 pub mod stub;
+pub mod thread_exit;
 
 pub use crate::config::WorkerMode;
 
@@ -76,6 +77,8 @@ pub trait ScriptExecutor: Send + Sync {
     /// answered with `refused` set, or the whole budget is recorded as a wait.
     fn execute(&self, request: ScriptRequest) -> ExecuteResult;
 
+    /// The drain has begun. Called once, at its start: the executor goes on
+    /// serving through the drain, and is stopped when it is dropped.
     fn shutdown(&self);
 
     /// The drain deadline has passed: nothing that is not already running can

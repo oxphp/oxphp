@@ -76,9 +76,11 @@ impl AsyncWorkerPool {
         tracing::info!(workers = self.worker_count, "Async worker pool started");
     }
 
-    /// Signal all workers to shut down and join threads.
+    /// Signal all workers to shut down and join threads, as long as the
+    /// process's exit deadline allows (see `thread_exit`).
     pub fn shutdown(&mut self) {
         self.shutdown.store(true, Ordering::Relaxed);
+        let until = crate::executor::thread_exit::join_deadline();
         // Until the list is empty: a thread that retires adds its
         // replacement before it exits, so joining it is what makes the
         // replacement's handle visible here. The lock is not held across the
@@ -90,7 +92,7 @@ impl AsyncWorkerPool {
                 .unwrap_or_else(PoisonError::into_inner)
                 .pop();
             let Some(handle) = next else { break };
-            let _ = handle.join();
+            crate::executor::thread_exit::join(handle, until);
         }
         tracing::info!("Async worker pool shut down");
     }
