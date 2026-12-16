@@ -152,9 +152,9 @@ fn main() -> Result<(), types::BoxError> {
             dir = %spool.dir.display(),
             %error,
             buffer_bytes = spool.buffer_bytes,
-            "response spool directory is not writable: every non-streamed response \
-             larger than RESPONSE_BUFFER_BYTES will be answered with 503. Point TMPDIR \
-             at a writable directory"
+            "response spool directory is not writable: every response holding more than \
+             RESPONSE_BUFFER_BYTES before it is sent (a stream: before its first flush) \
+             will be answered with 503. Point TMPDIR at a writable directory"
         );
     }
 
