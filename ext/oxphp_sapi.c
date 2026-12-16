@@ -2085,9 +2085,15 @@ static bool oxphp_cancel_already_delivered(void)
  * sweep: mark the connection aborted (so shutdown handlers calling
  * connection_aborted()/connection_status() observe it), then unwind via
  * zend_error_noreturn — registered shutdown functions still run, a userland
- * try/catch cannot swallow it. Shared by every suspend point's resume path. */
-static ZEND_COLD ZEND_NORETURN void oxphp_fiber_drain_bail(void)
+ * try/catch cannot swallow it. Shared by every suspend point's resume path.
+ *
+ * The sweep's mark is spent on this unwind, so the shutdown functions that run
+ * next can park and come back like any other code; only another pass of the
+ * sweep ends them. `cancelled` keeps the consecutive-error breaker neutral. */
+static ZEND_COLD ZEND_NORETURN void oxphp_fiber_drain_bail(oxphp_request_fiber *self)
 {
+    self->drain_kill = false;
+    self->cancelled = true;
     PG(connection_status) |= PHP_CONNECTION_ABORTED;
     oxphp_cancel_mark_delivered();
     zend_error_noreturn(E_ERROR, "Request cancelled (shutdown)");
@@ -2210,7 +2216,7 @@ static int oxphp_fiber_sleep_us(uint64_t duration_us)
     /* --- RESUMED on timer expiry, OR force-resumed by the scheduler when the
      * task was cancelled (awaiter gave up) or the server is draining. */
     if (self->drain_kill) {
-        oxphp_fiber_drain_bail();
+        oxphp_fiber_drain_bail(self);
     }
     if (oxphp_fiber_take_cancel(self)) {
         return -1; /* cancelled */
@@ -2311,7 +2317,7 @@ static int oxphp_fiber_io_wait(struct pollfd *fds, struct oxphp_io_owner *owners
      * up) or the server is draining. */
     if (self->drain_kill && !self->curl_op.in_wait) {
         if (pending != NULL) OBJ_RELEASE(pending);
-        oxphp_fiber_drain_bail();
+        oxphp_fiber_drain_bail(self);
     }
     /* oxphp_fiber_park() returned 0, so nothing is pending now. */
     if (pending != NULL) {
@@ -10551,8 +10557,8 @@ static void oxphp_curl_guarded(const oxphp_curl_guard *g, INTERNAL_FUNCTION_PARA
     g->orig(INTERNAL_FUNCTION_PARAM_PASSTHRU);
 
     /* A drain kill oxphp_curl_park() answered as a failed wait, rather than
-     * bailing through libcurl. A call that never waited, a shutdown function's
-     * curl_setopt() say, is not one. */
+     * bailing through libcurl. A call that never waited, a curl_setopt() from
+     * a callback of the transfer being drained say, is not one. */
     bool drained = self->drain_kill && self->curl_op.cancelled;
 
     /* A bailout skips this; recovering from one clears `curl_op`, and the end of
@@ -10568,7 +10574,7 @@ static void oxphp_curl_guarded(const oxphp_curl_guard *g, INTERNAL_FUNCTION_PARA
             /* Dropped, as the kill drops it at every other wait: a fatal raised
              * with it pending would report it as uncaught, by its __toString(). */
             oxphp_discard_pending_exception();
-            oxphp_fiber_drain_bail();
+            oxphp_fiber_drain_bail(self);
         }
         /* A call further out is still inside libcurl: it fails its next wait, and
          * bails once it returns, whether it waits again or not. */
@@ -12906,7 +12912,7 @@ int oxphp_fiber_suspend_for_await(int64_t promise_id, double timeout, void *retv
     self->await_deadline_ns = 0;
     /* Drain: bail uncatchably before touching the (unsettled) promise result. */
     if (self->drain_kill) {
-        oxphp_fiber_drain_bail();
+        oxphp_fiber_drain_bail(self);
     }
     if (oxphp_fiber_take_cancel(self)) {
         return -3; /* cancelled */
@@ -12950,7 +12956,7 @@ int oxphp_fiber_suspend_for_yield(void) {
     }
     /* --- RESUMED on the next scheduler tick once the timer expires --- */
     if (self->drain_kill) {
-        oxphp_fiber_drain_bail();
+        oxphp_fiber_drain_bail(self);
     }
     if (oxphp_fiber_take_cancel(self)) {
         return -3; /* cancelled */
@@ -13979,6 +13985,21 @@ static void oxphp_zend_interrupt_handler(zend_execute_data *execute_data)
         return; /* VM checks EG(exception) on return → unwinds this fiber only */
     }
 
+    /* On a scheduler's own frame, between slices: what runs there — a
+     * collection, a destructor of what a finished request left — belongs to no
+     * request, so there is none to end. A reason read here is another
+     * request's, and so is a deadline the timer raised, which the next slice
+     * clears (oxphp_exec_timer_enter()). Unwinding would end whatever was
+     * running there and, outside the few windows that recover from a fatal,
+     * the worker with every request parked on it. A hard drain's kick spent
+     * here is raised again as each request resumes. */
+    if (oxphp_current_fiber == NULL && oxphp_schedulers_on_thread > 0) {
+        if (orig_zend_interrupt_function) {
+            orig_zend_interrupt_function(execute_data);
+        }
+        return;
+    }
+
     /* Already unwound for its cancellation: what runs now — its shutdown
      * functions — is what that unwind lets run, and the reason cell, still
      * set, is not a new cancellation. Such interrupts are passed on as when
@@ -14082,25 +14103,12 @@ static void oxphp_zend_interrupt_handler(zend_execute_data *execute_data)
          * shutdown handlers calling connection_aborted() / connection_status()
          * observe a non-zero state instead of PHP_CONNECTION_NORMAL. */
         PG(connection_status) |= PHP_CONNECTION_ABORTED;
-
-        /* A drain unwind is administrative, not a handler defect — mark it so
-         * oxphp_scheduler_finalize_fiber keeps the consecutive-error breaker
-         * neutral. The scheduler's sweep sets this itself for the fibers it
-         * force-resumes; the two paths that reach a RUNNING request cannot:
-         * the streaming flush path's self-cancel (tight flush loops the sweep
-         * never sees) and the deadline kick (broadcast vm_interrupt). Three
-         * such kills in a row would otherwise trip WORKER_MAX_CONSECUTIVE_ERRORS
-         * and error-exit the worker mid-drain, destroying the ordinary in-flight
-         * requests the drain exists to protect. */
-        if (reason == OXPHP_CANCEL_SHUTDOWN && oxphp_current_fiber != NULL) {
-            oxphp_current_fiber->drain_kill = true;
-        }
     }
 
     /* The request is ending because the server said so and not because the
      * handler failed, and the unwind below is a bailout — which is what the
      * consecutive-error breaker counts. Mark it so the breaker stays neutral,
-     * the way the drain already is above: a dependency gone slow makes every
+     * for a drain as for a deadline: a dependency gone slow makes every
      * request run into max_execution_time, and that is not a worker that needs
      * replacing. Three in a row would otherwise retire it and re-run the whole
      * bootstrap, over and over, for as long as the incident lasted.
@@ -14314,6 +14322,26 @@ static int oxphp_mark_cancelled_bailout(oxphp_cancel_reason_t reason) {
             || (oxphp_bridge_is_worker_mode()
                 && (!oxphp_bridge_is_streaming()
                     || oxphp_fiber_recovery_absorbs_writes())))) {
+        return 0;
+    }
+
+    /* A drain that has raised its interrupt for a request it has not unwound
+     * yet ends it there, at the engine's next look, with the error a stream
+     * the drain ends anywhere else gets — the one its shutdown functions read.
+     * A write made before that look goes out rather than ending the request
+     * bare, with no error at all. Only one made by script code itself, an
+     * `echo`: the engine looks at every jump and every call, so such writes
+     * run out before it does, or before the request's own code ends, where
+     * the look is made for it (oxphp_bridge_settle_drain_interrupt()). A write
+     * from inside an internal function — a readfile() of a source with no end
+     * — may never return to a look, and still ends the request here, as does
+     * one with nothing pending or once the request has been unwound. */
+    zend_execute_data *writer = EG(current_execute_data);
+    if (reason == OXPHP_CANCEL_SHUTDOWN
+        && *oxphp_cancel_delivered_slot() == OXPHP_UNWOUND_NONE
+        && zend_atomic_bool_load_ex(&EG(vm_interrupt))
+        && writer != NULL && writer->func != NULL
+        && ZEND_USER_CODE(writer->func->type)) {
         return 0;
     }
 

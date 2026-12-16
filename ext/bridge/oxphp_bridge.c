@@ -3087,8 +3087,10 @@ static inline void check_cancelled_c(void) {
      * request that called ignore_user_abort(true) writes on, and so does any
      * worker-mode request that is not streaming; a worker-mode stream, or a
      * request outside worker mode, that did not make that call is still ended
-     * here, as PHP ends it. With no callback registered the old answer
-     * stands. */
+     * here, as PHP ends it. A request a drain has raised its interrupt for
+     * writes on too, by its own `echo`, until the interrupt ends it. With no
+     * callback registered
+     * the old answer stands. */
     if (sapi_cancel_mark != NULL && sapi_cancel_mark(reason) == 0) {
         return;
     }
@@ -3334,12 +3336,39 @@ static bool oxphp_run_scripts(zend_file_handle *primary_file)
     return result;
 }
 
+/* The engine looks for a pending interrupt at a jump and as a user function
+ * starts, but not as a script returns: zend_leave_helper does not, and
+ * zend_execute() runs a script without zend_call_function(), which looks after
+ * the call it makes. In the 8.4.27 and 8.5.12 release candidates it looks only
+ * after an internal one, so a worker's request handler returns unlooked-at too;
+ * 8.4.28, 8.5.13 and 8.6.0 look after either. A drain's interrupt raised while a
+ * request's last statements were only writes — an `echo` the write path lets
+ * through for it, or one the hard kick lands on — would then first be looked at
+ * as the first shutdown function starts, and end that one and every one after
+ * it. So it is looked at here, at the end of the request's own code, as the
+ * engine would: it ends that code, and the shutdown functions run. Past the
+ * drain deadline whatever reason the request's cell holds: the hard kick ends
+ * the request under any of them (oxphp_zend_interrupt_handler()). */
+void oxphp_bridge_settle_drain_interrupt(void) {
+    if ((oxphp_bridge_get_cancel_reason() != OXPHP_CANCEL_SHUTDOWN
+         && !oxphp_bridge_is_drain_hard())
+        || !zend_atomic_bool_exchange_ex(&EG(vm_interrupt), false)) {
+        return;
+    }
+    if (zend_atomic_bool_load_ex(&EG(timed_out))) {
+        zend_timeout();
+    } else if (zend_interrupt_function) {
+        zend_interrupt_function(EG(current_execute_data));
+    }
+}
+
 /* Takes void* to avoid exposing zend_file_handle in the Rust FFI bindings.
  * Caller is responsible for passing a valid zend_file_handle pointer. */
 int oxphp_execute_script_safe(void *file_handle) {
     int result = 0;
     zend_try {
         oxphp_run_scripts((zend_file_handle *)file_handle);
+        oxphp_bridge_settle_drain_interrupt();
         result = 1;  /* success */
     } zend_catch {
         result = 0;  /* bailout occurred */
@@ -3651,24 +3680,10 @@ void oxphp_bridge_set_fiber_await(oxphp_fiber_await_fn_t fn) {
     sapi_fiber_await = fn;
 }
 
-int oxphp_bridge_fiber_await(int64_t promise_id, double timeout, void *retval) {
-    if (sapi_fiber_await != NULL) {
-        return sapi_fiber_await(promise_id, timeout, retval);
-    }
-    return 1; /* not in fiber — caller should do blocking await */
-}
-
 static oxphp_fiber_yield_fn_t sapi_fiber_yield = NULL;
 
 void oxphp_bridge_set_fiber_yield(oxphp_fiber_yield_fn_t fn) {
     sapi_fiber_yield = fn;
-}
-
-int oxphp_bridge_fiber_yield(void) {
-    if (sapi_fiber_yield != NULL) {
-        return sapi_fiber_yield();
-    }
-    return 0; /* not in fiber — caller should fall back to blocking */
 }
 
 static oxphp_fiber_sleep_fn_t sapi_fiber_sleep = NULL;
@@ -8150,9 +8165,10 @@ int oxphp_shared_wrapper_new(zval *out, uint8_t type_tag, const void *entry_ptr)
  * of a pool whose last reference one of those, a free_obj handler or a
  * promise cleanup let go of, or from a promise cleanup releasing the
  * promise's closure, so a flag that is set has one of those below it to take
- * it. Nothing between the two parks the fiber that set it: an await returns
- * from the promise cleanup that set it without waiting on anything more, and
- * a park reached after any other release is refused while the flag is up. A
+ * it. Nothing between the two parks the fiber that set it: a park whose resume
+ * bailed out goes back to its handler, an await returns from the promise
+ * cleanup that set it without waiting on anything more, and a park reached
+ * after any other release is refused while the flag is up. A
  * guarded helper called from anywhere else would leave the flag for the next
  * stub on the thread to raise in a request that never failed. One teardown is
  * called from elsewhere and does just that: the loop of an oxphp_async()
@@ -9818,6 +9834,35 @@ int oxphp_pool_park_guarded(uint64_t duration_us) {
     int rc;
     OXPHP_SHARED_RUN_GUARDED(rc, sapi_fiber_sleep(duration_us));
     return rc;
+}
+
+/* The SAPI's OXPHP_FIBER_UNWIND (oxphp_fiber.h), which the bridge does not
+ * include. */
+#define OXPHP_BRIDGE_FIBER_UNWIND (-9)
+
+/* The await and the yield, the two suspend points Rust calls into directly:
+ * what ends a request parked in one — a drain, a worker retiring — is an
+ * uncatchable bailout from inside the suspend point, with Rust frames under it.
+ * Guarded as the sleep above is, and for the same reasons; to the Rust caller
+ * the held-back bailout reads as OXPHP_FIBER_UNWIND, which every caller
+ * answers by returning to PHP without an error of its own, and the dispatch
+ * stub it returns to raises the bailout again. */
+int oxphp_bridge_fiber_await(int64_t promise_id, double timeout, void *retval) {
+    if (sapi_fiber_await == NULL) {
+        return 1; /* not in fiber — caller should do blocking await */
+    }
+    int rc;
+    OXPHP_SHARED_RUN_GUARDED(rc, sapi_fiber_await(promise_id, timeout, retval));
+    return rc == OXPHP_SHARED_INVOKE_BAILOUT ? OXPHP_BRIDGE_FIBER_UNWIND : rc;
+}
+
+int oxphp_bridge_fiber_yield(void) {
+    if (sapi_fiber_yield == NULL) {
+        return 0; /* not in fiber — caller should fall back to blocking */
+    }
+    int rc;
+    OXPHP_SHARED_RUN_GUARDED(rc, sapi_fiber_yield());
+    return rc == OXPHP_SHARED_INVOKE_BAILOUT ? OXPHP_BRIDGE_FIBER_UNWIND : rc;
 }
 
 /* ─── Shared\Pool\Handle rust_data wrapper helpers ──────────────

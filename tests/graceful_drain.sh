@@ -37,12 +37,11 @@
 # itself begins. That the replacement comes up is not asserted: the container is
 # gone within a second of the stream's end, before the monitor's next tick.
 #
-# Scenario H (a settled await in a drained stream's cleanup): the soft sweep
-# ends a stream, and its shutdown function awaits a promise that has already
-# settled. The drain's mark is still set, so the await is unwound at its resume
-# — after the scheduler's poll fetched the result for it, before the await took
-# it. The request's own promise cleanup must discard that result instead of
-# leaving it to the worker thread's exit.
+# Scenario H (a drained stream's cleanup parks): the soft sweep ends a stream,
+# and its shutdown function then sleeps twice and awaits a promise. Ending the
+# stream is all the drain does to it before its deadline: the cleanup runs to
+# its end, the next shutdown function runs, and the drain's error is raised
+# once.
 #
 # Scenario I (no idle eviction during a drain): two workers, one serving an
 # ordinary request the drain waits for, the other holding a Shared\Pool slot
@@ -76,8 +75,14 @@
 # holds do not — with display_errors off, as in production. The destructor of
 # an object a global holds runs in a worker (L), whose recovery clears the
 # engine's flag once the request's frames are given back, and not in a
-# classic process (L2). A stream the drain ends at a write, without an error,
-# is cut short all the same, in a worker (L3) and in a classic process (L4).
+# classic process (L2). A stream the drain finds at a flush and that writes
+# again before PHP next checks for an interrupt ends with the same error, in a
+# worker (L3) and in a classic process (L4). So does one whose last statements
+# are such writes, with no check before the script ends, and both of its
+# shutdown functions run, in a worker (L6) and in a classic process (L7). One
+# whose writes come from inside an internal function that never returns (L5)
+# is ended at its next write, within the soft phase, rather than writing on
+# until the process gives up on its thread.
 #
 # Scenario M (an await after the async pool has stopped): once oxphp_worker()
 # returns, the worker awaits tasks still queued behind two that keep both async
@@ -108,6 +113,34 @@
 # spares it, as it spares one past the call, so the stream ends as a complete
 # one, with what the handler held.
 #
+# Scenario Q (no new connections during a drain): the listening socket closes
+# as the drain begins, so a client that connects while a request is still being
+# drained is refused at once rather than left unanswered for the rest of the
+# drain, and the request finishes.
+#
+# Scenario R (a drain that begins with every connection permit in use): two
+# requests hold MAX_CONNECTIONS and a third connection is waiting for a permit
+# when the signal arrives, a fourth in the kernel's backlog. The drain must
+# begin at once, not once a permit comes free, and the two requests still get
+# its window; the third and the fourth connection end at once, the fourth reset.
+#
+# Scenario S (a blocking call at the drain deadline): a request is still inside
+# a call nothing interrupts when the deadline passes. The process exits about
+# three seconds after the deadline anyway, leaving the thread behind, saying so
+# and exiting with status 1, in a worker (S) and in a classic process (S2). So
+# it does when the call is in an async task a request awaited (S3), whose pool
+# thread is left behind: without a crash from the waits still on that task.
+#
+# Scenario T (a connection that sent nothing): a client connects and sends
+# nothing before the signal. The drain ends the connection, and that is not
+# logged as a connection error.
+#
+# Scenario U (a worker that recycles during a drain): one of two workers is
+# still running a request after which it recycles itself when the signal
+# arrives. The pool must not boot a replacement for a server on its way out
+# (U). With one worker and a request queued behind it (U2), the replacement is
+# booted, since nothing else is left to serve the request.
+#
 # NOT wired into run_all.sh or CI (like tests/cli_run.sh) — run manually after
 # touching the drain machinery (fiber sweep, cancel plumbing, drain latches).
 #
@@ -137,10 +170,21 @@ DRAIN_L="drain_l_$$"
 DRAIN_L2="drain_l2_$$"
 DRAIN_L3="drain_l3_$$"
 DRAIN_L4="drain_l4_$$"
+DRAIN_L6="drain_l6_$$"
+DRAIN_L7="drain_l7_$$"
+DRAIN_S3="drain_s3_$$"
+DRAIN_L5="drain_l5_$$"
 DRAIN_M="drain_m_$$"
 DRAIN_N="drain_n_$$"
 DRAIN_O="drain_o_$$"
 DRAIN_P="drain_p_$$"
+DRAIN_Q="drain_q_$$"
+DRAIN_R="drain_r_$$"
+DRAIN_S="drain_s_$$"
+DRAIN_S2="drain_s2_$$"
+DRAIN_T="drain_t_$$"
+DRAIN_U="drain_u_$$"
+DRAIN_U2="drain_u2_$$"
 # Ephemeral free port unless the caller pins one via PORT=.
 PORT="${PORT:-$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')}"
 PASS=0
@@ -151,13 +195,16 @@ ok()   { printf '  \033[32mPASS\033[0m %s\n' "$1"; PASS=$((PASS + 1)); }
 bad()  { printf '  \033[31mFAIL\033[0m %s\n' "$1"; FAIL=$((FAIL + 1)); }
 
 cleanup() {
-	docker rm -f "$DRAIN_A" "$DRAIN_B" "$DRAIN_C" "$DRAIN_D" "$DRAIN_E" "$DRAIN_F" "$DRAIN_G" "$DRAIN_H" "$DRAIN_I" "$DRAIN_J" "$DRAIN_J2" "$DRAIN_J3" "$DRAIN_K" "$DRAIN_K2" "$DRAIN_L" "$DRAIN_L2" "$DRAIN_L3" "$DRAIN_L4" "$DRAIN_M" "$DRAIN_N" "$DRAIN_O" "$DRAIN_P" >/dev/null 2>&1
+	docker rm -f "$DRAIN_A" "$DRAIN_B" "$DRAIN_C" "$DRAIN_D" "$DRAIN_E" "$DRAIN_F" "$DRAIN_G" "$DRAIN_H" "$DRAIN_I" "$DRAIN_J" "$DRAIN_J2" "$DRAIN_J3" "$DRAIN_K" "$DRAIN_K2" "$DRAIN_L" "$DRAIN_L2" "$DRAIN_L3" "$DRAIN_L4" "$DRAIN_L5" "$DRAIN_L6" "$DRAIN_L7" "$DRAIN_S3" "$DRAIN_M" "$DRAIN_N" "$DRAIN_O" "$DRAIN_P" \
+		"$DRAIN_Q" "$DRAIN_R" "$DRAIN_S" "$DRAIN_S2" "$DRAIN_T" "$DRAIN_U" "$DRAIN_U2" >/dev/null 2>&1
 	rm -rf "$TMP"
 }
 trap cleanup EXIT
 
 start_container() {
 	# start_container <name> <drain_timeout_seconds> [log_level] [php_workers] [worker_file]
+	#
+	# EXTRA_ENV, when set, is passed on to `docker run` as it is (`-e NAME=value`).
 	#
 	# `QUEUE_WAIT_TIMEOUT_MS` is raised well past any drain window on purpose:
 	# these scenarios park requests behind a handler that monopolises the
@@ -180,6 +227,7 @@ start_container() {
 		-e DRAIN_TIMEOUT_SECONDS="$2" \
 		-e QUEUE_WAIT_TIMEOUT_MS=120000 \
 		-e LOG_LEVEL="${3:-info}" \
+		${EXTRA_ENV:-} \
 		-p ${PORT}:80 \
 		-v "$FIX:/var/www/html:ro" \
 		"$IMAGE" >/dev/null || return 1
@@ -576,15 +624,8 @@ printf '%s' "$LOGS_G" | grep -q "retiring: the heap grew" \
 
 docker rm -f "$DRAIN_G" >/dev/null 2>&1
 
-# ── Scenario H: a settled await in a drained stream's cleanup ─
-# The sweep ends the stream; its shutdown function waits natively until the
-# task has settled and then awaits it. The await parks with the drain's mark
-# still set, the next tick's poll finds the promise ready and moves its result
-# out of the promise map, and the resume unwinds the await before it takes the
-# result. The request's own promise cleanup must discard it as the request ends,
-# rather than leave it to the cleanup of the whole thread. Debug level, where
-# each cleanup reports what it discarded — the request's with its fiber_id.
-if start_container "$DRAIN_H" 30 debug; then
+# ── Scenario H: a drained stream's cleanup parks ────────────
+if start_container "$DRAIN_H" 30; then
 	ok "H: container up"
 else
 	bad "H: container failed to start"; docker logs "$DRAIN_H" 2>&1 | tail -5; exit 1
@@ -604,28 +645,26 @@ docker kill -s TERM "$DRAIN_H" >/dev/null
 ELAPSED=$(wait_exit_seconds "$DRAIN_H" 25)
 
 LOGS_H="$(docker logs "$DRAIN_H" 2>&1)"
-# The premise, step by step: the drain ended the stream, its cleanup got as far
-# as the await, and the await was unwound instead of answered.
-printf '%s' "$LOGS_H" | grep -q "Request cancelled (shutdown)" \
-	&& ok "H: the drain ended the stream" \
-	|| bad "H: the stream was not ended by the drain"
-
 printf '%s' "$LOGS_H" | grep -q "awaitcleanup-start" \
-	&& ok "H: its shutdown function ran" \
+	&& ok "H: the drain ended the stream and its shutdown function ran" \
 	|| bad "H: its shutdown function never ran"
 
-printf '%s' "$LOGS_H" | grep -q "awaitcleanup-done" \
-	&& bad "H: the await returned — the drain did not unwind it at its resume" \
-	|| ok "H: the await was unwound at its resume"
+printf '%s' "$LOGS_H" | grep -q "awaitcleanup-done settled" \
+	&& ok "H: the shutdown function slept twice and took what it awaited" \
+	|| bad "H: the drain ended the shutdown function too"
 
-# The mechanism: a result is still waiting to be taken when the fiber is
-# finalised only if the poll fetched it for the unwound await, and only a
-# cleanup that discards it says so. The fiber_id tells the request's cleanup
-# from the thread's, which logs the same line without one.
-printf '%s' "$LOGS_H" | grep "Discarded async results an unwound await never took" \
-	| grep -E 'count=1|"count":1' | grep -q 'fiber_id' \
-	&& ok "H: the request's cleanup discarded the result the poll fetched" \
-	|| bad "H: the request's cleanup did not discard the result the poll fetched"
+printf '%s' "$LOGS_H" | grep -q "awaitcleanup-second" \
+	&& ok "H: the next shutdown function ran" \
+	|| bad "H: the next shutdown function did not run"
+
+CANCELLED_H=$(printf '%s' "$LOGS_H" | grep -c "Request cancelled (shutdown)")
+[ "$CANCELLED_H" = 1 ] \
+	&& ok "H: the drain's error was raised once" \
+	|| bad "H: the drain's error was raised $CANCELLED_H times"
+
+printf '%s' "$LOGS_H" | grep -q "Drain timeout reached" \
+	&& bad "H: the drain reached its deadline" \
+	|| ok "H: the drain ended before its deadline"
 
 STATUS_H=$(docker inspect -f '{{.State.ExitCode}}' "$DRAIN_H" 2>/dev/null)
 [ "$STATUS_H" = "0" ] \
@@ -880,9 +919,9 @@ else
 	bad "L2: container failed to start"; docker logs "$DRAIN_L2" 2>&1 | tail -5
 fi
 
-# ── Scenario L3: a stream the drain ends without an error ───
-# Ended at a write rather than by a fatal error, the request has not failed, so
-# only the drain having ended it can tell the server to cut its transfer short.
+# ── Scenario L3: a stream that writes after the drain found it ──
+# The write leaves the ending to the interrupt the drain raised, so the stream
+# ends with the drain's error rather than without one.
 split_scenario() {
 	# split_scenario <label> <name> <path> — the container is up
 	local label="$1" name="$2" logs started=no client rc
@@ -901,9 +940,9 @@ split_scenario() {
 	printf '%s' "$logs" | grep -q -E "Drain timeout reached|Forcing shutdown" \
 		&& bad "$label: the drain deadline ended the stream, not the soft phase" \
 		|| ok "$label: the soft phase ended the stream (exited ${ELAPSED}s after SIGTERM)"
-	printf '%s' "$logs" | grep -q "split-shutdown no error" \
-		&& ok "$label: the stream ended without an error" \
-		|| bad "$label: the stream did not end at a write: $(printf '%s' "$logs" | grep 'split-shutdown' | head -1)"
+	printf '%s' "$logs" | grep -q "split-shutdown Request cancelled (shutdown)" \
+		&& ok "$label: the stream ended with the drain's error" \
+		|| bad "$label: the stream did not end with the drain's error: $(printf '%s' "$logs" | grep 'split-shutdown' | head -1)"
 	wait "$client"
 	rc=$?
 	[ "$rc" = 18 ] \
@@ -924,6 +963,93 @@ if start_classic "$DRAIN_L4" 10; then
 	split_scenario L4 "$DRAIN_L4" /split.php
 else
 	bad "L4: container failed to start"; docker logs "$DRAIN_L4" 2>&1 | tail -5
+fi
+
+# ── Scenario L6: a stream that ends on writes after the drain found it ──
+# No interrupt check runs between those writes and the end of the script, so
+# the drain's error has to be raised there, ahead of the shutdown functions:
+# raised as the first one starts, it ends that one and skips the rest.
+split_end_scenario() {
+	# split_end_scenario <label> <name> <path> — the container is up
+	local label="$1" name="$2" logs started=no client status which
+	curl -N -s --max-time 20 "http://localhost:${PORT}$3" > "$TMP/${label}_splitend" 2>&1 &
+	client=$!
+	for _ in $(seq 1 10); do
+		docker logs "$name" 2>&1 | grep -q "splitend-started" && { started=yes; break; }
+		sleep 0.5
+	done
+	[ "$started" = yes ] \
+		&& ok "$label: the stream was running at SIGTERM" \
+		|| bad "$label: the stream never started"
+	docker kill -s TERM "$name" >/dev/null
+	ELAPSED=$(wait_exit_seconds "$name" 15)
+	logs="$(docker logs "$name" 2>&1)"
+	printf '%s' "$logs" | grep -q -E "Drain timeout reached|Forcing shutdown" \
+		&& bad "$label: the drain deadline ended the stream, not the soft phase" \
+		|| ok "$label: the soft phase ended the stream (exited ${ELAPSED}s after SIGTERM)"
+	for which in first second; do
+		printf '%s' "$logs" | grep -q "splitend-shutdown $which Request cancelled (shutdown)" \
+			&& ok "$label: its $which shutdown function ran and read the drain's error" \
+			|| bad "$label: its $which shutdown function: $(printf '%s' "$logs" | grep "splitend-shutdown $which" | head -1)"
+	done
+	wait "$client"
+	status=$(docker inspect -f '{{.State.ExitCode}}' "$name" 2>/dev/null)
+	[ "$status" = "0" ] \
+		&& ok "$label: exited with status 0" \
+		|| bad "$label: exit status $status"
+	docker rm -f "$name" >/dev/null 2>&1
+}
+
+if start_container "$DRAIN_L6" 10; then
+	ok "L6: container up"
+	split_end_scenario L6 "$DRAIN_L6" /splitend
+else
+	bad "L6: container failed to start"; docker logs "$DRAIN_L6" 2>&1 | tail -5
+fi
+
+if start_classic "$DRAIN_L7" 10; then
+	ok "L7: container up"
+	split_end_scenario L7 "$DRAIN_L7" /split_end.php
+else
+	bad "L7: container failed to start"; docker logs "$DRAIN_L7" 2>&1 | tail -5
+fi
+
+# ── Scenario L5: a stream that writes from inside an internal function ──
+# Its writes never reach an interrupt check, so the write after the flush that
+# found the drain ends the stream itself, in the soft phase.
+if start_classic "$DRAIN_L5" 10; then
+	ok "L5: container up"
+	curl -N -s --max-time 30 "http://localhost:${PORT}/pipe.php" > "$TMP/l5_pipe" 2>&1 &
+	L5_PID=$!
+	started=no
+	for _ in $(seq 1 10); do
+		docker logs "$DRAIN_L5" 2>&1 | grep -q "pipe-started" && { started=yes; break; }
+		sleep 1
+	done
+	[ "$started" = yes ] \
+		&& ok "L5: the stream was running at SIGTERM" \
+		|| bad "L5: the stream never started"
+	sleep 1
+	docker kill -s TERM "$DRAIN_L5" >/dev/null
+	ELAPSED=$(wait_exit_seconds "$DRAIN_L5" 25)
+	logs="$(docker logs "$DRAIN_L5" 2>&1)"
+	printf '%s' "$logs" | grep -q -E "Drain timeout reached|Forcing shutdown" \
+		&& bad "L5: the drain deadline ended the stream, not the soft phase" \
+		|| ok "L5: the soft phase ended the stream (exited ${ELAPSED}s after SIGTERM)"
+	printf '%s' "$logs" | grep -q "pipe-shutdown" \
+		&& ok "L5: its shutdown function ran" \
+		|| bad "L5: its shutdown function did not run"
+	wait "$L5_PID"
+	rc=$?
+	[ "$rc" = 18 ] \
+		&& ok "L5: its client was told the stream was cut short" \
+		|| bad "L5: curl exit code of the stream: $rc (want 18)"
+	status=$(docker inspect -f '{{.State.ExitCode}}' "$DRAIN_L5" 2>/dev/null)
+	[ "$status" = "0" ] \
+		&& ok "L5: exited with status 0" \
+		|| bad "L5: exit status $status"
+else
+	bad "L5: container failed to start"; docker logs "$DRAIN_L5" 2>&1 | tail -5
 fi
 
 # ── Scenario M: an await after the async pool has stopped ───
@@ -1036,6 +1162,277 @@ else
 	bad "P: container failed to start"; docker logs "$DRAIN_P" 2>&1 | tail -5
 fi
 docker rm -f "$DRAIN_P" >/dev/null 2>&1
+
+echo
+# ── Scenario Q: new connections during a drain are refused ──
+if start_container "$DRAIN_Q" 10; then
+	ok "Q: container up"
+	curl -fsS --max-time 20 "http://localhost:${PORT}/short?ms=4000" > "$TMP/q_short" 2>&1 &
+	Q_PID=$!
+	sleep 1
+	docker kill -s TERM "$DRAIN_Q" >/dev/null
+	sleep 1
+	# From inside the container: on the host, Docker's port forwarding takes
+	# the connection itself, whatever the server does.
+	docker exec "$DRAIN_Q" curl -s -o /dev/null --max-time 3 "http://127.0.0.1/"
+	RC=$?
+	# Through the forwarding, which answers the handshake: what the client
+	# sees there is only that it is not left waiting.
+	curl -s -o /dev/null --max-time 3 "http://localhost:${PORT}/"
+	HOST_RC=$?
+	ELAPSED=$(wait_exit_seconds "$DRAIN_Q" 20)
+	logs="$(docker logs "$DRAIN_Q" 2>&1)"
+	printf '%s' "$logs" | grep -q "Draining in-flight connections" \
+		&& ok "Q: the drain was under way" \
+		|| bad "Q: the drain never began"
+	[ "$RC" = 7 ] \
+		&& ok "Q: a connection made during the drain was refused" \
+		|| bad "Q: curl exit code of a connection made during the drain: $RC (want 7)"
+	[ "$HOST_RC" != 0 ] && [ "$HOST_RC" != 28 ] \
+		&& ok "Q: through the port forwarding it failed at once (curl $HOST_RC)" \
+		|| bad "Q: through the port forwarding: curl exit $HOST_RC (want a failure, not 28)"
+	wait "$Q_PID"
+	grep -q "short-done" "$TMP/q_short" \
+		&& ok "Q: the request in flight at the signal finished" \
+		|| bad "Q: the request in flight was lost (got: $(head -c 60 "$TMP/q_short"))"
+	status=$(docker inspect -f '{{.State.ExitCode}}' "$DRAIN_Q" 2>/dev/null)
+	[ "$status" = "0" ] \
+		&& ok "Q: exited with status 0, ${ELAPSED}s after SIGTERM" \
+		|| bad "Q: exit status $status"
+else
+	bad "Q: container failed to start"; docker logs "$DRAIN_Q" 2>&1 | tail -5
+fi
+docker rm -f "$DRAIN_Q" >/dev/null 2>&1
+
+# ── Scenario R: a drain that begins with every permit in use ──
+if EXTRA_ENV="-e MAX_CONNECTIONS=2" start_container "$DRAIN_R" 30; then
+	ok "R: container up"
+	curl -fsS --max-time 30 "http://localhost:${PORT}/pause?s=6" > "$TMP/r_1" 2>&1 &
+	P1_PID=$!
+	curl -fsS --max-time 30 "http://localhost:${PORT}/pause?s=6" > "$TMP/r_2" 2>&1 &
+	P2_PID=$!
+	sleep 1
+	# The accept loop takes the third connection and waits for a permit.
+	curl -s --max-time 30 "http://localhost:${PORT}/" > /dev/null 2>&1 &
+	P3_PID=$!
+	parked=no
+	for _ in $(seq 1 10); do
+		docker logs "$DRAIN_R" 2>&1 | grep -q "accept loop parked" && { parked=yes; break; }
+		sleep 0.5
+	done
+	[ "$parked" = yes ] \
+		&& ok "R: the accept loop was waiting for a permit at SIGTERM" \
+		|| bad "R: the accept loop never waited for a permit"
+	# Inside the container, past Docker's port forwarding: nothing accepts it,
+	# so it waits in the backlog of the listening socket.
+	docker exec "$DRAIN_R" sh -c 'curl -s -o /dev/null --max-time 20 http://127.0.0.1/; echo "exit=$?"' > "$TMP/r_4" 2>&1 &
+	P4_PID=$!
+	sleep 1
+	docker kill -s TERM "$DRAIN_R" >/dev/null
+	sleep 2
+	docker logs "$DRAIN_R" 2>&1 | grep -q "Draining in-flight connections" \
+		&& ok "R: the drain began while every permit was in use" \
+		|| bad "R: no drain 2s after SIGTERM: the accept loop was still waiting for a permit"
+	! kill -0 "$P3_PID" 2>/dev/null \
+		&& ok "R: the connection waiting for a permit ended at once" \
+		|| bad "R: the connection waiting for a permit still open 2s after SIGTERM"
+	grep -q "exit=56" "$TMP/r_4" \
+		&& ok "R: the connection in the backlog was reset" \
+		|| bad "R: the connection in the backlog: $(cat "$TMP/r_4") (want exit=56 within 2s)"
+	ELAPSED=$(wait_exit_seconds "$DRAIN_R" 30)
+	wait "$P1_PID"
+	wait "$P2_PID"
+	wait "$P3_PID"
+	wait "$P4_PID"
+	grep -q "pause-done" "$TMP/r_1" && grep -q "pause-done" "$TMP/r_2" \
+		&& ok "R: both requests holding the permits finished" \
+		|| bad "R: a request holding a permit was lost (got: $(head -c 40 "$TMP/r_1") / $(head -c 40 "$TMP/r_2"))"
+	status=$(docker inspect -f '{{.State.ExitCode}}' "$DRAIN_R" 2>/dev/null)
+	[ "$status" = "0" ] \
+		&& ok "R: exited with status 0, ${ELAPSED}s after SIGTERM" \
+		|| bad "R: exit status $status"
+else
+	bad "R: container failed to start"; docker logs "$DRAIN_R" 2>&1 | tail -5
+fi
+docker rm -f "$DRAIN_R" >/dev/null 2>&1
+
+# ── Scenario S: a blocking call at the drain deadline ────────
+blocking_scenario() {
+	# blocking_scenario <label> <name> <path> — the container is up, with a
+	# 2s drain window
+	local label="$1" name="$2" logs status
+	curl -s --max-time 30 "http://localhost:${PORT}$3" > /dev/null 2>&1 &
+	sleep 1
+	docker kill -s TERM "$name" >/dev/null
+	ELAPSED=$(wait_exit_seconds "$name" 30)
+	logs="$(docker logs "$name" 2>&1)"
+	status=$(docker inspect -f '{{if .State.Running}}still running{{else}}{{.State.ExitCode}}{{end}}' "$name" 2>/dev/null)
+	printf '%s' "$logs" | grep -q "Forcing shutdown" \
+		&& ok "$label: the request was still in its call when the drain gave up on it" \
+		|| bad "$label: no forced shutdown: the premise did not hold"
+	# Deadline 2s, then 2s to unwind and 1s for the threads to stop; the call
+	# itself runs for 14s more.
+	[ "$ELAPSED" -le 7 ] \
+		&& ok "$label: exited ${ELAPSED}s after SIGTERM, with the call still running" \
+		|| bad "$label: exit took ${ELAPSED}s: the blocking call held the process"
+	printf '%s' "$logs" | grep -q "Thread still running at the exit deadline" \
+		&& ok "$label: the thread left behind was logged" \
+		|| bad "$label: no log line for the thread left behind"
+	printf '%s' "$logs" | grep -Eq 'zend_mm_heap corrupted|\[CRASH\]|panicked' \
+		&& bad "$label: the exit crashed: $(printf '%s' "$logs" | grep -E 'zend_mm_heap corrupted|\[CRASH\]|panicked' | head -1)" \
+		|| ok "$label: no crash in the log"
+	[ "$status" = "1" ] \
+		&& ok "$label: exited with status 1" \
+		|| bad "$label: exit status $status (want 1)"
+	docker rm -f "$name" >/dev/null 2>&1
+}
+
+if start_container "$DRAIN_S" 2; then
+	ok "S: container up"
+	blocking_scenario S "$DRAIN_S" "/short?ms=15000"
+else
+	bad "S: container failed to start"; docker logs "$DRAIN_S" 2>&1 | tail -5
+fi
+docker rm -f "$DRAIN_S" >/dev/null 2>&1
+
+if start_classic "$DRAIN_S2" 2; then
+	ok "S2: container up"
+	blocking_scenario S2 "$DRAIN_S2" "/block.php?ms=15000"
+else
+	bad "S2: container failed to start"; docker logs "$DRAIN_S2" 2>&1 | tail -5
+fi
+docker rm -f "$DRAIN_S2" >/dev/null 2>&1
+
+# ── Scenario Q3: a task in a blocking call at the drain deadline ──
+# An ordinary request awaits a task that sits in usleep() past the deadline.
+# The deadline ends the request, and its end leaves the cancelled task to be
+# waited for; the pool thread running it is still in the call when the pool
+# is joined, and is left behind. The waits on that task poll the runtime's
+# timer until the pool has stopped, so the runtime has to stay up under them:
+# shut down, the timer panics inside a PHP callback and aborts the process.
+if start_container "$DRAIN_S3" 2; then
+	ok "S3: container up"
+	curl -s --max-time 30 "http://localhost:${PORT}/awaitblock?ms=15000" > /dev/null 2>&1 &
+	started=no
+	for _ in $(seq 1 10); do
+		docker logs "$DRAIN_S3" 2>&1 | grep -q "awaitblock-started" && { started=yes; break; }
+		sleep 0.5
+	done
+	[ "$started" = yes ] \
+		&& ok "S3: the request was awaiting the task at SIGTERM" \
+		|| bad "S3: the request never started"
+	docker kill -s TERM "$DRAIN_S3" >/dev/null
+	ELAPSED=$(wait_exit_seconds "$DRAIN_S3" 30)
+	logs="$(docker logs "$DRAIN_S3" 2>&1)"
+	status=$(docker inspect -f '{{if .State.Running}}still running{{else}}{{.State.ExitCode}}{{end}}' "$DRAIN_S3" 2>/dev/null)
+	printf '%s' "$logs" | grep "Thread still running at the exit deadline" | grep -q "async-worker" \
+		&& ok "S3: the pool thread in the call was left behind" \
+		|| bad "S3: no async pool thread was left behind: the premise did not hold"
+	printf '%s' "$logs" | grep -Eq 'panicked|being shutdown|zend_mm_heap corrupted|\[CRASH\]' \
+		&& bad "S3: the exit crashed: $(printf '%s' "$logs" | grep -E 'panicked|being shutdown|zend_mm_heap corrupted|\[CRASH\]' | head -1)" \
+		|| ok "S3: no crash in the log"
+	[ "$status" = "1" ] \
+		&& ok "S3: exited with status 1" \
+		|| bad "S3: exit status $status (want 1)"
+	[ "$ELAPSED" -le 7 ] \
+		&& ok "S3: exited ${ELAPSED}s after SIGTERM, with the task still in its call" \
+		|| bad "S3: exit took ${ELAPSED}s"
+else
+	bad "S3: container failed to start"; docker logs "$DRAIN_S3" 2>&1 | tail -5
+fi
+docker rm -f "$DRAIN_S3" >/dev/null 2>&1
+
+# ── Scenario T: a connection that sent nothing ───────────────
+if start_container "$DRAIN_T" 10; then
+	ok "T: container up"
+	# From inside the container, for the reason Scenario Q gives.
+	docker exec -d "$DRAIN_T" sh -c 'sleep 30 | nc 127.0.0.1 80'
+	sleep 1
+	docker kill -s TERM "$DRAIN_T" >/dev/null
+	ELAPSED=$(wait_exit_seconds "$DRAIN_T" 20)
+	logs="$(docker logs "$DRAIN_T" 2>&1)"
+	printf '%s' "$logs" | grep "Draining in-flight connections" \
+		| grep -Eq 'active_connections=1|"active_connections":1' \
+		&& ok "T: the silent connection was open when the drain began" \
+		|| bad "T: no silent connection at the drain: the premise did not hold"
+	printf '%s' "$logs" | grep -q "Connection error" \
+		&& bad "T: the drain's end of the connection was logged as an error: $(printf '%s' "$logs" | grep "Connection error" | head -1)" \
+		|| ok "T: the drain's end of the connection was not logged as an error"
+	status=$(docker inspect -f '{{.State.ExitCode}}' "$DRAIN_T" 2>/dev/null)
+	[ "$status" = "0" ] \
+		&& ok "T: exited with status 0, ${ELAPSED}s after SIGTERM" \
+		|| bad "T: exit status $status"
+else
+	bad "T: container failed to start"; docker logs "$DRAIN_T" 2>&1 | tail -5
+fi
+docker rm -f "$DRAIN_T" >/dev/null 2>&1
+
+# ── Scenario U: a worker that recycles during a drain ────────
+if start_container "$DRAIN_U" 30 info 2; then
+	ok "U: container up"
+	curl -fsS --max-time 20 "http://localhost:${PORT}/exitlater?ms=3000" > "$TMP/u_exit" 2>&1 &
+	S1_PID=$!
+	sleep 0.5
+	# On the other worker, so that the drain lasts past the recycle.
+	curl -fsS --max-time 20 "http://localhost:${PORT}/pause?s=5" > "$TMP/u_pause" 2>&1 &
+	S2_PID=$!
+	sleep 0.5
+	docker kill -s TERM "$DRAIN_U" >/dev/null
+	ELAPSED=$(wait_exit_seconds "$DRAIN_U" 25)
+	wait "$S1_PID"
+	wait "$S2_PID"
+	logs="$(docker logs "$DRAIN_U" 2>&1)"
+	grep -q "exitlater-done" "$TMP/u_exit" && grep -q "pause-done" "$TMP/u_pause" \
+		&& ok "U: both requests finished" \
+		|| bad "U: a request was lost (got: $(head -c 40 "$TMP/u_exit") / $(head -c 40 "$TMP/u_pause"))"
+	printf '%s' "$logs" | grep -q "Recycled workers detected" \
+		&& ok "U: the worker recycled during the drain" \
+		|| bad "U: the worker did not recycle: the premise did not hold"
+	BOOTS=$(printf '%s' "$logs" | grep -c "Worker mode thread started")
+	[ "$BOOTS" = 2 ] \
+		&& ok "U: no replacement was booted during the drain" \
+		|| bad "U: $BOOTS workers booted (want the first 2 only)"
+	status=$(docker inspect -f '{{.State.ExitCode}}' "$DRAIN_U" 2>/dev/null)
+	[ "$status" = "0" ] \
+		&& ok "U: exited with status 0, ${ELAPSED}s after SIGTERM" \
+		|| bad "U: exit status $status"
+else
+	bad "U: container failed to start"; docker logs "$DRAIN_U" 2>&1 | tail -5
+fi
+docker rm -f "$DRAIN_U" >/dev/null 2>&1
+
+if start_container "$DRAIN_U2" 30 info 1; then
+	ok "U2: container up"
+	curl -fsS --max-time 20 "http://localhost:${PORT}/exitlater?ms=3000" > "$TMP/u2_exit" 2>&1 &
+	S1_PID=$!
+	sleep 0.5
+	# Queued behind the request whose worker recycles after it.
+	curl -fsS --max-time 20 "http://localhost:${PORT}/" > "$TMP/u2_queued" 2>&1 &
+	S2_PID=$!
+	sleep 0.5
+	docker kill -s TERM "$DRAIN_U2" >/dev/null
+	ELAPSED=$(wait_exit_seconds "$DRAIN_U2" 25)
+	wait "$S1_PID"
+	wait "$S2_PID"
+	logs="$(docker logs "$DRAIN_U2" 2>&1)"
+	grep -q "exitlater-done" "$TMP/u2_exit" \
+		&& ok "U2: the request whose worker recycled finished" \
+		|| bad "U2: the request whose worker recycled was lost (got: $(head -c 40 "$TMP/u2_exit"))"
+	[ "$(cat "$TMP/u2_queued")" = ok ] \
+		&& ok "U2: the queued request was served" \
+		|| bad "U2: the queued request was not served (got: $(head -c 40 "$TMP/u2_queued"))"
+	BOOTS=$(printf '%s' "$logs" | grep -c "Worker mode thread started")
+	[ "$BOOTS" = 2 ] \
+		&& ok "U2: one replacement was booted, the pool having none left" \
+		|| bad "U2: $BOOTS workers booted (want 2)"
+	status=$(docker inspect -f '{{.State.ExitCode}}' "$DRAIN_U2" 2>/dev/null)
+	[ "$status" = "0" ] \
+		&& ok "U2: exited with status 0, ${ELAPSED}s after SIGTERM" \
+		|| bad "U2: exit status $status"
+else
+	bad "U2: container failed to start"; docker logs "$DRAIN_U2" 2>&1 | tail -5
+fi
+docker rm -f "$DRAIN_U2" >/dev/null 2>&1
 
 echo
 echo "== result: $PASS passed, $FAIL failed =="

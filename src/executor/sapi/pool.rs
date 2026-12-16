@@ -238,11 +238,27 @@ pub(super) fn reap_finished(
 /// exit replaces only the workers that recycled; one that died waits for the
 /// tick, or a worker whose bootstrap always fails would be restarted as fast as
 /// it can fail.
-fn to_respawn(short: usize, recycled: usize, woke_on_exit: bool) -> usize {
-    if woke_on_exit {
+///
+/// Once the drain has begun, one worker is booted, and only into a pool with
+/// none left `alive`: a boot then runs the application's bootstrap for a
+/// server on its way out, and the workers still up serve what is queued. With
+/// none up, what is queued would wait out the drain unserved.
+fn to_respawn(
+    short: usize,
+    recycled: usize,
+    woke_on_exit: bool,
+    alive: usize,
+    draining: bool,
+) -> usize {
+    let wanted = if woke_on_exit {
         short.min(recycled)
     } else {
         short
+    };
+    match (draining, alive) {
+        (false, _) => wanted,
+        (true, 0) => wanted.min(1),
+        (true, _) => 0,
     }
 }
 
@@ -356,11 +372,13 @@ pub(super) fn seed_metrics(metrics: &Metrics, mode: &WorkerMode, initial_count: 
 }
 
 /// Health monitor for static mode: detects dead workers and respawns to target count.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_worker_monitor(
     workers: Arc<Mutex<Vec<ManagedWorker>>>,
     request_rx: crate::executor::handoff::Receiver<WorkerRequest>,
     target: usize,
     global_shutdown: Arc<AtomicBool>,
+    draining: Arc<AtomicBool>,
     metrics: Arc<Metrics>,
     strategy: Arc<SpawnStrategy>,
     worker_exit: Arc<Notify>,
@@ -402,7 +420,13 @@ pub(super) async fn run_worker_monitor(
 
         // Compute how many to spawn, then drop the Mutex — pthread_create
         // (~10-50μs per thread) must not run under the lock.
-        let to_spawn = to_respawn(target.saturating_sub(guard.len()), recycled, woke_on_exit);
+        let to_spawn = to_respawn(
+            target.saturating_sub(guard.len()),
+            recycled,
+            woke_on_exit,
+            guard.len(),
+            draining.load(Ordering::Relaxed),
+        );
         drop(guard);
 
         let mut new = Vec::with_capacity(to_spawn);
@@ -447,6 +471,7 @@ pub(super) async fn run_scale_manager(
     max: usize,
     idle_timeout_seconds: u64,
     global_shutdown: Arc<AtomicBool>,
+    draining: Arc<AtomicBool>,
     metrics: Arc<Metrics>,
     strategy: Arc<SpawnStrategy>,
     worker_exit: Arc<Notify>,
@@ -493,6 +518,8 @@ pub(super) async fn run_scale_manager(
             min.saturating_sub(workers_guard.len()),
             recycled,
             woke_on_exit,
+            workers_guard.len(),
+            draining.load(Ordering::Relaxed),
         );
         drop(workers_guard);
 
@@ -531,8 +558,13 @@ pub(super) async fn run_scale_manager(
             .filter(|w| w.last_active.idle_ms(now) > 200)
             .count();
 
-        let needs_scale_up =
-            idle_count == 0 && total < max && last_scale_up.elapsed() >= Duration::from_millis(500);
+        // Not once draining, by the rule a replacement follows (`to_respawn`):
+        // the pool still has workers, and one booted now is one more for the
+        // stop to wait on.
+        let needs_scale_up = idle_count == 0
+            && total < max
+            && last_scale_up.elapsed() >= Duration::from_millis(500)
+            && !draining.load(Ordering::Relaxed);
 
         if needs_scale_up {
             // Prepare Arcs inside the lock, then drop it before spawning the OS thread —
@@ -591,9 +623,13 @@ pub(super) async fn run_scale_manager(
                 // retired, not one it still owns: the id went back to the free
                 // list above, so by the time this prints a replacement may
                 // already be serving under it.
+                // Bounded once the server stops: the runtime's shutdown waits
+                // for this task, and a retired thread still serving a request
+                // would otherwise hold the exit for as long as it runs.
                 tokio::task::spawn_blocking(move || {
-                    let _ = worker.handle.join();
-                    tracing::info!(retired_id, "Scale-down: retired worker thread stopped");
+                    if crate::executor::thread_exit::join(worker.handle, None) {
+                        tracing::info!(retired_id, "Scale-down: retired worker thread stopped");
+                    }
                 });
                 total -= 1;
                 last_scale_down = Instant::now();
@@ -667,9 +703,42 @@ mod tests {
 
     #[test]
     fn a_pass_woken_by_an_exit_replaces_only_recycled_workers() {
-        assert_eq!(to_respawn(3, 1, true), 1, "the recycled one is replaced");
-        assert_eq!(to_respawn(3, 0, true), 0, "a death waits for the tick");
-        assert_eq!(to_respawn(3, 1, false), 3, "a tick refills the pool");
-        assert_eq!(to_respawn(0, 2, true), 0, "never past the shortfall");
+        assert_eq!(
+            to_respawn(3, 1, true, 0, false),
+            1,
+            "the recycled one is replaced"
+        );
+        assert_eq!(
+            to_respawn(3, 0, true, 0, false),
+            0,
+            "a death waits for the tick"
+        );
+        assert_eq!(
+            to_respawn(3, 1, false, 0, false),
+            3,
+            "a tick refills the pool"
+        );
+        assert_eq!(
+            to_respawn(0, 2, true, 2, false),
+            0,
+            "never past the shortfall"
+        );
+    }
+
+    #[test]
+    fn a_drain_boots_one_worker_and_only_into_an_empty_pool() {
+        assert_eq!(
+            to_respawn(1, 1, true, 1, true),
+            0,
+            "a worker still up serves the queue"
+        );
+        assert_eq!(to_respawn(1, 0, false, 1, true), 0, "on the tick as well");
+        assert_eq!(to_respawn(3, 3, true, 0, true), 1, "an empty pool gets one");
+        assert_eq!(to_respawn(3, 0, false, 0, true), 1, "on the tick as well");
+        assert_eq!(
+            to_respawn(3, 0, true, 0, true),
+            0,
+            "a death still waits for the tick"
+        );
     }
 }

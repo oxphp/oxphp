@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::executor::handoff::{self, TrySendError};
 use bytes::Bytes;
@@ -283,6 +283,9 @@ pub struct SapiExecutor {
     /// Woken by every worker thread that ends; see [`pool::ExitSignal`].
     worker_exit: Arc<tokio::sync::Notify>,
     global_shutdown: Arc<AtomicBool>,
+    /// Set once the drain begins; read by the pool's monitor, which then
+    /// stops replacing workers that end while others are still up.
+    draining: Arc<AtomicBool>,
     metrics: Arc<Metrics>,
     idle_timeout_seconds: u64,
 }
@@ -354,6 +357,7 @@ impl SapiExecutor {
             strategy,
             worker_exit,
             global_shutdown: Arc::new(AtomicBool::new(false)),
+            draining: Arc::new(AtomicBool::new(false)),
             metrics,
             idle_timeout_seconds,
         }
@@ -583,7 +587,8 @@ impl ScriptExecutor for SapiExecutor {
     }
 
     fn shutdown(&self) {
-        // No-op: cleanup handled in Drop
+        // The workers keep serving through the drain; they are stopped in Drop.
+        self.draining.store(true, Ordering::Relaxed);
     }
 
     /// Whether any worker thread is still running.
@@ -637,6 +642,7 @@ impl ScriptExecutor for SapiExecutor {
         let workers = Arc::clone(&self.workers);
         let request_rx = self.request_rx.clone();
         let global_shutdown = Arc::clone(&self.global_shutdown);
+        let draining = Arc::clone(&self.draining);
         let metrics = Arc::clone(&self.metrics);
         let strategy = Arc::clone(&self.strategy);
         let worker_exit = Arc::clone(&self.worker_exit);
@@ -663,6 +669,7 @@ impl ScriptExecutor for SapiExecutor {
                         request_rx,
                         target,
                         global_shutdown,
+                        draining,
                         metrics,
                         strategy,
                         worker_exit,
@@ -683,6 +690,7 @@ impl ScriptExecutor for SapiExecutor {
                         max,
                         idle_timeout_seconds,
                         global_shutdown,
+                        draining,
                         metrics,
                         strategy,
                         worker_exit,
@@ -774,15 +782,33 @@ impl Drop for SapiExecutor {
         // 3. Drop sender to close channel — workers will exit their recv loop
         self.request_tx.take();
 
-        // 4. Signal each worker to shut down and join
-        if let Ok(mut workers) = self.workers.lock() {
-            for worker in workers.drain(..) {
-                worker.shutdown.store(true, Ordering::Relaxed);
-                let _ = worker.handle.join();
-            }
+        // 4. Signal each worker to shut down and join it. Through a poisoned
+        //    lock: the list is intact whatever panicked while holding it, and
+        //    skipping the joins would take the engine down under live workers.
+        let workers: Vec<ManagedWorker> = self
+            .workers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain(..)
+            .collect();
+        for worker in &workers {
+            worker.shutdown.store(true, Ordering::Relaxed);
+        }
+        let until = crate::executor::thread_exit::join_deadline();
+        for worker in workers {
+            crate::executor::thread_exit::join(worker.handle, until);
         }
 
-        // 5. PHP shutdown after all workers are done
+        // 5. PHP shutdown after all workers are done. Not with a thread left
+        //    running, in this pool or any other: the engine would be torn
+        //    down under it, and the process is about to exit without it.
+        if crate::executor::thread_exit::left_behind() > 0 {
+            return;
+        }
+        // SAFETY: this pool's workers were joined above, and those it retired
+        // and the async pool's by the time the runtime was dropped, none left
+        // behind; and `main` drops the executor on the thread that started the
+        // engine.
         unsafe {
             bindings::php_module_shutdown();
             bindings::sapi_shutdown();
@@ -819,6 +845,7 @@ mod tests {
             }),
             worker_exit: Arc::new(tokio::sync::Notify::new()),
             global_shutdown: Arc::new(AtomicBool::new(false)),
+            draining: Arc::new(AtomicBool::new(false)),
             metrics: Arc::new(Metrics::new()),
             idle_timeout_seconds: 30,
         })

@@ -22,24 +22,22 @@ Both signals trigger the same shutdown sequence. Only the first signal is needed
 
 When a shutdown signal is received, OxPHP follows this sequence:
 
-1. **Stop taking new connections** — the server stops accepting connections on the main port, but the listening socket itself stays open until the process exits. A client that connects during the drain therefore completes the TCP handshake and is never answered: it waits until its own timeout, or until the process exits and resets the connection; only connections made after the exit are refused outright. Take the instance out of rotation before the signal reaches it — see [Kubernetes](#kubernetes). PHP workers continue running to process in-flight requests.
+1. **Stop taking new connections** — the server stops accepting connections on the main port and closes its listening socket, so a client that connects after the signal fails at once instead of waiting unanswered: on Linux a connection attempt is refused, and one the kernel had already completed but the server had not yet taken is reset. This holds when every connection `MAX_CONNECTIONS` allows is in use, too: a connection the server had taken while it waited for one to come free is closed unanswered. Take the instance out of rotation before the signal reaches it, so that clients do not see those failures — see [Kubernetes](#kubernetes). PHP workers continue running to process in-flight requests.
 2. **Wind down live connections** — HTTP/2 clients receive a `GOAWAY` frame and idle HTTP/1.1 keep-alive connections are closed, so clients move to a healthy instance instead of multiplexing new requests into the dying one. Open streams are ended promptly — any response that has started flushing chunked output counts, finite downloads as well as SSE, including one whose flush is waiting for a slow client to make room. Each ends, as a rule, with the fatal error `Request cancelled (shutdown)`, so its shutdown functions run but its `finally` blocks do not, and, with `display_errors` off or an output buffer active, neither do the destructors of what it holds. Its transfer is cut short — the HTTP/1.1 connection closed before the chunk that ends the body, the HTTP/2 stream reset — so its client does not take it for a complete response; a stream whose script calls `oxphp_finish_request()` before the drain reaches it ends as complete. The connection of a client that has stopped reading can stay open, with what it has not read, until `SEND_TIMEOUT_SECONDS` passes without the client taking any of it or the server stops after the drain deadline, whichever comes first; see [Server-Sent Events](../features/sse.md#behaviour-on-shutdown).
 3. **Drain in-flight requests** — ordinary active requests are left alone to finish with their full responses. The server checks for completion every 100ms. The internal health/metrics server remains available throughout the drain, so readiness probes continue to work. Work that a request keeps doing after `oxphp_finish_request()` counts as in-flight too, even though its connection is already gone.
-4. **Enforce the drain deadline** — requests still running after `DRAIN_TIMEOUT_SECONDS` are cancelled (their `register_shutdown_function()` callbacks still run) and given ~2 seconds to unwind before the server proceeds. A request inside a blocking call — `sleep()`, a database query, a socket read — cannot be interrupted there, in traditional mode always and in worker mode unless `RUNTIME_HOOKS` turned that call into a fiber suspension: its connection is closed on schedule, but its worker thread, and with it the process, exits only once the call returns. The ~2 seconds is therefore not a bound on when the process exits.
+4. **Enforce the drain deadline** — requests still running after `DRAIN_TIMEOUT_SECONDS` are cancelled (their `register_shutdown_function()` callbacks still run) and given ~2 seconds to unwind before the server proceeds. A request inside a blocking call — `sleep()`, a database query, a socket read — cannot be interrupted there, in traditional mode always and in worker mode unless `RUNTIME_HOOKS` turned that call into a fiber suspension. Its connection is closed on schedule, and the process does not wait for the call to return: a thread still running up to a second after those ~2 seconds is left behind, and the process exits without shutting the PHP engine down (see step 8).
 5. **Flush plugins** — access-log entries and APM spans buffered during the drain window are flushed.
-6. **Shut down async pool** — the background async task pool is stopped.
+6. **Shut down async pool** — the background async task pool is stopped. No task outlives the request that dispatched it: a request cancels the tasks it did not await when it ends (see [Async Promises](../features/async-promises.md)). What can still be running here is a cancelled task inside a call that cannot be interrupted, and its thread is left behind as in step 4. The PHP workers are then not stopped either: a worker can still be waiting for that task to answer, and the server keeps what that wait runs on until the process exits at step 8. In Worker mode the code after `oxphp_worker()` and the shutdown functions the worker script registered do not run.
 7. **Abort the internal server** — the health/metrics server is stopped after the drain completes.
-8. **Exit** — the process exits with status code 0.
+8. **Exit** — the process exits with status code 0. Where a thread was left behind it exits with status 1 instead, and the PHP engine is not shut down: the extensions' module shutdown does not run.
 
-> **Note:** Steps 1 and 2 begin the moment the signal arrives; the drain deadline starts counting only once the accept loop has stopped. If every connection allowed by `MAX_CONNECTIONS` is in use when the signal arrives, the loop is waiting for one to close and stops only then — until a connection closes, no deadline is counting and nothing still running is cancelled at step 4. Where idle keep-alive connections hold the budget, step 2 closes them and this passes within moments; where long requests or slow clients hold it, it lasts as long as they do, and can use up the orchestrator's whole grace period.
-
-> **Note:** PHP worker threads are not stopped at the start of the sequence — they are signalled to exit and joined at the very end, once the drain has finished and the process is on its way out. That is why the drain has to account for work still running on a worker even when no client connection is left.
+> **Note:** PHP worker threads are not stopped at the start of the sequence — they are signalled to exit and joined at the very end, once the drain has finished and the process is on its way out, unless an async task's thread was left behind (step 6). That is why the drain has to account for work still running on a worker even when no client connection is left. They are waited for until about 2 seconds after the drain deadline, or up to about a second longer when the drain itself ran up to that point, and one still running then — inside a blocking call, or in Worker mode in the code after `oxphp_worker()` — is left behind as in step 4. A worker that ends during the drain — one recycled by `Worker::scheduleExit()` or `WORKER_MAX_MEMORY_MIB`, say — is replaced only when it was the last one left, and a dynamic pool does not grow; the other workers serve what remains of the drain.
 
 ## Configuration
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `DRAIN_TIMEOUT_SECONDS` | `25` | Maximum seconds in-flight requests get to complete before being cancelled; the server stops serving about 2 seconds after the deadline, and the process exits then unless a request is inside a blocking call (see step 4 above). The default leaves headroom for the post-deadline unwind and telemetry flush inside Kubernetes' default 30-second termination grace period |
+| `DRAIN_TIMEOUT_SECONDS` | `25` | Maximum seconds in-flight requests get to complete before being cancelled; the server stops serving about 2 seconds after the deadline, and the process exits within about another second, even with a request inside a blocking call (see step 4 above). The default leaves headroom for the post-deadline unwind and telemetry flush inside Kubernetes' default 30-second termination grace period |
 
 Set `DRAIN_TIMEOUT_SECONDS` to accommodate your slowest expected request:
 
@@ -53,10 +51,10 @@ In Kubernetes, the shutdown flow during a rolling update is:
 
 1. Kubernetes sends `SIGTERM` to the pod.
 2. The pod is removed from the Service endpoint list.
-3. OxPHP drains in-flight connections within `DRAIN_TIMEOUT_SECONDS`, then cancels stragglers and stops serving about 2 seconds later. The process exits then, or once the last blocking call on a worker returns.
+3. OxPHP drains in-flight connections within `DRAIN_TIMEOUT_SECONDS`, then cancels stragglers and stops serving about 2 seconds later. The process exits within about a second of that.
 4. If the pod is still running after `terminationGracePeriodSeconds`, Kubernetes sends `SIGKILL`.
 
-Set `terminationGracePeriodSeconds` above `DRAIN_TIMEOUT_SECONDS` + 2, plus the longest blocking call a request can be in when the deadline passes — the longest query or socket timeout the application allows — so the drain, including the post-deadline unwind and telemetry flush, completes before the forced kill. With only `+ 2`, a request sitting in a long query at the deadline gets the pod killed with `SIGKILL` (exit code 137) instead of exiting with 0:
+Set `terminationGracePeriodSeconds` above `DRAIN_TIMEOUT_SECONDS` + 3, with headroom for the telemetry flush, so the drain, including the post-deadline unwind, completes before the forced kill:
 
 ```yaml
 apiVersion: apps/v1
@@ -84,7 +82,7 @@ lifecycle:
       command: ["sleep", "5"]
 ```
 
-This gives the load balancer time to remove the pod from its target list before OxPHP stops accepting connections. It matters more than it looks: a connection routed to the pod after the signal is not refused but left unanswered for the rest of the drain (see step 1 of the [shutdown sequence](#shutdown-sequence)).
+This gives the load balancer time to remove the pod from its target list before OxPHP stops accepting connections: a connection routed to the pod after the signal fails (see step 1 of the [shutdown sequence](#shutdown-sequence)).
 
 ## Docker
 
@@ -135,6 +133,20 @@ The two counts overlap rather than partition: `active_connections` is live clien
 ```
 
 Where a cancelled request does not unwind within the ~2 seconds that follow — one inside a blocking call (step 4 above) — a `WARN` `Forcing shutdown`, with the same two counts, takes the place of `All connections drained`.
+
+**Thread left behind:**
+
+```json
+{"timestamp":"2026-12-16T23:09:02.494890Z","level":"INFO","fields":{"message":"Received shutdown signal, draining connections"}}
+{"timestamp":"2026-12-16T23:09:02.495005Z","level":"INFO","fields":{"message":"Draining in-flight connections","active_connections":1,"in_flight_requests":1}}
+{"timestamp":"2026-12-16T23:09:08.523413Z","level":"WARN","fields":{"message":"Drain timeout reached, cancelling in-flight requests","remaining_connections":1,"in_flight_requests":1}}
+{"timestamp":"2026-12-16T23:09:10.568857Z","level":"WARN","fields":{"message":"Forcing shutdown","remaining_connections":1,"in_flight_requests":1}}
+{"timestamp":"2026-12-16T23:09:10.712914Z","level":"INFO","fields":{"message":"Server stopped"}}
+{"timestamp":"2026-12-16T23:09:11.215212Z","level":"ERROR","fields":{"message":"Thread still running at the exit deadline, left behind","thread":"php-worker-0"}}
+{"timestamp":"2026-12-16T23:09:11.215298Z","level":"ERROR","fields":{"message":"Exiting with threads still running: the PHP engine was not shut down","threads":1}}
+```
+
+A thread still running when the process is about to exit — one inside a blocking call at the drain deadline — gets an `ERROR` line naming it, and a last `ERROR` line counts them before the process exits with status 1.
 
 If you regularly see the "Drain timeout reached" warning, increase `DRAIN_TIMEOUT_SECONDS` or investigate long-running requests using the `oxphp_request_duration_us` histogram.
 

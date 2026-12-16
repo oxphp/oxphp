@@ -1508,6 +1508,12 @@ static inline void oxphp_bridge_report_request_fibers(uint32_t count) {
 /** Execute PHP script with zend_try protection. Returns 1 on success, 0 on bailout. */
 int oxphp_execute_script_safe(void *file_handle);
 
+/** At the end of a request's own code, before its shutdown functions: a drain's
+ *  interrupt still pending ends that code, which the engine would otherwise
+ *  first do in the first shutdown function. Call inside the request's
+ *  zend_try: it can bail out. */
+void oxphp_bridge_settle_drain_interrupt(void);
+
 /** Initialise a primary script's zend_file_handle from an already-open file
  *  descriptor, wrapped in a PHP stream the handle owns. Returns 0, or -1 when no
  *  stream could be made (the descriptor is then still the caller's to close).

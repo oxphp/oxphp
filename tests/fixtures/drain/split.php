@@ -1,13 +1,12 @@
 <?php
-// A stream the drain ends without an error, for tests/graceful_drain.sh
-// (Scenarios L3 and L4): required by the worker's /split route (L3), and run
-// as a script in a classic process (L4). Each event is written in two parts
-// under ob_implicit_flush(). The flush after the first part finds the drain,
-// and the write of the second, made before PHP next checks for an interrupt,
-// ends the request there without a fatal error — so nothing but the drain
-// itself is left to tell the server to cut the stream short. It waits in a
-// native usleep(), which the drain cannot end early, so that the drain is
-// found at a flush.
+// A stream that writes after the drain has found it, for
+// tests/graceful_drain.sh (Scenarios L3 and L4): required by the worker's
+// /split route (L3), and run as a script in a classic process (L4). Each event
+// is written in two parts under ob_implicit_flush(). The flush after the first
+// part finds the drain, and the write of the second is made before PHP next
+// checks for an interrupt: it has to leave the ending to that check, which
+// raises the drain's error. It waits in a native usleep(), which the drain
+// cannot end early, so that the drain is found at a flush.
 
 ini_set('display_errors', '0');
 register_shutdown_function(static function (): void {

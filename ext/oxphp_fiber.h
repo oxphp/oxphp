@@ -727,12 +727,12 @@ typedef struct _oxphp_request_fiber {
      * Set by the interrupt handler, which unwinds such a request through
      * zend_error_noreturn() — so it arrives here as a bailout with
      * handler_failed up, and it is not a handler defect, so the breaker must not
-     * read it as one. Neutral like drain_kill, which is the same decision for
-     * the one cancellation reason that predates this flag.
+     * read it as one.
      *
-     * Three writers, because neither a deadline nor an output write arrives the
-     * way the interrupt does: the interrupt handler for a cancellation delivered
-     * to a running request it is willing to unwind, the coroutine's own
+     * Four writers, because neither a deadline, an output write nor the drain
+     * sweep arrives the way the interrupt does: the interrupt handler for a
+     * cancellation delivered to a running request it is willing to unwind, the
+     * drain sweep's bail for a suspended one it resumed to end, the coroutine's own
      * zend_catch for max_execution_time — which the engine handles ahead of
      * zend_interrupt_function and which is recognised there by the
      * connection_status bit php_on_timeout() raises from the signal handler,
@@ -740,7 +740,7 @@ typedef struct _oxphp_request_fiber {
      * for the request the bridge's write and flush wrappers end on the cancel
      * cell.
      *
-     * The third is not a fallback for the first. A request cancelled while its
+     * The fourth is not a fallback for the first. A request cancelled while its
      * fiber was suspended reaches it when it resumes and writes, because its
      * interrupt was raised against a worker that was not running it or never
      * raised at all — the request was still queued. What ends a suspended
@@ -807,16 +807,20 @@ typedef struct _oxphp_request_fiber {
                                      * task-mode fibers. */
     bool drain_kill;                /* set by the scheduler's drain sweep when it force-resumes
                                      * this suspended fiber; the suspend point unwinds uncatchably
-                                     * on it. Deliberately independent of request_cancel_ptr: the
-                                     * cell may already hold ClientAbort/Timeout, and the resume
-                                     * must still bail instead of falling through to a blocking
-                                     * await on an unsettled promise. */
+                                     * on it, and the unwind clears it, so the shutdown functions
+                                     * that run next park like any other code until a sweep marks
+                                     * the fiber again. Deliberately independent of
+                                     * request_cancel_ptr: the cell may already hold
+                                     * ClientAbort/Timeout, and the resume must still bail instead
+                                     * of falling through to a blocking await on an unsettled
+                                     * promise. */
     /* The drain sweep's soft phase kills only fibers with an OPEN stream —
      * php_state.bridge_stream_mode && !php_state.bridge_finishing, captured at
-     * the last suspend. An ordinary request suspended in a short await/sleep,
-     * and a streaming request suspended inside or past oxphp_finish_request(),
-     * get the whole drain window; the deadline (hard) phase kills every
-     * suspended fiber regardless. */
+     * the last suspend — that have not been unwound for a cancellation yet
+     * (cancel_delivered). An ordinary request suspended in a short await/sleep,
+     * a streaming request suspended inside or past oxphp_finish_request(), and
+     * the shutdown functions of a stream already ended all get the whole drain
+     * window; the deadline (hard) phase kills every suspended fiber regardless. */
     zval task_closure;              /* owned: dtor at finalize */
     HashTable *task_static_vars;    /* owned: the `static` table task_closure uses and does
                                      * not free (oxphp_reconstruct_async_closure), destroyed
