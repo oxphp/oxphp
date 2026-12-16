@@ -976,8 +976,8 @@ pub fn send_streaming_headers() -> bool {
                 shed_reason: None,
             });
             // SAFETY: reads this thread's bridge context; no preconditions.
-            let finished = unsafe { bindings::oxphp_bridge_is_finished() };
-            if answered_instead && !finished {
+            let finishing = unsafe { bindings::oxphp_bridge_is_finishing() };
+            if answered_instead && !finishing {
                 // Not logged as a departure: the answer that took the
                 // response's place was.
                 abort_as_client_gone();
@@ -1001,8 +1001,9 @@ const STREAM_WAIT_CHECK: std::time::Duration = std::time::Duration::from_millis(
 /// where it is and `true` returned, unless `wait_here`, in which case the room
 /// is waited for on this thread — until there is some, or until the request is
 /// to stop: its client has gone, it has been cancelled, the engine has an
-/// interrupt pending that ends it, or the server has begun to drain while its
-/// response is not finished (see `cancel_stream_for_drain`). `true` then means
+/// interrupt pending that ends it, or the server has begun to drain and
+/// oxphp_finish_request() is not ending the response (see
+/// `cancel_stream_for_drain`). `true` then means
 /// the wait stopped short of room. The bridge's flush makes the other kind of
 /// wait, parking the request in between, and asks for this one only where it
 /// cannot park: for the park, a `true` returned without `wait_here` stores in
@@ -1082,17 +1083,21 @@ fn abort_as_client_gone() -> bool {
 /// sweep — which only reaches suspended fibers — cannot see them, and a flush
 /// waiting for room on its thread, which the sweep cannot reach either.
 ///
-/// The `is_finished` guard excludes the closing flush that
-/// oxphp_finish_request() performs on a streaming request: the response is
-/// complete at that point, and the script's post-response work is an ordinary
-/// request for drain purposes — it gets the window, not an immediate cancel.
+/// The `is_finishing` guard excludes the flushes oxphp_finish_request()
+/// makes on a streaming request, those of the output buffers it closes
+/// included: they complete the response, and the script's post-response work
+/// is an ordinary request for drain purposes — it gets the window, not an
+/// immediate cancel.
 ///
 /// Returns whether it cancelled the stream.
 fn cancel_stream_for_drain() -> bool {
+    // SAFETY: on the request's thread; reads its bridge context and the cancel
+    // cell the bridge holds for the request, and raises this thread's engine's
+    // interrupt.
     unsafe {
         if bindings::oxphp_bridge_is_draining()
             && bindings::oxphp_bridge_get_cancel_reason() == 0
-            && !bindings::oxphp_bridge_is_finished()
+            && !bindings::oxphp_bridge_is_finishing()
         {
             let _ = bindings::oxphp_bridge_set_cancel_reason(3 /* SHUTDOWN */);
             bindings::oxphp_bridge_request_interrupt();
@@ -1105,7 +1110,7 @@ fn cancel_stream_for_drain() -> bool {
 /// Whether a flush waiting for room on its thread should stop waiting: the
 /// engine has an interrupt pending that ends the request — its time limit, a
 /// cancellation, or a drain past its deadline — or the server has begun to
-/// drain, which ends a stream that has not finished its response.
+/// drain, which ends a stream unless oxphp_finish_request() is ending it.
 fn stream_wait_should_stop() -> bool {
     let ending = unsafe { crate::bridge::ffi::oxphp_bridge_request_end_pending() != 0 };
     ending || cancel_stream_for_drain()

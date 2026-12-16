@@ -80,9 +80,34 @@ oxphp_worker(function () {
             echo "data: bg-start\n\n";
             oxphp_stream_flush();
             usleep((int)($_GET['ms'] ?? 2500) * 1000); // native: spans SIGTERM
+            if (isset($_GET['implicit'])) {
+                // Its last event waits in an output buffer, so the flush that
+                // sends it is made by oxphp_finish_request() closing that
+                // buffer, before the call has finished.
+                ob_implicit_flush(true);
+                ob_start();
+                echo "data: bg-end\n\n";
+            }
             oxphp_finish_request();
             oxphp_sleep(2.0); // post-response work, cooperatively suspended
             error_log('bg-done');
+            return;
+
+        case '/bgh':  // stream whose output handler is suspended while
+                      // oxphp_finish_request() closes its buffer: the drain's
+                      // sweep finds it inside the call and must spare it, as
+                      // it spares one past the call.
+            header('Content-Type: text/event-stream');
+            echo "data: bgh-start\n\n";
+            oxphp_stream_flush();
+            $s = (float)($_GET['s'] ?? 3);
+            ob_start(static function (string $buffer) use ($s): string {
+                oxphp_sleep($s); // cooperative: spans SIGTERM
+                return $buffer;
+            });
+            echo "data: bgh-end\n\n";
+            oxphp_finish_request();
+            error_log('bgh-done');
             return;
 
         case '/bgplain': // ORDINARY (non-streaming) response finished early,

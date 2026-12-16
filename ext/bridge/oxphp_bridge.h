@@ -70,6 +70,12 @@ typedef struct {
     /** Whether oxphp_finish_request() was called. */
     bool finished;
 
+    /** Whether oxphp_finish_request() has begun and no fatal has ended it
+     *  before `finished`. Set before it closes the output buffers, which
+     *  flush the response under ob_implicit_flush(), so it is up for every
+     *  flush the call makes; `finished` is up only for its last. */
+    bool finishing;
+
     /** Hex request ID (64 chars + null). */
     char request_id[65];
 
@@ -167,6 +173,12 @@ void oxphp_bridge_set_finished(bool finished);
 
 /** Check if request is finished. */
 bool oxphp_bridge_is_finished(void);
+
+/** Mark that oxphp_finish_request() has begun; see `finishing`. */
+void oxphp_bridge_set_finishing(bool finishing);
+
+/** Whether oxphp_finish_request() has begun. */
+bool oxphp_bridge_is_finishing(void);
 
 /** Mark headers as sent (streaming mode). */
 void oxphp_bridge_set_headers_sent(bool sent);

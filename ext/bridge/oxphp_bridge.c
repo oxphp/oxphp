@@ -99,6 +99,14 @@ bool oxphp_bridge_is_finished(void) {
     return ctx.finished;
 }
 
+void oxphp_bridge_set_finishing(bool finishing) {
+    ctx.finishing = finishing;
+}
+
+bool oxphp_bridge_is_finishing(void) {
+    return ctx.finishing;
+}
+
 void oxphp_bridge_set_headers_sent(bool sent) {
     ctx.headers_sent = sent;
 }
@@ -2536,6 +2544,7 @@ void oxphp_bridge_reset_request_ctx(void) {
     ctx.stream_mode = false;
     ctx.headers_sent = false;
     ctx.finished = false;
+    ctx.finishing = false;
     /* Note: requests_done and worker_start_time are deliberately NOT
      * touched here — they are thread-persistent and only mutated by
      * oxphp_bridge_increment_requests_done() / set_worker_start_time(),

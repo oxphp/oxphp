@@ -39,7 +39,15 @@ declare(strict_types=1);
 // began and connection_status() in the marker file named by ?token=.
 // ?mode=finishing sets them too, starts a stream with oxphp_stream_start() and
 // writes, then calls oxphp_finish_request(), writes again and records
-// connection_status() in that marker file.
+// connection_status() in that marker file. ?mode=implicit does the same with
+// ob_implicit_flush() on and its first write in an output buffer, so the
+// stream's first flush comes as oxphp_finish_request() closes that buffer.
+// ?mode=bailed sets them too and starts a stream, and a
+// header_register_callback() callback ends oxphp_finish_request() with a fatal
+// before the stream has been flushed; a shutdown function that called
+// ignore_user_abort(true) then writes and flushes for up to 2 seconds, until
+// connection_aborted(), and records its passes and connection_status() in that
+// marker file.
 // ?mode=opened sets a handler that writes the exception's message and flushes,
 // and returns without a stream; a shutdown function throws, so the handler
 // opens the stream. ?mode=reopened does the same, and a second shutdown
@@ -89,7 +97,7 @@ if ($mode === 'opened' || $mode === 'reopened') {
     }
     return;
 }
-if ($mode === 'names' || $mode === 'endless' || $mode === 'finishing') {
+if (in_array($mode, ['names', 'endless', 'finishing', 'implicit', 'bailed'], true)) {
     for ($i = 0; $i < 30000; $i++) {
         header("X-H$i: v", false);
     }
@@ -99,7 +107,7 @@ if ($mode === 'endless') {
     $marker = stream_probe_marker((string) ($_GET['token'] ?? ''));
     $pass = 0;
     register_shutdown_function(static function () use (&$pass, $marker): void {
-        file_put_contents($marker, $pass . ' ' . connection_status());
+        stream_probe_write($marker, $pass . ' ' . connection_status());
     });
     $until = microtime(true) + 2;
     while (microtime(true) < $until) {
@@ -110,13 +118,41 @@ if ($mode === 'endless') {
     }
     return;
 }
-if ($mode === 'finishing') {
+if ($mode === 'bailed') {
+    require_once __DIR__ . '/stream_probe.php';
+    $marker = stream_probe_marker((string) ($_GET['token'] ?? ''));
+    oxphp_stream_start();
+    header_register_callback(static function (): void {
+        // A compile-time fatal: memory_limit would not do, as the engine turns
+        // running out of memory in userland into an exit, not a bailout.
+        eval('function strlen() {}');
+    });
+    register_shutdown_function(static function () use ($marker): void {
+        ignore_user_abort(true);
+        $pass = 0;
+        $until = microtime(true) + 2;
+        while (microtime(true) < $until && !connection_aborted()) {
+            $pass++;
+            echo "x\n";
+            oxphp_stream_flush();
+            oxphp_usleep(100_000);
+        }
+        stream_probe_write($marker, $pass . ' ' . connection_status());
+    });
+    oxphp_finish_request();
+    return;
+}
+if ($mode === 'finishing' || $mode === 'implicit') {
     require_once __DIR__ . '/stream_probe.php';
     oxphp_stream_start();
+    if ($mode === 'implicit') {
+        ob_implicit_flush(true);
+        ob_start();
+    }
     echo "a\n";
     oxphp_finish_request();
     echo "b\n";
-    file_put_contents(stream_probe_marker((string) ($_GET['token'] ?? '')), 'went on ' . connection_status());
+    stream_probe_write(stream_probe_marker((string) ($_GET['token'] ?? '')), 'went on ' . connection_status());
     return;
 }
 

@@ -276,15 +276,17 @@ typedef struct {
     /* The bridge's per-request ctx flags live in its __thread ctx and are
      * wiped by every new request's prep (oxphp_bridge_reset_request_ctx), so
      * under multiplexing a suspended fiber's response state is gone by the
-     * time it resumes. All three are monotonic within a request (they only
-     * ever go false→true), so capturing at suspend and re-installing at resume
-     * is a faithful restore. Both C and Rust read them along the request's
-     * path, so the whole trio has to travel with the fiber. */
+     * time it resumes. Each changes only while its own request runs (all go
+     * false→true, and finishing back only when a fatal ends
+     * oxphp_finish_request() early), so capturing at suspend and re-installing
+     * at resume is a faithful restore. Both C and Rust read them along the
+     * request's path, so all of them have to travel with the fiber. */
     bool bridge_stream_mode;    /* ctx.stream_mode: the response streams, sent or not */
     bool bridge_headers_sent;   /* ctx.headers_sent: stream headers on the wire */
     bool bridge_finished;       /* ctx.finished: oxphp_finish_request() was called */
+    bool bridge_finishing;      /* ctx.finishing: oxphp_finish_request() has begun */
 
-    /* When a worker took this request, from the same __thread ctx as the trio
+    /* When a worker took this request, from the same __thread ctx as the flags
      * above and needing the same treatment for a stronger reason: a neighbour's
      * prep overwrites it, and a neighbour's teardown ZEROES it, so a fiber that
      * parks across a request the worker serves whole comes back to 0.0 rather
@@ -810,11 +812,11 @@ typedef struct _oxphp_request_fiber {
                                      * must still bail instead of falling through to a blocking
                                      * await on an unsettled promise. */
     /* The drain sweep's soft phase kills only fibers with an OPEN stream —
-     * php_state.bridge_stream_mode && !php_state.bridge_finished, captured at
+     * php_state.bridge_stream_mode && !php_state.bridge_finishing, captured at
      * the last suspend. An ordinary request suspended in a short await/sleep,
-     * and a streaming request that already completed its response via
-     * oxphp_finish_request(), both get the whole drain window; the deadline
-     * (hard) phase kills every suspended fiber regardless. */
+     * and a streaming request suspended inside or past oxphp_finish_request(),
+     * get the whole drain window; the deadline (hard) phase kills every
+     * suspended fiber regardless. */
     zval task_closure;              /* owned: dtor at finalize */
     HashTable *task_static_vars;    /* owned: the `static` table task_closure uses and does
                                      * not free (oxphp_reconstruct_async_closure), destroyed

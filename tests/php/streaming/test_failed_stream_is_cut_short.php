@@ -19,10 +19,12 @@ require_once __DIR__ . '/stream_probe.php';
 // a stream whose script set more header names than a response may carry,
 // without what it streams after: that answer is the whole response, and the
 // script, left with nowhere to write, is stopped at the flush that sent it, as
-// when its client leaves, unless that flush was oxphp_finish_request()'s — and a
-// script that calls exit() ends its
-// stream as complete. A stream that a shutdown function opens after the
-// script failed goes out with 500, and is cut short. An exception that a
+// when its client leaves, unless oxphp_finish_request() made that flush, as it
+// does when it closes an output buffer under ob_implicit_flush(); a shutdown
+// function's flush after a fatal ended that call is stopped as any other — and
+// a script that calls exit() ends its stream as complete. A stream that a
+// shutdown function opens after the script failed goes out with 500, and is
+// cut short. An exception that a
 // set_exception_handler() handler then takes still left the script, so it cuts
 // the stream too, though PHP counts it as handled; one that leaves an included
 // file and that the script catches does not. Nor does one after which the
@@ -146,19 +148,39 @@ foreach ($protocols as $proto => [$version, $cut]) {
         unlink($marker);
     }
 
+    foreach (['finishing', 'implicit'] as $mode) {
+        $token = bin2hex(random_bytes(8));
+        $marker = stream_probe_marker($token);
+        $r = stream_probe_fetch("$fixture?mode=$mode&token=$token", $version);
+        $t->assertSame(
+            "$mode over $proto: an answer oxphp_finish_request() sends is the 500 too",
+            [$r['errno'], $r['status'], $r['body']],
+            [0, 500, '500 Internal Server Error'],
+        );
+        $seen = stream_probe_wait_for($marker, 3.0);
+        $t->assertSame(
+            "$mode over $proto: and the script goes on past it",
+            $seen ? file_get_contents($marker) : null,
+            'went on 0',
+        );
+        if (is_file($marker)) {
+            unlink($marker);
+        }
+    }
+
     $token = bin2hex(random_bytes(8));
     $marker = stream_probe_marker($token);
-    $r = stream_probe_fetch("$fixture?mode=finishing&token=$token", $version);
+    $r = stream_probe_fetch("$fixture?mode=bailed&token=$token", $version);
     $t->assertSame(
-        "finishing over $proto: an answer oxphp_finish_request() sends is the 500 too",
+        "bailed over $proto: a shutdown function's flush gets the 500",
         [$r['errno'], $r['status'], $r['body']],
         [0, 500, '500 Internal Server Error'],
     );
     $seen = stream_probe_wait_for($marker, 3.0);
     $t->assertSame(
-        "finishing over $proto: and the script goes on past it",
+        "bailed over $proto: and stops its script, as oxphp_finish_request() a fatal ended did not make it",
         $seen ? file_get_contents($marker) : null,
-        'went on 0',
+        '1 1',
     );
     if (is_file($marker)) {
         unlink($marker);

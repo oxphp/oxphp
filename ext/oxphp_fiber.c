@@ -7671,6 +7671,7 @@ void oxphp_fiber_save_php_state(oxphp_request_fiber *fiber) {
     fiber->php_state.bridge_stream_mode = oxphp_bridge_is_streaming();
     fiber->php_state.bridge_headers_sent = oxphp_bridge_get_headers_sent();
     fiber->php_state.bridge_finished = oxphp_bridge_is_finished();
+    fiber->php_state.bridge_finishing = oxphp_bridge_is_finishing();
     fiber->php_state.bridge_request_time = oxphp_bridge_get_request_time();
 
     /* Park any unhandled-exception capture with this fiber. A capture only
@@ -7896,6 +7897,7 @@ void oxphp_fiber_restore_php_state(oxphp_request_fiber *fiber) {
     oxphp_bridge_set_stream_mode(fiber->php_state.bridge_stream_mode);
     oxphp_bridge_set_headers_sent(fiber->php_state.bridge_headers_sent);
     oxphp_bridge_set_finished(fiber->php_state.bridge_finished);
+    oxphp_bridge_set_finishing(fiber->php_state.bridge_finishing);
     oxphp_bridge_set_request_time(fiber->php_state.bridge_request_time);
 
     /* Re-install this fiber's parked exception capture into the thread-active
@@ -10920,9 +10922,9 @@ int oxphp_scheduler_tick(oxphp_fiber_scheduler *sched) {
     /* 2b. Drain sweep, two phases. Soft phase (is_draining): unwind only
      * fibers whose request holds an OPEN stream — their response never
      * finishes on its own, and the client is built to reconnect. A streaming
-     * request that already called oxphp_finish_request() is not open: its
-     * response is complete and its remaining background work is ordinary. An
-     * ordinary request
+     * request inside or past oxphp_finish_request() is not open: its response
+     * is being completed or is complete, and its remaining background work is
+     * ordinary. An ordinary request
      * suspended in a short await/sleep is left alone; it resumes normally and
      * gets the whole drain window to finish with a real response. Hard phase
      * (is_drain_hard, latched at the drain deadline): unwind EVERY suspended
@@ -10943,7 +10945,7 @@ int oxphp_scheduler_tick(oxphp_fiber_scheduler *sched) {
         while (fiber) {
             oxphp_request_fiber *next = fiber->next;
             bool open_stream = fiber->php_state.bridge_stream_mode
-                            && !fiber->php_state.bridge_finished;
+                            && !fiber->php_state.bridge_finishing;
             if (!fiber->completed && fiber->suspend_reason != OXPHP_SUSPEND_NONE
                 && (drain_hard || open_stream)) {
                 oxphp_bridge_set_cancel_reason_at(fiber->request_cancel_ptr,

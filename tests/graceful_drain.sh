@@ -96,6 +96,18 @@
 # request and retires the worker, and the request is ended in another
 # directory.
 #
+# Scenario O (a stream finishing from an output buffer): a stream that ends
+# its response with oxphp_finish_request() mid-drain while its last event is
+# still in an output buffer under ob_implicit_flush(), so closing that buffer
+# flushes the stream before the call has finished, ends as a complete one,
+# with that event, and keeps its background work.
+#
+# Scenario P (a stream suspended inside oxphp_finish_request()): its output
+# handler sleeps cooperatively while the call closes its buffer, across the
+# SIGTERM. The soft sweep finds the request suspended inside the call and
+# spares it, as it spares one past the call, so the stream ends as a complete
+# one, with what the handler held.
+#
 # NOT wired into run_all.sh or CI (like tests/cli_run.sh) — run manually after
 # touching the drain machinery (fiber sweep, cancel plumbing, drain latches).
 #
@@ -127,6 +139,8 @@ DRAIN_L3="drain_l3_$$"
 DRAIN_L4="drain_l4_$$"
 DRAIN_M="drain_m_$$"
 DRAIN_N="drain_n_$$"
+DRAIN_O="drain_o_$$"
+DRAIN_P="drain_p_$$"
 # Ephemeral free port unless the caller pins one via PORT=.
 PORT="${PORT:-$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')}"
 PASS=0
@@ -137,7 +151,7 @@ ok()   { printf '  \033[32mPASS\033[0m %s\n' "$1"; PASS=$((PASS + 1)); }
 bad()  { printf '  \033[31mFAIL\033[0m %s\n' "$1"; FAIL=$((FAIL + 1)); }
 
 cleanup() {
-	docker rm -f "$DRAIN_A" "$DRAIN_B" "$DRAIN_C" "$DRAIN_D" "$DRAIN_E" "$DRAIN_F" "$DRAIN_G" "$DRAIN_H" "$DRAIN_I" "$DRAIN_J" "$DRAIN_J2" "$DRAIN_J3" "$DRAIN_K" "$DRAIN_K2" "$DRAIN_L" "$DRAIN_L2" "$DRAIN_L3" "$DRAIN_L4" "$DRAIN_M" "$DRAIN_N" >/dev/null 2>&1
+	docker rm -f "$DRAIN_A" "$DRAIN_B" "$DRAIN_C" "$DRAIN_D" "$DRAIN_E" "$DRAIN_F" "$DRAIN_G" "$DRAIN_H" "$DRAIN_I" "$DRAIN_J" "$DRAIN_J2" "$DRAIN_J3" "$DRAIN_K" "$DRAIN_K2" "$DRAIN_L" "$DRAIN_L2" "$DRAIN_L3" "$DRAIN_L4" "$DRAIN_M" "$DRAIN_N" "$DRAIN_O" "$DRAIN_P" >/dev/null 2>&1
 	rm -rf "$TMP"
 }
 trap cleanup EXIT
@@ -965,6 +979,63 @@ else
 	bad "N: container failed to start"; docker logs "$DRAIN_N" 2>&1 | tail -5
 fi
 docker rm -f "$DRAIN_N" >/dev/null 2>&1
+
+# ── Scenario O: a stream finishing from an output buffer ─────
+if start_container "$DRAIN_O" 30; then
+	ok "O: container up"
+	# Its native pre-finish sleep spans the SIGTERM, as /bg's does in A.
+	curl -N -s --max-time 30 "http://localhost:${PORT}/bg?ms=2500&implicit=1" > "$TMP/o_bg" 2>&1 &
+	O_PID=$!
+	sleep 1
+	docker kill -s TERM "$DRAIN_O" >/dev/null
+	ELAPSED=$(wait_exit_seconds "$DRAIN_O" 25)
+	wait "$O_PID"
+	RC=$?
+	logs="$(docker logs "$DRAIN_O" 2>&1)"
+	[ "$RC" = 0 ] \
+		&& ok "O: the stream ended as a complete one" \
+		|| bad "O: curl exit code of the finishing stream: $RC (want 0)"
+	grep -q "data: bg-end" "$TMP/o_bg" \
+		&& ok "O: the event left in the output buffer reached the client" \
+		|| bad "O: the buffered event is missing (got: $(head -c 80 "$TMP/o_bg"))"
+	printf '%s' "$logs" | grep -q "bg-done" \
+		&& ok "O: its background work survived the drain" \
+		|| bad "O: its background work was cancelled ('bg-done' missing)"
+	[ "$ELAPSED" -le 12 ] \
+		&& ok "O: exited ${ELAPSED}s after SIGTERM" \
+		|| bad "O: exit took ${ELAPSED}s"
+else
+	bad "O: container failed to start"; docker logs "$DRAIN_O" 2>&1 | tail -5
+fi
+docker rm -f "$DRAIN_O" >/dev/null 2>&1
+
+# ── Scenario P: a stream suspended inside oxphp_finish_request() ─
+if start_container "$DRAIN_P" 30; then
+	ok "P: container up"
+	curl -N -s --max-time 30 "http://localhost:${PORT}/bgh?s=3" > "$TMP/p_bg" 2>&1 &
+	P_PID=$!
+	sleep 1
+	docker kill -s TERM "$DRAIN_P" >/dev/null
+	ELAPSED=$(wait_exit_seconds "$DRAIN_P" 25)
+	wait "$P_PID"
+	RC=$?
+	logs="$(docker logs "$DRAIN_P" 2>&1)"
+	[ "$RC" = 0 ] \
+		&& ok "P: the stream ended as a complete one" \
+		|| bad "P: curl exit code of the suspended stream: $RC (want 0)"
+	grep -q "data: bgh-end" "$TMP/p_bg" \
+		&& ok "P: what the suspended handler held reached the client" \
+		|| bad "P: the held event is missing (got: $(head -c 80 "$TMP/p_bg"))"
+	printf '%s' "$logs" | grep -q "bgh-done" \
+		&& ok "P: the script went on past oxphp_finish_request()" \
+		|| bad "P: the script was ended inside oxphp_finish_request() ('bgh-done' missing)"
+	[ "$ELAPSED" -le 12 ] \
+		&& ok "P: exited ${ELAPSED}s after SIGTERM" \
+		|| bad "P: exit took ${ELAPSED}s"
+else
+	bad "P: container failed to start"; docker logs "$DRAIN_P" 2>&1 | tail -5
+fi
+docker rm -f "$DRAIN_P" >/dev/null 2>&1
 
 echo
 echo "== result: $PASS passed, $FAIL failed =="

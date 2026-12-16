@@ -1930,16 +1930,28 @@ PHP_FUNCTION(oxphp_finish_request)
         RETURN_FALSE;
     }
 
-    /* 1. Flush all PHP output buffering layers — triggers ub_write for
-     *    any buffered content, landing it in the Rust RESPONSE buffer. */
-    php_output_end_all();
+    /* Before the buffers close: under ob_implicit_flush() closing one flushes
+     * the response, and a stream's first flush has to know this call made it.
+     * Taken back when a fatal ends the call before it is marked finished: the
+     * shutdown functions that run next are not this call. Neither PHP's output
+     * layer nor its header callback catches that bailout (8.4.28, 8.5.13,
+     * 8.6.0). */
+    oxphp_bridge_set_finishing(true);
+    zend_try {
+        /* 1. Flush all PHP output buffering layers — triggers ub_write for
+         *    any buffered content, landing it in the Rust RESPONSE buffer. */
+        php_output_end_all();
 
-    /* The headers go out now, as PHP-FPM's fastcgi_finish_request() sends
-     * them (8.4.28, 8.5.13, 8.6.0): a response with no output has not sent them yet,
-     * so its header_register_callback() callback and default Content-Type join
-     * it here, and headers_sent() turns true. The callback is userland, and
-     * may end the request with a bailout before it is marked finished. */
-    php_header();
+        /* The headers go out now, as PHP-FPM's fastcgi_finish_request() sends
+         * them (8.4.28, 8.5.13, 8.6.0): a response with no output has not sent them yet,
+         * so its header_register_callback() callback and default Content-Type join
+         * it here, and headers_sent() turns true. The callback is userland, and
+         * may end the request with a bailout before it is marked finished. */
+        php_header();
+    } zend_catch {
+        oxphp_bridge_set_finishing(false);
+        zend_bailout();
+    } zend_end_try();
 
     /* 2. Mark the request as finished so subsequent output is discarded. */
     oxphp_bridge_set_finished(true);
