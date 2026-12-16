@@ -871,6 +871,18 @@ typedef void (*oxphp_request_failed_fn_t)(void);
 void oxphp_bridge_set_request_failed_callback(oxphp_request_failed_fn_t fn);
 void oxphp_bridge_mark_request_failed(void);
 
+/* Registered by the PHP extension at MINIT: wraps the handler set with
+ * set_exception_handler(), if there is one, so that an exception it takes from
+ * here to the request's end marks the request failed as well. For a request
+ * whose script has ended with a stream open: oxphp_bridge_wrap_exception_handler()
+ * at once, from outside PHP; ..._after_flush() from the flush that opens a
+ * stream later, which wraps once the flush's Rust side has returned. No-ops
+ * while unregistered. */
+typedef void (*oxphp_wrap_exception_handler_fn_t)(void);
+void oxphp_bridge_set_wrap_exception_handler_fn(oxphp_wrap_exception_handler_fn_t fn);
+void oxphp_bridge_wrap_exception_handler(void);
+void oxphp_bridge_wrap_exception_handler_after_flush(void);
+
 typedef void (*oxphp_decorator_register_php_fn_t)(
     const char *class_name,
     uint32_t targets

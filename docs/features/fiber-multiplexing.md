@@ -68,7 +68,7 @@ These functions suspend the current fiber and let other requests run on the same
 | `oxphp_sleep(float $seconds)` | Suspends the fiber for the given duration. Other fibers continue running — except in the contexts the note below lists, where the call waits on the worker thread instead |
 | `oxphp_usleep(int $microseconds)` | Same as `oxphp_sleep()` with microsecond granularity (minimum 1 ms) |
 | `oxphp_async_await(int $promise_id)` | Suspends the fiber until the async task completes on the background thread pool. Subject to the same contexts as `oxphp_sleep()` above, where it waits on the worker thread instead |
-| `oxphp_stream_flush()` | Sends a chunk to the client and returns, without suspending. Only when the client reads more slowly than the script writes and the stream's 64-chunk buffer is full does it suspend the fiber until the client takes a chunk — except in the same contexts as `oxphp_sleep()` and the few more [Server-Sent Events](sse.md#how-it-works) lists, where it waits on the worker thread instead. `flush()` in a streaming response waits the same way. Use with `oxphp_sleep()` in SSE loops |
+| `oxphp_stream_flush()` | Sends a chunk to the client and returns, without suspending. Only when the client reads more slowly than the script writes and the stream's 1 MiB buffer is full does it suspend the fiber until the client takes a chunk — except in the same contexts as `oxphp_sleep()` and the few more [Server-Sent Events](sse.md#how-it-works) lists, where it waits on the worker thread instead. `flush()` in a streaming response waits the same way. Use with `oxphp_sleep()` in SSE loops |
 
 These functions do **not** suspend the fiber:
 

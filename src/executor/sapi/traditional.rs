@@ -594,6 +594,8 @@ fn execute_request(
         bindings::zend_destroy_file_handle(&mut file_handle);
     }
 
+    sapi::script_ended();
+
     unsafe {
         crate::php::thread::close_request();
     }

@@ -1082,9 +1082,8 @@ mod tests {
     async fn test_skip_streaming_body() {
         // Streaming bodies (unknown upper size hint) must never be compressed —
         // compressing would require buffering the whole stream.
-        let (tx, rx) = tokio::sync::mpsc::channel(4);
-        tx.send(Ok(Bytes::from("x".repeat(500)))).await.unwrap();
-        drop(tx);
+        let (tx, rx) = crate::php::stream_wait::stream_queue();
+        tx.finish(Some(Bytes::from("x".repeat(500))), false);
 
         let response = Response::builder()
             .status(StatusCode::OK)
@@ -1102,8 +1101,8 @@ mod tests {
     #[tokio::test]
     async fn test_streaming_body_not_buffered() {
         // The sender stays open: if maybe_compress buffered the stream it
-        // would await channel close and never return within the timeout.
-        let (tx, rx) = tokio::sync::mpsc::channel::<crate::types::StreamChunk>(4);
+        // would await the stream's end and never return within the timeout.
+        let (tx, rx) = crate::php::stream_wait::stream_queue();
 
         let response = Response::builder()
             .status(StatusCode::OK)

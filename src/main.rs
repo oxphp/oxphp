@@ -311,9 +311,6 @@ async fn async_main(
         .set(Handle::current())
         .expect("TOKIO_HANDLE already set");
     #[cfg(feature = "php")]
-    oxphp::php::sapi::set_stream_tokio_handle(Handle::current());
-
-    #[cfg(feature = "php")]
     if let Some(ref mut pool) = async_pool {
         pool.start();
         oxphp::php::sapi::set_global_async_tx(pool.task_sender());
@@ -628,6 +625,22 @@ async fn async_main(
 
         let (stream, remote_addr) = match accept_result {
             Ok(conn) => conn,
+            Err(e) if is_connection_error(&e) => {
+                tracing::debug!(error = %e, "Connection gone before it was accepted");
+                continue;
+            }
+            Err(e) if is_resource_exhausted(&e) => {
+                // The connection stays queued and the listener ready, so
+                // accepting again at once fails the same way, in a loop that
+                // logs a line each time round. Wait for descriptors or memory
+                // to free.
+                tracing::error!(error = %e, "Failed to accept connection, retrying in 1s");
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                    _ = shutdown_notify.notified() => break,
+                }
+                continue;
+            }
             Err(e) => {
                 tracing::error!(error = %e, "Failed to accept connection");
                 continue;
@@ -818,6 +831,26 @@ async fn async_main(
 
     tracing::info!("Server stopped");
     Ok(())
+}
+
+/// An accept that failed over the connection it was taking, not over the
+/// server: the next one may well succeed.
+fn is_connection_error(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionRefused
+    )
+}
+
+/// An accept that failed for want of descriptors or memory, which the next
+/// one finds just as short until some are freed.
+fn is_resource_exhausted(e: &std::io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+    )
 }
 
 async fn shutdown_signal() {

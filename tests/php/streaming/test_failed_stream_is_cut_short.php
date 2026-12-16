@@ -11,17 +11,29 @@ require_once __DIR__ . '/stream_probe.php';
 // before the terminating chunk (curl error 18), over HTTP/2 the stream is
 // reset (curl error 92) and the connection stays up — and so is one that a
 // shutdown function then ends with oxphp_finish_request(). Over HTTP/1.1 what
-// was written before the failure, short here, reaches the client first; over
-// HTTP/2 the reset drops what the stream still has queued, which on a busy
-// server can be its headers as well, so only the cut is certain there. A
-// failure before the headers went out is answered with 500 instead, and a
-// script that calls exit() ends its stream as complete. An exception that a
+// was written before the failure reaches the client first; over HTTP/2 the
+// server holds the reset until the connection has gone quiet, which a busy
+// server may not wait for, so the test checks the body there only for a last
+// write too large to go out at once, the case the hold is for. A
+// failure before the headers went out is answered with 500 instead — and so is
+// a stream whose script set more header names than a response may carry,
+// without what it streams after — and a script that calls exit() ends its
+// stream as complete. A stream that a shutdown function opens after the
+// script failed goes out with 500, and is cut short. An exception that a
 // set_exception_handler() handler then takes still left the script, so it cuts
 // the stream too, though PHP counts it as handled; one that leaves an included
 // file and that the script catches does not. Nor does one after which the
 // handler can still set the status: its error page goes out with it, unless the
 // exception's own unwinding has PHP send the headers first. In worker
 // mode that handler is never given an exception that leaves the closure.
+// An exception that leaves a shutdown function, or outside worker mode the
+// destructor of a global object, once the script has returned, cuts the stream
+// as well, even when outside worker mode the handler takes it, whatever kind
+// of callable it is, and when the stream opened only in an earlier shutdown
+// function; and set_exception_handler() called there still reports the handler
+// the script set, though an autoloader it runs sets one of its own. A stream
+// that the handler itself opens, taking such an exception, is not cut for it,
+// since the handler chose its status, but is for the next one it takes.
 //
 // The test is the client, so the inner request runs on another worker.
 
@@ -40,6 +52,18 @@ foreach ($protocols as $proto => [$version, $cut]) {
             $t->assertSame("$label: after all that was written before the failure", $r['body'], "a\nb\n");
         }
     }
+
+    // Lengths and a comparison, not the bodies: a failure message holding two
+    // 400 KiB strings is not one the runner can report.
+    $r = stream_probe_fetch("$fixture?mode=large", $version);
+    $large = "a\nb\n" . str_repeat('z', 400 * 1024);
+    $t->assertSame("large over $proto: the transfer is cut short", $r['errno'], $cut);
+    $t->assertSame(
+        "large over $proto: after all of a last write too large to go out at once",
+        strlen($r['body']),
+        strlen($large),
+    );
+    $t->assertTrue("large over $proto: as it was written", $r['body'] === $large);
 
     $r = stream_probe_fetch("$fixture?mode=exit", $version);
     $t->assertSame("exit over $proto: ends the stream as complete", $r['errno'], 0);
@@ -66,9 +90,50 @@ foreach ($protocols as $proto => [$version, $cut]) {
         }
     }
 
+    // A worker keeps its global objects past the request, so their
+    // destructors do not run at its end, and gives a shutdown function's
+    // exception to no handler.
+    $after = ['shutdown' => "a\nb\nthe handler\n", 'internal' => "a\nb\n", 'late' => "a\nb\n"];
+    if (!oxphp_is_worker()) {
+        $after = [
+            'shutdown' => "a\nb\nthe handler\ntaken: a shutdown function failed\n",
+            'destructor' => "a\nb\ntaken: a destructor failed\n",
+            'internal' => "a\nb\n",
+            'late' => "a\nb\ntaken: a shutdown function failed\n",
+        ];
+    }
+    foreach ($after as $mode => $body) {
+        $r = stream_probe_fetch("$fixture?mode=$mode", $version);
+        $label = "$mode over $proto";
+        $t->assertSame("$label: the handler's exception cuts the transfer", $r['errno'], $cut);
+        if ($proto === 'h1') {
+            $t->assertSame("$label: after all that was written before it", $r['body'], $body);
+        }
+    }
+
     $r = stream_probe_fetch("$fixture?mode=unsent", $version);
     $t->assertSame("unsent over $proto: a failure before the headers is not cut", $r['errno'], 0);
     $t->assertSame("unsent over $proto: it is answered with 500", $r['status'], 500);
+
+    $r = stream_probe_fetch("$fixture?mode=names", $version);
+    $t->assertSame("names over $proto: too many header names are not a cut", $r['errno'], 0);
+    $t->assertSame("names over $proto: they are answered with 500", $r['status'], 500);
+    $t->assertSame("names over $proto: and nothing the stream wrote", $r['body'], '500 Internal Server Error');
+
+    if (!oxphp_is_worker()) {
+        $r = stream_probe_fetch("$fixture?mode=opened", $version);
+        $t->assertSame("opened over $proto: a stream the handler opens is not cut", $r['errno'], 0);
+        $t->assertSame("opened over $proto: and carries what it wrote", $r['body'], "taken: a shutdown function failed\n");
+        $r = stream_probe_fetch("$fixture?mode=reopened", $version);
+        $t->assertSame("reopened over $proto: but is cut by the next exception it takes", $r['errno'], $cut);
+        if ($proto === 'h1') {
+            $t->assertSame("reopened over $proto: after both messages", $r['body'], "taken: a shutdown function failed\ntaken: another shutdown function failed\n");
+        }
+    }
+
+    $r = stream_probe_fetch("$fixture?mode=thrown", $version);
+    $t->assertSame("thrown over $proto: a stream opened after the script failed is cut", $r['errno'], $cut);
+    $t->assertSame("thrown over $proto: with the failure's status", $r['status'], 500);
 }
 
 // The reset ends one stream, not the connection: the next request on the same

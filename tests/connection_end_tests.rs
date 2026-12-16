@@ -279,15 +279,8 @@ async fn a_cut_response_closes_without_the_last_chunk_and_is_not_a_fault() {
         let service = service_fn(move |_req: Request<Incoming>| {
             let progress = Arc::clone(&progress);
             async move {
-                let (chunks, body) = tokio::sync::mpsc::channel(2);
-                chunks
-                    .send(Ok(Bytes::from_static(b"partial")))
-                    .await
-                    .unwrap();
-                chunks
-                    .send(Err(oxphp::types::ResponseCut::error()))
-                    .await
-                    .unwrap();
+                let (chunks, body) = oxphp::php::stream_wait::stream_queue();
+                chunks.finish(Some(Bytes::from_static(b"partial")), true);
                 Ok::<_, Infallible>(Response::new(oxphp::types::stream_body(
                     Bytes::new(),
                     body,
@@ -338,16 +331,13 @@ async fn a_cut_response_closes_without_the_last_chunk_and_is_not_a_fault() {
 /// the write buffer (hyper 1.12 `Dispatcher::poll_write`).
 struct TailOnFirstWrite {
     io: TokioIo<ProgressIo<TcpStream>>,
-    chunks: Option<tokio::sync::mpsc::Sender<oxphp::types::StreamChunk>>,
+    chunks: Option<oxphp::php::stream_wait::StreamSender>,
 }
 
 impl TailOnFirstWrite {
     fn send_tail_and_cut(&mut self) {
         if let Some(chunks) = self.chunks.take() {
-            chunks.try_send(Ok(Bytes::from_static(b"tail"))).unwrap();
-            chunks
-                .try_send(Err(oxphp::types::ResponseCut::error()))
-                .unwrap();
+            chunks.finish(Some(Bytes::from_static(b"tail")), true);
         }
     }
 }
@@ -408,7 +398,7 @@ async fn the_chunk_before_a_cut_arriving_mid_write_still_goes_out() {
     tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         let (io, progress) = counted(stream);
-        let (chunks, body) = tokio::sync::mpsc::channel(2);
+        let (chunks, body) = oxphp::php::stream_wait::stream_queue();
         let body = std::sync::Mutex::new(Some(body));
         let service = service_fn(move |_req: Request<Incoming>| {
             let body = body.lock().unwrap().take().unwrap();
@@ -461,17 +451,11 @@ async fn a_cut_response_resets_its_http2_stream_after_the_data_before_it() {
     tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         let service = service_fn(|req: Request<Incoming>| async move {
-            let (chunks, body) = tokio::sync::mpsc::channel(2);
-            chunks
-                .send(Ok(Bytes::from_static(b"partial")))
-                .await
-                .unwrap();
-            if req.uri().path() == "/cut" {
-                chunks
-                    .send(Err(oxphp::types::ResponseCut::error()))
-                    .await
-                    .unwrap();
-            }
+            let (chunks, body) = oxphp::php::stream_wait::stream_queue();
+            chunks.finish(
+                Some(Bytes::from_static(b"partial")),
+                req.uri().path() == "/cut",
+            );
             Ok::<_, Infallible>(Response::new(oxphp::types::stream_body(
                 Bytes::new(),
                 body,
@@ -549,12 +533,8 @@ async fn a_cut_after_a_large_last_chunk_still_closes_without_the_last_chunk() {
             let chunk = chunk.clone();
             let progress = Arc::clone(&progress);
             async move {
-                let (chunks, body) = tokio::sync::mpsc::channel(2);
-                chunks.send(Ok(chunk)).await.unwrap();
-                chunks
-                    .send(Err(oxphp::types::ResponseCut::error()))
-                    .await
-                    .unwrap();
+                let (chunks, body) = oxphp::php::stream_wait::stream_queue();
+                chunks.finish(Some(chunk), true);
                 Ok::<_, Infallible>(Response::new(oxphp::types::stream_body(
                     Bytes::new(),
                     body,
@@ -623,12 +603,8 @@ async fn a_cut_after_a_large_last_chunk_still_resets_its_http2_stream() {
         let service = service_fn(move |_req: Request<Incoming>| {
             let chunk = chunk.clone();
             async move {
-                let (chunks, body) = tokio::sync::mpsc::channel(2);
-                chunks.send(Ok(chunk)).await.unwrap();
-                chunks
-                    .send(Err(oxphp::types::ResponseCut::error()))
-                    .await
-                    .unwrap();
+                let (chunks, body) = oxphp::php::stream_wait::stream_queue();
+                chunks.finish(Some(chunk), true);
                 Ok::<_, Infallible>(Response::new(oxphp::types::stream_body(
                     Bytes::new(),
                     body,
@@ -675,4 +651,117 @@ async fn a_cut_after_a_large_last_chunk_still_resets_its_http2_stream() {
         received.len() <= sent.len() && sent.starts_with(&received),
         "what arrived is not a prefix of the chunk"
     );
+}
+
+/// With the connection's progress, an HTTP/2 cut waits while the socket
+/// refuses the connection's writes: a client that stops reading for a while,
+/// with room in its window for the whole last chunk, gets all of it before the
+/// reset. What a window has no room for is another matter — the connection
+/// has nothing it may send then, and the reset takes it.
+#[tokio::test]
+async fn a_cut_waits_for_an_http2_client_that_is_slow_to_read() {
+    // Small socket buffers on both sides, so the chunk cannot all sit in them
+    // while the client is not reading.
+    const SOCKET_BUFFER: u32 = 32 * 1024;
+    let sent = large_last_chunk();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let chunk = sent.clone();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let size = SOCKET_BUFFER as libc::c_int;
+        // SAFETY: the descriptor is the open socket `stream` owns; setsockopt
+        // reads one c_int from `size`, which outlives the call.
+        let set = unsafe {
+            libc::setsockopt(
+                std::os::fd::AsRawFd::as_raw_fd(&stream),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                std::ptr::from_ref(&size).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(set, 0);
+        stream.set_nodelay(true).unwrap();
+        let (io, progress) = counted(stream);
+        progress.mark_http2();
+        let service = service_fn(move |_req: Request<Incoming>| {
+            let chunk = chunk.clone();
+            let progress = Arc::clone(&progress);
+            async move {
+                let (chunks, body) = oxphp::php::stream_wait::stream_queue();
+                chunks.finish(Some(chunk), true);
+                Ok::<_, Infallible>(Response::new(oxphp::types::stream_body(
+                    Bytes::new(),
+                    body,
+                    Some(progress),
+                )))
+            }
+        });
+        let _ = hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+            .serve_connection(io, service)
+            .await;
+    });
+
+    // The client runs on a thread of its own, which it blocks to stop
+    // reading its socket at all.
+    let client = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.set_recv_buffer_size(SOCKET_BUFFER).unwrap();
+            let tcp = socket.connect(addr).await.unwrap();
+            tcp.set_nodelay(true).unwrap();
+            let (mut client, conn) = h2::client::Builder::new()
+                .initial_window_size(8 << 20)
+                .initial_connection_window_size(8 << 20)
+                .handshake::<_, Bytes>(tcp)
+                .await
+                .unwrap();
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let request = Request::get("http://localhost/").body(()).unwrap();
+            let (response, _) = client.send_request(request, true).unwrap();
+            let mut body = tokio::time::timeout(Duration::from_secs(5), response)
+                .await
+                .unwrap()
+                .expect("the reset took the response headers")
+                .into_body();
+
+            std::thread::sleep(Duration::from_millis(300));
+
+            let mut received = Vec::new();
+            let end = tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    match body.data().await {
+                        Some(Ok(data)) => {
+                            let _ = body.flow_control().release_capacity(data.len());
+                            received.extend_from_slice(&data);
+                        }
+                        Some(Err(e)) => return Some(e),
+                        None => return None,
+                    }
+                }
+            })
+            .await
+            .expect("the stream stayed open after the cut");
+            (received, end)
+        })
+    });
+
+    let (received, end) = tokio::task::spawn_blocking(move || client.join().unwrap())
+        .await
+        .unwrap();
+    let end = end.expect("the stream ended as complete");
+    assert!(end.is_reset(), "not a reset: {end}");
+    assert_eq!(
+        received.len(),
+        sent.len(),
+        "the reset discarded the end of the last chunk"
+    );
+    assert_eq!(received, sent);
 }

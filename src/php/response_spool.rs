@@ -199,6 +199,9 @@ pub enum Spooled {
     /// It could not be spooled. The rest is discarded and the response is
     /// answered with [`refusal`].
     Refused,
+    /// The response was answered with something else in its place; the rest
+    /// is discarded.
+    Replaced,
 }
 
 impl Spooled {
@@ -217,7 +220,7 @@ impl Spooled {
         config: &SpoolConfig,
         spoolable: impl FnOnce() -> bool,
     ) {
-        if matches!(self, Spooled::Refused) {
+        if matches!(self, Spooled::Refused | Spooled::Replaced) {
             return;
         }
         if output.len() + data.len() <= config.buffer_bytes || !spoolable() {
@@ -266,16 +269,16 @@ impl Spooled {
     /// Move the spool file out, to become the response body. What `output`
     /// still holds is written to the end of the file first, so the body
     /// leaves nothing in the in-memory buffer. A refusal —
-    /// one that writing it causes, too — stays, so output the script writes
-    /// afterwards, a stream it starts, is still discarded.
+    /// one that writing it causes, too — or a replacement stays, so output the
+    /// script writes afterwards, a stream it starts, is still discarded.
     pub fn take(&mut self, output: &mut Vec<u8>, config: &SpoolConfig) -> Option<Box<Spool>> {
         if matches!(self, Spooled::Spooling(_)) && !output.is_empty() {
             self.spill_or_refuse(output, &[], config);
         }
         match std::mem::take(self) {
             Spooled::Spooling(spool) => Some(spool),
-            Spooled::Refused => {
-                *self = Spooled::Refused;
+            kept @ (Spooled::Refused | Spooled::Replaced) => {
+                *self = kept;
                 None
             }
             Spooled::InMemory => None,
@@ -311,7 +314,7 @@ pub fn refusal() -> (Bytes, HeaderMap, u16) {
 pub fn body(
     spool: Option<Box<Spool>>,
     tail: Bytes,
-    rx: Option<tokio::sync::mpsc::Receiver<crate::types::StreamChunk>>,
+    rx: Option<crate::php::stream_wait::StreamReceiver>,
     write_progress: Option<Arc<WriteProgress>>,
 ) -> ResponseBody {
     let Some(spool) = spool else {
@@ -582,6 +585,19 @@ mod tests {
     }
 
     #[test]
+    fn a_replaced_response_discards_what_the_script_writes_after() {
+        let (config, _dir) = test_config(8, 1024);
+        let mut spooled = Spooled::Replaced;
+        let mut output = Vec::new();
+        append(&mut spooled, &mut output, b"abcd", &config);
+        assert!(spooled.take(&mut output, &config).is_none());
+        append(&mut spooled, &mut output, b"efgh", &config);
+
+        assert!(output.is_empty());
+        assert!(matches!(spooled, Spooled::Replaced));
+    }
+
+    #[test]
     fn buffered_output_that_does_not_fit_refuses_at_take() {
         let (config, _dir) = test_config(8, 11);
         let mut spooled = Spooled::default();
@@ -668,9 +684,8 @@ mod tests {
         let mut output = Vec::new();
         append(&mut spooled, &mut output, b"0123456789", &config);
         append(&mut spooled, &mut output, b"ab", &config);
-        let (tx, rx) = tokio::sync::mpsc::channel(4);
-        tx.send(Ok(Bytes::from_static(b"cd"))).await.unwrap();
-        drop(tx);
+        let (tx, rx) = crate::php::stream_wait::stream_queue();
+        tx.finish(Some(Bytes::from_static(b"cd")), false);
 
         let spool = spooled.take(&mut output, &config);
         let body = body(spool, Bytes::from(output), Some(rx), None);
@@ -684,8 +699,8 @@ mod tests {
         let mut spooled = Spooled::default();
         let mut output = Vec::new();
         append(&mut spooled, &mut output, &[1u8; 100], &config);
-        let (tx, rx) = tokio::sync::mpsc::channel(4);
-        tx.send(Ok(Bytes::from_static(b"cd"))).await.unwrap();
+        let (mut tx, rx) = crate::php::stream_wait::stream_queue();
+        tx.try_room(2).ok().unwrap().send(Bytes::from_static(b"cd"));
 
         let spool = spooled.take(&mut output, &config);
         let mut body = body(spool, Bytes::new(), Some(rx), None);
