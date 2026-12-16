@@ -313,6 +313,10 @@ fibers/test_stream_backpressure_client_gone_drops_its_output
 fibers/test_stream_backpressure_memory_fatal_holds_no_one
 fibers/test_stream_backpressure_handler_throw_reaches_catch
 
+# Streams served side by side on this profile's one worker, each parked between
+# its flushes, reach each its own client whole and with nothing of another's.
+fibers/test_multiplexed_streams_keep_their_own_chunks
+
 # What the engine keeps per thread for the request on it goes with the request
 # when it parks: its header callback, its open unserialize() table, its sort
 # comparator, whether it is still owed its default Content-Type, the headers of
