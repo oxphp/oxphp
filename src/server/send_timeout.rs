@@ -105,6 +105,9 @@ struct Polls {
 async fn timed<F: Future>(fut: F, limit: Duration) -> Option<F::Output> {
     let mut fut = std::pin::pin!(fut);
     let mut stall: Option<Stall> = None;
+    // In the task's own allocation rather than one of its own; armed only
+    // for a timed body, so a stream without one does not read the clock.
+    let mut sleep = std::pin::pin!(None::<tokio::time::Sleep>);
     std::future::poll_fn(|cx| {
         let polled = {
             let _in = InStreamTask::enter();
@@ -115,8 +118,13 @@ async fn timed<F: Future>(fut: F, limit: Duration) -> Option<F::Output> {
         }
         if let Some(polls) = MADE.take() {
             stall = Some(Stall::new(polls, limit));
+            sleep.set(Some(tokio::time::sleep(limit)));
         }
-        if stall.as_mut().is_some_and(|stall| stall.expired(cx)) {
+        let expired = match (stall.as_mut(), sleep.as_mut().as_pin_mut()) {
+            (Some(stall), Some(sleep)) => stall.expired(sleep, cx),
+            _ => false,
+        };
+        if expired {
             tracing::warn!(
                 limit_secs = limit.as_secs(),
                 "HTTP/2 stream reset: less than 64 KiB of its response went out in \
@@ -133,7 +141,6 @@ struct Stall {
     polls: Arc<Polls>,
     seen: u64,
     limit: Duration,
-    sleep: Pin<Box<tokio::time::Sleep>>,
 }
 
 impl Stall {
@@ -142,21 +149,21 @@ impl Stall {
             polls,
             seen: 0,
             limit,
-            sleep: Box::pin(tokio::time::sleep(limit)),
         }
     }
 
     /// Whether hyper has held a frame of the body for `limit` without polling
-    /// it again. Any other state starts the window over.
-    fn expired(&mut self, cx: &mut Context<'_>) -> bool {
+    /// it again, `sleep` timing the window. Any other state starts the window
+    /// over.
+    fn expired(&mut self, mut sleep: Pin<&mut tokio::time::Sleep>, cx: &mut Context<'_>) -> bool {
         let count = self.polls.count.load(Ordering::Relaxed);
         if count != self.seen || !self.polls.holding.load(Ordering::Relaxed) {
             self.seen = count;
-            self.sleep
+            sleep
                 .as_mut()
                 .reset(tokio::time::Instant::now() + self.limit);
         }
-        self.sleep.as_mut().poll(cx).is_ready()
+        sleep.poll(cx).is_ready()
     }
 }
 

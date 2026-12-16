@@ -10,6 +10,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http::Request;
+use http_body_util::BodyExt;
+use hyper::body::Body;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::time::{sleep, timeout, Instant};
@@ -19,11 +21,48 @@ use oxphp::events::EventDispatcher;
 use oxphp::executor::{ExecuteResult, ScriptExecutor};
 use oxphp::metrics::Metrics;
 use oxphp::php::stream_wait::{stream_queue, NoRoom};
+use oxphp::server::send_timeout::{watch, StreamExecutor};
 use oxphp::server::Server;
-use oxphp::types::{ScriptRequest, ScriptResponse};
+use oxphp::types::{ResponseBody, ScriptRequest, ScriptResponse};
 
 const CHUNK: usize = 64 * 1024;
 const LIMIT: Duration = Duration::from_secs(1);
+
+struct CountingAlloc;
+
+thread_local! {
+    /// Allocations made on this thread. Per thread, so the tests running
+    /// beside one that counts do not add to its figure; `const` so reading it
+    /// cannot itself allocate.
+    static ALLOCATED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn count_allocation() {
+    let _ = ALLOCATED.try_with(|n| n.set(n.get() + 1));
+}
+
+// SAFETY: every call forwards to `System` with the arguments it was given; the
+// counter neither allocates nor touches the memory.
+unsafe impl std::alloc::GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        count_allocation();
+        std::alloc::System.alloc(layout)
+    }
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        count_allocation();
+        std::alloc::System.alloc_zeroed(layout)
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
+        count_allocation();
+        std::alloc::System.realloc(ptr, layout, new_size)
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        std::alloc::System.dealloc(ptr, layout)
+    }
+}
+
+#[global_allocator]
+static COUNTING: CountingAlloc = CountingAlloc;
 
 /// Answers with a stream of `chunk`-byte flushes that never ends, written on
 /// a thread of its own the way a PHP worker writes one, and says when the
@@ -293,4 +332,38 @@ async fn an_http2_client_reading_large_flushes_steadily_keeps_its_stream() {
         LIMIT * 4
     );
     assert!(!stream.closed.load(Ordering::SeqCst));
+}
+
+/// Allocations a stream task makes on this thread until it is waiting: one
+/// that hands hyper the first frame of a body not in memory, which hyper then
+/// holds, as it holds one for a stream whose window is shut.
+async fn stream_task_allocations(executor: StreamExecutor) -> u64 {
+    let before = ALLOCATED.with(std::cell::Cell::get);
+    hyper::rt::Executor::execute(&executor, async {
+        let mut response = watch(http::Response::new(ResponseBody::boxed(
+            http_body_util::Full::new(Bytes::from_static(b"x")).map_err(|never| match never {}),
+        )));
+        let _ =
+            std::future::poll_fn(|cx| std::pin::Pin::new(response.body_mut()).poll_frame(cx)).await;
+        std::future::pending::<()>().await;
+    });
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    ALLOCATED.with(std::cell::Cell::get) - before
+}
+
+/// What timing a stream costs in heap allocations: the count its body needs
+/// to report how hyper polls it, and the body wrapped around the one it
+/// times. A ceiling: one more fails the test, so it has to be chosen rather
+/// than slip in.
+#[tokio::test]
+async fn timing_a_stream_costs_two_allocations() {
+    let timed = StreamExecutor::new(Some(LIMIT));
+    let plain = StreamExecutor::new(None);
+    // The first of each starts what the runtime starts once: its timer, say.
+    stream_task_allocations(timed).await;
+    stream_task_allocations(plain).await;
+    let extra = stream_task_allocations(timed).await - stream_task_allocations(plain).await;
+    assert!(extra <= 2, "timing a stream cost {extra} allocations");
 }
