@@ -476,7 +476,7 @@ services:
 | `DOCUMENT_ROOT` | Readable. `/var/www/html` is chowned to `www-data` at image build, so this is satisfied by default. |
 | Session save path (`session.save_path`, default `/tmp`) | Writable. |
 | Upload tmp dir (`upload_tmp_dir`) | Writable, when file uploads are used. |
-| Response spool directory (`TMPDIR`, default `/tmp`) | Writable. Otherwise every PHP response that does not stream and is larger than `RESPONSE_BUFFER_BYTES` is answered with `503`, and the server logs a warning at startup — see [Response Buffering](../operations/configuration.md#response-buffering). |
+| Response spool directory (`TMPDIR`, default `/tmp`) | Writable. Otherwise every PHP response that holds more than `RESPONSE_BUFFER_BYTES` before it is sent — a stream, before its first flush — is answered with `503`, and the server logs a warning at startup — see [Response Buffering](../operations/configuration.md#response-buffering). |
 | OPcache file cache (`opcache.file_cache`) | Writable, when a secondary file cache is enabled. |
 | File-based access log | Writable, when logging to a file rather than stdout. |
 | TLS private key (`TLS_KEY`) | **Readable by the dropped user** — group- or world-readable, not root-only `0600`. The key is read *after* the drop, so a root-only key makes TLS startup fail. |
@@ -3703,7 +3703,7 @@ OxPHP swaps the body of every 4xx or 5xx that reaches the response pipeline. The
 | `431.html` | Request Header Fields Too Large | An HTTP/2 request carrying so many distinct header names that there is no room left for the `Host` its `:authority` names. The HTTP/2 layer refuses a request with more names still on its own, with a `431` that has no body and gets no page |
 | `500.html` | Internal Server Error | An uncaught or fatal PHP error |
 | `501.html` | Not Implemented | A `CONNECT` request, which asks for a tunnel: OxPHP is not a proxy and opens none. One the `400` row above covers gets that `400` instead |
-| `503.html` | Service Unavailable | Graceful draining during shutdown; a PHP response that does not stream, has outgrown `RESPONSE_BUFFER_BYTES` and could not be written to a spool file — `RESPONSE_SPOOL_MAX_BYTES` reached, `TMPDIR` not writable, or the disk full — see [Response Buffering](../operations/configuration.md#response-buffering) (`Retry-After` is preserved) |
+| `503.html` | Service Unavailable | Graceful draining during shutdown; a PHP response that has outgrown `RESPONSE_BUFFER_BYTES` (a stream, with what it wrote before its first flush) and could not be written to a spool file — `RESPONSE_SPOOL_MAX_BYTES` reached, `TMPDIR` not writable, or the disk full — see [Response Buffering](../operations/configuration.md#response-buffering) (`Retry-After` is preserved) |
 | `504.html` | Gateway Timeout | PHP's `max_execution_time` (or a `set_time_limit()` limit) ran out — see [Timeouts](timeouts.md) |
 | `529.html` | Site is overloaded | The request spent its wait budget — at most `QUEUE_WAIT_TIMEOUT_MS`, less where the server has shortened it — without reaching a worker — waiting for a queue slot, or waiting in the queue — or `QUEUE_MAX_WAITING` requests were already waiting, or their bodies already filled `QUEUE_MAX_WAITING_BYTES` (`Retry-After` is preserved) |
 
@@ -17667,7 +17667,7 @@ Route resolution
 8. **Compression** — text-based responses are compressed before being sent, with whichever of Brotli, Zstandard, and gzip the client's `Accept-Encoding` ranks highest; on a tie, cached static files get Brotli and everything else gets Zstandard (configurable via `COMPRESSION_ENCODINGS` and the per-coding level variables).
 9. **SSE streaming** — if the script sets `Content-Type: text/event-stream` or calls `oxphp_stream_start()` or `oxphp_stream_flush()`, OxPHP switches to streaming mode: each `flush()` call sends a chunk to the client immediately without buffering the entire response. In Worker mode, SSE works cooperatively with [fiber multiplexing](../features/fiber-multiplexing.md).
 10. **Early response** — calling `oxphp_finish_request()` sends the HTTP response to the client immediately. The script continues executing in the background — for writing logs, updating caches, sending notifications — without holding the connection open.
-11. **Response delivery** — the completed response is sent back over the connection, and if [access logging](../features/access-logging.md) is enabled, a log entry is written. A PHP response that does not stream and is larger than `RESPONSE_BUFFER_BYTES` (1 MiB by default) is collected in a temporary file rather than in memory; see [Response Buffering](../operations/configuration.md#response-buffering).
+11. **Response delivery** — the completed response is sent back over the connection, and if [access logging](../features/access-logging.md) is enabled, a log entry is written. A PHP response that holds more than `RESPONSE_BUFFER_BYTES` (1 MiB by default) before it is sent — a stream, before its first flush — is collected in a temporary file rather than in memory; see [Response Buffering](../operations/configuration.md#response-buffering).
 
 ## Worker Mode vs Standard Mode
 
