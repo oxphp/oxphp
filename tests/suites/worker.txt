@@ -191,6 +191,9 @@ streaming/test_sse_flush_sends_headers_as_php_does | GET | | 200 | transfer-enco
 streaming/test_stream_start_without_a_flush_is_an_ordinary_response | GET | | 201 | x-foo:1, content-length:exists, transfer-encoding:missing
 streaming/test_stream_start_failure_before_a_write_is_a_500 | GET | | 500 | content-length:exists, transfer-encoding:missing
 headers/test_finish_request_keeps_its_response_code | GET | | 202 |
+headers/test_finish_request_sends_callback_headers | GET | | 302 | x-cb:ran, location:/elsewhere
+headers/test_finish_request_in_shutdown_after_a_throw | GET | | 500 |
+headers/test_finish_request_in_shutdown_after_a_throw_keeps_503 | GET | | 503 |
 # A stream reaches its client as it is written, ends where its script ends it
 # and keeps what it wrote last. The test is the stream's client, so the stream
 # runs on the profile's other worker.

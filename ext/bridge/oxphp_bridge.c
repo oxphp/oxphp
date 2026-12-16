@@ -26,6 +26,14 @@
  */
 static __thread oxphp_ctx_t ctx;
 
+/* Set by a flush that opens a stream once the script has ended
+ * (oxphp_bridge_wrap_exception_handler_after_flush()); the wrap is made by
+ * oxphp_bridge_flush() after the Rust side has returned, so that a bailout out
+ * of it crosses no Rust frame and unwinds the user code that flushed, as one
+ * out of any builtin does. */
+static __thread bool wrap_after_flush = false;
+static void oxphp_wrap_after_flush(void);
+
 void oxphp_bridge_init_ctx(void) {
     memset(&ctx, 0, sizeof(ctx));
 }
@@ -2521,6 +2529,7 @@ bool oxphp_bridge_is_worker_mode(void) {
 }
 
 void oxphp_bridge_reset_request_ctx(void) {
+    wrap_after_flush = false;
     ctx.request_id[0] = '\0';
     ctx.request_time = 0.0;
     ctx.cancel_ptr = NULL;
@@ -3151,6 +3160,7 @@ void oxphp_bridge_flush(void *server_context) {
                 step_us *= 2;
             }
         }
+        oxphp_wrap_after_flush();
         /* A flush is also where a client leaving is found out: sending to a
          * stream whose client has gone, or probing a request that has not sent
          * its headers yet, records CLIENT_ABORT on the way through — after the
@@ -5480,6 +5490,41 @@ void oxphp_bridge_set_request_failed_callback(oxphp_request_failed_fn_t fn) {
 void oxphp_bridge_mark_request_failed(void) {
     if (rust_request_failed) {
         rust_request_failed();
+    }
+}
+
+static oxphp_wrap_exception_handler_fn_t sapi_wrap_exception_handler = NULL;
+
+void oxphp_bridge_set_wrap_exception_handler_fn(oxphp_wrap_exception_handler_fn_t fn) {
+    sapi_wrap_exception_handler = fn;
+}
+
+/* From Rust, where no zend_try stands between here and the Rust frames: a
+ * bailout out of the wrapper's allocation (memory_limit) ends here instead of
+ * crossing them. PHP has reported the fatal already; the request has failed,
+ * as after a fatal in its script, and its stream is cut. */
+void oxphp_bridge_wrap_exception_handler(void) {
+    if (!sapi_wrap_exception_handler) {
+        return;
+    }
+    zend_try {
+        sapi_wrap_exception_handler();
+    } zend_catch {
+        oxphp_bridge_mark_request_failed();
+    } zend_end_try();
+}
+
+void oxphp_bridge_wrap_exception_handler_after_flush(void) {
+    wrap_after_flush = true;
+}
+
+static void oxphp_wrap_after_flush(void) {
+    if (!wrap_after_flush) {
+        return;
+    }
+    wrap_after_flush = false;
+    if (sapi_wrap_exception_handler) {
+        sapi_wrap_exception_handler();
     }
 }
 

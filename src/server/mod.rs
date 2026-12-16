@@ -6,6 +6,7 @@ pub mod listen;
 pub mod rate_limit;
 pub mod response;
 pub mod routing;
+pub mod send_timeout;
 pub mod tls;
 pub mod write_progress;
 
@@ -125,7 +126,9 @@ pub struct Server {
     /// `None` = caching disabled.
     pub(crate) static_cache_control: Option<http::HeaderValue>,
     /// Pre-configured HTTP builder reused across all connections.
-    http_builder: Builder<hyper_util::rt::TokioExecutor>,
+    http_builder: Builder<send_timeout::StreamExecutor>,
+    /// `SEND_TIMEOUT_SECONDS` on each connection's socket.
+    send_timeout: Option<Duration>,
     shutdown: Arc<AtomicBool>,
     /// Broadcast latch that flips to `true` when draining begins. Each
     /// connection subscribes and, on flip, calls hyper's `graceful_shutdown()`.
@@ -163,7 +166,7 @@ impl Server {
         let file_cache = Arc::new(FileCache::with_revalidation(200, static_revalidate));
 
         // Pre-build the HTTP connection builder once — reused for every connection
-        let mut http_builder = Builder::new(hyper_util::rt::TokioExecutor::new());
+        let mut http_builder = Builder::new(send_timeout::StreamExecutor::new(config.send_timeout));
         http_builder
             .http1()
             .timer(hyper_util::rt::TokioTimer::new())
@@ -184,8 +187,9 @@ impl Server {
         // concurrent transfer; per-stream window bounds individual responses.
         //
         // keep_alive PING/PONG detects dead connections (not Window Stall — a
-        // client that responds to PINGs but holds flow window at 0 still pins
-        // memory; that requires L4 enforcement or a CDN in front).
+        // client that responds to PINGs but holds a stream's window at 0 is
+        // bounded only for bodies `send_timeout` times; a response in memory
+        // stays pinned until the connection ends).
         // max_concurrent_streams caps per-connection parallelism, bounding the
         // number of stalled streams an attacker can hold open simultaneously.
         // max_header_list_size limits total decoded header bytes (HPACK bomb).
@@ -217,6 +221,7 @@ impl Server {
             max_query_body,
             static_cache_control,
             http_builder,
+            send_timeout: config.send_timeout,
             shutdown,
             drain_tx,
         }
@@ -289,15 +294,14 @@ impl Server {
             move |req: hyper::Request<hyper::body::Incoming>| {
                 let server = Arc::clone(&server); // 1 Arc clone per request (was 10)
                 let closed_rx = closed_rx.clone();
-                // HTTP/1 only: an HTTP/2 connection flushes for all its
-                // streams at once, so a flush says nothing about the frames
-                // one stream still has queued, and its streams end in tasks
-                // of their own, more than one at a time.
-                let write_progress =
-                    (req.version() < http::Version::HTTP_2).then(|| Arc::clone(&write_progress));
+                if req.version() >= http::Version::HTTP_2 {
+                    write_progress.mark_http2();
+                }
+                let write_progress = Some(Arc::clone(&write_progress));
                 async move {
                     connection::handle_request(req, &server, remote_addr, closed_rx, write_progress)
                         .await
+                        .map(send_timeout::watch)
                 }
             }
         });
@@ -306,7 +310,7 @@ impl Server {
         // landed between accept and this subscribe is still observed — no
         // accept→subscribe race.
         let mut drain_rx = self.drain_tx.subscribe();
-        let socket = ProgressIo::new(stream, write_progress);
+        let socket = ProgressIo::new(stream, write_progress).with_send_timeout(self.send_timeout);
         let result = if let Some(ref acceptor) = self.tls_acceptor {
             // The handshake itself must also observe the drain latch: rustls
             // has no handshake timeout, and a client that connects and then

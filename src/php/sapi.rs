@@ -20,7 +20,7 @@ use crate::php::request_decode::{header_field_value, parse_cookie_pairs, value_p
 use crate::php::response_spool::{self, Spool, Spooled};
 use crate::php::stream_wait::{NoRoom, StreamSender};
 use crate::plugin::php::{PluginNativeFunction, PluginNativeFunctionDef};
-use crate::types::{ResponseCut, ScriptRequest, ScriptResponse, StreamChunk};
+use crate::types::{ScriptRequest, ScriptResponse};
 
 /// Per-request response state consolidated in a single thread-local
 /// to avoid 3 separate TLS lookups + RefCell borrows on the hot path.
@@ -184,7 +184,7 @@ thread_local! {
     static WORKER_CANCEL_STATE: RefCell<Option<std::sync::Arc<crate::bridge::cancel::CancellationState>>> = const { RefCell::new(None) };
     /// Streaming body chunk sender — the PHP thread sends chunks through `flush_stream_chunk()`.
     /// Created lazily in `send_streaming_headers()` to avoid heap alloc for non-streaming requests.
-    static STREAM_TX: RefCell<Option<StreamSender<StreamChunk>>> = const { RefCell::new(None) };
+    static STREAM_TX: RefCell<Option<StreamSender>> = const { RefCell::new(None) };
     /// The sending half of the span tree of a request whose response already
     /// left (`oxphp_finish_request()`, a stream). Set when the response leaves,
     /// taken when the request's script ends and its profile is finalized.
@@ -327,12 +327,12 @@ pub fn restore_request_errors(errors: Vec<crate::types::PhpScriptError>) {
 /// thread-global slot: another fiber's request running on the same worker thread
 /// would overwrite it, and this request's later chunks would then flow to the
 /// other client's body channel (and vice versa).
-pub fn take_stream_tx() -> Option<StreamSender<StreamChunk>> {
+pub fn take_stream_tx() -> Option<StreamSender> {
     STREAM_TX.with(|s| s.borrow_mut().take())
 }
 
 /// Restore a fiber's streaming chunk sender (counterpart of `take_stream_tx`).
-pub fn restore_stream_tx(tx: Option<StreamSender<StreamChunk>>) {
+pub fn restore_stream_tx(tx: Option<StreamSender>) {
     STREAM_TX.with(|s| *s.borrow_mut() = tx);
 }
 
@@ -809,14 +809,15 @@ pub(crate) fn restore_worker_cancel_state(
 }
 
 /// Parse the headers a script set into typed `HeaderName`/`HeaderValue` pairs,
-/// leaving out what HTTP cannot carry.
-///
-/// A `HeaderMap` has a hard limit on distinct names. Names a script emits past
-/// it are dropped: this runs on a worker, and `reserve` and `append` would
-/// panic there.
-pub fn parse_raw_headers(raw: &PackedPairs) -> HeaderMap {
+/// leaving out what HTTP cannot carry. `None` once the script has set more
+/// than [`MAX_SCRIPT_HEADER_NAMES`](crate::types::MAX_SCRIPT_HEADER_NAMES)
+/// distinct names.
+pub fn parse_raw_headers(raw: &PackedPairs) -> Option<HeaderMap> {
     let mut headers = HeaderMap::new();
-    let _ = headers.try_reserve(raw.len() + crate::types::HEADERS_ADDED_AFTER_SCRIPT);
+    let _ = headers.try_reserve(
+        raw.len().min(crate::types::MAX_SCRIPT_HEADER_NAMES)
+            + crate::types::HEADERS_ADDED_AFTER_SCRIPT,
+    );
     for (name, value) in raw.iter_shared_values() {
         // PHP's own header, on every response while `expose_php` is on, and
         // not a standard name the `http` crate would hold without a copy.
@@ -830,9 +831,12 @@ pub fn parse_raw_headers(raw: &PackedPairs) -> HeaderMap {
         };
         if let Ok(value) = HeaderValue::from_maybe_shared(value) {
             let _ = headers.try_append(name, value);
+            if headers.keys_len() > crate::types::MAX_SCRIPT_HEADER_NAMES {
+                return None;
+            }
         }
     }
-    headers
+    Some(headers)
 }
 
 /// How a stream ends for its client.
@@ -870,6 +874,12 @@ pub fn try_early_send() -> bool {
             // `http_response_code()` sets only `SG`, and this response is
             // taken before the request's end collects it.
             collect_response_code();
+            // A shutdown function finishing the response of a worker request
+            // whose handler threw: the request's end takes the exception only
+            // after this response has gone.
+            // SAFETY: on the PHP thread running the request, which is the
+            // thread whose capture this reads.
+            unsafe { take_worker_unhandled_exception() };
             let (body, headers, status, spool) = take_response();
             let _ = tx.send(ScriptResponse {
                 status,
@@ -913,10 +923,21 @@ pub fn send_streaming_headers() -> bool {
         if let Some((start, tx)) = entry {
             // Create streaming channel on-demand — only when streaming actually starts.
             // This avoids a heap allocation for the vast majority of non-streaming requests.
-            let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel::<StreamChunk>(64);
+            let (chunk_tx, chunk_rx) = crate::php::stream_wait::stream_queue();
             STREAM_TX.with(|s| {
-                *s.borrow_mut() = Some(StreamSender::new(chunk_tx));
+                *s.borrow_mut() = Some(chunk_tx);
             });
+            if SCRIPT_ENDED.get() {
+                // SAFETY: on the request's thread, inside its flush; this only
+                // sets a flag the flush reads once it is back in C.
+                unsafe { bindings::oxphp_bridge_wrap_exception_handler_after_flush() };
+            }
+            // In worker mode an exception that left the request's closure is
+            // the request's failure, as it is for a buffered early send: a
+            // shutdown function that opens the stream gets the 500 with it.
+            // SAFETY: on the PHP thread running the request, which is the
+            // thread whose capture this reads.
+            unsafe { take_worker_unhandled_exception() };
 
             // Sync the status a script set via `http_response_code()` before it
             // started streaming — that call updates `SG(sapi_headers)` only, and
@@ -959,10 +980,10 @@ const STREAM_WAIT_CHECK: std::time::Duration = std::time::Duration::from_millis(
 
 /// Drain the output buffer and send it as a chunk via STREAM_TX.
 ///
-/// The chunk queue is bounded. With no room in it, the output is left where
-/// it is and `true` returned, unless `wait_here`, in which case the room is
-/// waited for on this thread — until there is some, or until the request is to
-/// stop: its client has gone, it has been cancelled, the engine has an
+/// The chunk queue is bounded in bytes. With no room in it, the output is left
+/// where it is and `true` returned, unless `wait_here`, in which case the room
+/// is waited for on this thread — until there is some, or until the request is
+/// to stop: its client has gone, it has been cancelled, the engine has an
 /// interrupt pending that ends it, or the server has begun to drain while its
 /// response is not finished (see `cancel_stream_for_drain`). `true` then means
 /// the wait stopped short of room. The bridge's flush makes the other kind of
@@ -981,14 +1002,14 @@ fn flush_stream_chunk(wait_here: bool, room_fd: &mut c_int) -> bool {
         let Some(stream) = slot.as_mut() else {
             return false;
         };
-        let has_output = RESPONSE.with(|r| !r.borrow().output.is_empty());
+        let len = RESPONSE.with(|r| r.borrow().output.len());
         // A flush with no output (heartbeat comment, or the buffer was already
         // drained) is not an error but must still see the drain check.
-        if has_output {
+        if len > 0 {
             let room = if wait_here {
-                stream.wait_here(STREAM_WAIT_CHECK, stream_wait_should_stop)
+                stream.wait_here(len, STREAM_WAIT_CHECK, stream_wait_should_stop)
             } else {
-                stream.try_room()
+                stream.try_room(len)
             };
             let room = match room {
                 Ok(room) => room,
@@ -1006,7 +1027,7 @@ fn flush_stream_chunk(wait_here: bool, room_fd: &mut c_int) -> bool {
                 Err(NoRoom::Stopped) => return true,
             };
             let chunk = RESPONSE.with(|r| take_output(&mut r.borrow_mut().output));
-            room.send(Ok(chunk));
+            room.send(chunk);
         }
         cancel_stream_for_drain();
         false
@@ -1059,60 +1080,46 @@ fn stream_wait_should_stop() -> bool {
     ending || cancel_stream_for_drain()
 }
 
-/// The server's runtime, for the task `finish_stream` hands a stream's last
-/// chunk to. Set once from main.rs whatever the size of the async pool, whose
-/// own handle is set only when there is one.
-static STREAM_TOKIO_HANDLE: OnceLock<tokio::runtime::Handle> = OnceLock::new();
+/// Whether this thread's request has a stream whose end is not decided yet.
+pub fn stream_open() -> bool {
+    STREAM_TX.with(|slot| slot.borrow().is_some())
+}
 
-/// Install the runtime `finish_stream` spawns on. Called once from main.rs,
-/// before the server takes requests.
-pub fn set_stream_tokio_handle(handle: tokio::runtime::Handle) {
-    let _ = STREAM_TOKIO_HANDLE.set(handle);
+thread_local! {
+    /// The classic request's script has ended; its shutdown functions and
+    /// destructors are what is left. Cleared with the request's data.
+    static SCRIPT_ENDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Call once a classic request's script has ended, before
+/// `php_request_shutdown()`. An exception that leaves a shutdown function or a
+/// destructor goes to the handler set with `set_exception_handler()`, and PHP
+/// counts it as handled; so that it still cuts a stream, the handler is
+/// wrapped while a stream is open — now, or when one opens later.
+pub fn script_ended() {
+    SCRIPT_ENDED.set(true);
+    if stream_open() {
+        // SAFETY: on the request's thread, between the end of its script and
+        // `php_request_shutdown()`: the executor is alive, and no PHP call is
+        // under way for a bailout to unwind.
+        unsafe { bindings::oxphp_bridge_wrap_exception_handler() };
+    }
 }
 
 /// Send the output not flushed yet as the stream's last chunk, then end the
-/// stream as `end` says: closed, or cut. Called where the request does not wait
-/// for its client: once it is over — outside its fiber, on the scheduler's own
-/// stack in worker mode — and where the script ends its response and goes on
-/// without it. So what finds no room in the queue is sent by a task that waits
-/// for the room in the request's place and ends the stream once it has. Without
-/// a stream it does nothing.
+/// stream as `end` says: complete, or cut. Called where the request does not
+/// wait for its client: once it is over — outside its fiber, on the
+/// scheduler's own stack in worker mode — and where the script ends its
+/// response and goes on without it. So the last chunk does not wait for room
+/// in the queue: it is output the request holds already. Without a stream it
+/// does nothing.
 pub fn finish_stream(end: ResponseEnd) {
     let unsent = flush_stream_chunk(false, &mut -1);
-    let Some(tx) = STREAM_TX.with(|slot| slot.borrow_mut().take().map(StreamSender::into_sender))
-    else {
+    let Some(stream) = STREAM_TX.with(|slot| slot.borrow_mut().take()) else {
         return;
     };
-    let chunk = unsent.then(|| Ok(RESPONSE.with(|r| take_output(&mut r.borrow_mut().output))));
-    let cut = (end == ResponseEnd::Cut).then(|| Err(ResponseCut::error()));
-    let mut last = chunk.into_iter().chain(cut);
-    while let Some(item) = last.next() {
-        let item = match tx.try_send(item) {
-            Ok(()) => continue,
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return,
-            Err(tokio::sync::mpsc::error::TrySendError::Full(item)) => item,
-        };
-        let rest: Vec<StreamChunk> = std::iter::once(item).chain(last).collect();
-        match STREAM_TOKIO_HANDLE.get() {
-            Some(handle) => {
-                handle.spawn(async move {
-                    for item in rest {
-                        if tx.send(item).await.is_err() {
-                            break;
-                        }
-                    }
-                });
-            }
-            None => {
-                for item in rest {
-                    if tx.blocking_send(item).is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-        return;
-    }
+    let tail = unsent.then(|| RESPONSE.with(|r| take_output(&mut r.borrow_mut().output)));
+    stream.finish(tail, end == ResponseEnd::Cut);
 }
 
 /// How a stream still open when its request ends ends for its client: cut
@@ -1602,6 +1609,7 @@ pub(crate) fn restore_request_data(data: RequestData) {
 /// Retains buffer capacity for reuse by the next request, but shrinks if oversized.
 /// Must be called AFTER php_request_shutdown().
 pub fn clear_request_data() {
+    SCRIPT_ENDED.set(false);
     REQUEST_DATA.with(|rd| {
         let mut data = rd.borrow_mut();
         data.server_vars.reset();
@@ -2023,7 +2031,7 @@ unsafe fn check_client_disconnected() {
         || STREAM_TX.with(|slot| {
             slot.borrow()
                 .as_ref()
-                .is_some_and(|stream| stream.sender().is_closed())
+                .is_some_and(|stream| stream.is_closed())
         });
     if disconnected {
         tracing::warn!("Client disconnected, requesting PHP cancellation");
@@ -2051,16 +2059,17 @@ unsafe extern "C" fn oxphp_ub_write(str: *const c_char, str_length: usize) -> us
 
     // In both streaming and buffered modes, buffer into RESPONSE.output.
     // For streaming, the actual channel send happens in oxphp_flush (buffered-until-flush).
-    // Buffered output past RESPONSE_BUFFER_BYTES moves to a spool file. Streamed
-    // output leaves at the next flush, and an async task's output has no
-    // client, so neither is spooled.
+    // Output past RESPONSE_BUFFER_BYTES moves to a spool file, a stream's too
+    // until its first flush, which sends the file ahead of the stream. Output
+    // of a stream under way leaves at the next flush, and an async task's
+    // output has no client, so neither is spooled.
     let data = std::slice::from_raw_parts(str as *const u8, str_length);
     let config = response_spool::config();
 
     RESPONSE.with(|r| {
         let resp = &mut *r.borrow_mut();
         resp.spooled.append(&mut resp.output, data, config, || {
-            !bindings::oxphp_bridge_is_streaming() && !is_async_worker()
+            !(is_async_worker() || bindings::oxphp_bridge_is_streaming() && was_early_sent())
         });
     });
 
@@ -2513,9 +2522,10 @@ fn resolve_collected_status(sg_code: std::os::raw::c_int, cancel_reason: u8) -> 
 /// spool file that holds all of it, with the in-memory output left empty.
 pub type TakenResponse = (Bytes, HeaderMap, u16, Option<Box<Spool>>);
 
-/// Take the response — or, for one whose output could not be spooled, the
-/// 503 that replaces it. Headers are parsed here, on the worker thread, so the
-/// Tokio runtime does not pay for it.
+/// Take the response — or the answer that replaces it: a 503 for output that
+/// could not be spooled, a 500 for more header names than a response may
+/// carry. Headers are parsed here, on the worker thread, so the Tokio runtime
+/// does not pay for it.
 pub fn take_response() -> TakenResponse {
     let config = response_spool::config();
     RESPONSE.with(|r| {
@@ -2530,6 +2540,25 @@ pub fn take_response() -> TakenResponse {
             let (body, headers, status) = response_spool::refusal();
             return (body, headers, status, None);
         }
+        let Some(headers) = headers else {
+            tracing::error!(
+                max_names = crate::types::MAX_SCRIPT_HEADER_NAMES,
+                "Response replaced with 500: the script set more distinct header names than a \
+                 response may carry"
+            );
+            // What the script writes from here on, a stream it went on to,
+            // has no place after this answer.
+            resp.spooled = Spooled::Replaced;
+            return (
+                Bytes::from_static(b"500 Internal Server Error"),
+                HeaderMap::from_iter([(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/plain; charset=utf-8"),
+                )]),
+                500,
+                None,
+            );
+        };
         (output, headers, status, spool)
     })
 }
@@ -3562,6 +3591,39 @@ fn answer_departed_client(req: WorkerIncomingRequest, expired: bool) {
     let _ = req.response_tx.send(answer);
 }
 
+/// Take a worker request's unhandled exception, captured where the request's
+/// fiber caught it, into the request's errors and its status, once. A
+/// handler-body throw is swallowed by the fiber before `zend_exception_error`
+/// runs, so unlike a fatal or a shutdown-function throw, which `oxphp_error_cb`
+/// records, it reaches neither `REQUEST_ERRORS` nor the 500 on its own; the
+/// worker path cannot drive the status off `ctx.handler_failed`, which the
+/// fiber path never sets. Taken wherever the response is taken: at the
+/// request's end, and earlier where a shutdown function finishes the response.
+///
+/// # Safety
+/// Must run on the worker thread that owns the request.
+unsafe fn take_worker_unhandled_exception() {
+    let Some(exc) = pop_worker_unhandled_exception() else {
+        return;
+    };
+    // This capture bypassed oxphp_error_cb, so emit the same error-level log
+    // the traditional fatal path produces — otherwise a worker 500 is silent.
+    tracing::error!(
+        php_error_type = "E_ERROR",
+        php_class = exc.exception_class.as_deref().unwrap_or(""),
+        php_file = %exc.file,
+        php_line = exc.line,
+        "PHP: {}",
+        exc.message
+    );
+    // At the front: the handler exception ended the request before its
+    // shutdown functions ran, and `extract_unhandled_exception` reports the
+    // earliest error-level entry, so an error a shutdown function raised would
+    // otherwise shadow it on the root span.
+    REQUEST_ERRORS.with(|e| e.borrow_mut().insert(0, exc));
+    set_fatal_error_status_if_default();
+}
+
 /// Worker send response callback — called from C bridge after each handler invocation.
 /// Takes the accumulated response from SAPI output + headers and sends via oneshot.
 /// Returns 0 on success.
@@ -3592,40 +3654,9 @@ unsafe extern "C" fn worker_send_callback() -> std::os::raw::c_int {
     // wins over the 500 (as under php-fpm). A 200 SG leaves the fallback in place.
     collect_response_code();
 
-    // Pull the fiber's unhandled-exception capture into the error stream FIRST —
-    // before the streaming / early-sent early-returns below. A handler-body throw
-    // is swallowed by the fiber before zend_exception_error runs, so (unlike a
-    // fatal or a shutdown-function throw, which the global oxphp_error_cb records)
-    // it never reaches REQUEST_ERRORS on its own. Doing it here means the common
-    // non-streaming send carries it: `take_request_errors()` below drains it onto
-    // the ScriptResponse. (A streaming or already-early-sent response returns
-    // before that drain — its accumulated errors are a documented streaming
-    // boundary and are dropped at teardown.) Also force a 500 — the worker path
-    // can't drive status off `ctx.handler_failed` (it is never set on the fiber
-    // path). A stream's status is already on the wire, but the failure this
-    // records cuts the stream below.
-    if let Some(exc) = pop_worker_unhandled_exception() {
-        // This capture bypassed oxphp_error_cb, so emit the same error-level log
-        // the traditional fatal path produces — otherwise a worker 500 is silent.
-        tracing::error!(
-            php_error_type = "E_ERROR",
-            php_class = exc.exception_class.as_deref().unwrap_or(""),
-            php_file = %exc.file,
-            php_line = exc.line,
-            "PHP: {}",
-            exc.message
-        );
-        // Insert at the FRONT, not the back. The handler exception terminated
-        // the request *before* the shutdown functions ran (they run at
-        // `php_call_shutdown_functions()` in oxphp_fiber.c, after the fiber-catch
-        // captured this exception); any error those shutdown functions raised was
-        // already recorded into REQUEST_ERRORS by `oxphp_error_cb`. This capture
-        // is only *mechanically* last — `extract_unhandled_exception` reports the
-        // earliest error-level entry, so the true killer must lead, else a
-        // shutdown-function error would shadow it on the root span.
-        REQUEST_ERRORS.with(|e| e.borrow_mut().insert(0, exc));
-        set_fatal_error_status_if_default();
-    }
+    // Before the streaming / early-sent early-returns below: a stream's status
+    // is already on the wire, but the failure this records cuts the stream.
+    take_worker_unhandled_exception();
 
     // A started stream ends here, complete or cut.
     if bindings::oxphp_bridge_is_streaming() {
@@ -6495,7 +6526,7 @@ mod tests {
         raw.push(b"X-Bad-Value", b"line\nbreak");
         raw.push(b"Set-Cookie", b"b=2");
 
-        let headers = parse_raw_headers(&raw);
+        let headers = parse_raw_headers(&raw).unwrap();
 
         assert_eq!(headers.len(), 3);
         assert_eq!(headers["x-powered-by"], "PHP");
@@ -6503,17 +6534,58 @@ mod tests {
         assert_eq!(cookies, ["a=1", "b=2"]);
     }
 
-    #[test]
-    fn parse_raw_headers_past_the_map_limit_does_not_panic() {
+    fn header_names(count: usize) -> PackedPairs {
         let mut raw = PackedPairs::default();
-        for i in 0..40_000 {
+        for i in 0..count {
             raw.push(format!("x-h{i}").as_bytes(), b"v");
         }
+        raw
+    }
 
-        let headers = parse_raw_headers(&raw);
+    #[test]
+    fn parse_raw_headers_refuses_past_the_name_limit_and_not_at_it() {
+        let limit = crate::types::MAX_SCRIPT_HEADER_NAMES;
 
-        assert!(headers.contains_key("x-h0"));
-        assert!(headers.len() < 40_000);
+        let mut at_limit = header_names(limit - 1);
+        // Repeats of a name already there are not new names.
+        for _ in 0..1000 {
+            at_limit.push(b"set-cookie", b"a=1");
+        }
+        at_limit.push(b"x-h0", b"again");
+        assert_eq!(
+            parse_raw_headers(&at_limit).map(|h| h.keys_len()),
+            Some(limit)
+        );
+
+        assert!(parse_raw_headers(&header_names(limit + 1)).is_none());
+        assert!(parse_raw_headers(&header_names(40_000)).is_none());
+    }
+
+    /// What the response handlers and plugins add after the script goes into a
+    /// map that took as many names as a script may set.
+    #[test]
+    fn a_script_past_the_name_limit_is_answered_500_with_room_for_the_handlers() {
+        RESPONSE.with(|r| r.borrow_mut().headers = header_names(30_000));
+
+        let (_, mut headers, status, _) = take_response();
+
+        assert_eq!(status, 500);
+        for name in [
+            "server",
+            "date",
+            "x-request-id",
+            "vary",
+            "etag",
+            "retry-after",
+        ] {
+            headers.insert(HeaderName::from_static(name), HeaderValue::from_static("v"));
+        }
+        let mut most = parse_raw_headers(&header_names(crate::types::MAX_SCRIPT_HEADER_NAMES))
+            .expect("at the limit");
+        for i in 0..1000 {
+            let name = HeaderName::from_bytes(format!("x-added-{i}").as_bytes()).unwrap();
+            most.insert(name, HeaderValue::from_static("v"));
+        }
     }
 
     #[test]

@@ -19,12 +19,76 @@ declare(strict_types=1);
 // the stream before writing, so the client has them. unwound writes into an
 // output buffer too, and has PHP send the headers only while the exception
 // unwinds the script: a generator's finally block flushes the stream.
+// ?mode=large writes 400 KiB after "b\n", more than an HTTP/2 stream's window
+// and a socket's buffers take at once, and throws.
+// ?mode=shutdown and ?mode=destructor set a handler with set_exception_handler()
+// and return; then a shutdown function, or the destructor of a global object,
+// throws, and the handler takes it and writes its message. The shutdown
+// function first writes whether set_exception_handler() and, where PHP has it,
+// get_exception_handler() report the handler the script set.
+// ?mode=internal sets a closure of an internal method as the handler, and a
+// shutdown function throws.
+// ?mode=late sets the handler of ?mode=shutdown and returns without a stream: a
+// shutdown function opens it, writing "a\n", flushed, and "b\n", and the next
+// one throws.
+// ?mode=thrown throws before any stream; a shutdown function then opens one,
+// writing "a\n", flushed, and "b\n".
+// ?mode=names sets more distinct header names than a response may carry, then
+// writes its stream and returns.
+// ?mode=opened sets a handler that writes the exception's message and flushes,
+// and returns without a stream; a shutdown function throws, so the handler
+// opens the stream. ?mode=reopened does the same, and a second shutdown
+// function throws after it.
 
 $mode = (string) ($_GET['mode'] ?? '');
 
 // With display_errors on, the failure's own message would follow "b\n", and the
 // test compares the body exactly.
 ini_set('display_errors', '0');
+
+if ($mode === 'late') {
+    set_exception_handler(static function (Throwable $e): void {
+        echo "taken: {$e->getMessage()}\n";
+    });
+    register_shutdown_function(static function (): void {
+        http_response_code(201);
+        echo "a\n";
+        oxphp_stream_flush();
+        echo "b\n";
+    });
+    register_shutdown_function(static function (): void {
+        throw new RuntimeException('a shutdown function failed');
+    });
+    return;
+}
+if ($mode === 'thrown') {
+    register_shutdown_function(static function (): void {
+        echo "a\n";
+        oxphp_stream_flush();
+        echo "b\n";
+    });
+    throw new RuntimeException('the script failed');
+}
+if ($mode === 'opened' || $mode === 'reopened') {
+    set_exception_handler(static function (Throwable $e): void {
+        echo "taken: {$e->getMessage()}\n";
+        oxphp_stream_flush();
+    });
+    register_shutdown_function(static function (): void {
+        throw new RuntimeException('a shutdown function failed');
+    });
+    if ($mode === 'reopened') {
+        register_shutdown_function(static function (): void {
+            throw new RuntimeException('another shutdown function failed');
+        });
+    }
+    return;
+}
+if ($mode === 'names') {
+    for ($i = 0; $i < 30000; $i++) {
+        header("X-H$i: v", false);
+    }
+}
 
 $rendering = in_array($mode, ['rendered', 'stuck', 'early'], true);
 $unsent = $mode === 'unsent' || $mode === 'unwound' || $rendering;
@@ -63,6 +127,9 @@ if ($mode === 'memory') {
 if ($mode === 'exit') {
     exit;
 }
+if ($mode === 'names') {
+    return;
+}
 if ($mode === 'caught') {
     try {
         include __DIR__ . '/fixture_failed_stream_include.php';
@@ -73,9 +140,58 @@ if ($mode === 'caught') {
 if ($mode === 'finish') {
     register_shutdown_function('oxphp_finish_request');
 }
+if ($mode === 'shutdown' || $mode === 'destructor') {
+    $handler = static function (Throwable $e): void {
+        echo "taken: {$e->getMessage()}\n";
+    };
+    set_exception_handler($handler);
+}
+if ($mode === 'shutdown') {
+    register_shutdown_function(static function () use ($handler): void {
+        // Checking the callable below autoloads its class, and the autoloader
+        // sets and restores a handler of its own first.
+        spl_autoload_register(static function (string $class): void {
+            set_exception_handler('is_int');
+            restore_exception_handler();
+            if ($class === 'LateHandler') {
+                final class LateHandler
+                {
+                    public static function handle(Throwable $e): void
+                    {
+                    }
+                }
+            }
+        });
+        $got = function_exists('get_exception_handler') ? get_exception_handler() : $handler;
+        $set = set_exception_handler('LateHandler::handle');
+        restore_exception_handler();
+        echo $set === $handler && $got === $handler ? "the handler\n" : "another handler\n";
+        throw new RuntimeException('a shutdown function failed');
+    });
+    return;
+}
+if ($mode === 'internal') {
+    set_exception_handler((new ArrayObject())->append(...));
+    register_shutdown_function(static function (): void {
+        throw new RuntimeException('a shutdown function failed');
+    });
+    return;
+}
+if ($mode === 'destructor') {
+    $GLOBALS['failing'] = new class {
+        public function __destruct()
+        {
+            throw new RuntimeException('a destructor failed');
+        }
+    };
+    return;
+}
 if ($mode === 'handled') {
     set_exception_handler(static function (Throwable $e): void {
     });
+}
+if ($mode === 'large') {
+    echo str_repeat('z', 400 * 1024);
 }
 if ($rendering || $mode === 'unwound') {
     set_exception_handler(static function (Throwable $e): void {

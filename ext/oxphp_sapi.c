@@ -15,6 +15,7 @@
 #include "main/php_main.h"
 #include "main/php_ini.h"
 #include "ext/standard/basic_functions.h"
+#include "ext/standard/head.h"
 #include "ext/standard/php_filestat.h"
 #include "ext/json/php_json.h"
 #include "ext/json/php_json_parser.h"
@@ -1932,6 +1933,13 @@ PHP_FUNCTION(oxphp_finish_request)
     /* 1. Flush all PHP output buffering layers — triggers ub_write for
      *    any buffered content, landing it in the Rust RESPONSE buffer. */
     php_output_end_all();
+
+    /* The headers go out now, as PHP-FPM's fastcgi_finish_request() sends
+     * them (8.4.28, 8.5.13, 8.6.0): a response with no output has not sent them yet,
+     * so its header_register_callback() callback and default Content-Type join
+     * it here, and headers_sent() turns true. The callback is userland, and
+     * may end the request with a bailout before it is marked finished. */
+    php_header();
 
     /* 2. Mark the request as finished so subsequent output is discarded. */
     oxphp_bridge_set_finished(true);
@@ -8649,12 +8657,140 @@ static zif_handler oxphp_orig_restore_exception_handler = NULL;
 static zif_handler oxphp_orig_get_exception_handler = NULL;
 #endif
 
+/* A stream still open when its request ends ends cut short if the request has
+ * failed. An exception that leaves user code PHP calls there with no frame
+ * beneath it, a shutdown function or a destructor, goes to the handler set with
+ * set_exception_handler(), and PHP counts it as handled: nothing marks the
+ * request failed, and the stream would end as complete. So from then on, the
+ * handler in the slot is wrapped: the slot holds a closure that marks the
+ * request failed and calls the handler, which sits on the handler stack right
+ * below it.
+ *
+ * The pair counts as the handler alone. set_exception_handler() and
+ * restore_exception_handler() unwrap it, act as PHP's own, and wrap what they
+ * leave in the slot, so they push, pop and return what PHP would; and
+ * get_exception_handler() returns the handler. The engine calls the slot by
+ * pushing it above the handler and taking it back after
+ * (zend_user_exception_handler()), so wherever the closure sits, its handler is
+ * the entry under it.
+ * SYNC: php-src/Zend/zend.c zend_user_exception_handler();
+ *       php-src/Zend/zend_builtin_functions.c set_exception_handler() */
+static zend_internal_function oxphp_wrapped_handler_fn;
+/* One argument, the exception: a debug build of PHP ends a call that passes an
+ * internal function more arguments than it declares with a fatal error
+ * (zend_internal_call_should_throw(), Zend/zend_execute.c, PHP-8.4 to 8.6). */
+ZEND_BEGIN_ARG_INFO_EX(arginfo_oxphp_wrapped_handler, 0, 0, 1)
+    ZEND_ARG_INFO(0, exception)
+ZEND_END_ARG_INFO()
+#if PHP_VERSION_ID >= 80600
+/* From 8.6 an internal function carries zend_arg_info, converted from what the
+ * macros make, as zend_register_functions() converts it (Zend/zend_API.c). The
+ * engine reads it on every call up to num_args (zend_check_arg_send_type()). */
+static zend_arg_info oxphp_wrapped_handler_arg_info[2];
+#endif
+/* Set until the next request starts (RINIT). */
+static __thread bool oxphp_exception_handler_wrapping = false;
+
+static bool oxphp_exception_handler_is_wrapper(const zval *handler)
+{
+    if (Z_TYPE_P(handler) != IS_OBJECT || Z_OBJCE_P(handler) != zend_ce_closure) {
+        return false;
+    }
+    const zend_function *fn = zend_get_closure_method_def(Z_OBJ_P(handler));
+    return fn->type == ZEND_INTERNAL_FUNCTION
+        && fn->common.function_name == oxphp_wrapped_handler_fn.function_name;
+}
+
+static ZEND_NAMED_FUNCTION(oxphp_wrapped_handler)
+{
+    oxphp_bridge_mark_request_failed();
+
+    zend_stack *stack = &EG(user_exception_handlers);
+    int count = zend_stack_count(stack);
+    if (UNEXPECTED(ZEND_NUM_ARGS() != 1 || count < 2)) {
+        return;
+    }
+    /* A copy: the handler can push onto the stack, which moves its entries. */
+    zval handler, retval;
+    ZVAL_COPY(&handler, (zval *)zend_stack_base(stack) + count - 2);
+    call_user_function(NULL, NULL, &handler, &retval, 1, ZEND_CALL_ARG(execute_data, 1));
+    zval_ptr_dtor(&retval);
+    zval_ptr_dtor(&handler);
+}
+
+static void oxphp_exception_handler_rewrap(void)
+{
+    zval *slot = &EG(user_exception_handler);
+    if (!oxphp_exception_handler_wrapping || oxphp_exception_handler_is_wrapper(slot)) {
+        return;
+    }
+    zend_stack *stack = &EG(user_exception_handlers);
+    if (Z_ISUNDEF_P(slot)) {
+        /* An empty slot gets back the top of the stack: when the engine's call
+         * of the handler returns, and on restore_exception_handler() after
+         * set_exception_handler(null). A wrapper pushed above that handler comes
+         * back into the slot with it, as the pair. */
+        zval *top = zend_stack_top(stack);
+        if (top == NULL || Z_ISUNDEF_P(top) || oxphp_exception_handler_is_wrapper(top)) {
+            return;
+        }
+        zval wrapper;
+        zend_create_closure(&wrapper, (zend_function *)&oxphp_wrapped_handler_fn, NULL, NULL, NULL);
+        zend_stack_push(stack, &wrapper);
+        return;
+    }
+    /* Made before the push: running out of memory between the two would leave
+     * the handler owned by both the slot and the stack, freed twice at the
+     * request's end. */
+    zval wrapper;
+    zend_create_closure(&wrapper, (zend_function *)&oxphp_wrapped_handler_fn, NULL, NULL, NULL);
+    zend_stack_push(stack, slot);
+    ZVAL_COPY_VALUE(slot, &wrapper);
+}
+
+static void oxphp_exception_handler_wrap(void)
+{
+    oxphp_exception_handler_wrapping = true;
+    oxphp_exception_handler_rewrap();
+}
+
+static void oxphp_exception_handler_unwrap(void)
+{
+    zval *slot = &EG(user_exception_handler);
+    if (EXPECTED(!oxphp_exception_handler_is_wrapper(slot))) {
+        return;
+    }
+    zval wrapper;
+    ZVAL_COPY_VALUE(&wrapper, slot);
+    zval *handler = zend_stack_top(&EG(user_exception_handlers));
+    ZEND_ASSERT(handler != NULL);
+    if (handler == NULL) {
+        ZVAL_UNDEF(slot);
+    } else {
+        ZVAL_COPY_VALUE(slot, handler);
+        zend_stack_del_top(&EG(user_exception_handlers));
+    }
+    /* A closure of an internal function, bound to nothing: no user code. */
+    zval_ptr_dtor(&wrapper);
+}
+
 static ZEND_NAMED_FUNCTION(oxphp_set_exception_handler_hook)
 {
     zval *slot;
     zend_stack *stack;
     if (EXPECTED(!oxphp_exception_handler_state(&slot, &stack))) {
+        oxphp_exception_handler_unwrap();
         oxphp_orig_set_exception_handler(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+        /* Checking the callable can autoload, and user code there can wrap the
+         * slot again before the builtin reads it: what it read was pushed last,
+         * with its handler below. */
+        if (UNEXPECTED(oxphp_exception_handler_is_wrapper(return_value))) {
+            zend_stack *handlers = &EG(user_exception_handlers);
+            zval_ptr_dtor(return_value);
+            ZVAL_COPY(return_value,
+                      (zval *)zend_stack_base(handlers) + zend_stack_count(handlers) - 2);
+        }
+        oxphp_exception_handler_rewrap();
         return;
     }
 
@@ -8685,7 +8821,9 @@ static ZEND_NAMED_FUNCTION(oxphp_restore_exception_handler_hook)
     zval *slot;
     zend_stack *stack;
     if (EXPECTED(!oxphp_exception_handler_state(&slot, &stack))) {
+        oxphp_exception_handler_unwrap();
         oxphp_orig_restore_exception_handler(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+        oxphp_exception_handler_rewrap();
         return;
     }
 
@@ -8712,8 +8850,11 @@ static ZEND_NAMED_FUNCTION(oxphp_get_exception_handler_hook)
     zval *slot;
     zend_stack *stack;
     if (EXPECTED(!oxphp_exception_handler_state(&slot, &stack))) {
-        oxphp_orig_get_exception_handler(INTERNAL_FUNCTION_PARAM_PASSTHRU);
-        return;
+        if (EXPECTED(!oxphp_exception_handler_is_wrapper(&EG(user_exception_handler)))) {
+            oxphp_orig_get_exception_handler(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+            return;
+        }
+        slot = zend_stack_top(&EG(user_exception_handlers));
     }
 
     ZEND_PARSE_PARAMETERS_NONE();
@@ -8726,6 +8867,26 @@ static ZEND_NAMED_FUNCTION(oxphp_get_exception_handler_hook)
 
 static void oxphp_exception_handler_hooks_install(void)
 {
+    memset(&oxphp_wrapped_handler_fn, 0, sizeof(oxphp_wrapped_handler_fn));
+    oxphp_wrapped_handler_fn.type = ZEND_INTERNAL_FUNCTION;
+    oxphp_wrapped_handler_fn.fn_flags = ZEND_ACC_PUBLIC;
+    oxphp_wrapped_handler_fn.function_name = zend_string_init_interned(
+        "oxphp exception handler", sizeof("oxphp exception handler") - 1, 1);
+    oxphp_wrapped_handler_fn.handler = oxphp_wrapped_handler;
+    oxphp_wrapped_handler_fn.num_args = 1;
+    oxphp_wrapped_handler_fn.required_num_args = 1;
+#if PHP_VERSION_ID >= 80600
+    zend_convert_internal_arg_info(&oxphp_wrapped_handler_arg_info[0],
+                                   &arginfo_oxphp_wrapped_handler[0], true, true);
+    zend_convert_internal_arg_info(&oxphp_wrapped_handler_arg_info[1],
+                                   &arginfo_oxphp_wrapped_handler[1], false, true);
+    oxphp_wrapped_handler_fn.arg_info = oxphp_wrapped_handler_arg_info + 1;
+#else
+    oxphp_wrapped_handler_fn.arg_info =
+        (zend_internal_arg_info *)arginfo_oxphp_wrapped_handler + 1;
+#endif
+    oxphp_bridge_set_wrap_exception_handler_fn(oxphp_exception_handler_wrap);
+
     oxphp_hook_swap("set_exception_handler", sizeof("set_exception_handler") - 1,
                     oxphp_set_exception_handler_hook, &oxphp_orig_set_exception_handler);
     oxphp_hook_swap("restore_exception_handler", sizeof("restore_exception_handler") - 1,
@@ -15123,6 +15284,7 @@ PHP_RINIT_FUNCTION(oxphp_sapi)
     oxphp_bridge_aggregate_clear();
 
     oxphp_cancel_delivered_outside_fiber = OXPHP_UNWOUND_NONE;
+    oxphp_exception_handler_wrapping = false;
 
     oxphp_pool_statics_activate();
 

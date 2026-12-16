@@ -28,11 +28,10 @@ use oxphp::config::{H2Config, TlsMinVersion};
 use oxphp::events::EventDispatcher;
 use oxphp::executor::{ExecuteResult, ScriptExecutor};
 use oxphp::metrics::Metrics;
+use oxphp::php::stream_wait::{stream_queue, StreamReceiver};
 use oxphp::server::tls::load_tls_config;
 use oxphp::server::write_progress::{ProgressIo, WriteProgress};
-use oxphp::types::{
-    stream_body, ResponseCut, ScriptRequest, ScriptResponse, StreamChunk, CUT_STALL_LIMIT,
-};
+use oxphp::types::{stream_body, ScriptRequest, ScriptResponse, CUT_STALL_LIMIT};
 
 const CHUNK: usize = 64 * 1024;
 /// 384 KiB in six writes: less than what hyper's HTTP/1 connection holds before
@@ -47,12 +46,12 @@ fn chunk(i: usize) -> Bytes {
 }
 
 /// A stream already written in full and cut short.
-fn cut_stream() -> tokio::sync::mpsc::Receiver<StreamChunk> {
-    let (tx, rx) = tokio::sync::mpsc::channel::<StreamChunk>(CHUNKS + 1);
+fn cut_stream() -> StreamReceiver {
+    let (mut tx, rx) = stream_queue();
     for i in 0..CHUNKS {
-        tx.try_send(Ok(chunk(i))).unwrap();
+        tx.try_room(CHUNK).ok().unwrap().send(chunk(i));
     }
-    tx.try_send(Err(ResponseCut::error())).unwrap();
+    tx.finish(None, true);
     rx
 }
 

@@ -4,6 +4,12 @@ use std::time::Duration;
 
 use super::DenyFile;
 
+/// `SEND_TIMEOUT_SECONDS` when it is not set.
+pub const DEFAULT_SEND_TIMEOUT: Duration = Duration::from_secs(60);
+/// The largest `SEND_TIMEOUT_SECONDS`, about 136 years: a deadline that far
+/// ahead still fits an `Instant`, where adding a far larger one panics.
+const MAX_SEND_TIMEOUT_SECS: usize = u32::MAX as usize;
+
 /// Server-specific configuration loaded from environment variables.
 #[derive(Debug)]
 pub struct ServerConfig {
@@ -16,6 +22,10 @@ pub struct ServerConfig {
     /// route, and no URI is mapped to another file or screened.
     pub entry_only: bool,
     pub header_read_timeout: Duration,
+    /// How long a response may wait for a client that takes none of it, over
+    /// HTTP/2 less than 64 KiB of a stream (`SEND_TIMEOUT_SECONDS`): `None`
+    /// when disabled with `0`.
+    pub send_timeout: Option<Duration>,
     /// `.oxphpdeny` from the top of `document_root`, when there is one. Set
     /// by `Config::from_env`, which knows the routing mode the file is
     /// checked against; the constructors here leave it `None`.
@@ -29,6 +39,7 @@ impl ServerConfig {
             document_root,
             entry_only: false,
             header_read_timeout: Duration::from_secs(5),
+            send_timeout: Some(DEFAULT_SEND_TIMEOUT),
             deny_file: None,
         }
     }
@@ -60,11 +71,26 @@ impl ServerConfig {
                 .unwrap_or(5),
         );
 
+        let send_timeout = match super::parse_knob(
+            "SEND_TIMEOUT_SECONDS",
+            DEFAULT_SEND_TIMEOUT.as_secs() as usize,
+        )? {
+            0 => None,
+            secs if secs > MAX_SEND_TIMEOUT_SECS => {
+                return Err(format!(
+                    "SEND_TIMEOUT_SECONDS must be at most {MAX_SEND_TIMEOUT_SECS} (got {secs})"
+                )
+                .into())
+            }
+            secs => Some(Duration::from_secs(secs as u64)),
+        };
+
         Ok(Self {
             listen_addr,
             document_root,
             entry_only,
             header_read_timeout,
+            send_timeout,
             deny_file: None,
         })
     }
@@ -256,6 +282,22 @@ mod tests {
             let cfg = H2Config::from_env(8);
             // 8 workers * 4 = 32
             assert_eq!(cfg.max_concurrent_streams, 32);
+        });
+    }
+
+    #[test]
+    fn send_timeout_refuses_a_deadline_an_instant_cannot_hold() {
+        let max = MAX_SEND_TIMEOUT_SECS.to_string();
+        with_env(&[("SEND_TIMEOUT_SECONDS", &max)], || {
+            let limit = ServerConfig::from_env().unwrap().send_timeout.unwrap();
+            let _ = std::time::Instant::now() + limit;
+        });
+        let over = (MAX_SEND_TIMEOUT_SECS + 1).to_string();
+        with_env(&[("SEND_TIMEOUT_SECONDS", &over)], || {
+            assert!(ServerConfig::from_env().is_err());
+        });
+        with_env(&[("SEND_TIMEOUT_SECONDS", "0")], || {
+            assert_eq!(ServerConfig::from_env().unwrap().send_timeout, None);
         });
     }
 

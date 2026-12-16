@@ -1539,6 +1539,7 @@ mod php_deny_integration {
             document_root: dir.path().to_path_buf(),
             entry_only: false,
             header_read_timeout: Duration::from_secs(5),
+            send_timeout: None,
             deny_file: None,
         };
         let entry_path = entry_file.map(|name| dir.path().join(name));

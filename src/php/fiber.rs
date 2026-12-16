@@ -204,7 +204,7 @@ struct FiberTlsSlot {
     /// another streaming request on this worker thread would overwrite it and
     /// this request's later chunks would flow to the other client's body channel.
     #[cfg(feature = "php")]
-    stream_tx: Option<super::stream_wait::StreamSender<crate::types::StreamChunk>>,
+    stream_tx: Option<super::stream_wait::StreamSender>,
     /// The span-tree sender of a request whose response already left
     /// (`LATE_TREE_TX`). Thread-global like the rest: another request ending on
     /// this thread while this one is parked would hand its tree to this

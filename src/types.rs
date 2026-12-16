@@ -8,15 +8,15 @@ use http::{HeaderMap, HeaderName, HeaderValue, Method, Uri, Version};
 use http_body_util::{combinators::BoxBody, BodyExt, Full, StreamBody};
 use hyper::body::{Body, Frame, SizeHint};
 
+use crate::php::stream_wait::StreamReceiver;
 use crate::server::write_progress::WriteProgress;
 
 /// Convenience alias for a boxed error that is Send + Sync.
 /// Used throughout the codebase for fallible operations.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-/// One item of a streamed response body. The channel closing ends the body as
-/// complete; an `Err` ends it cut short, which the client sees as a transfer
-/// that failed.
+/// One item of a streamed response body: a chunk, or the `Err` that ends it
+/// cut short, which the client sees as a transfer that failed.
 pub type StreamChunk = std::io::Result<Bytes>;
 
 /// The error that cuts a response short on purpose, so that ending the
@@ -43,42 +43,54 @@ impl ResponseCut {
 ///
 /// hyper drops what it has not written yet when a body fails: HTTP/1.1 closes
 /// the connection without flushing its write buffer, and HTTP/2's reset
-/// discards the stream's frames still queued (hyper 1.12, h2 0.4.17). A cut
-/// sent right behind a stream's last chunk would take that chunk with it.
+/// discards the stream's frames still queued, its response headers included
+/// (hyper 1.12, h2 0.4.17). A cut sent right behind a stream's last chunk would
+/// take that chunk with it.
 ///
-/// With the connection's `write_progress`, which HTTP/1 connections give, the
-/// cut waits for the next flush to complete: hyper flushes its IO only once
-/// its write buffer is empty, so by then every chunk before the cut is in the
-/// socket. A client that stops reading holds that flush up for as long as it
-/// stops, so the cut also goes once a whole [`CUT_STALL_LIMIT`] passes in which
-/// the socket took nothing, and what it had not taken by then is lost.
+/// Over HTTP/1, with the connection's `write_progress`, the cut waits for the
+/// next flush to complete: hyper flushes its IO only once its write buffer is
+/// empty, so by then every chunk before the cut is in the socket. A client
+/// that stops reading holds that flush up for as long as it stops, so the cut
+/// also goes once a whole [`CUT_STALL_LIMIT`] passes in which the socket took
+/// nothing, and what it had not taken by then is lost.
 ///
-/// Without it the cut waits two pending polls. Over HTTP/2 the body is polled
-/// by a task of its own, and the reset drops every frame of the stream still
-/// queued, its response headers included: the two polls yield to the scheduler
-/// twice, which on an idle runtime lets the connection's task write the headers
-/// and the first DATA frame, and on a busy one need not.
+/// An HTTP/2 connection writes for all its streams, so a flush says nothing of
+/// one stream's frames. There the cut waits for the connection to go quiet: a
+/// whole [`CUT_QUIET`] in which its socket took nothing and does not refuse a
+/// write, which a connection with frames it may send does not leave. At most
+/// [`CUT_STALL_LIMIT`] from the cut, so that neither a connection kept busy by
+/// other streams nor a client that stops reading holds it longer. Not a
+/// guarantee: frames the client's flow control holds back count as nothing
+/// left to send, and a runtime too busy to run the connection for that long
+/// lets the cut go first.
+///
+/// Without `write_progress` the cut waits two pending polls, which on an idle
+/// runtime lets the connection's task write what came before.
 ///
 /// The cut is only delayed, never dropped.
 pub fn receive_chunks(
-    rx: tokio::sync::mpsc::Receiver<StreamChunk>,
+    rx: StreamReceiver,
     write_progress: Option<Arc<WriteProgress>>,
 ) -> impl futures_util::Stream<Item = StreamChunk> + Send + Unpin + 'static {
     HeldBackCut {
-        chunks: tokio_stream::wrappers::ReceiverStream::new(rx),
+        chunks: rx,
         write_progress,
         cut: None,
     }
 }
 
 /// A cut waiting on a connection goes anyway at the end of a window this long
-/// in which the socket took nothing.
+/// in which the socket took nothing, and over HTTP/2 this long after it came.
 pub const CUT_STALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long an HTTP/2 connection writes nothing, with its socket free, before
+/// a cut held back takes it to have nothing left of the stream to send.
+pub const CUT_QUIET: std::time::Duration = std::time::Duration::from_millis(50);
 
 type Turns = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + Sync>>;
 
 struct HeldBackCut {
-    chunks: tokio_stream::wrappers::ReceiverStream<StreamChunk>,
+    chunks: StreamReceiver,
     write_progress: Option<Arc<WriteProgress>>,
     cut: Option<(std::io::Error, Hold)>,
 }
@@ -94,11 +106,24 @@ enum Hold {
         written: u64,
         stall: std::pin::Pin<Box<tokio::time::Sleep>>,
     },
+    Quiet {
+        progress: Arc<WriteProgress>,
+        /// The count as the current quiet window began.
+        written: u64,
+        since: tokio::time::Instant,
+        quiet: std::pin::Pin<Box<tokio::time::Sleep>>,
+    },
 }
 
 impl Hold {
     fn new(write_progress: Option<Arc<WriteProgress>>) -> Self {
         match write_progress {
+            Some(progress) if progress.is_http2() => Hold::Quiet {
+                written: progress.written(),
+                progress,
+                since: tokio::time::Instant::now(),
+                quiet: Box::pin(tokio::time::sleep(CUT_QUIET)),
+            },
             Some(progress) => Hold::Flush {
                 flushed: progress.flushed(),
                 written: progress.written(),
@@ -140,6 +165,22 @@ impl Hold {
                         .reset(tokio::time::Instant::now() + CUT_STALL_LIMIT);
                 }
             }
+            Hold::Quiet {
+                progress,
+                written,
+                since,
+                quiet,
+            } => loop {
+                std::task::ready!(std::future::Future::poll(quiet.as_mut(), cx));
+                let now = progress.written();
+                if (now == *written && !progress.blocked()) || since.elapsed() >= CUT_STALL_LIMIT {
+                    return std::task::Poll::Ready(());
+                }
+                *written = now;
+                quiet
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + CUT_QUIET);
+            },
         }
     }
 }
@@ -222,13 +263,13 @@ pub fn full_body(bytes: Bytes) -> ResponseBody {
     ResponseBody::Full(Full::new(bytes))
 }
 
-/// Create a streaming `ResponseBody` from an optional first chunk and an mpsc receiver.
-/// The first chunk (if non-empty) is sent before draining the channel.
-/// The stream ends when the channel is closed (sender dropped), or cut short
-/// at the first `Err` it carries, as [`receive_chunks`] holds it back.
+/// Create a streaming `ResponseBody` from an optional first chunk and a
+/// stream's queue. The first chunk (if non-empty) is sent before the queue's.
+/// The body ends as the queue does: complete, or cut short as
+/// [`receive_chunks`] holds the cut back.
 pub fn stream_body(
     first_chunk: Bytes,
-    rx: tokio::sync::mpsc::Receiver<StreamChunk>,
+    rx: StreamReceiver,
     write_progress: Option<Arc<WriteProgress>>,
 ) -> ResponseBody {
     let rx_stream = receive_chunks(rx, write_progress);
@@ -354,6 +395,13 @@ pub struct CapturedException {
 /// handlers and compression add, so that adding them does not grow the map.
 pub const HEADERS_ADDED_AFTER_SCRIPT: usize = 8;
 
+/// Most distinct header names a script's response may carry; past it the
+/// response is answered `500`. A header map holds at most 24,576 names
+/// (`http` 1.4) and panics when an insert would go past that, so the bound
+/// sits far enough below it that the response handlers and plugins, which add
+/// headers after the script without counting, never meet a full map.
+pub const MAX_SCRIPT_HEADER_NAMES: usize = 8192;
+
 /// Response sent from PHP worker thread back to Tokio task.
 pub struct ScriptResponse {
     pub status: u16,
@@ -364,9 +412,9 @@ pub struct ScriptResponse {
     pub spool: Option<Box<crate::php::response_spool::Spool>>,
     pub execution_time_us: u64,
     /// If Some, response is streaming: `body` is the first chunk (may be empty),
-    /// subsequent chunks arrive via this channel. Channel close = stream end;
-    /// an `Err` cuts it short.
-    pub stream_rx: Option<tokio::sync::mpsc::Receiver<StreamChunk>>,
+    /// subsequent chunks arrive through this queue, which ends it complete or
+    /// cut short.
+    pub stream_rx: Option<StreamReceiver>,
     /// PHP errors captured during script execution.
     ///
     /// For a streaming (or `finish_request()` early-sent) response this is the
@@ -531,9 +579,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_stream_body_with_first_chunk() {
-        let (tx, rx) = tokio::sync::mpsc::channel(4);
-        tx.send(Ok(Bytes::from_static(b"chunk2"))).await.unwrap();
-        drop(tx);
+        let (mut tx, rx) = crate::php::stream_wait::stream_queue();
+        tx.try_room(6)
+            .ok()
+            .unwrap()
+            .send(Bytes::from_static(b"chunk2"));
+        tx.finish(None, false);
 
         let body = stream_body(Bytes::from_static(b"chunk1"), rx, None);
         let collected = body.collect().await.unwrap().to_bytes();
@@ -542,9 +593,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_stream_body_empty_first_chunk() {
-        let (tx, rx) = tokio::sync::mpsc::channel(4);
-        tx.send(Ok(Bytes::from_static(b"only"))).await.unwrap();
-        drop(tx);
+        let (tx, rx) = crate::php::stream_wait::stream_queue();
+        tx.finish(Some(Bytes::from_static(b"only")), false);
 
         let body = stream_body(Bytes::new(), rx, None);
         let collected = body.collect().await.unwrap().to_bytes();
@@ -553,11 +603,126 @@ mod tests {
 
     #[tokio::test]
     async fn test_stream_body_empty() {
-        let (_tx, rx) = tokio::sync::mpsc::channel::<StreamChunk>(4);
-        drop(_tx);
+        let (tx, rx) = crate::php::stream_wait::stream_queue();
+        tx.finish(None, false);
 
         let body = stream_body(Bytes::new(), rx, None);
         let collected = body.collect().await.unwrap().to_bytes();
         assert!(collected.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stream_whose_sender_went_without_finishing_it_is_cut() {
+        let (mut tx, rx) = crate::php::stream_wait::stream_queue();
+        tx.try_room(4)
+            .ok()
+            .unwrap()
+            .send(Bytes::from_static(b"part"));
+        drop(tx);
+
+        let err = stream_body(Bytes::new(), rx, None).collect().await.err();
+        assert!(err.is_some_and(|e| e.get_ref().is_some_and(|inner| inner.is::<ResponseCut>())));
+    }
+
+    /// A socket that takes every write (`true`), or refuses every write, as
+    /// one whose client has stopped reading (`false`).
+    struct Socket(bool);
+
+    impl tokio::io::AsyncWrite for Socket {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if self.0 {
+                std::task::Poll::Ready(Ok(buf.len()))
+            } else {
+                std::task::Poll::Pending
+            }
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Writes a frame to `socket` and returns how the write went.
+    async fn write_frame(
+        socket: &mut crate::server::write_progress::ProgressIo<Socket>,
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(tokio::io::AsyncWrite::poll_write(
+                std::pin::Pin::new(&mut *socket),
+                cx,
+                b"frame",
+            ))
+        })
+        .await
+    }
+
+    fn is_cut(frame: Option<Result<Frame<Bytes>, std::io::Error>>) -> bool {
+        frame.is_some_and(|frame| {
+            frame
+                .err()
+                .is_some_and(|e| e.get_ref().is_some_and(|inner| inner.is::<ResponseCut>()))
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_http2_cut_waits_while_the_socket_refuses_writes_up_to_the_stall_limit() {
+        let progress = WriteProgress::new();
+        progress.mark_http2();
+        let mut socket =
+            crate::server::write_progress::ProgressIo::new(Socket(false), Arc::clone(&progress));
+        assert!(write_frame(&mut socket).await.is_pending() && progress.blocked());
+
+        let (tx, rx) = crate::php::stream_wait::stream_queue();
+        tx.finish(None, true);
+        let mut body = stream_body(Bytes::new(), rx, Some(progress));
+        let held = CUT_STALL_LIMIT - std::time::Duration::from_secs(1);
+        assert!(
+            tokio::time::timeout(held, body.frame()).await.is_err(),
+            "the cut went while the socket still refused the connection's writes"
+        );
+        let end = tokio::time::timeout(std::time::Duration::from_secs(2), body.frame())
+            .await
+            .expect("the cut waited past the stall limit");
+        assert!(is_cut(end));
+    }
+
+    /// Writes the socket took within the last [`CUT_QUIET`] hold the cut even
+    /// at a moment it refuses none, as between a connection's frames.
+    #[tokio::test(start_paused = true)]
+    async fn an_http2_cut_waits_while_the_connection_keeps_writing() {
+        let progress = WriteProgress::new();
+        progress.mark_http2();
+        let mut socket =
+            crate::server::write_progress::ProgressIo::new(Socket(true), Arc::clone(&progress));
+
+        let (tx, rx) = crate::php::stream_wait::stream_queue();
+        tx.finish(None, true);
+        let mut body = stream_body(Bytes::new(), rx, Some(progress));
+        let pace = CUT_QUIET * 3 / 5;
+        for _ in 0..10 {
+            assert!(
+                tokio::time::timeout(pace, body.frame()).await.is_err(),
+                "the cut went while the connection still wrote"
+            );
+            assert!(write_frame(&mut socket).await.is_ready());
+        }
+        let end = tokio::time::timeout(CUT_QUIET * 3, body.frame())
+            .await
+            .expect("the cut waited once the connection went quiet");
+        assert!(is_cut(end));
     }
 }

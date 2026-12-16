@@ -1,11 +1,14 @@
 //! What a connection's socket has taken, for a response cut short: whether
 //! everything the connection held has reached the socket, and whether the
-//! socket is still taking bytes at all.
+//! socket is still taking bytes at all. And the bound on how long a write may
+//! wait for a socket that takes none of it.
 
+use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 use futures_util::task::AtomicWaker;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -14,7 +17,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 ///
 /// Relaxed throughout: each count is read on its own, and a waiter registers
 /// before it reads `flushed`, which `AtomicWaker` orders against the wake that
-/// follows an increment.
+/// follows an increment. The counts and `blocked` are written only by the
+/// connection's own task.
 #[derive(Debug, Default)]
 pub struct WriteProgress {
     /// Writes the socket took at least one byte of.
@@ -22,6 +26,10 @@ pub struct WriteProgress {
     /// Flushes that completed.
     flushed: AtomicU64,
     flush_waker: AtomicWaker,
+    /// The socket refused the last write.
+    blocked: AtomicBool,
+    /// The connection speaks HTTP/2.
+    http2: AtomicBool,
 }
 
 impl WriteProgress {
@@ -51,15 +59,40 @@ impl WriteProgress {
         self.flush_waker.register(waker);
     }
 
+    /// Whether the socket refused the last write it was given.
+    pub fn blocked(&self) -> bool {
+        self.blocked.load(Ordering::Relaxed)
+    }
+
+    /// Record that the connection speaks HTTP/2, which writes for all its
+    /// streams at once.
+    pub fn mark_http2(&self) {
+        self.http2.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether [`mark_http2`](Self::mark_http2) has been called.
+    pub fn is_http2(&self) -> bool {
+        self.http2.load(Ordering::Relaxed)
+    }
+
+    // Loads and stores rather than read-modify-writes: one task writes these.
     fn count_write(&self, written: &Poll<std::io::Result<usize>>) {
-        if matches!(written, Poll::Ready(Ok(n)) if *n > 0) {
-            self.written.fetch_add(1, Ordering::Relaxed);
+        match written {
+            Poll::Pending => self.blocked.store(true, Ordering::Relaxed),
+            Poll::Ready(result) => {
+                self.blocked.store(false, Ordering::Relaxed);
+                if matches!(result, Ok(n) if *n > 0) {
+                    let n = self.written.load(Ordering::Relaxed);
+                    self.written.store(n + 1, Ordering::Relaxed);
+                }
+            }
         }
     }
 
     fn count_flush(&self, flushed: &Poll<std::io::Result<()>>) {
         if matches!(flushed, Poll::Ready(Ok(()))) {
-            self.flushed.fetch_add(1, Ordering::Relaxed);
+            let n = self.flushed.load(Ordering::Relaxed);
+            self.flushed.store(n + 1, Ordering::Relaxed);
             self.flush_waker.wake();
         }
     }
@@ -73,11 +106,77 @@ impl WriteProgress {
 pub struct ProgressIo<I> {
     inner: I,
     progress: Arc<WriteProgress>,
+    stall: Option<WriteStall>,
 }
 
 impl<I> ProgressIo<I> {
     pub fn new(inner: I, progress: Arc<WriteProgress>) -> Self {
-        Self { inner, progress }
+        Self {
+            inner,
+            progress,
+            stall: None,
+        }
+    }
+
+    /// Fail a write with `TimedOut` once the socket has taken none of the
+    /// connection's output for `limit`, counted from the first write it
+    /// refused. A connection with nothing to write is not timed.
+    pub fn with_send_timeout(mut self, limit: Option<Duration>) -> Self {
+        self.stall = limit.map(|limit| WriteStall {
+            limit,
+            sleep: None,
+            waiting: false,
+        });
+        self
+    }
+}
+
+/// The wait of a write the socket does not take.
+#[derive(Debug)]
+struct WriteStall {
+    limit: Duration,
+    /// Made at the connection's first refused write, and reset for each wait
+    /// after it.
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    /// A write was refused since the socket last took bytes.
+    waiting: bool,
+}
+
+impl WriteStall {
+    /// Whether the wait has lasted `limit`. Starts it if it has not started,
+    /// and has `cx` woken when it will have lasted that long.
+    fn expired(&mut self, cx: &mut Context<'_>) -> bool {
+        let sleep = match &mut self.sleep {
+            Some(sleep) => {
+                if !self.waiting {
+                    sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + self.limit);
+                }
+                sleep
+            }
+            None => self.sleep.insert(Box::pin(tokio::time::sleep(self.limit))),
+        };
+        self.waiting = true;
+        sleep.as_mut().poll(cx).is_ready()
+    }
+
+    fn bound(
+        &mut self,
+        cx: &mut Context<'_>,
+        written: Poll<std::io::Result<usize>>,
+    ) -> Poll<std::io::Result<usize>> {
+        match written {
+            Poll::Pending if self.expired(cx) => Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the client took nothing for SEND_TIMEOUT_SECONDS",
+            ))),
+            Poll::Ready(Ok(n)) if n > 0 => {
+                self.waiting = false;
+                written
+            }
+            _ => written,
+        }
     }
 }
 
@@ -100,7 +199,10 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for ProgressIo<I> {
         let this = self.get_mut();
         let written = Pin::new(&mut this.inner).poll_write(cx, buf);
         this.progress.count_write(&written);
-        written
+        match &mut this.stall {
+            Some(stall) => stall.bound(cx, written),
+            None => written,
+        }
     }
 
     fn poll_write_vectored(
@@ -111,7 +213,10 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for ProgressIo<I> {
         let this = self.get_mut();
         let written = Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
         this.progress.count_write(&written);
-        written
+        match &mut this.stall {
+            Some(stall) => stall.bound(cx, written),
+            None => written,
+        }
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -248,5 +353,50 @@ mod tests {
             );
             assert_eq!(io.is_write_vectored(), vectored);
         }
+    }
+
+    fn refused_write(io: &mut ProgressIo<Scripted>) -> Poll<std::io::Result<usize>> {
+        Pin::new(io).poll_write(&mut Context::from_waker(Waker::noop()), b"x")
+    }
+
+    fn timed_out(polled: Poll<std::io::Result<usize>>) -> bool {
+        matches!(polled, Poll::Ready(Err(e)) if e.kind() == std::io::ErrorKind::TimedOut)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_write_the_socket_refuses_for_the_whole_limit_fails_timed_out() {
+        let (io, _) = io(None, None);
+        let mut io = io.with_send_timeout(Some(Duration::from_secs(5)));
+
+        assert!(refused_write(&mut io).is_pending());
+        tokio::time::advance(Duration::from_secs(4)).await;
+        assert!(refused_write(&mut io).is_pending());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(timed_out(refused_write(&mut io)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bytes_the_socket_takes_start_the_wait_over() {
+        let (io, _) = io(None, None);
+        let mut io = io.with_send_timeout(Some(Duration::from_secs(5)));
+
+        assert!(refused_write(&mut io).is_pending());
+        tokio::time::advance(Duration::from_secs(4)).await;
+        io.inner.takes = Some(1);
+        assert!(matches!(refused_write(&mut io), Poll::Ready(Ok(1))));
+        io.inner.takes = None;
+        assert!(refused_write(&mut io).is_pending());
+        tokio::time::advance(Duration::from_secs(4)).await;
+        assert!(refused_write(&mut io).is_pending());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(timed_out(refused_write(&mut io)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_a_limit_a_refused_write_waits() {
+        let (mut io, _) = io(None, None);
+        assert!(refused_write(&mut io).is_pending());
+        tokio::time::advance(Duration::from_secs(3600)).await;
+        assert!(refused_write(&mut io).is_pending());
     }
 }

@@ -27,7 +27,8 @@
 # Scenario C (early send and streams): a spooled body is delivered whole at
 # oxphp_finish_request(), and a spooled response that turns into a stream
 # sends what was spooled first, then streams a large write without spooling
-# it.
+# it. A stream started with oxphp_stream_start() spools what it writes past
+# the threshold before its first flush, and sends it at that flush.
 #
 # Scenario D (worker mode): two requests multiplexed on one worker thread,
 # each writing past the threshold on both sides of a fiber park, each get
@@ -232,6 +233,17 @@ if start_container "$SPOOL_B"; then
 	GOT=$(in_c "$SPOOL_B" 'curl -s http://127.0.0.1/stream.php | sha256sum' | awk '{print $1}')
 	[ "$GOT" = "$WANT" ] && ok "C: a spooled response turned stream sends the spooled bytes first, then the stream" \
 		|| bad "C: stream body differs"
+	in_c "$SPOOL_B" 'curl -s http://127.0.0.1/started.php > /tmp/started.out' &
+	STARTED=$!
+	sleep 1
+	FDS=$(spool_fds "$SPOOL_B")
+	wait "$STARTED"
+	[ "$FDS" = "1" ] && ok "C: a started stream spools what it writes before its first flush" \
+		|| bad "C: ${FDS} spool files open before the first flush, expected 1"
+	WANT=$(in_c "$SPOOL_B" '{ cat /tmp/mid.bin; printf TAIL; } | sha256sum' | awk '{print $1}')
+	GOT=$(in_c "$SPOOL_B" 'sha256sum /tmp/started.out' | awk '{print $1}')
+	[ "$GOT" = "$WANT" ] && ok "C: ...and sends it at that flush, ahead of the rest" \
+		|| bad "C: started stream body differs"
 else
 	bad "B: container failed to start"
 fi

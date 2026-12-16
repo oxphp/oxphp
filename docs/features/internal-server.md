@@ -135,6 +135,7 @@ curl -s http://localhost:9090/config | jq .
   "response_buffer_bytes": 1048576,
   "response_spool_max_bytes": 1073741824,
   "runtime_hooks": ["sleep", "streams", "net", "curl"],
+  "send_timeout_seconds": 60,
   "static_max_age": 2592000,
   "static_revalidate": false,
   "superglobals_enabled": true,

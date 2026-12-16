@@ -449,6 +449,16 @@ extern "C" {
     /// Set the callback that marks the request on the calling thread as failed.
     /// Call once, before any PHP thread runs.
     pub fn oxphp_bridge_set_request_failed_callback(f: Option<unsafe extern "C" fn()>);
+    /// Wrap the handler set with `set_exception_handler()`, if there is one, so
+    /// that an exception it takes from here to the request's end marks the
+    /// request failed too. Call on the request's thread once its script has
+    /// ended, before `php_request_shutdown()`, from no PHP call: a bailout out
+    /// of it ends inside, failing the request.
+    pub fn oxphp_bridge_wrap_exception_handler();
+    /// The same wrap, made by the flush in progress once this side of it has
+    /// returned. Call from the flush that opens a stream after the script has
+    /// ended.
+    pub fn oxphp_bridge_wrap_exception_handler_after_flush();
 
     // ─── SAPI response code ─────────────────────────────
     pub fn oxphp_bridge_get_response_code() -> c_int;

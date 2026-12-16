@@ -5,7 +5,7 @@ description: Configure header read timeouts and PHP execution timeouts in OxPHP 
 
 # Timeouts
 
-OxPHP enforces two independent timeouts that protect against slow clients and runaway requests. The header timeout guards the connection phase at the server level. PHP execution time is bounded by PHP's own `max_execution_time` ini directive (and the `set_time_limit()` runtime function). One property of that limit differs from PHP-FPM and is easy to be caught out by: OxPHP runs a thread-safe (ZTS) PHP build, where the limit measures wall-clock time rather than CPU time. See [Wall-clock, not CPU time](#wall-clock-not-cpu-time).
+OxPHP enforces three independent timeouts that protect against slow clients and runaway requests. The header timeout guards the connection phase at the server level, and the [send timeout](#send-timeout) the response: how long it may wait for a client that takes none of it. PHP execution time is bounded by PHP's own `max_execution_time` ini directive (and the `set_time_limit()` runtime function). One property of that limit differs from PHP-FPM and is easy to be caught out by: OxPHP runs a thread-safe (ZTS) PHP build, where the limit measures wall-clock time rather than CPU time. See [Wall-clock, not CPU time](#wall-clock-not-cpu-time).
 
 ## How It Works
 
@@ -67,11 +67,21 @@ There is no fourth cause. A request the supervisor observes running past its thr
 
 If your `ERROR_PAGES_DIR` only ships a `500.html`, add `504.html`, `503.html`, and (optionally) `499.html` to keep the styled pages consistent across cancellation causes.
 
+## Send timeout
+
+A response waits for its client to take it: a buffered one while it is sent, a spooled one keeping its spool file until then, and a stream at a flush once the client has not read what came before (see [How It Works](sse.md#how-it-works) in Server-Sent Events). `SEND_TIMEOUT_SECONDS` (default `60`) bounds how long the client may take none of it. The limit is on silence, not on duration: the clock starts over each time the client takes something, so one that reads slowly keeps its response however long it takes, as long as it reads at least once in that time — over HTTP/2, as long as at least 64 KiB of a stream goes out in that time (see below). nginx's `send_timeout` works the same way.
+
+- **The connection.** When the socket accepts no bytes for the whole limit, the connection is closed. That holds for HTTP/1.1 and HTTP/2 alike, over TLS too.
+- **An HTTP/2 stream.** A client can keep its connection busy and still hold one stream's flow-control window shut, so that its socket takes everything the server sends while that stream's response goes nowhere. A stream that gets less than 64 KiB of its response out in the whole limit while more of it waits — its window stays shut, or its client reads more slowly than that — can be reset with `RST_STREAM`, and the connection and its other streams stay up. One that gets at least 64 KiB out in every such span is not. A client that returns its flow-control window only in large steps sends the server nothing between them, and that wait counts too. This covers responses that are streamed, spooled, or sent from a file as it is read; a response the server already holds in memory — buffered PHP output up to `RESPONSE_BUFFER_BYTES`, a static file of up to 1 MiB, a compressed body — stays until its client takes it or the connection ends.
+
+Either way the request sees its client leave: a flush that waits for room ends as it does for a client that disconnected (see [Detecting client disconnects](sse.md#detecting-client-disconnects)), and what the response held — memory, or its share of `RESPONSE_SPOOL_MAX_BYTES` — is let go. `0` disables the timeout, and a client that stops reading then holds its response for as long as its connection stays open.
+
 ## Configuration
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `HEADER_TIMEOUT_SECONDS` | `5` | Maximum seconds to receive request headers after the connection is accepted. Protects against slowloris attacks. `0` is **not** treated specially — it passes through to hyper as a zero-second timeout, which fires immediately. To disable the timeout, unset the variable rather than setting it to `0` |
+| `SEND_TIMEOUT_SECONDS` | `60` | Maximum seconds a response may wait for a client that takes none of it (over HTTP/2, less than 64 KiB of a stream); see [Send timeout](#send-timeout). `0` disables it |
 
 PHP execution time is configured via `php.ini`, not OxPHP env vars:
 
