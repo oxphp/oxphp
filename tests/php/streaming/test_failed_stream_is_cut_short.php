@@ -17,7 +17,10 @@ require_once __DIR__ . '/stream_probe.php';
 // write too large to go out at once, the case the hold is for. A
 // failure before the headers went out is answered with 500 instead — and so is
 // a stream whose script set more header names than a response may carry,
-// without what it streams after — and a script that calls exit() ends its
+// without what it streams after: that answer is the whole response, and the
+// script, left with nowhere to write, is stopped at the flush that sent it, as
+// when its client leaves, unless that flush was oxphp_finish_request()'s — and a
+// script that calls exit() ends its
 // stream as complete. A stream that a shutdown function opens after the
 // script failed goes out with 500, and is cut short. An exception that a
 // set_exception_handler() handler then takes still left the script, so it cuts
@@ -119,6 +122,47 @@ foreach ($protocols as $proto => [$version, $cut]) {
     $t->assertSame("names over $proto: too many header names are not a cut", $r['errno'], 0);
     $t->assertSame("names over $proto: they are answered with 500", $r['status'], 500);
     $t->assertSame("names over $proto: and nothing the stream wrote", $r['body'], '500 Internal Server Error');
+
+    $token = bin2hex(random_bytes(8));
+    $marker = stream_probe_marker($token);
+    $r = stream_probe_fetch("$fixture?mode=endless&token=$token", $version);
+    $t->assertSame(
+        "endless over $proto: a stream writing on is answered with 500 too",
+        [$r['errno'], $r['status'], $r['body']],
+        [0, 500, '500 Internal Server Error'],
+    );
+    $t->assertSame(
+        "endless over $proto: as a whole response, not as a stream",
+        $r['headers']['content-length'] ?? null,
+        '25',
+    );
+    $seen = stream_probe_wait_for($marker, 3.0);
+    $t->assertSame(
+        "endless over $proto: the script stops at that flush, its connection aborted",
+        $seen ? file_get_contents($marker) : null,
+        '1 1',
+    );
+    if (is_file($marker)) {
+        unlink($marker);
+    }
+
+    $token = bin2hex(random_bytes(8));
+    $marker = stream_probe_marker($token);
+    $r = stream_probe_fetch("$fixture?mode=finishing&token=$token", $version);
+    $t->assertSame(
+        "finishing over $proto: an answer oxphp_finish_request() sends is the 500 too",
+        [$r['errno'], $r['status'], $r['body']],
+        [0, 500, '500 Internal Server Error'],
+    );
+    $seen = stream_probe_wait_for($marker, 3.0);
+    $t->assertSame(
+        "finishing over $proto: and the script goes on past it",
+        $seen ? file_get_contents($marker) : null,
+        'went on 0',
+    );
+    if (is_file($marker)) {
+        unlink($marker);
+    }
 
     if (!oxphp_is_worker()) {
         $r = stream_probe_fetch("$fixture?mode=opened", $version);

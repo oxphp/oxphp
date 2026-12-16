@@ -34,7 +34,12 @@ declare(strict_types=1);
 // ?mode=thrown throws before any stream; a shutdown function then opens one,
 // writing "a\n", flushed, and "b\n".
 // ?mode=names sets more distinct header names than a response may carry, then
-// writes its stream and returns.
+// writes its stream and returns. ?mode=endless sets them too, then writes and
+// flushes for up to 2 seconds; a shutdown function records how many passes it
+// began and connection_status() in the marker file named by ?token=.
+// ?mode=finishing sets them too, starts a stream with oxphp_stream_start() and
+// writes, then calls oxphp_finish_request(), writes again and records
+// connection_status() in that marker file.
 // ?mode=opened sets a handler that writes the exception's message and flushes,
 // and returns without a stream; a shutdown function throws, so the handler
 // opens the stream. ?mode=reopened does the same, and a second shutdown
@@ -84,10 +89,35 @@ if ($mode === 'opened' || $mode === 'reopened') {
     }
     return;
 }
-if ($mode === 'names') {
+if ($mode === 'names' || $mode === 'endless' || $mode === 'finishing') {
     for ($i = 0; $i < 30000; $i++) {
         header("X-H$i: v", false);
     }
+}
+if ($mode === 'endless') {
+    require_once __DIR__ . '/stream_probe.php';
+    $marker = stream_probe_marker((string) ($_GET['token'] ?? ''));
+    $pass = 0;
+    register_shutdown_function(static function () use (&$pass, $marker): void {
+        file_put_contents($marker, $pass . ' ' . connection_status());
+    });
+    $until = microtime(true) + 2;
+    while (microtime(true) < $until) {
+        $pass++;
+        echo "x\n";
+        oxphp_stream_flush();
+        oxphp_usleep(100_000);
+    }
+    return;
+}
+if ($mode === 'finishing') {
+    require_once __DIR__ . '/stream_probe.php';
+    oxphp_stream_start();
+    echo "a\n";
+    oxphp_finish_request();
+    echo "b\n";
+    file_put_contents(stream_probe_marker((string) ($_GET['token'] ?? '')), 'went on ' . connection_status());
+    return;
 }
 
 $rendering = in_array($mode, ['rendered', 'stuck', 'early'], true);

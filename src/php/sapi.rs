@@ -917,21 +917,16 @@ pub fn take_early_tx() -> Option<(Instant, oneshot::Sender<ScriptResponse>)> {
 /// Takes EARLY_TX from TLS, builds a ScriptResponse with stream_rx, and sends it.
 /// Stores the chunk sender in STREAM_TX for subsequent flush_stream_chunk() calls.
 /// Returns true if headers were sent.
+///
+/// A response answered with something in its place — output the spool
+/// refused, more header names than a response may carry — goes out whole
+/// instead, without a stream, and the script, with nowhere left to write, is
+/// stopped as when its client leaves. One ending its response with
+/// `oxphp_finish_request()` goes on, as after any answer sent that way.
 pub fn send_streaming_headers() -> bool {
     EARLY_TX.with(|slot| {
         let entry = slot.borrow_mut().take();
         if let Some((start, tx)) = entry {
-            // Create streaming channel on-demand — only when streaming actually starts.
-            // This avoids a heap allocation for the vast majority of non-streaming requests.
-            let (chunk_tx, chunk_rx) = crate::php::stream_wait::stream_queue();
-            STREAM_TX.with(|s| {
-                *s.borrow_mut() = Some(chunk_tx);
-            });
-            if SCRIPT_ENDED.get() {
-                // SAFETY: on the request's thread, inside its flush; this only
-                // sets a flag the flush reads once it is back in C.
-                unsafe { bindings::oxphp_bridge_wrap_exception_handler_after_flush() };
-            }
             // In worker mode an exception that left the request's closure is
             // the request's failure, as it is for a buffered early send: a
             // shutdown function that opens the stream gets the 500 with it.
@@ -947,13 +942,28 @@ pub fn send_streaming_headers() -> bool {
             collect_response_code();
 
             let (body, headers, status, spool) = take_response();
+            let answered_instead = RESPONSE.with(|r| r.borrow().spooled.answered_instead());
+            let stream_rx = (!answered_instead).then(|| {
+                // Create streaming channel on-demand — only when streaming actually starts.
+                // This avoids a heap allocation for the vast majority of non-streaming requests.
+                let (chunk_tx, chunk_rx) = crate::php::stream_wait::stream_queue();
+                STREAM_TX.with(|s| {
+                    *s.borrow_mut() = Some(chunk_tx);
+                });
+                if SCRIPT_ENDED.get() {
+                    // SAFETY: on the request's thread, inside its flush; this only
+                    // sets a flag the flush reads once it is back in C.
+                    unsafe { bindings::oxphp_bridge_wrap_exception_handler_after_flush() };
+                }
+                chunk_rx
+            });
             let _ = tx.send(ScriptResponse {
                 status,
                 headers,
                 body,
                 spool,
                 execution_time_us: start.elapsed().as_micros() as u64,
-                stream_rx: Some(chunk_rx),
+                stream_rx,
                 // Streaming: errors accumulate on the worker thread for the rest
                 // of the stream and are not delivered to the dispatch side — a
                 // fatal thrown after these headers is a documented streaming
@@ -965,6 +975,13 @@ pub fn send_streaming_headers() -> bool {
                 refused: false,
                 shed_reason: None,
             });
+            // SAFETY: reads this thread's bridge context; no preconditions.
+            let finished = unsafe { bindings::oxphp_bridge_is_finished() };
+            if answered_instead && !finished {
+                // Not logged as a departure: the answer that took the
+                // response's place was.
+                abort_as_client_gone();
+            }
             true
         } else {
             false
@@ -1036,13 +1053,27 @@ fn flush_stream_chunk(wait_here: bool, room_fd: &mut c_int) -> bool {
 
 /// The stream's receiver is gone: its client has disconnected.
 fn mark_stream_client_gone() {
-    unsafe {
-        if bindings::oxphp_bridge_get_cancel_reason() == 0 {
-            tracing::warn!("Stream client disconnected during flush");
-            let _ = bindings::oxphp_bridge_set_cancel_reason(1 /* CLIENT_ABORT */);
-            bindings::oxphp_bridge_request_interrupt();
-        }
+    if abort_as_client_gone() {
+        tracing::warn!("Stream client disconnected during flush");
     }
+}
+
+/// Record on this streaming request that its client is gone, unless a
+/// cancellation is recorded already: `connection_aborted()` then answers 1,
+/// and the flush it is in ends the request, or else its next write, unless it
+/// called `ignore_user_abort(true)`. Whether it was recorded now.
+fn abort_as_client_gone() -> bool {
+    // SAFETY: on the request's thread; the cancel cell is the one the bridge
+    // holds for this request, which keeps it alive while its code runs, and
+    // the interrupt is this thread's engine's.
+    unsafe {
+        if bindings::oxphp_bridge_get_cancel_reason() != 0 {
+            return false;
+        }
+        let _ = bindings::oxphp_bridge_set_cancel_reason(1 /* CLIENT_ABORT */);
+        bindings::oxphp_bridge_request_interrupt();
+    }
+    true
 }
 
 /// Server is draining: end the stream on the next opcode even if this flush

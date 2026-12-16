@@ -220,7 +220,7 @@ impl Spooled {
         config: &SpoolConfig,
         spoolable: impl FnOnce() -> bool,
     ) {
-        if matches!(self, Spooled::Refused | Spooled::Replaced) {
+        if self.answered_instead() {
             return;
         }
         if output.len() + data.len() <= config.buffer_bytes || !spoolable() {
@@ -287,6 +287,12 @@ impl Spooled {
 
     pub fn is_refused(&self) -> bool {
         matches!(self, Spooled::Refused)
+    }
+
+    /// The response was answered with something in its place, a refusal or a
+    /// replacement, so the output the script writes from here on is discarded.
+    pub fn answered_instead(&self) -> bool {
+        matches!(self, Spooled::Refused | Spooled::Replaced)
     }
 }
 

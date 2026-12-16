@@ -36,7 +36,9 @@
 #
 # Scenario E (unwritable spool directory): startup warns, a body past the
 # threshold is answered 503, and a small one served next on the same worker
-# thread is not refused with it.
+# thread is not refused with it. A stream whose output before its first flush
+# cannot be spooled gets that 503 as a whole response, and its script, left
+# with nowhere to write, is stopped at that flush, as when its client leaves.
 #
 # Scenario F (async tasks): output an oxphp_async() task writes has no client
 # and never reaches a spool file.
@@ -279,6 +281,13 @@ if start_container "$SPOOL_E" -e TMPDIR=/nonexistent -e PHP_WORKERS=1; then
 	[ "$S" = "503" ] && ok "E: a body past the threshold is answered 503" || bad "E: large body answered ${S}"
 	S=$(in_c "$SPOOL_E" 'curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1/small.php')
 	[ "$S" = "200" ] && ok "E: a small body is served" || bad "E: small body answered ${S}"
+	S=$(in_c "$SPOOL_E" 'curl -s -o /dev/null --max-time 5 -w "%{http_code}" http://127.0.0.1/refused_stream.php; echo " $?"')
+	[ "$S" = "503 0" ] && ok "E: a stream refused at its first flush is answered 503 as a whole response" \
+		|| bad "E: refused stream answered ${S} (status, curl exit)"
+	sleep 1
+	S=$(in_c "$SPOOL_E" 'cat /tmp/refused-stream 2>/dev/null')
+	[ "$S" = "1 1" ] && ok "E: its script stops at that flush, its connection aborted" \
+		|| bad "E: refused stream's script went on: pass and connection_status ${S}"
 else
 	bad "E: container failed to start"
 fi
