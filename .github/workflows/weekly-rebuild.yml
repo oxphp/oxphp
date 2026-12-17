@@ -242,6 +242,10 @@ jobs:
         run: |
           ./scripts/smoke-test-image.sh oxphp:ci "$EXPECTED_PHP"
 
+      # ghcr.io now and then fails a push of an image that built and passed its
+      # smoke test with a bare "unknown blob"; a push can be repeated as is.
+      # Retried inline in both push steps rather than through a script: this
+      # job checks out the release tag, which has no such script.
       - name: Push arch-specific minor-floating tag
         if: steps.decide.outputs.skip != 'true'
         env:
@@ -252,7 +256,12 @@ jobs:
         run: |
           TAG="${REGISTRY}/${IMAGE_NAME}:${OXPHP_VER}-php${PHP_MINOR}-${DISTRO}-${ARCH}"
           docker tag oxphp:ci "$TAG"
-          docker push "$TAG"
+          for attempt in 1 2 3; do
+            docker push "$TAG" && break
+            [[ "$attempt" -lt 3 ]] || exit 1
+            echo "::warning::push of $TAG failed (attempt $attempt of 3), retrying"
+            sleep $((attempt * 15))
+          done
 
       - name: Push arch-specific patch-pinned tag
         if: steps.decide.outputs.skip != 'true'
@@ -264,7 +273,12 @@ jobs:
         run: |
           TAG="${REGISTRY}/${IMAGE_NAME}:${OXPHP_VER}-php${PHP_PATCH}-${DISTRO}-${ARCH}"
           docker tag oxphp:ci "$TAG"
-          docker push "$TAG"
+          for attempt in 1 2 3; do
+            docker push "$TAG" && break
+            [[ "$attempt" -lt 3 ]] || exit 1
+            echo "::warning::push of $TAG failed (attempt $attempt of 3), retrying"
+            sleep $((attempt * 15))
+          done
 
       - name: Record PHP patch for downstream jobs
         if: steps.decide.outputs.skip != 'true'
