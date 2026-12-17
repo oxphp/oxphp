@@ -3336,19 +3336,19 @@ static bool oxphp_run_scripts(zend_file_handle *primary_file)
     return result;
 }
 
-/* The engine looks for a pending interrupt at a jump and as a user function
- * starts, but not as a script returns: zend_leave_helper does not, and
- * zend_execute() runs a script without zend_call_function(), which looks after
- * the call it makes. In the 8.4.27 and 8.5.12 release candidates it looks only
- * after an internal one, so a worker's request handler returns unlooked-at too;
- * 8.4.28, 8.5.13 and 8.6.0 look after either. A drain's interrupt raised while a
- * request's last statements were only writes — an `echo` the write path lets
- * through for it, or one the hard kick lands on — would then first be looked at
- * as the first shutdown function starts, and end that one and every one after
- * it. So it is looked at here, at the end of the request's own code, as the
- * engine would: it ends that code, and the shutdown functions run. Past the
- * drain deadline whatever reason the request's cell holds: the hard kick ends
- * the request under any of them (oxphp_zend_interrupt_handler()). */
+/* The engine looks for a pending interrupt at a jump, as a user function
+ * starts and after the call zend_call_function() makes, but not as a script
+ * returns: zend_leave_helper does not, and zend_execute() runs a script without
+ * zend_call_function() (Zend 8.4.29, 8.5.14, 8.6.1). A worker's request handler
+ * is called through zend_call_function() and needs nothing more. A drain's
+ * interrupt raised while a script's last statements were only writes — an
+ * `echo` the write path lets through for it, or one the hard kick lands on —
+ * would then first be looked at as the first shutdown function starts, and end
+ * that one and every one after it. So it is looked at here, at the end of the
+ * script's own code, as the engine would: it ends that code, and the shutdown
+ * functions run. Past the drain deadline whatever reason the request's cell
+ * holds: the hard kick ends the request under any of them
+ * (oxphp_zend_interrupt_handler()). */
 void oxphp_bridge_settle_drain_interrupt(void) {
     if ((oxphp_bridge_get_cancel_reason() != OXPHP_CANCEL_SHUTDOWN
          && !oxphp_bridge_is_drain_hard())

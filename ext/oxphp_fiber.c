@@ -6688,9 +6688,6 @@ static ZEND_NAMED_FUNCTION(oxphp_fiber_loop_handler) {
             if (oxphp_engine_reported_oom()) {
                 zend_bailout();
             }
-            /* After the OOM check: a request that ran out is filed as the fatal
-             * it was, whatever drain is also pending. */
-            oxphp_bridge_settle_drain_interrupt();
         } zend_catch {
             oxphp_fiber_forget_io_names(fiber);
             fiber->handler_failed = true;
