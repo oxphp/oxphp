@@ -9,11 +9,8 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::UNIX_EPOCH;
 
-use opentelemetry::trace::{
-    SpanBuilder, SpanId, SpanKind, Status, TraceFlags, TraceId, TracerProvider as _,
-};
-use opentelemetry::KeyValue;
-use opentelemetry_sdk::trace::SdkTracerProvider;
+use opentelemetry::trace::{SpanId, SpanKind, Status, TraceFlags, TraceId};
+use opentelemetry::{InstrumentationScope, KeyValue};
 
 use crate::decorator::types::{
     AttributeTargets, DecoratorAction, DecoratorCallContext, DecoratorCallResult,
@@ -33,6 +30,7 @@ use crate::profiling::{now_ns, CompletedSpanTree, SpanEvent, SpanEventKind, PROF
 // The per-attribute truncation helper is owned by the OTel plugin (which this
 // plugin depends on) so both the root-span and child-span exception-event paths
 // share one implementation and cannot drift apart.
+use crate::plugins::ox_otel::spans::{EndedSpan, Sampling, SpanPipeline};
 use crate::plugins::ox_otel::{strip_nul, truncate_attr};
 
 thread_local! {
@@ -368,7 +366,7 @@ fn map_span_event(ev: &SpanEvent) -> opentelemetry::trace::Event {
 
 /// Completion handler that logs PHP errors and exports child spans to OTel.
 struct ApmCompleteHandler {
-    provider: Arc<OnceLock<SdkTracerProvider>>,
+    spans: Arc<OnceLock<SpanPipeline>>,
 }
 
 impl PluginCompleteHandler for ApmCompleteHandler {
@@ -393,11 +391,11 @@ impl PluginCompleteHandler for ApmCompleteHandler {
             Some(tree) => tree,
             None => return,
         };
-        if self.provider.get().is_none() {
+        if self.spans.get().is_none() {
             return;
         }
 
-        let provider = self.provider.clone();
+        let spans = self.spans.clone();
         let request_id = view.request_id.to_string();
 
         tokio::spawn(async move {
@@ -406,8 +404,8 @@ impl PluginCompleteHandler for ApmCompleteHandler {
             let Some(tree) = tree.get().await else {
                 return;
             };
-            let provider = provider.get().unwrap(); // safe: checked above
-            let tracer = provider.tracer("oxphp-apm");
+            let spans = spans.get().unwrap(); // safe: checked above
+            let scope = InstrumentationScope::builder("oxphp-apm").build();
 
             let mut exported = 0u32;
 
@@ -453,41 +451,28 @@ impl PluginCompleteHandler for ApmCompleteHandler {
                 let events: Vec<opentelemetry::trace::Event> =
                     span.events.iter().map(map_span_event).collect();
 
-                use opentelemetry::trace::Span as _;
-
-                let mut builder = SpanBuilder::from_name(span.name.to_string())
-                    .with_trace_id(trace_id)
-                    .with_span_id(span_id)
-                    .with_kind(SpanKind::Internal)
-                    .with_start_time(start_time)
-                    .with_attributes(attributes)
-                    .with_status(status);
-                if !events.is_empty() {
-                    builder = builder.with_events(events);
-                }
-
-                if let Some(parent_sid) = parent_span_id {
-                    use opentelemetry::trace::{SpanContext, TraceContextExt};
-                    let parent_ctx = SpanContext::new(
+                let sampling = match parent_span_id {
+                    Some(parent_span_id) => Sampling::Remote {
+                        parent_span_id,
+                        flags: TraceFlags::SAMPLED,
+                    },
+                    None => Sampling::Sampled,
+                };
+                spans.end(
+                    &scope,
+                    EndedSpan {
+                        name: span.name.to_string().into(),
                         trace_id,
-                        parent_sid,
-                        TraceFlags::SAMPLED,
-                        true,
-                        Default::default(),
-                    );
-                    let parent_otel_ctx =
-                        opentelemetry::Context::new().with_remote_span_context(parent_ctx);
-                    builder
-                        .start_with_context(&tracer, &parent_otel_ctx)
-                        .end_with_timestamp(end_time);
-                } else {
-                    builder.sampling_result = Some(opentelemetry::trace::SamplingResult {
-                        decision: opentelemetry::trace::SamplingDecision::RecordAndSample,
-                        attributes: Vec::new(),
-                        trace_state: Default::default(),
-                    });
-                    builder.start(&tracer).end_with_timestamp(end_time);
-                }
+                        span_id,
+                        kind: SpanKind::Internal,
+                        start_time,
+                        end_time,
+                        attributes,
+                        events,
+                        status,
+                        sampling,
+                    },
+                );
                 exported += 1;
             }
 
@@ -614,13 +599,13 @@ impl Plugin for ApmPlugin {
                 .build()?;
         }
 
-        let provider: Arc<OnceLock<SdkTracerProvider>> = ctx
-            .service::<Arc<OnceLock<SdkTracerProvider>>>("otel.provider")
+        let spans: Arc<OnceLock<SpanPipeline>> = ctx
+            .service::<Arc<OnceLock<SpanPipeline>>>("otel.spans")
             .cloned()
             .unwrap_or_else(|| Arc::new(OnceLock::new()));
 
         ctx.on_request(ApmRequestHandler);
-        ctx.on_complete(ApmCompleteHandler { provider });
+        ctx.on_complete(ApmCompleteHandler { spans });
         ctx.register_decorator(TraceDecorator);
         ctx.on_php_thread(ApmThreadHooks);
 
@@ -1071,7 +1056,7 @@ mod tests {
     #[test]
     fn test_complete_handler_priority() {
         let handler = ApmCompleteHandler {
-            provider: Arc::new(OnceLock::new()),
+            spans: Arc::new(OnceLock::new()),
         };
         assert_eq!(handler.priority(), -70);
     }
@@ -1108,7 +1093,7 @@ mod tests {
         });
 
         let handler = ApmCompleteHandler {
-            provider: Arc::new(OnceLock::new()),
+            spans: Arc::new(OnceLock::new()),
         };
 
         let addr: std::net::SocketAddr = "127.0.0.1:8080".parse().unwrap();
@@ -1130,7 +1115,101 @@ mod tests {
             None,
         );
 
-        handler.handle(&view); // should not panic even without TracerProvider
+        handler.handle(&view); // should not panic even without a span pipeline
+    }
+
+    /// A child span is sampled through its parent, which is sampled by the
+    /// time its children are built, and one without a parent is exported
+    /// without asking the sampler.
+    #[test]
+    fn child_spans_are_sampled_through_their_parent_or_kept_without_one() {
+        use crate::profiling::{FinishedSpan, ProfilingMode, SpanTree};
+
+        let span = |span_id: &str, parent_span_id: &str| FinishedSpan {
+            local_id: 1,
+            trace_id: "aaaaaaaaaaaaaaaabbbbbbbbbbbbbbbb".into(),
+            span_id: span_id.into(),
+            parent_span_id: parent_span_id.into(),
+            name: "test.span".into(),
+            start_ns: 1700000000000000,
+            end_ns: 1700000000000500,
+            cpu_ns: 0,
+            mem_enter: 0,
+            mem_exit: 0,
+            mem_peak: 0,
+            attributes: vec![],
+            events: vec![],
+            status_code: 0,
+            status_message: None,
+            leaked: false,
+        };
+        let tree = Arc::new(SpanTree {
+            finished: vec![
+                span("1111111111111111", "2222222222222222"),
+                span("3333333333333333", ""),
+            ],
+            trace_id: "aaaaaaaaaaaaaaaabbbbbbbbbbbbbbbb".into(),
+            root_span_id: "2222222222222222".into(),
+            mode: ProfilingMode::ApmOnly,
+            truncated: false,
+            depth_dropped: 0,
+        });
+        let captured = crate::plugins::ox_otel::spans::testing::Captured::default();
+        // Would drop every span it is asked about without a sampled parent.
+        let sampler = opentelemetry_sdk::trace::Sampler::ParentBased(Box::new(
+            opentelemetry_sdk::trace::Sampler::AlwaysOff,
+        ));
+        let handler = ApmCompleteHandler {
+            spans: Arc::new(OnceLock::from(captured.pipeline(sampler))),
+        };
+        let view = PluginCompleteView::new(
+            "req-1",
+            "GET",
+            "/test",
+            200,
+            std::time::Duration::from_millis(10),
+            "127.0.0.1:8080".parse().unwrap(),
+            0,
+            0,
+            &[],
+            &[],
+            Some(&tree),
+            None,
+            None,
+            None,
+            None,
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = rt.enter();
+        handler.handle(&view);
+        rt.block_on(async {
+            for _ in 0..200 {
+                if captured.spans.lock().unwrap().len() >= 2 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        });
+
+        let mut spans = captured.spans.lock().unwrap().clone();
+        spans.sort_by_key(|span| span.span_context.span_id().to_bytes());
+        assert_eq!(spans.len(), 2, "{spans:?}");
+        for span in &spans {
+            assert!(span.span_context.is_sampled());
+            assert_eq!(span.instrumentation_scope.name(), "oxphp-apm");
+            assert_eq!(span.span_kind, SpanKind::Internal);
+        }
+        assert_eq!(
+            spans[0].parent_span_id,
+            SpanId::from_hex("2222222222222222").unwrap()
+        );
+        assert!(spans[0].parent_span_is_remote);
+        assert_eq!(spans[1].parent_span_id, SpanId::INVALID);
+        assert!(!spans[1].parent_span_is_remote);
     }
 
     #[test]

@@ -2,13 +2,13 @@
 //!
 //! The SDK's batch processor gives the exporter each batch by value and, when
 //! the export returns an error, logs it and drops the batch: it neither retries
-//! nor counts what it lost, and the OTLP exporters of this SDK generation do
-//! not retry either. This wrapper sits in front of the OTLP exporter — the last
-//! place that still holds the batch — to count the exports that fail and to
-//! retry, once, an export whose first attempt failed fast.
+//! nor counts what it lost. The OTLP exporter can retry on its own, and that
+//! is turned off where it is built. This wrapper sits in front of the OTLP
+//! exporter — the last place that still holds the batch — to count the exports
+//! that fail and to retry, once, an export whose first attempt failed fast.
 //!
-//! The gRPC channel that exporter sends over is built here too; see
-//! [`grpc_channel`].
+//! The gRPC channel and the HTTP client that exporter sends over are built
+//! here too; see [`grpc_channel`] and [`LoggingHttpClient`].
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hyper_util::client::legacy::connect::HttpConnector;
+use opentelemetry_http::{Bytes, HttpError, Request, Response};
 use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
 use opentelemetry_sdk::trace::{SpanData, SpanExporter};
 use opentelemetry_sdk::Resource;
@@ -46,27 +47,126 @@ pub(super) fn retry_within(timeout: Duration) -> Duration {
 /// Whether a failed export ended without an answer from the collector: its
 /// connection broke, closed, or could not be made.
 ///
-/// Both exporters hand the error back only as text. Over gRPC it is the text
-/// of tonic's `Status`. tonic gives a status a source only when the request
-/// failed below gRPC, and prints the transport error after `source:`. A status
-/// the collector answered with — in its trailers, or inferred from the HTTP
-/// status of a proxy in between — has none. Over HTTP it is reqwest's error,
-/// printed with `{:?}`. A request that got no response has the error of the
-/// hyper-util client underneath after `source:`. An error status the collector,
-/// or a load balancer in front of it, answered with is `kind: Status(..)` with
-/// no source, and an attempt that ran out of time has `TimedOut` there instead.
-/// A forward proxy (`HTTPS_PROXY`) that refuses to open a tunnel to the
-/// collector fails the connect, and is retried like any other connection that
-/// could not be made.
+/// Both exporters hand the error back only as text (opentelemetry-otlp
+/// 0.33). Over gRPC it is `TonicTracesClient export failed with gRPC code:
+/// <code>`, followed by `: ` and the chain of the status's source when it has
+/// one. tonic gives a status a source when the request failed below gRPC: the
+/// chain starts with its `transport error` when no response came, and with
+/// hyper's error when a response broke off after its headers — one the
+/// collector may have acted on, so it is not sent again. A status the
+/// collector answered with — in its trailers, or inferred from the HTTP status
+/// of a proxy in between — has none. Over HTTP an error status the collector, or a
+/// load balancer in front of it, answered with is `HTTP export failed with
+/// status code: <status>`, and every request that got no response is `HTTP
+/// export failed: network error`: a reset, a refused connect, a forward proxy
+/// (`HTTPS_PROXY`) that refuses to open a tunnel to the collector, and the
+/// export timeout too. An attempt that ran out of time never falls inside the
+/// retry window.
 ///
 /// The OTLP specification forbids retrying most of those answers, and the
 /// delay a throttling collector asks for travels where the text leaves it out:
 /// in the gRPC status details, or in the `Retry-After` header. Should an
-/// upgrade of tonic, reqwest or hyper-util change the text, retries stop
-/// rather than spread to those answers.
+/// upgrade of opentelemetry-otlp or tonic change the text, retries stop rather
+/// than spread to those answers.
 fn collector_did_not_answer(error: &str) -> bool {
-    error.contains("source: tonic::transport::Error(")
-        || error.contains("source: hyper_util::client::legacy::Error(")
+    if let Some((_, after)) = error.split_once(" export failed with gRPC code: ") {
+        return after
+            .split_once(": ")
+            .is_some_and(|(_, source)| source.starts_with("transport error"));
+    }
+    error == "HTTP export failed: network error"
+}
+
+/// The client the OTLP/HTTP exporter sends with: reqwest's blocking client.
+///
+/// The exporter reports every request that got no answer as `HTTP export
+/// failed: network error` alone, and reqwest's error prints no cause, so this
+/// logs why: a refused connect, a failed TLS handshake, a reset. A
+/// response whose body breaks off after its status line is still the
+/// collector's answer, and goes to the exporter as that status with an empty
+/// body: failed in the client, it would be retried as if no answer had come.
+#[derive(Debug)]
+pub(super) struct LoggingHttpClient(reqwest::blocking::Client);
+
+/// The largest response body read, as in opentelemetry-http's own clients.
+const MAX_RESPONSE_BODY: u64 = 4 * 1024 * 1024;
+
+impl LoggingHttpClient {
+    /// Built on a thread of its own, as opentelemetry-otlp builds its default
+    /// client: building reqwest's blocking client panics inside a Tokio
+    /// runtime, and this is built inside one.
+    pub(super) fn new(timeout: Duration) -> Result<Self, String> {
+        std::thread::Builder::new()
+            .name("otel-http-client-build".into())
+            .spawn(move || {
+                reqwest::blocking::Client::builder()
+                    .timeout(timeout)
+                    .build()
+            })
+            .map_err(|e| format!("cannot start the thread building the HTTP client: {e}"))?
+            .join()
+            .map_err(|_| "the thread building the HTTP client panicked".to_string())?
+            .map(Self)
+            .map_err(|e| e.to_string())
+    }
+
+    fn send(&self, request: Request<Bytes>) -> Result<Response<Bytes>, HttpError> {
+        use std::io::Read as _;
+        let mut response = self.0.execute(request.try_into()?)?;
+        let status = response.status();
+        let headers = std::mem::take(response.headers_mut());
+        let mut body = Vec::new();
+        if let Err(error) = (&mut response)
+            .take(MAX_RESPONSE_BODY + 1)
+            .read_to_end(&mut body)
+        {
+            tracing::warn!(
+                plugin = "otel",
+                status = status.as_u16(),
+                error = %error_chain(&error),
+                "OTLP HTTP response broke off after its status line"
+            );
+            body.clear();
+        }
+        if body.len() as u64 > MAX_RESPONSE_BODY {
+            return Err(Box::new(opentelemetry_http::ResponseBodyTooLarge::new()));
+        }
+        let mut answer = Response::builder().status(status).body(Bytes::from(body))?;
+        *answer.headers_mut() = headers;
+        Ok(answer)
+    }
+}
+
+#[async_trait::async_trait]
+impl opentelemetry_http::HttpClient for LoggingHttpClient {
+    async fn send_bytes(&self, request: Request<Bytes>) -> Result<Response<Bytes>, HttpError> {
+        let result = self.send(request);
+        // An answer over the size limit is a response, and the exporter names
+        // it itself.
+        if let Some(error) = result
+            .as_ref()
+            .err()
+            .filter(|error| !error.is::<opentelemetry_http::ResponseBodyTooLarge>())
+        {
+            tracing::warn!(
+                plugin = "otel",
+                error = %error_chain(error.as_ref()),
+                "OTLP HTTP request got no response"
+            );
+        }
+        result
+    }
+}
+
+/// `error` and every error under it, joined with `: `.
+fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut out = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let _ = write!(out, ": {cause}");
+        source = cause.source();
+    }
+    out
 }
 
 /// TCP keepalive on the export connection: the first probe goes out after
@@ -254,15 +354,15 @@ impl<E: SpanExporter> SpanExporter for RetryingExporter<E> {
         result
     }
 
-    fn shutdown_with_timeout(&mut self, timeout: Duration) -> OTelSdkResult {
+    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
         self.inner.shutdown_with_timeout(timeout)
     }
 
-    fn shutdown(&mut self) -> OTelSdkResult {
+    fn shutdown(&self) -> OTelSdkResult {
         self.inner.shutdown()
     }
 
-    fn force_flush(&mut self) -> OTelSdkResult {
+    fn force_flush(&self) -> OTelSdkResult {
         self.inner.force_flush()
     }
 
@@ -286,8 +386,7 @@ mod tests {
     use hyper::service::service_fn;
     use hyper_util::rt::{TokioExecutor, TokioIo};
     use opentelemetry::trace::{
-        Span as _, SpanContext, SpanId, SpanKind, Status, TraceFlags, TraceId, TraceState,
-        Tracer as _, TracerProvider as _,
+        SpanContext, SpanId, SpanKind, Status, TraceFlags, TraceId, TraceState,
     };
     use opentelemetry::{InstrumentationScope, KeyValue};
     use opentelemetry_sdk::error::OTelSdkError;
@@ -295,6 +394,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
+    use super::super::spans::{EndedSpan, Sampling, SpanPipeline};
     use super::super::OtelPlugin;
     use crate::config::test_env::with_env;
     use crate::plugin::PluginError;
@@ -357,8 +457,8 @@ mod tests {
             match outcome {
                 Outcome::Ok => Ok(()),
                 Outcome::InternalFailure => Err(OTelSdkError::InternalFailure(
-                    "code: 'Unknown error', message: \"transport error\", source: \
-                     tonic::transport::Error(Transport, hyper::Error(Io, Kind(ConnectionReset)))"
+                    "TonicTracesClient export failed with gRPC code: Unknown: transport error: \
+                     connection error: connection reset"
                         .into(),
                 )),
                 Outcome::Timeout => Err(OTelSdkError::Timeout(took)),
@@ -366,17 +466,17 @@ mod tests {
             }
         }
 
-        fn shutdown_with_timeout(&mut self, timeout: Duration) -> OTelSdkResult {
+        fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
             self.0.shut_down.lock().unwrap().push(timeout);
             Ok(())
         }
 
-        fn shutdown(&mut self) -> OTelSdkResult {
+        fn shutdown(&self) -> OTelSdkResult {
             self.0.plain_shutdowns.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
 
-        fn force_flush(&mut self) -> OTelSdkResult {
+        fn force_flush(&self) -> OTelSdkResult {
             self.0.flushed.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
@@ -618,12 +718,20 @@ mod tests {
         }
     }
 
+    fn header(headers: &http::HeaderMap, name: &str) -> Option<String> {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    }
+
     /// One request the HTTP collector was sent.
     #[derive(Debug)]
     struct Received {
         method: String,
         path: String,
         content_type: String,
+        content_encoding: Option<String>,
         body: Bytes,
     }
 
@@ -651,6 +759,7 @@ mod tests {
                                 .and_then(|v| v.to_str().ok())
                                 .unwrap_or_default()
                                 .to_string();
+                            let content_encoding = header(req.headers(), "content-encoding");
                             let body = match req.into_body().collect().await {
                                 Ok(collected) => collected.to_bytes(),
                                 Err(_) => Bytes::new(),
@@ -659,6 +768,7 @@ mod tests {
                                 method,
                                 path,
                                 content_type,
+                                content_encoding,
                                 body,
                             });
                             calls.fetch_add(1, Ordering::SeqCst);
@@ -697,18 +807,47 @@ mod tests {
         status: &'static str,
         delay: Duration,
     ) -> (SocketAddr, Arc<AtomicUsize>) {
+        let (addr, calls, _) = grpc_recording_server(status, delay).await;
+        (addr, calls)
+    }
+
+    /// How one gRPC call arrived: the `grpc-encoding` it named, and whether
+    /// the compressed flag of its message was set.
+    #[derive(Debug)]
+    struct GrpcReceived {
+        encoding: Option<String>,
+        compressed: bool,
+    }
+
+    /// Like [`grpc_server_with`], also recording how each call arrived.
+    async fn grpc_recording_server(
+        status: &'static str,
+        delay: Duration,
+    ) -> (SocketAddr, Arc<AtomicUsize>, Arc<Mutex<Vec<GrpcReceived>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
-        let counted = calls.clone();
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let (counted, recorded) = (calls.clone(), received.clone());
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                let calls = counted.clone();
+                let (calls, received) = (counted.clone(), recorded.clone());
                 tokio::spawn(async move {
                     let service = service_fn(move |req: hyper::Request<Incoming>| {
-                        let calls = calls.clone();
+                        let (calls, received) = (calls.clone(), received.clone());
                         async move {
-                            let _ = req.into_body().collect().await;
+                            let encoding = header(req.headers(), "grpc-encoding");
+                            let body = match req.into_body().collect().await {
+                                Ok(collected) => collected.to_bytes(),
+                                Err(_) => Bytes::new(),
+                            };
+                            // A gRPC message starts with a one-byte compressed
+                            // flag and a four-byte length.
+                            let compressed = body.first() == Some(&1);
+                            received.lock().unwrap().push(GrpcReceived {
+                                encoding,
+                                compressed,
+                            });
                             calls.fetch_add(1, Ordering::SeqCst);
                             tokio::time::sleep(delay).await;
                             let mut trailers = http::HeaderMap::new();
@@ -732,7 +871,7 @@ mod tests {
                 });
             }
         });
-        (addr, calls)
+        (addr, calls, received)
     }
 
     /// A TCP proxy that can lose its connections the way a load balancer or a
@@ -884,35 +1023,70 @@ mod tests {
             .unwrap()
     }
 
-    /// Build the plugin's provider exactly as `on_ready` does, exporting over
-    /// `protocol` to `endpoint`.
-    fn provider_for(
-        plugin: &OtelPlugin,
-        protocol: Protocol,
-        endpoint: SocketAddr,
-    ) -> opentelemetry_sdk::trace::SdkTracerProvider {
-        provider_with(plugin, protocol, &format!("http://{endpoint}"), None)
+    /// Build the plugin's span pipeline exactly as `on_ready` does, exporting
+    /// over `protocol` to `endpoint`.
+    fn pipeline_for(plugin: &OtelPlugin, protocol: Protocol, endpoint: SocketAddr) -> SpanPipeline {
+        pipeline_with(plugin, protocol, &format!("http://{endpoint}"), None)
     }
 
-    /// Like [`provider_for`], for any endpoint URL and export timeout.
-    fn provider_with(
+    /// Like [`pipeline_for`], for any endpoint URL and export timeout.
+    fn pipeline_with(
         plugin: &OtelPlugin,
         protocol: Protocol,
         endpoint: &str,
         timeout_ms: Option<&str>,
-    ) -> opentelemetry_sdk::trace::SdkTracerProvider {
-        let vars = [
-            ("OTEL_EXPORTER_OTLP_PROTOCOL", Some(protocol.name())),
-            ("OTEL_EXPORTER_OTLP_ENDPOINT", Some(endpoint)),
-            ("OTEL_EXPORTER_OTLP_TIMEOUT", timeout_ms),
-            ("OTEL_EXPORTER_OTLP_HEADERS", None),
-            ("OTEL_TRACES_SAMPLER", Some("always_on")),
-        ];
-        with_env(&vars, || plugin.init_provider()).expect("provider")
+    ) -> SpanPipeline {
+        pipeline_env(
+            plugin,
+            protocol,
+            endpoint,
+            &[("OTEL_EXPORTER_OTLP_TIMEOUT", timeout_ms)],
+        )
+        .expect("pipeline")
     }
 
-    fn end_span(provider: &opentelemetry_sdk::trace::SdkTracerProvider, name: &'static str) {
-        provider.tracer("test").start(name).end();
+    /// Build the pipeline with the exporter variables a test does not name
+    /// unset, and `extra` set on top.
+    fn pipeline_env(
+        plugin: &OtelPlugin,
+        protocol: Protocol,
+        endpoint: &str,
+        extra: &[(&str, Option<&str>)],
+    ) -> Result<SpanPipeline, PluginError> {
+        let mut vars = vec![
+            ("OTEL_EXPORTER_OTLP_PROTOCOL", Some(protocol.name())),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", Some(endpoint)),
+            ("OTEL_EXPORTER_OTLP_TIMEOUT", None),
+            ("OTEL_EXPORTER_OTLP_HEADERS", None),
+            ("OTEL_EXPORTER_OTLP_COMPRESSION", None),
+            ("OTEL_EXPORTER_OTLP_TRACES_COMPRESSION", None),
+            ("OTEL_TRACES_SAMPLER", Some("always_on")),
+        ];
+        vars.extend_from_slice(extra);
+        with_env(&vars, || plugin.init_pipeline())
+    }
+
+    fn end_span(pipeline: &SpanPipeline, name: &'static str) {
+        end_span_with(pipeline, name, Vec::new());
+    }
+
+    fn end_span_with(pipeline: &SpanPipeline, name: &'static str, attributes: Vec<KeyValue>) {
+        let now = std::time::SystemTime::now();
+        pipeline.end(
+            &InstrumentationScope::builder("test").build(),
+            EndedSpan {
+                name: name.into(),
+                trace_id: TraceId::from(1),
+                span_id: SpanId::from(1),
+                kind: SpanKind::Internal,
+                start_time: now,
+                end_time: now,
+                attributes,
+                events: Vec::new(),
+                status: Status::Unset,
+                sampling: Sampling::Root,
+            },
+        );
     }
 
     #[test]
@@ -921,13 +1095,13 @@ mod tests {
         let (collector, calls, received) = rt.block_on(http_server(200));
         let _guard = rt.enter();
         let plugin = OtelPlugin::new();
-        let provider = provider_for(&plugin, Protocol::Http, collector);
+        let pipeline = pipeline_for(&plugin, Protocol::Http, collector);
 
         // Two exports in a row: the second goes out only if the batch
         // processor's thread survived the first.
         for (n, name) in [(1, "first"), (2, "second")] {
-            end_span(&provider, name);
-            let flushed = provider.force_flush();
+            end_span(&pipeline, name);
+            let flushed = pipeline.force_flush();
             assert_eq!(
                 calls.load(Ordering::SeqCst),
                 n,
@@ -955,8 +1129,104 @@ mod tests {
         // exporter there, and the HTTP client in it joins its own runtime
         // thread as it goes; `shutdown` returns once the processor's thread
         // has ended.
-        let shut_down = provider.shutdown();
+        let shut_down = pipeline.shutdown();
         assert!(shut_down.is_ok(), "{shut_down:?}");
+    }
+
+    /// What the collector saw of one export: the encoding it was named with,
+    /// and whether its payload was compressed.
+    fn received_encoding(
+        protocol: Protocol,
+        http: &Mutex<Vec<Received>>,
+        grpc: &Mutex<Vec<GrpcReceived>>,
+        name: &str,
+    ) -> (Option<String>, bool) {
+        match protocol {
+            Protocol::Http => {
+                let received = http.lock().unwrap();
+                let request = received.last().expect("an HTTP export");
+                let body = match request.content_encoding.as_deref() {
+                    Some("gzip") => {
+                        let mut out = Vec::new();
+                        std::io::Read::read_to_end(
+                            &mut flate2::read::GzDecoder::new(&request.body[..]),
+                            &mut out,
+                        )
+                        .expect("a gzip body");
+                        out
+                    }
+                    Some("zstd") => zstd::decode_all(&request.body[..]).expect("a zstd body"),
+                    _ => request.body.to_vec(),
+                };
+                assert!(
+                    body.windows(name.len()).any(|w| w == name.as_bytes()),
+                    "span {name} is not in the decoded body"
+                );
+                let compressed = request.content_encoding.is_some();
+                (request.content_encoding.clone(), compressed)
+            }
+            Protocol::Grpc => {
+                let received = grpc.lock().unwrap();
+                let call = received.last().expect("a gRPC export");
+                (call.encoding.clone(), call.compressed)
+            }
+        }
+    }
+
+    #[test]
+    fn the_compression_variables_pick_the_encoding_and_never_stop_the_export() {
+        // (OTEL_EXPORTER_OTLP_TRACES_COMPRESSION, OTEL_EXPORTER_OTLP_COMPRESSION,
+        // the encoding the export is sent with)
+        let cases: [(Option<&str>, Option<&str>, Option<&str>); 7] = [
+            (None, Some("gzip"), Some("gzip")),
+            (None, Some("GZIP"), Some("gzip")),
+            (None, Some("zstd"), Some("zstd")),
+            (None, Some("none"), None),
+            (None, Some("brotli"), None),
+            (None, Some(""), None),
+            (Some("zstd"), Some("gzip"), Some("zstd")),
+        ];
+        for protocol in Protocol::BOTH {
+            for (signal, generic, expected) in cases {
+                let what = format!("{protocol:?}, traces {signal:?}, generic {generic:?}");
+                let rt = runtime();
+                let (collector, calls, http, grpc) = rt.block_on(async {
+                    match protocol {
+                        Protocol::Http => {
+                            let (addr, calls, received) = http_server(200).await;
+                            (addr, calls, received, Arc::default())
+                        }
+                        Protocol::Grpc => {
+                            let (addr, calls, received) =
+                                grpc_recording_server("0", Duration::ZERO).await;
+                            (addr, calls, Arc::default(), received)
+                        }
+                    }
+                });
+                let _guard = rt.enter();
+                let plugin = OtelPlugin::new();
+                let pipeline = pipeline_env(
+                    &plugin,
+                    protocol,
+                    &format!("http://{collector}"),
+                    &[
+                        ("OTEL_EXPORTER_OTLP_TRACES_COMPRESSION", signal),
+                        ("OTEL_EXPORTER_OTLP_COMPRESSION", generic),
+                    ],
+                )
+                .unwrap_or_else(|e| panic!("{what}: the exporter was not built: {e}"));
+
+                end_span(&pipeline, "compressed-span");
+                let flushed = pipeline.force_flush();
+                assert!(flushed.is_ok(), "{what}: {flushed:?}");
+                assert_eq!(calls.load(Ordering::SeqCst), 1, "{what}: no export arrived");
+                let (encoding, compressed) =
+                    received_encoding(protocol, &http, &grpc, "compressed-span");
+                assert_eq!(encoding.as_deref(), expected, "{what}");
+                assert_eq!(compressed, expected.is_some(), "{what}");
+                let _ = pipeline.shutdown();
+            }
+        }
     }
 
     #[test]
@@ -967,10 +1237,10 @@ mod tests {
             let proxy = rt.block_on(Proxy::start(collector));
             let _guard = rt.enter();
             let plugin = OtelPlugin::new();
-            let provider = provider_for(&plugin, protocol, proxy.addr);
+            let pipeline = pipeline_for(&plugin, protocol, proxy.addr);
 
-            end_span(&provider, "before");
-            let flushed = provider.force_flush();
+            end_span(&pipeline, "before");
+            let flushed = pipeline.force_flush();
             assert!(flushed.is_ok(), "{protocol:?}: first export: {flushed:?}");
             assert_eq!(
                 calls.load(Ordering::SeqCst),
@@ -982,8 +1252,8 @@ mod tests {
             // The connection the exporter holds is now dead on the far side,
             // and the exporter does not know it yet.
             proxy.forget();
-            end_span(&provider, "after");
-            let flushed = provider.force_flush();
+            end_span(&pipeline, "after");
+            let flushed = pipeline.force_flush();
 
             let stats = &plugin.export_stats;
             assert_eq!(
@@ -1005,8 +1275,272 @@ mod tests {
             );
             assert_eq!(stats.failures.load(Ordering::SeqCst), 0, "{protocol:?}");
             assert!(flushed.is_ok(), "{protocol:?}: {flushed:?}");
-            let _ = provider.shutdown();
+            let _ = pipeline.shutdown();
         }
+    }
+
+    /// Collects what a subscriber writes.
+    #[derive(Clone, Default)]
+    struct Logged(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Logged {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Logged {
+        type Writer = Logged;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// Run `future` on this thread, outside any runtime, as the batch
+    /// processor runs an export: the HTTP client blocks the thread it runs on.
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        loop {
+            if let std::task::Poll::Ready(out) = future.as_mut().poll(&mut cx) {
+                return out;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn an_http_request_that_gets_no_response_logs_why() {
+        // Nothing listens on the port once the listener is gone.
+        let refused = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let exporter = OtelPlugin::http_exporter(
+            &format!("http://{refused}/v1/traces"),
+            Duration::from_secs(2),
+            std::collections::HashMap::new(),
+        )
+        .expect("exporter");
+        let logged = Logged::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(logged.clone())
+            .with_ansi(false)
+            .finish();
+
+        let result = tracing::subscriber::with_default(subscriber, || {
+            block_on(exporter.export(vec![span("refused")]))
+        });
+
+        let Err(OTelSdkError::InternalFailure(message)) = result else {
+            panic!("an export to a refused port did not fail as expected: {result:?}");
+        };
+        assert_eq!(
+            message, "HTTP export failed: network error",
+            "the exporter's own error names a cause after all"
+        );
+        assert!(collector_did_not_answer(&message));
+        let out = String::from_utf8(logged.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            out.contains("OTLP HTTP request got no response") && out.contains("Connection refused"),
+            "the log does not say why: {out}"
+        );
+    }
+
+    /// An OTLP/HTTP endpoint that answers one request with `answer`, written
+    /// as is, and closes the connection.
+    fn raw_http_server(answer: Vec<u8>) -> SocketAddr {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let _ = socket.read(&mut [0; 64 * 1024]);
+            let _ = socket.write_all(&answer);
+        });
+        addr
+    }
+
+    /// What exporting one span to `collector` over OTLP/HTTP returns, and
+    /// what it logs.
+    fn export_once_over_http(collector: SocketAddr) -> (OTelSdkResult, String) {
+        let exporter = OtelPlugin::http_exporter(
+            &format!("http://{collector}/v1/traces"),
+            Duration::from_secs(5),
+            std::collections::HashMap::new(),
+        )
+        .expect("exporter");
+        let logged = Logged::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(logged.clone())
+            .with_ansi(false)
+            .finish();
+        let result = tracing::subscriber::with_default(subscriber, || {
+            block_on(exporter.export(vec![span("one")]))
+        });
+        let out = String::from_utf8(logged.0.lock().unwrap().clone()).unwrap();
+        (result, out)
+    }
+
+    #[test]
+    fn an_oversized_answer_is_not_logged_as_no_response() {
+        // opentelemetry-http's clients stop reading an answer at 4 MiB.
+        const BODY: usize = 4 * 1024 * 1024 + 1;
+        let mut answer =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {BODY}\r\nConnection: close\r\n\r\n")
+                .into_bytes();
+        answer.resize(answer.len() + BODY, b'a');
+
+        let (result, out) = export_once_over_http(raw_http_server(answer));
+
+        assert!(
+            matches!(&result, Err(OTelSdkError::InternalFailure(m)) if m.contains("4 MiB")),
+            "{result:?}"
+        );
+        assert!(!out.contains("got no response"), "{out}");
+    }
+
+    /// The collector answered with its status line, so the export ends as
+    /// that status says, and is not retried as one that got no answer.
+    #[test]
+    fn a_response_that_breaks_off_after_its_status_line_is_the_answer() {
+        for (status, exported) in [("200 OK", true), ("503 Service Unavailable", false)] {
+            let answer =
+                format!("HTTP/1.1 {status}\r\nContent-Length: 100\r\nConnection: close\r\n\r\nabc");
+
+            let (result, out) = export_once_over_http(raw_http_server(answer.into_bytes()));
+
+            assert_eq!(result.is_ok(), exported, "{status}: {result:?}");
+            if let Err(OTelSdkError::InternalFailure(message)) = &result {
+                assert!(!collector_did_not_answer(message), "{status}: {message}");
+            }
+            assert!(
+                out.contains("OTLP HTTP response broke off after its status line")
+                    && !out.contains("got no response"),
+                "{status}: {out}"
+            );
+        }
+    }
+
+    /// The HTTP exporter is built with its protocol, so a per-signal
+    /// protocol variable naming the other transport does not stop it.
+    #[test]
+    fn a_traces_protocol_naming_the_other_transport_does_not_stop_the_export() {
+        for protocol in Protocol::BOTH {
+            let other = match protocol {
+                Protocol::Grpc => Protocol::Http,
+                Protocol::Http => Protocol::Grpc,
+            };
+            let rt = runtime();
+            let (collector, calls) = rt.block_on(protocol.ok_server());
+            let _guard = rt.enter();
+            let plugin = OtelPlugin::new();
+            let pipeline = pipeline_env(
+                &plugin,
+                protocol,
+                &format!("http://{collector}"),
+                &[("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", Some(other.name()))],
+            )
+            .unwrap_or_else(|e| panic!("{protocol:?}: {e}"));
+
+            end_span(&pipeline, "one");
+            let flushed = pipeline.force_flush();
+
+            assert!(flushed.is_ok(), "{protocol:?}: {flushed:?}");
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "{protocol:?}");
+            let _ = pipeline.shutdown();
+        }
+    }
+
+    /// The server builds its exporter from inside its async main, where
+    /// building reqwest's blocking client panics.
+    #[test]
+    fn the_http_exporter_builds_inside_the_async_runtime() {
+        let built = runtime().block_on(async {
+            OtelPlugin::http_exporter(
+                "http://127.0.0.1:4318/v1/traces",
+                Duration::from_secs(1),
+                std::collections::HashMap::new(),
+            )
+            .map(drop)
+        });
+        assert!(built.is_ok(), "{built:?}");
+    }
+
+    #[test]
+    fn only_an_error_without_a_response_counts_as_no_answer() {
+        let grpc = "TonicTracesClient export failed with gRPC code: ";
+        // The first five as opentelemetry-otlp 0.33 and tonic 0.14 word them.
+        for (error, no_answer) in [
+            (
+                "Unknown: transport error: connection error: connection reset",
+                true,
+            ),
+            (
+                "Unavailable: transport error: tcp connect error: Connection refused",
+                true,
+            ),
+            ("Unknown: transport error: deadline has elapsed", true),
+            ("Unauthenticated", false),
+            ("Unavailable", false),
+            // A response that broke off after its headers.
+            (
+                "Internal: error reading a body from connection: stream error",
+                false,
+            ),
+        ] {
+            assert_eq!(
+                collector_did_not_answer(&format!("{grpc}{error}")),
+                no_answer,
+                "{error}"
+            );
+        }
+        for (error, no_answer) in [
+            ("HTTP export failed: network error", true),
+            ("HTTP export failed with status code: 503", false),
+            ("response body exceeded maximum allowed 4 MiB limit", false),
+        ] {
+            assert_eq!(collector_did_not_answer(error), no_answer, "{error}");
+        }
+    }
+
+    /// Span limits come from the same `OTEL_SPAN_*_COUNT_LIMIT` variables
+    /// the SDK's own tracer reads.
+    #[test]
+    fn the_span_attribute_count_limit_is_read_from_the_environment() {
+        let rt = runtime();
+        let (collector, _, received) = rt.block_on(http_server(200));
+        let _guard = rt.enter();
+        let plugin = OtelPlugin::new();
+        let pipeline = pipeline_env(
+            &plugin,
+            Protocol::Http,
+            &format!("http://{collector}"),
+            &[("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", Some("1"))],
+        )
+        .expect("pipeline");
+
+        end_span_with(
+            &pipeline,
+            "limited",
+            vec![
+                KeyValue::new("limit.kept", "a"),
+                KeyValue::new("limit.dropped", "b"),
+            ],
+        );
+        let flushed = pipeline.force_flush();
+
+        assert!(flushed.is_ok(), "{flushed:?}");
+        let received = received.lock().unwrap();
+        let body = &received.last().expect("an export").body;
+        let has = |key: &[u8]| body.windows(key.len()).any(|w| w == key);
+        assert!(has(b"limit.kept") && !has(b"limit.dropped"));
     }
 
     #[test]
@@ -1020,10 +1554,10 @@ mod tests {
             let (collector, calls) = rt.block_on(grpc_server(status));
             let _guard = rt.enter();
             let plugin = OtelPlugin::new();
-            let provider = provider_for(&plugin, Protocol::Grpc, collector);
+            let pipeline = pipeline_for(&plugin, Protocol::Grpc, collector);
 
-            end_span(&provider, "rejected");
-            let flushed = provider.force_flush();
+            end_span(&pipeline, "rejected");
+            let flushed = pipeline.force_flush();
 
             assert!(flushed.is_err(), "grpc-status {status}: {flushed:?}");
             assert_eq!(
@@ -1036,7 +1570,7 @@ mod tests {
                 (1, 1, 0),
                 "grpc-status {status}: (failures, failed_spans, retries)"
             );
-            let _ = provider.shutdown();
+            let _ = pipeline.shutdown();
         }
     }
 
@@ -1051,10 +1585,10 @@ mod tests {
             let (collector, calls, _) = rt.block_on(http_server(status));
             let _guard = rt.enter();
             let plugin = OtelPlugin::new();
-            let provider = provider_for(&plugin, Protocol::Http, collector);
+            let pipeline = pipeline_for(&plugin, Protocol::Http, collector);
 
-            end_span(&provider, "rejected");
-            let flushed = provider.force_flush();
+            end_span(&pipeline, "rejected");
+            let flushed = pipeline.force_flush();
 
             assert!(flushed.is_err(), "HTTP {status}: {flushed:?}");
             assert_eq!(
@@ -1067,7 +1601,7 @@ mod tests {
                 (1, 1, 0),
                 "HTTP {status}: (failures, failed_spans, retries)"
             );
-            let _ = provider.shutdown();
+            let _ = pipeline.shutdown();
         }
     }
 
@@ -1089,11 +1623,11 @@ mod tests {
             });
             let _guard = rt.enter();
             let plugin = OtelPlugin::new();
-            let provider = provider_for(&plugin, protocol, collector);
+            let pipeline = pipeline_for(&plugin, protocol, collector);
 
-            end_span(&provider, "one");
-            end_span(&provider, "two");
-            let flushed = provider.force_flush();
+            end_span(&pipeline, "one");
+            end_span(&pipeline, "two");
+            let flushed = pipeline.force_flush();
 
             assert!(
                 flushed.is_err(),
@@ -1104,7 +1638,7 @@ mod tests {
                 (1, 2, 1),
                 "{protocol:?}: (failures, failed_spans, retries)"
             );
-            let _ = provider.shutdown();
+            let _ = pipeline.shutdown();
         }
     }
 
@@ -1199,28 +1733,27 @@ mod tests {
         let _guard = rt.enter();
         let plugin = OtelPlugin::new();
         let timeout = Duration::from_secs(2);
-        let provider = provider_with(
+        let pipeline = pipeline_with(
             &plugin,
             Protocol::Grpc,
             &format!("http://{}", proxy.addr),
             Some("2000"),
         );
 
-        end_span(&provider, "before");
-        provider.force_flush().expect("first export");
+        end_span(&pipeline, "before");
+        pipeline.force_flush().expect("first export");
         assert_eq!(proxy.accepted(), 1);
 
         // From here on the far side of the exporter's connection takes nothing
         // in and answers nothing, and nothing tells the exporter so: most of
         // the next export stays in its socket, unsent.
         proxy.freeze();
-        let tracer = provider.tracer("test");
-        tracer
-            .span_builder("lost")
-            .with_attributes([KeyValue::new("padding", "x".repeat(512 * 1024))])
-            .start(&tracer)
-            .end();
-        let flushed = provider.force_flush();
+        end_span_with(
+            &pipeline,
+            "lost",
+            vec![KeyValue::new("padding", "x".repeat(512 * 1024))],
+        );
+        let flushed = pipeline.force_flush();
         assert!(
             flushed.is_err(),
             "an export over a connection that takes nothing succeeded: {flushed:?}"
@@ -1229,8 +1762,8 @@ mod tests {
         // By now the export's bytes have waited longer than the export timeout
         // to go out.
         std::thread::sleep(timeout);
-        end_span(&provider, "after");
-        let flushed = provider.force_flush();
+        end_span(&pipeline, "after");
+        let flushed = pipeline.force_flush();
         assert!(
             flushed.is_ok(),
             "the export after the lost one did not get through: {flushed:?}"
@@ -1246,7 +1779,7 @@ mod tests {
             (1, 1, 0),
             "(failures, failed_spans, retries)"
         );
-        let _ = provider.shutdown();
+        let _ = pipeline.shutdown();
     }
 
     #[test]
@@ -1257,21 +1790,21 @@ mod tests {
         let proxy = rt.block_on(Proxy::start(collector));
         let _guard = rt.enter();
         let plugin = OtelPlugin::new();
-        let provider = provider_with(
+        let pipeline = pipeline_with(
             &plugin,
             Protocol::Grpc,
             &format!("http://{}", proxy.addr),
             Some("2000"),
         );
 
-        end_span(&provider, "first");
-        provider
+        end_span(&pipeline, "first");
+        pipeline
             .force_flush()
             .expect("a collector that answers inside the export timeout");
         // Quiet for more than half the export timeout before the next export.
         std::thread::sleep(Duration::from_millis(1500));
-        end_span(&provider, "second");
-        let flushed = provider.force_flush();
+        end_span(&pipeline, "second");
+        let flushed = pipeline.force_flush();
 
         assert!(flushed.is_ok(), "{flushed:?}");
         // grpc-go, the gRPC server of the OpenTelemetry Collector, counts the
@@ -1284,7 +1817,7 @@ mod tests {
             (0, 0, 0),
             "(failures, failed_spans, retries)"
         );
-        let _ = provider.shutdown();
+        let _ = pipeline.shutdown();
     }
 
     /// One integer socket option of `fd`.
@@ -1373,7 +1906,7 @@ mod tests {
                 Some("unix:/run/collector.sock"),
             ),
         ];
-        let built = with_env(&vars, || OtelPlugin::new().init_provider());
+        let built = with_env(&vars, || OtelPlugin::new().init_pipeline());
 
         let Err(PluginError::Config(message)) = built else {
             panic!("a unix: endpoint built an exporter, which sends to no socket");
