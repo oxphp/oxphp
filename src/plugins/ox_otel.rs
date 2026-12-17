@@ -3,12 +3,10 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use opentelemetry::trace::{
-    SpanBuilder, SpanId, SpanKind, Status, TraceFlags, TraceId, TracerProvider as _,
-};
-use opentelemetry::KeyValue;
-use opentelemetry_otlp::{WithExportConfig, WithHttpConfig, WithTonicConfig};
-use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider};
+use opentelemetry::trace::{SpanId, SpanKind, Status, TraceFlags, TraceId};
+use opentelemetry::{InstrumentationScope, KeyValue};
+use opentelemetry_otlp::{RetryPolicy, WithExportConfig, WithHttpConfig, WithTonicConfig};
+use opentelemetry_sdk::trace::{BatchSpanProcessor, Sampler};
 use opentelemetry_sdk::Resource;
 use opentelemetry_semantic_conventions::trace as semconv;
 use tonic::transport::ClientTlsConfig;
@@ -21,8 +19,10 @@ use crate::plugin::handler::{
 use crate::plugin::{Plugin, PluginContext, PluginError, PluginHealth};
 
 mod export;
+pub(crate) mod spans;
 
 use export::{ExportStats, RetryingExporter};
+use spans::{EndedSpan, Sampling, SpanPipeline};
 
 /// OpenTelemetry plugin — exports HTTP server spans via OTLP.
 ///
@@ -32,7 +32,7 @@ use export::{ExportStats, RetryingExporter};
 /// generates trace/span IDs.
 pub struct OtelPlugin {
     enabled: bool,
-    provider: Arc<OnceLock<SdkTracerProvider>>,
+    spans: Arc<OnceLock<SpanPipeline>>,
     server_address: String,
     export_stats: Arc<ExportStats>,
 }
@@ -47,7 +47,7 @@ impl OtelPlugin {
     pub fn new() -> Self {
         Self {
             enabled: false,
-            provider: Arc::new(OnceLock::new()),
+            spans: Arc::new(OnceLock::new()),
             server_address: String::new(),
             export_stats: Arc::new(ExportStats::default()),
         }
@@ -194,8 +194,36 @@ impl OtelPlugin {
         }
     }
 
-    /// Initialize the SdkTracerProvider with OTLP exporter.
-    fn init_provider(&self) -> Result<SdkTracerProvider, PluginError> {
+    /// The OTLP/HTTP span exporter, sending to `url`.
+    fn http_exporter(
+        url: &str,
+        timeout: Duration,
+        headers: HashMap<String, String>,
+    ) -> Result<opentelemetry_otlp::SpanExporter, PluginError> {
+        let client = export::LoggingHttpClient::new(timeout)
+            .map_err(|e| PluginError::Config(format!("OTLP HTTP exporter: {e}")))?;
+        // The protocol is set because the builder otherwise reads it from
+        // the environment again, OTEL_EXPORTER_OTLP_TRACES_PROTOCOL first,
+        // and refuses to build when that one says `grpc`.
+        let mut builder = opentelemetry_otlp::SpanExporter::builder()
+            .with_http()
+            .with_protocol(opentelemetry_otlp::Protocol::HttpBinary)
+            .with_http_client(client)
+            .with_endpoint(url)
+            .with_timeout(timeout)
+            .with_retry_policy(RetryPolicy::disabled());
+
+        if !headers.is_empty() {
+            builder = builder.with_headers(headers);
+        }
+
+        builder
+            .build()
+            .map_err(|e| PluginError::Config(format!("OTLP HTTP exporter: {e}")))
+    }
+
+    /// Build the span pipeline with its OTLP exporter.
+    fn init_pipeline(&self) -> Result<SpanPipeline, PluginError> {
         let protocol =
             std::env::var("OTEL_EXPORTER_OTLP_PROTOCOL").unwrap_or_else(|_| "grpc".into());
 
@@ -217,19 +245,7 @@ impl OtelPlugin {
                 let endpoint = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
                     .map(|s| s.trim().to_string())
                     .unwrap_or_else(|_| "http://localhost:4318".into());
-
-                let mut builder = opentelemetry_otlp::SpanExporter::builder()
-                    .with_http()
-                    .with_endpoint(Self::http_traces_url(&endpoint))
-                    .with_timeout(timeout);
-
-                if !headers.is_empty() {
-                    builder = builder.with_headers(headers);
-                }
-
-                builder
-                    .build()
-                    .map_err(|e| PluginError::Config(format!("OTLP HTTP exporter: {e}")))?
+                Self::http_exporter(&Self::http_traces_url(&endpoint), timeout, headers)?
             }
             _ => {
                 // Default: gRPC via tonic
@@ -266,7 +282,8 @@ impl OtelPlugin {
                 let mut builder = opentelemetry_otlp::SpanExporter::builder()
                     .with_tonic()
                     .with_channel(channel)
-                    .with_timeout(timeout);
+                    .with_timeout(timeout)
+                    .with_retry_policy(RetryPolicy::disabled());
 
                 if !headers.is_empty() {
                     let mut metadata = tonic::metadata::MetadataMap::new();
@@ -288,19 +305,24 @@ impl OtelPlugin {
             }
         };
 
+        // RetryingExporter retries on its own terms, so the exporter's own
+        // retries are off above: with both, one failed export would be retried
+        // twice over.
         let exporter = RetryingExporter::new(
             exporter,
             self.export_stats.clone(),
             export::retry_within(timeout),
         );
 
-        let provider = SdkTracerProvider::builder()
-            .with_batch_exporter(exporter)
-            .with_sampler(sampler)
-            .with_resource(resource)
-            .build();
-
-        Ok(provider)
+        // The SDK's provider takes its span limits, OTEL_SPAN_*_COUNT_LIMIT
+        // included, from this same default config.
+        let limits = opentelemetry_sdk::trace::Config::default().span_limits;
+        Ok(SpanPipeline::new(
+            BatchSpanProcessor::builder(exporter).build(),
+            sampler,
+            &resource,
+            limits,
+        ))
     }
 }
 
@@ -333,10 +355,10 @@ impl Plugin for OtelPlugin {
         // Enable trace context generation in built-in handler
         ctx.set_core_flag("trace_context", "true");
 
-        // SdkTracerProvider initialization is deferred to on_ready() because
-        // BatchSpanProcessor requires an active Tokio runtime, and init()
-        // runs before the runtime starts. The OnceLock<SdkTracerProvider> is
-        // filled in on_ready(); handlers check provider.get() and no-op if None.
+        // The span pipeline is built in on_ready(): the gRPC channel starts its
+        // connection task on the Tokio runtime, and init() runs before the
+        // runtime starts. Until then the handlers find the OnceLock empty and
+        // export nothing.
 
         let protocol =
             std::env::var("OTEL_EXPORTER_OTLP_PROTOCOL").unwrap_or_else(|_| "grpc".into());
@@ -365,8 +387,9 @@ impl Plugin for OtelPlugin {
             std::env::var("OTEL_SERVICE_NAME").unwrap_or_else(|_| "oxphp".into()),
         );
 
-        // Share SdkTracerProvider with other plugins (e.g. APM)
-        ctx.register_service("otel.provider", Box::new(self.provider.clone()));
+        // Shared with the APM plugin, whose spans go through the same batch
+        // processor.
+        ctx.register_service("otel.spans", Box::new(self.spans.clone()));
 
         let export_stats = self.export_stats.clone();
         ctx.register_metrics(move |out: &mut String| export_stats.collect(out));
@@ -381,7 +404,7 @@ impl Plugin for OtelPlugin {
         // Register handlers
         ctx.on_request(OtelRequestHandler);
         ctx.on_complete(OtelCompleteHandler {
-            provider: self.provider.clone(),
+            spans: self.spans.clone(),
             server_address: self.server_address.clone(),
             message_max,
             stacktrace_max,
@@ -394,10 +417,9 @@ impl Plugin for OtelPlugin {
         if !self.enabled {
             return;
         }
-        // Now inside Tokio runtime — safe to create BatchSpanProcessor
-        match self.init_provider() {
-            Ok(provider) => {
-                if self.provider.set(provider).is_err() {
+        match self.init_pipeline() {
+            Ok(pipeline) => {
+                if self.spans.set(pipeline).is_err() {
                     tracing::warn!(plugin = "otel", "SdkTracerProvider already initialized");
                 } else {
                     tracing::info!(
@@ -416,12 +438,12 @@ impl Plugin for OtelPlugin {
         if !self.enabled {
             return;
         }
-        if let Some(provider) = self.provider.get() {
+        if let Some(spans) = self.spans.get() {
             // Force flush remaining spans
-            if let Err(e) = provider.force_flush() {
+            if let Err(e) = spans.force_flush() {
                 tracing::warn!(error = %e, "OTel flush error during shutdown");
             }
-            if let Err(e) = provider.shutdown() {
+            if let Err(e) = spans.shutdown() {
                 tracing::warn!(error = %e, "OTel provider shutdown error");
             }
         }
@@ -432,7 +454,7 @@ impl Plugin for OtelPlugin {
         if !self.enabled {
             return PluginHealth::Ok;
         }
-        match self.provider.get() {
+        match self.spans.get() {
             Some(_) => PluginHealth::Ok,
             None => PluginHealth::Degraded,
         }
@@ -595,7 +617,7 @@ fn exception_event(
 // ─── Complete handler ───────────────────────────────────────
 
 struct OtelCompleteHandler {
-    provider: Arc<OnceLock<SdkTracerProvider>>,
+    spans: Arc<OnceLock<SpanPipeline>>,
     server_address: String,
     /// Byte caps for the auto-captured `exception` event's message/stacktrace.
     /// `0` disables truncation. Shared knob names with the APM plugin.
@@ -618,12 +640,11 @@ impl PluginCompleteHandler for OtelCompleteHandler {
             Some(v) => v,
             None => return,
         };
-        if self.provider.get().is_none() {
+        let Some(spans) = self.spans.get() else {
             return;
-        }
+        };
 
         // Collect owned scalars up front for the span build below.
-        let provider = self.provider.clone();
         let trace_id_owned = trace_id_str.to_string();
         let span_id_owned = span_id_str.to_string();
         let parent_span_id_owned = view
@@ -675,11 +696,9 @@ impl PluginCompleteHandler for OtelCompleteHandler {
         // which runs before this request's connection is counted as drained. So at
         // graceful shutdown `plugin_manager.shutdown_all()` — which runs only after
         // `active_connections()` hits 0 — force-flushes an already-enqueued span,
-        // with no drain guard needed and no detached task racing provider.shutdown().
+        // with no drain guard needed and no detached task racing the pipeline's
+        // shutdown.
         {
-            let provider = provider.get().unwrap(); // safe: checked above
-            let tracer = provider.tracer("oxphp");
-
             let trace_id = match TraceId::from_hex(&trace_id_owned) {
                 Ok(id) => id,
                 Err(_) => return,
@@ -745,37 +764,29 @@ impl PluginCompleteHandler for OtelCompleteHandler {
                 Status::Ok
             };
 
-            let span_name = format!("{method} {path}");
-            let mut builder = SpanBuilder::from_name(span_name)
-                .with_trace_id(trace_id)
-                .with_span_id(span_id)
-                .with_kind(SpanKind::Server)
-                .with_start_time(start_time)
-                .with_end_time(end_time)
-                .with_attributes(attributes)
-                .with_status(status);
-
-            if let Some(event) = unhandled_event {
-                builder = builder.with_events(vec![event]);
-            }
-
-            if let Some(parent_sid) = parent_span_id {
-                use opentelemetry::trace::{SpanContext, TraceContextExt};
-                let parent_ctx =
-                    SpanContext::new(trace_id, parent_sid, trace_flags, true, Default::default());
-                let parent_otel_ctx =
-                    opentelemetry::Context::new().with_remote_span_context(parent_ctx);
-                drop(builder.start_with_context(&tracer, &parent_otel_ctx));
-            } else {
-                if trace_flags.is_sampled() {
-                    builder.sampling_result = Some(opentelemetry::trace::SamplingResult {
-                        decision: opentelemetry::trace::SamplingDecision::RecordAndSample,
-                        attributes: Vec::new(),
-                        trace_state: Default::default(),
-                    });
-                }
-                drop(builder.start(&tracer));
-            }
+            let sampling = match parent_span_id {
+                Some(parent_span_id) => Sampling::Remote {
+                    parent_span_id,
+                    flags: trace_flags,
+                },
+                None if trace_flags.is_sampled() => Sampling::Sampled,
+                None => Sampling::Root,
+            };
+            spans.end(
+                &InstrumentationScope::builder("oxphp").build(),
+                EndedSpan {
+                    name: format!("{method} {path}").into(),
+                    trace_id,
+                    span_id,
+                    kind: SpanKind::Server,
+                    start_time,
+                    end_time,
+                    attributes,
+                    events: unhandled_event.into_iter().collect(),
+                    status,
+                    sampling,
+                },
+            );
         }
     }
 
@@ -1087,7 +1098,7 @@ mod tests {
     #[test]
     fn test_otel_complete_handler_priority() {
         let handler = OtelCompleteHandler {
-            provider: Arc::new(OnceLock::new()),
+            spans: Arc::new(OnceLock::new()),
             server_address: String::new(),
             message_max: 4096,
             stacktrace_max: 8192,
@@ -1098,7 +1109,7 @@ mod tests {
     #[test]
     fn test_otel_complete_handler_no_metadata() {
         let handler = OtelCompleteHandler {
-            provider: Arc::new(OnceLock::new()),
+            spans: Arc::new(OnceLock::new()),
             server_address: String::new(),
             message_max: 4096,
             stacktrace_max: 8192,
@@ -1126,7 +1137,7 @@ mod tests {
     #[test]
     fn test_otel_complete_handler_no_start_us() {
         let handler = OtelCompleteHandler {
-            provider: Arc::new(OnceLock::new()),
+            spans: Arc::new(OnceLock::new()),
             server_address: String::new(),
             message_max: 4096,
             stacktrace_max: 8192,
@@ -1152,32 +1163,65 @@ mod tests {
             None,
             None,
         );
-        handler.handle(&view); // no start_us, no provider => should not panic
+        handler.handle(&view); // no start_us, no pipeline => should not panic
     }
 
-    /// Keeps every span the provider ends, so a test can read what the handler
-    /// put on it. The SDK's own in-memory exporter sits behind a feature this
-    /// crate does not enable.
-    #[derive(Debug, Clone, Default)]
-    struct Captured(Arc<std::sync::Mutex<Vec<opentelemetry_sdk::trace::SpanData>>>);
+    const TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+    const SPAN_ID: &str = "00f067aa0ba902b7";
 
-    impl opentelemetry_sdk::trace::SpanProcessor for Captured {
-        fn on_start(&self, _: &mut opentelemetry_sdk::trace::Span, _: &opentelemetry::Context) {}
+    /// What the handler hands a pipeline sampling with `sampler`, for a request
+    /// that carried `metadata`, ended with `status`, was refused by admission
+    /// for `shed_reason`, and carried `user_agent`.
+    fn root_spans(
+        sampler: Sampler,
+        metadata: &[crate::events::MetadataEntry],
+        status: u16,
+        shed_reason: Option<crate::executor::admission::ShedReason>,
+        user_agent: Option<&http::HeaderValue>,
+    ) -> Vec<opentelemetry_sdk::trace::SpanData> {
+        let captured = spans::testing::Captured::default();
+        let handler = OtelCompleteHandler {
+            spans: Arc::new(OnceLock::from(captured.pipeline(sampler))),
+            server_address: String::new(),
+            message_max: 4096,
+            stacktrace_max: 8192,
+        };
+        let view = PluginCompleteView::new(
+            "req1",
+            "GET",
+            "/slow",
+            status,
+            std::time::Duration::from_millis(10),
+            "127.0.0.1:8080".parse().unwrap(),
+            0,
+            0,
+            metadata,
+            &[],
+            None,
+            None,
+            None,
+            shed_reason,
+            user_agent,
+        );
+        handler.handle(&view);
+        let spans = captured.spans.lock().unwrap().clone();
+        spans
+    }
 
-        fn on_end(&self, span: opentelemetry_sdk::trace::SpanData) {
-            self.0.lock().unwrap().push(span);
+    fn request_metadata(
+        trace_flags: &str,
+        parent_span_id: Option<&str>,
+    ) -> Vec<crate::events::MetadataEntry> {
+        let mut metadata = vec![
+            ("trace_id".into(), TRACE_ID.into()),
+            ("span_id".into(), SPAN_ID.into()),
+            ("otel.start_us".into(), "1".into()),
+            ("trace_flags".into(), trace_flags.into()),
+        ];
+        if let Some(parent) = parent_span_id {
+            metadata.push(("parent_span_id".into(), parent.into()));
         }
-
-        fn force_flush(&self) -> opentelemetry_sdk::error::OTelSdkResult {
-            Ok(())
-        }
-
-        fn shutdown_with_timeout(
-            &self,
-            _: std::time::Duration,
-        ) -> opentelemetry_sdk::error::OTelSdkResult {
-            Ok(())
-        }
+        metadata
     }
 
     /// The attributes of the one root span the handler builds for a request
@@ -1188,44 +1232,58 @@ mod tests {
         shed_reason: Option<crate::executor::admission::ShedReason>,
         user_agent: Option<&http::HeaderValue>,
     ) -> Vec<KeyValue> {
-        let captured = Captured::default();
-        let provider = SdkTracerProvider::builder()
-            .with_span_processor(captured.clone())
-            .build();
-        let handler = OtelCompleteHandler {
-            provider: Arc::new(OnceLock::from(provider)),
-            server_address: String::new(),
-            message_max: 4096,
-            stacktrace_max: 8192,
-        };
-        let metadata = vec![
-            ("trace_id".into(), "4bf92f3577b34da6a3ce929d0e0e4736".into()),
-            ("span_id".into(), "00f067aa0ba902b7".into()),
-            ("otel.start_us".into(), "1".into()),
-            ("trace_flags".into(), "01".into()),
-        ];
-        let view = PluginCompleteView::new(
-            "req1",
-            "GET",
-            "/slow",
+        let mut spans = root_spans(
+            Sampler::ParentBased(Box::new(Sampler::AlwaysOn)),
+            &request_metadata("01", None),
             status,
-            std::time::Duration::from_millis(10),
-            "127.0.0.1:8080".parse().unwrap(),
-            0,
-            0,
-            &metadata,
-            &[],
-            None,
-            None,
-            None,
             shed_reason,
             user_agent,
         );
-        handler.handle(&view);
-
-        let mut spans = captured.0.lock().unwrap();
         assert_eq!(spans.len(), 1, "one root span per request");
         spans.pop().unwrap().attributes
+    }
+
+    /// A sampled trace that starts at this server is exported whatever the
+    /// sampler says; any other root span is the sampler's to decide, with the
+    /// request's parent and trace flags as the parent it sees.
+    #[test]
+    fn the_root_span_is_sampled_as_its_trace_flags_and_parent_say() {
+        let parent_based = || Sampler::ParentBased(Box::new(Sampler::AlwaysOn));
+        let parent = "b7ad6b7169203331";
+        // (sampler, trace flags, parent span ID, spans exported)
+        for (sampler, flags, parent, exported) in [
+            (Sampler::AlwaysOff, "01", None, 1),
+            (Sampler::AlwaysOff, "00", None, 0),
+            (Sampler::AlwaysOn, "00", None, 1),
+            (parent_based(), "00", Some(parent), 0),
+            (parent_based(), "01", Some(parent), 1),
+        ] {
+            let what = format!("{sampler:?}, flags {flags}, parent {parent:?}");
+            let spans = root_spans(sampler, &request_metadata(flags, parent), 200, None, None);
+
+            assert_eq!(spans.len(), exported, "{what}");
+            for span in &spans {
+                assert_eq!(span.instrumentation_scope.name(), "oxphp", "{what}");
+                assert_eq!(span.span_kind, SpanKind::Server, "{what}");
+                assert!(span.span_context.is_sampled(), "{what}");
+                assert_eq!(
+                    span.span_context.trace_id(),
+                    TraceId::from_hex(TRACE_ID).unwrap(),
+                    "{what}"
+                );
+                assert_eq!(
+                    span.span_context.span_id(),
+                    SpanId::from_hex(SPAN_ID).unwrap(),
+                    "{what}"
+                );
+                assert_eq!(
+                    span.parent_span_id,
+                    parent.map_or(SpanId::INVALID, |p| SpanId::from_hex(p).unwrap()),
+                    "{what}"
+                );
+                assert_eq!(span.parent_span_is_remote, parent.is_some(), "{what}");
+            }
+        }
     }
 
     fn attribute(attributes: &[KeyValue], key: &str) -> Option<String> {
@@ -1625,7 +1683,7 @@ mod tests {
     #[test]
     fn test_complete_handler_has_server_address() {
         let handler = OtelCompleteHandler {
-            provider: Arc::new(OnceLock::new()),
+            spans: Arc::new(OnceLock::new()),
             server_address: "0.0.0.0:8080".to_string(),
             message_max: 4096,
             stacktrace_max: 8192,
@@ -1675,8 +1733,8 @@ mod tests {
         // covered by test_endpoint_uses_tls_scheme_gate above. The channel
         // connects lazily, so no collector is contacted.
 
-        // A Tokio runtime context is required: SdkTracerProvider::build() starts
-        // a BatchSpanProcessor that spawns a background task.
+        // A Tokio runtime context is required: the gRPC channel starts its
+        // connection task when it is built.
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1689,7 +1747,7 @@ mod tests {
             ("OTEL_EXPORTER_OTLP_PROTOCOL", Some("grpc")),
             ("OTEL_EXPORTER_OTLP_ENDPOINT", Some("http://localhost:4317")),
         ];
-        let http = with_env(&vars, || plugin.init_provider());
+        let http = with_env(&vars, || plugin.init_pipeline());
 
         assert!(
             http.is_ok(),

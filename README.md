@@ -257,7 +257,7 @@ A port-only `INTERNAL_ADDR` (e.g. `:9090`) binds loopback; bind `0.0.0.0:9090` o
 
 ### Tracing pipeline (`plugin-otel` + `plugin-apm`)
 
-APM depends on OTel and shares its `TracerProvider` via the plugin service registry. Span collection happens on the PHP worker thread; OTLP export runs off the hot path.
+APM depends on OTel and shares its batch span processor via the plugin service registry. Span collection happens on the PHP worker thread; OTLP export runs off the hot path.
 
 ```mermaid
 flowchart LR
@@ -280,7 +280,7 @@ flowchart LR
     end
 
     subgraph Export ["Background export"]
-        BATCH["BatchSpanProcessor<br/>(shared TracerProvider)"]
+        BATCH["BatchSpanProcessor<br/>(shared span pipeline)"]
         OTLP["OTLP exporter<br/>gRPC :4317 / HTTP :4318"]
     end
 
@@ -301,7 +301,7 @@ flowchart LR
 
 - **Trace context** is generated first (priority `-95`) when `TRACE_CONTEXT=true` (auto-enabled by OTel). OTel's request handler at `-80` records `start_us`; APM's handler runs at `-70`.
 - **One span tree per request** — APM hooks, the `#[Trace]` decorator, and the `oxphp_apm_*()` SDK record into the same per-request span tree, handed to the complete handler as `Arc<SpanTree>`.
-- **Shared `TracerProvider`** — OTel registers `otel.provider` as a plugin service; APM fetches the same `Arc<OnceLock<TracerProvider>>` so both plugins export to the same batch processor.
+- **Shared span pipeline** — OTel registers `otel.spans` as a plugin service; APM fetches the same `Arc<OnceLock<SpanPipeline>>` so both plugins export through the same sampler and batch processor.
 - **Off-hot-path export** — OTel enqueues the root span into the `BatchSpanProcessor`, which exports on its own thread, and APM exports child spans from a `tokio::spawn` task; the HTTP response is returned to the client before spans are sent.
 - **Provider lifecycle** — OTel initializes the `BatchSpanProcessor` in `on_ready()` (after the Tokio runtime starts). On shutdown, `force_flush()` + `shutdown()` drain pending spans.
 
