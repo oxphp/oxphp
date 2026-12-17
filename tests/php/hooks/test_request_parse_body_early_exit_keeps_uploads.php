@@ -4,16 +4,17 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/../test_helper.php';
 
-// request_parse_body() that stops before replacing anything. With a
+// request_parse_body() that stops before registering anything. With a
 // post_max_size the multipart body is over, the parse throws before it
-// registers uploads of its own, so the request's uploads stay the current ones:
-// still registered, and released once — by the end of the request, as any
-// current upload is. A later call in the same request that does
-// replace them makes them superseded, and they must still be released once.
+// registers uploads of its own, so the request's uploads stay registered and
+// are released once — by the end of the request, as any registered upload is.
+// A later call in the same request that runs to the end adds to the same
+// registry (main/rfc1867.c, PHP 8.4.29 / 8.5.14 / 8.6.1), and the uploads must
+// still be released once.
 //
 // Three sightings on one worker (PHP_WORKERS=1 in this profile):
-//   1. POST — one call that stops early; the uploads stay current;
-//   2. POST — the same call, then one that replaces the uploads; and the file
+//   1. POST — one call that stops early; the uploads stay registered;
+//   2. POST — the same call, then one that runs to the end; and the file
 //      sighting 1 left is gone;
 //   3. GET  — the file sighting 2 left is gone.
 // $sharedState carries the paths, which also says the worker survived the end
@@ -50,7 +51,7 @@ if ($sighting < 3) {
     if ($sighting === 2) {
         $parsed = request_parse_body();
         $t->assertSame('a parse that runs to the end finds the body already read', $parsed, [[], []]);
-        $t->assertFalse('and replaces the registered uploads', is_uploaded_file($tmp));
+        $t->assertTrue('and keeps the uploads registered', is_uploaded_file($tmp));
         $t->assertTrue('the upload stays on disk while its request runs', is_file($tmp));
     }
 

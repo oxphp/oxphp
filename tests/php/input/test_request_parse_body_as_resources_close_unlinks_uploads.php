@@ -6,9 +6,10 @@ require_once __DIR__ . '/../test_helper.php';
 
 // A php://input stream the script leaves open is closed with the request's
 // resource list, after every module's request shutdown has run, and a read
-// filter on it runs onClose() then. A request_parse_body() called there parses
-// in place of the request's upload registry, which is still the request's and
-// has to have its files deleted with it.
+// filter on it runs onClose() then. A request_parse_body() called there adds
+// to the request's upload registry rather than replacing it (main/rfc1867.c,
+// PHP 8.4.29 / 8.5.14 / 8.6.1); the registry is still the request's and has to
+// have its files deleted with it.
 //
 // Two sightings: a multipart POST that leaves such a stream open and records
 // its upload in a marker file, and a GET that checks the call ran and the
@@ -70,7 +71,7 @@ if ($sighting === 1) {
     $t->meta('outcome', $outcome);
     $t->assertSame('the filter called request_parse_body() as that request\'s streams closed', $outcome, 'returned');
     $t->meta('upload', $tmp);
-    $t->assertFalse('and the end of that request deleted the replaced upload', $tmp !== '' && file_exists($tmp));
+    $t->assertFalse('and the end of that request deleted the upload', $tmp !== '' && file_exists($tmp));
 }
 
 $t->done();

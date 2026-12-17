@@ -425,8 +425,8 @@ hooks/test_input_opened_as_request_ends_outlives_no_body >> ?sighting=1 | POST |
 hooks/test_input_opened_as_request_ends_outlives_no_body >> ?sighting=2
 
 # request_parse_body() from a filter's onClose() as the request ends: the upload
-# registry and the body it replaces are still that request's, and go with it.
-# Pairs, adjacent.
+# registry it adds to and the body it replaces are still that request's, and go
+# with it. Pairs, adjacent.
 hooks/test_request_parse_body_at_request_end_unlinks_uploads >> ?sighting=1 | POST | -F "doc=@$FIXTURES_DIR/small.txt" | |
 hooks/test_request_parse_body_at_request_end_unlinks_uploads >> ?sighting=2
 hooks/test_request_parse_body_at_request_end_releases_body >> ?sighting=1 | POST | -H "Content-Type: application/x-www-form-urlencoded" -d "probe=reparse" | |
@@ -545,10 +545,11 @@ hooks/test_shared_state_survives_fatals >> ?phase=check
 # A PUT body nothing parsed before: request_parse_body() is its first parse.
 input/test_request_parse_body_put | PUT | -H "Content-Type: application/x-www-form-urlencoded" -d "probe=put&n=2" | |
 
-# request_parse_body() on a POST parses the body a second time and puts what it
-# makes in place of the first parse's body and uploads. Both have to be released
-# by the end of the request. Sightings of each test stay adjacent: the counts and
-# the recorded upload are compared within one worker (PHP_WORKERS=1).
+# request_parse_body() on a POST parses the body a second time, puts its body in
+# place of the first parse's and adds to the first parse's registry of uploads.
+# Both have to be released by the end of the request. Sightings of each test
+# stay adjacent: the counts and the recorded upload are compared within one
+# worker (PHP_WORKERS=1).
 hooks/test_request_parse_body_streams_bounded >> ?sighting=1 | POST | -H "Content-Type: application/x-www-form-urlencoded" -d "probe=reparse" | |
 hooks/test_request_parse_body_streams_bounded >> ?sighting=2 | POST | -H "Content-Type: application/x-www-form-urlencoded" -d "probe=reparse" | |
 hooks/test_request_parse_body_streams_bounded >> ?sighting=3 | POST | -H "Content-Type: application/x-www-form-urlencoded" -d "probe=reparse" | |
@@ -575,9 +576,10 @@ hooks/test_request_parse_body_frees_replaced_type_copy >> ?case=nested | POST | 
 hooks/test_request_parse_body_frees_replaced_type_copy >> ?case=unparsed | POST | -H "Content-Type: application/json; pad=$(printf %0100001d 0)" -d '{"probe":"copy"}' | |
 hooks/test_request_parse_body_options_warning_nested_call >> ?n=80 | POST | -H "Content-Type: application/json; pad=$(printf %080d 0)" -d '{"probe":"once"}' | |
 
-# A body or upload the error handler makes while the call is still reading its
-# options is replaced by the call's own parse, and must be released by the end
-# of the request all the same. Sightings of each case stay adjacent (PHP_WORKERS=1).
+# A body the error handler makes while the call is still reading its options is
+# replaced by the call's own parse, and an upload it makes stays in the registry
+# that parse adds to. Both must be released by the end of the request all the
+# same. Sightings of each case stay adjacent (PHP_WORKERS=1).
 hooks/test_request_parse_body_options_warning_streams_bounded >> ?case=nested&sighting=1 | POST | -H "Content-Type: application/x-www-form-urlencoded" -d "probe=window" | |
 hooks/test_request_parse_body_options_warning_streams_bounded >> ?case=nested&sighting=2 | POST | -H "Content-Type: application/x-www-form-urlencoded" -d "probe=window" | |
 hooks/test_request_parse_body_options_warning_streams_bounded >> ?case=nested&sighting=3 | POST | -H "Content-Type: application/x-www-form-urlencoded" -d "probe=window" | |
