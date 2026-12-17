@@ -281,3 +281,11 @@ oxphp_worker(function () {
             return;
     }
 });
+
+// What a stop that ends the worker shows in the log (Scenario S3): the code
+// after oxphp_worker(), and a shutdown function it registers, which runs as the
+// worker's script ends.
+register_shutdown_function(static function (): void {
+    error_log('worker-shutdown-function');
+});
+error_log('worker-loop-ended');

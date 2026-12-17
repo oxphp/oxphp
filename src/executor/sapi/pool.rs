@@ -394,11 +394,13 @@ pub(super) async fn run_worker_monitor(
             _ = interval.tick() => false,
             _ = worker_exit.notified() => true,
         };
+
+        let mut guard = workers.lock().unwrap();
+        // Under the lock: a stop sets the flag before it empties the list, and
+        // a pass that found the list emptied would boot a worker into it.
         if global_shutdown.load(Ordering::Relaxed) {
             break;
         }
-
-        let mut guard = workers.lock().unwrap();
         let Reaped { dead, recycled } = reap_finished(&mut guard, &mut free_ids);
 
         if dead > 0 {
@@ -494,11 +496,12 @@ pub(super) async fn run_scale_manager(
             _ = interval.tick() => false,
             _ = worker_exit.notified() => true,
         };
+
+        let mut workers_guard = workers.lock().unwrap();
+        // Under the lock, as in `run_worker_monitor`.
         if global_shutdown.load(Ordering::Relaxed) {
             break;
         }
-
-        let mut workers_guard = workers.lock().unwrap();
         let now = now_millis();
 
         let Reaped { dead, recycled } = reap_finished(&mut workers_guard, &mut free_ids);

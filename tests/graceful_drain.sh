@@ -129,7 +129,9 @@
 # three seconds after the deadline anyway, leaving the thread behind, saying so
 # and exiting with status 1, in a worker (S) and in a classic process (S2). So
 # it does when the call is in an async task a request awaited (S3), whose pool
-# thread is left behind: without a crash from the waits still on that task.
+# thread is left behind: without a crash from the waits still on that task,
+# and with the PHP worker still stopped, so the code after oxphp_worker() and
+# the worker script's shutdown function run.
 #
 # Scenario T (a connection that sent nothing): a client connects and sends
 # nothing before the signal. The drain ends the connection, and that is not
@@ -1303,13 +1305,16 @@ else
 fi
 docker rm -f "$DRAIN_S2" >/dev/null 2>&1
 
-# ── Scenario Q3: a task in a blocking call at the drain deadline ──
+# ── Scenario S3: a task in a blocking call at the drain deadline ──
 # An ordinary request awaits a task that sits in usleep() past the deadline.
 # The deadline ends the request, and its end leaves the cancelled task to be
 # waited for; the pool thread running it is still in the call when the pool
 # is joined, and is left behind. The waits on that task poll the runtime's
 # timer until the pool has stopped, so the runtime has to stay up under them:
 # shut down, the timer panics inside a PHP callback and aborts the process.
+# The PHP worker, idle again once its request has ended, is stopped all the
+# same: the code after oxphp_worker() and its shutdown function run, before the
+# worker's teardown waits for that task too and its thread is left behind.
 if start_container "$DRAIN_S3" 2; then
 	ok "S3: container up"
 	curl -s --max-time 30 "http://localhost:${PORT}/awaitblock?ms=15000" > /dev/null 2>&1 &
@@ -1331,10 +1336,16 @@ if start_container "$DRAIN_S3" 2; then
 	printf '%s' "$logs" | grep -Eq 'panicked|being shutdown|zend_mm_heap corrupted|\[CRASH\]' \
 		&& bad "S3: the exit crashed: $(printf '%s' "$logs" | grep -E 'panicked|being shutdown|zend_mm_heap corrupted|\[CRASH\]' | head -1)" \
 		|| ok "S3: no crash in the log"
+	printf '%s' "$logs" | grep -q "worker-loop-ended" \
+		&& ok "S3: the PHP worker was stopped: its script ran on past oxphp_worker()" \
+		|| bad "S3: the PHP worker was not stopped: its script never got past oxphp_worker()"
+	printf '%s' "$logs" | grep -q "worker-shutdown-function" \
+		&& ok "S3: the worker script's shutdown function ran" \
+		|| bad "S3: the worker script's shutdown function never ran"
 	[ "$status" = "1" ] \
 		&& ok "S3: exited with status 1" \
 		|| bad "S3: exit status $status (want 1)"
-	[ "$ELAPSED" -le 7 ] \
+	[ "$ELAPSED" -le 8 ] \
 		&& ok "S3: exited ${ELAPSED}s after SIGTERM, with the task still in its call" \
 		|| bad "S3: exit took ${ELAPSED}s"
 else

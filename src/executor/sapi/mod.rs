@@ -271,7 +271,7 @@ fn pool_unavailable_response() -> ScriptResponse {
 }
 
 pub struct SapiExecutor {
-    request_tx: Option<handoff::Sender<WorkerRequest>>,
+    request_tx: handoff::Sender<WorkerRequest>,
     request_rx: handoff::Receiver<WorkerRequest>,
     /// One permit per queue slot. A request only enters the channel once it
     /// holds one, so `try_send` can no longer legitimately report a full
@@ -328,12 +328,7 @@ impl SapiExecutor {
         ));
 
         // Publish the queue itself, so `/metrics` and the supervisor can read
-        // where its capacity went rather than infer it. Deliberately a
-        // `Receiver` clone and never a `Sender` one: a sender held here would
-        // outlive `request_tx` and keep the channel open, and the worker
-        // threads' `recv()` would never come back `Disconnected` on shutdown.
-        // A receiver costs nothing of the sort — the executor holds one for
-        // its whole life already.
+        // where its capacity went rather than infer it.
         {
             let admission = Arc::clone(&admission);
             let queue = request_rx.clone();
@@ -349,7 +344,7 @@ impl SapiExecutor {
         }
 
         Self {
-            request_tx: Some(request_tx),
+            request_tx,
             request_rx,
             admission,
             workers: Arc::new(Mutex::new(managed_workers)),
@@ -370,7 +365,7 @@ impl ScriptExecutor for SapiExecutor {
 
         let (response_tx, response_rx) = tokio::sync::oneshot::channel();
 
-        let tx = self.request_tx.as_ref().unwrap();
+        let tx = &self.request_tx;
 
         // One deadline, stamped on arrival and carried through both waits —
         // for a slot here, and for a worker once in the queue. Taking the
@@ -587,8 +582,39 @@ impl ScriptExecutor for SapiExecutor {
     }
 
     fn shutdown(&self) {
-        // The workers keep serving through the drain; they are stopped in Drop.
+        // The workers keep serving through the drain; `stop_workers` stops them.
         self.draining.store(true, Ordering::Relaxed);
+    }
+
+    fn stop_workers(&self) {
+        // Before the workers are taken out of the list: the pool's monitor
+        // reads it under the list's lock, and would refill the emptied list.
+        self.global_shutdown.store(true, Ordering::Relaxed);
+
+        // Nothing is admitted from here on into a queue no worker takes from.
+        self.admission.close();
+
+        // Every worker's wait for a request then ends once nothing is queued,
+        // a static pool's included, though a request that waited for
+        // admission may still hold a sender.
+        self.request_tx.close();
+
+        // Through a poisoned lock: the list is intact whatever panicked while
+        // holding it, and skipping the joins would take the engine down under
+        // live workers.
+        let workers: Vec<ManagedWorker> = self
+            .workers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain(..)
+            .collect();
+        for worker in &workers {
+            worker.shutdown.store(true, Ordering::Relaxed);
+        }
+        let until = crate::executor::thread_exit::join_deadline();
+        for worker in workers {
+            crate::executor::thread_exit::join(worker.handle, until);
+        }
     }
 
     /// Whether any worker thread is still running.
@@ -767,41 +793,11 @@ async fn run_wait_budget_controller(
 
 impl Drop for SapiExecutor {
     fn drop(&mut self) {
-        // 1. Signal scale manager to stop
-        self.global_shutdown.store(true, Ordering::Relaxed);
+        self.stop_workers();
 
-        // 2. Close the admission gate before dropping our sender. A request
-        //    still parked waiting for a queue slot holds its own clone of the
-        //    sender, so leaving it parked would keep the channel open and the
-        //    workers blocked in `recv` for the join below. The server drops
-        //    its Tokio runtime before the executor, so no waiter is normally
-        //    alive by this point — closing first is what makes that ordering
-        //    a safety margin rather than the only thing preventing a hang.
-        self.admission.close();
-
-        // 3. Drop sender to close channel — workers will exit their recv loop
-        self.request_tx.take();
-
-        // 4. Signal each worker to shut down and join it. Through a poisoned
-        //    lock: the list is intact whatever panicked while holding it, and
-        //    skipping the joins would take the engine down under live workers.
-        let workers: Vec<ManagedWorker> = self
-            .workers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .drain(..)
-            .collect();
-        for worker in &workers {
-            worker.shutdown.store(true, Ordering::Relaxed);
-        }
-        let until = crate::executor::thread_exit::join_deadline();
-        for worker in workers {
-            crate::executor::thread_exit::join(worker.handle, until);
-        }
-
-        // 5. PHP shutdown after all workers are done. Not with a thread left
-        //    running, in this pool or any other: the engine would be torn
-        //    down under it, and the process is about to exit without it.
+        // PHP shutdown after all workers are done. Not with a thread left
+        // running, in this pool or any other: the engine would be torn down
+        // under it, and the process is about to exit without it.
         if crate::executor::thread_exit::left_behind() > 0 {
             return;
         }
@@ -834,7 +830,7 @@ mod tests {
     fn test_executor(capacity: usize, wait_timeout_ms: u64) -> ManuallyDrop<SapiExecutor> {
         let (tx, rx) = handoff::bounded::<WorkerRequest>(capacity);
         ManuallyDrop::new(SapiExecutor {
-            request_tx: Some(tx),
+            request_tx: tx,
             request_rx: rx,
             admission: Arc::new(Admission::new(capacity, wait_timeout_ms, 64, usize::MAX)),
             workers: Arc::new(Mutex::new(Vec::new())),

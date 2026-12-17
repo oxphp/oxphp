@@ -11,9 +11,9 @@
 //! first keeps the load on as few workers as it needs and their counts apart.
 //!
 //! The channel still holds the requests, in order, and still decides capacity,
-//! length and disconnection.
+//! length and disconnection, which [`Sender::close`] can bring about early.
 
-use std::sync::atomic::{fence, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
@@ -61,6 +61,18 @@ impl<T> Sender<T> {
         self.closer.0.wake_one();
         Ok(())
     }
+
+    /// Disconnect the queue as the last sender going would, with senders still
+    /// held: from here on a receiver that finds it empty gets `Disconnected`,
+    /// and every receiver waiting now is woken to find it so. What is queued is
+    /// still taken first, and sends are not refused.
+    pub(crate) fn close(&self) {
+        self.closer.0.closed.store(true, Ordering::Release);
+        // Under the lock `push` takes too: a receiver either is on the stack
+        // and is woken here, or pushes itself after this and reads the flag in
+        // the look it takes once on the stack.
+        self.closer.0.wake_all();
+    }
 }
 
 struct WakeAllOnDrop(Arc<IdleStack>);
@@ -99,13 +111,17 @@ pub(crate) enum Waited<T> {
     /// The `wake` channel passed to [`Receiver::wait`] had a message.
     Woken,
     TimedOut,
-    /// Every sender is gone and nothing is left in the queue.
+    /// Every sender is gone, or one closed the queue, and nothing is left in
+    /// it.
     Disconnected,
 }
 
 impl<T> Receiver<T> {
     pub(crate) fn try_recv(&self) -> Result<T, TryRecvError> {
-        self.rx.try_recv()
+        match self.rx.try_recv() {
+            Err(TryRecvError::Empty) if self.idle.is_closed() => Err(TryRecvError::Disconnected),
+            received => received,
+        }
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -177,7 +193,7 @@ impl<T> Receiver<T> {
     }
 
     fn poll(&self, wake: Option<&crossbeam_channel::Receiver<()>>) -> Option<Waited<T>> {
-        match self.rx.try_recv() {
+        match self.try_recv() {
             Ok(item) => {
                 self.rank.store(0, Ordering::Relaxed);
                 return Some(Waited::Item(item));
@@ -201,9 +217,15 @@ struct IdleStack {
     /// pool with no idle worker takes no lock.
     waiting: AtomicUsize,
     ranks: AtomicU64,
+    /// Set by [`Sender::close`]. Kept here because it is shared by both ends.
+    closed: AtomicBool,
 }
 
 impl IdleStack {
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
     fn lock(&self) -> MutexGuard<'_, Vec<(u64, Thread)>> {
         self.threads.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -391,6 +413,42 @@ mod tests {
         for h in handles {
             assert!(h.join().unwrap().is_err());
         }
+    }
+
+    /// A worker stops when its wait comes back `Disconnected`, and a stop may
+    /// not be able to drop every sender: a request still waiting for admission
+    /// holds one.
+    #[test]
+    fn closing_disconnects_every_receiver_with_senders_still_held() {
+        let (tx, rx) = bounded::<u32>(2);
+        let handles: Vec<_> = (0..3)
+            .map(|_| {
+                let rx = rx.clone();
+                thread::spawn(move || rx.recv_timeout(Duration::from_secs(10)))
+            })
+            .collect();
+        await_waiting(&rx, 3);
+        let held = tx.clone();
+        tx.close();
+        // Woken by the close, not by their own timeout, after which a wait
+        // looks at the queue once more and would find it closed as well.
+        let until = Instant::now() + Duration::from_secs(5);
+        while !handles.iter().all(|h| h.is_finished()) {
+            assert!(Instant::now() < until, "the close woke no waiting receiver");
+            thread::sleep(Duration::from_millis(5));
+        }
+        for h in handles {
+            assert_eq!(h.join().unwrap(), Err(RecvTimeoutError::Disconnected));
+        }
+        // What is queued after the close is still taken before the queue reads
+        // as disconnected.
+        held.try_send(7).unwrap();
+        assert_eq!(rx.try_recv(), Ok(7));
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Err(RecvTimeoutError::Disconnected)
+        );
     }
 
     #[test]
