@@ -4293,10 +4293,12 @@ The OTel plugin is a compile-time feature (`plugin-otel`). When enabled, it auto
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OTEL_ENABLED` | `false` | Enable the OpenTelemetry plugin. Boolean — see [Boolean values](../operations/configuration.md#boolean-values) |
-| `OTEL_EXPORTER_OTLP_PROTOCOL` | `grpc` | Export protocol: `grpc` or `http/protobuf` |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://localhost:4317` (gRPC) or `http://localhost:4318` (HTTP) | OTLP collector endpoint. With `http/protobuf` this is the collector's base URL, and spans are sent to `/v1/traces` under it, as the OTLP specification prescribes: `http://collector:4318` sends to `http://collector:4318/v1/traces`. An `https://` URL is exported over TLS on both transports, verified against the system trust store (the runtime image must ship a CA bundle such as `ca-certificates` — the official image installs it); custom CA bundles and mTLS are not yet supported |
-| `OTEL_EXPORTER_OTLP_TIMEOUT` | `10000` | Export timeout in milliseconds. Over gRPC it also bounds connecting to the collector, TLS handshake included, so keep it above the time that takes; an attempt that has to connect first can take up to twice the timeout. Over gRPC on Linux it also sets how soon a connection that stopped taking data is closed — see [Span export errors in the log](#span-export-errors-in-the-log) |
-| `OTEL_EXPORTER_OTLP_HEADERS` | *(unset)* | Authentication headers: `key=value,key2=value2` |
+| `OTEL_EXPORTER_OTLP_PROTOCOL` | `grpc` | Export protocol: `grpc` or `http/protobuf`, in any letter case. `http/json` is not supported: it is logged at warn level and exported as `http/protobuf`, to the same endpoint |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://localhost:4317` (gRPC) or `http://localhost:4318` (HTTP) | OTLP collector endpoint. With `http/protobuf` this is the collector's base URL, and spans are sent to `/v1/traces` under it, as the OTLP specification prescribes: `http://collector:4318` sends to `http://collector:4318/v1/traces`, and `https://collector/otlp?token=t` to `https://collector/otlp/v1/traces?token=t`. An `https://` URL is exported over TLS on both transports, verified against the system trust store (the runtime image must ship a CA bundle such as `ca-certificates` — the official image installs it); custom CA bundles and mTLS are not yet supported. `/config` shows the URL spans are sent to. It and OxPHP's log lines show the URL's user name and password, query and fragment as `***`; the OpenTelemetry library's own debug-level lines name the URL as set |
+| `OTEL_EXPORTER_OTLP_TIMEOUT` | `10000` | Export timeout in milliseconds. Over gRPC it also bounds connecting to the collector, TLS handshake included, so keep it above the time that takes; an attempt that has to connect first can take up to twice the timeout. Over gRPC on Linux it also sets how soon a connection that stopped taking data is closed — see [Span export errors in the log](#span-export-errors-in-the-log). `0` means no limit, which stands for 2147483647 ms (about 24.8 days), and over gRPC on Linux leaves closing a dead connection to the system's TCP settings: a collector that takes the request and never answers then holds up every export after it, and spans that arrive meanwhile wait in the batch queue and are dropped when it is full. A value that is not a whole number from 0 to 2147483647, such as `10s` or `-1`, is logged at warn level and ignored |
+| `OTEL_EXPORTER_OTLP_HEADERS` | *(unset)* | Headers sent with every export, such as an API key: `key=value,key2=value2`. Values are percent-decoded: `%20` is a space, `%2C` a comma |
+| `OTEL_EXPORTER_OTLP_INSECURE` | `false` | Over gRPC, for an endpoint without a scheme, such as `collector:4317`: `true`, in any letter case, reaches it without TLS, as `http://collector:4317`; otherwise it is reached over TLS, as `https://collector:4317`. An endpoint that names its scheme is not affected. A value other than `true` or `false` is logged at warn level and read as `false` |
+| `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT`, `OTEL_EXPORTER_OTLP_TRACES_HEADERS`, `OTEL_EXPORTER_OTLP_TRACES_INSECURE` | *(unset)* | The same settings, for spans only. Each is read before its general variable, which these pages name wherever they mean whichever of the two is in effect. `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` is the full URL spans are sent to, with no path added: `https://collector/otlp/v1/traces`. The headers of `OTEL_EXPORTER_OTLP_TRACES_HEADERS` replace those of `OTEL_EXPORTER_OTLP_HEADERS` rather than adding to them |
 | `OTEL_EXPORTER_OTLP_COMPRESSION` | *(unset)* | Compression of the export requests: `gzip`, `zstd`, or `none`, in any letter case. Unset, empty or `none` sends them uncompressed. Over gRPC the message is compressed and named in `grpc-encoding`, over `http/protobuf` the body is, with `Content-Encoding`. Any other value is logged at warn level and ignored |
 | `OTEL_EXPORTER_OTLP_TRACES_COMPRESSION` | *(unset)* | The same, for spans only. When set and not empty it is read first: `none` there sends uncompressed whatever `OTEL_EXPORTER_OTLP_COMPRESSION` says, and a value it ignores leaves the choice to `OTEL_EXPORTER_OTLP_COMPRESSION` |
 | `OTEL_SERVICE_NAME` | `oxphp` | Service name in exported spans |
@@ -4306,6 +4308,8 @@ The OTel plugin is a compile-time feature (`plugin-otel`). When enabled, it auto
 | `OTEL_TRACES_SAMPLER_ARG` | `1.0` | Sampling ratio (0.0–1.0) for ratio-based samplers |
 
 > **Note:** Invalid or out-of-range `OTEL_TRACES_SAMPLER_ARG` values are clamped to `[0.0, 1.0]` and logged at warn level. Unknown `OTEL_TRACES_SAMPLER` values fall back to `parentbased_traceidratio` and are logged.
+
+> **Note:** An empty value, or one of spaces only, of a protocol, endpoint, timeout, headers or insecure variable is the same as unset. A protocol or timeout value that OxPHP cannot use is logged at warn level, with the variable's name, and ignored: the general variable is read next, then the default. An endpoint is not checked ahead: one that is not a valid URL is logged at error level at startup, and no spans are exported; one that is valid but leads nowhere fails each export.
 
 ### APM Plugin
 
@@ -16336,10 +16340,12 @@ A coding is offered when `COMPRESSION_ENCODINGS` lists it **and** its level is n
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OTEL_ENABLED` | `false` | Enable OpenTelemetry span export. Automatically sets `TRACE_CONTEXT=true`. Boolean — see [Boolean values](#boolean-values) |
-| `OTEL_EXPORTER_OTLP_PROTOCOL` | `grpc` | Export protocol: `grpc` or `http/protobuf` |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://localhost:4317` (gRPC) or `http://localhost:4318` (HTTP) | OTLP collector endpoint. With `http/protobuf`, a base URL: spans are sent to `/v1/traces` under it |
-| `OTEL_EXPORTER_OTLP_TIMEOUT` | `10000` | Export timeout in milliseconds. Over gRPC it also bounds connecting to the collector, TLS handshake included, so keep it above the time that takes; an attempt that has to connect first can take up to twice the timeout. Over gRPC on Linux it also sets how soon a connection that stopped taking data is closed — see [Span export errors in the log](../features/distributed-tracing.md#span-export-errors-in-the-log) |
-| `OTEL_EXPORTER_OTLP_HEADERS` | *(unset)* | Authentication headers: `key=value,key2=value2` |
+| `OTEL_EXPORTER_OTLP_PROTOCOL` | `grpc` | Export protocol: `grpc` or `http/protobuf`, in any letter case. `http/json` is logged at warn level and exported as `http/protobuf` |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://localhost:4317` (gRPC) or `http://localhost:4318` (HTTP) | OTLP collector endpoint. With `http/protobuf`, a base URL: spans are sent to `/v1/traces` under it, before its query. `/config` and OxPHP's log lines show its user name and password, query and fragment as `***` |
+| `OTEL_EXPORTER_OTLP_TIMEOUT` | `10000` | Export timeout in milliseconds. Over gRPC it also bounds connecting to the collector, TLS handshake included, so keep it above the time that takes; an attempt that has to connect first can take up to twice the timeout. Over gRPC on Linux it also sets how soon a connection that stopped taking data is closed — see [Span export errors in the log](../features/distributed-tracing.md#span-export-errors-in-the-log). `0` means no limit (2147483647 ms), and over gRPC on Linux leaves closing a dead connection to the system's TCP settings; a value that is not a whole number from 0 to 2147483647 is logged at warn level and ignored |
+| `OTEL_EXPORTER_OTLP_HEADERS` | *(unset)* | Headers sent with every export: `key=value,key2=value2`, percent-decoded |
+| `OTEL_EXPORTER_OTLP_INSECURE` | `false` | Over gRPC, `true` reaches an endpoint without a scheme, such as `collector:4317`, without TLS; otherwise it is reached over TLS. An endpoint that names its scheme is not affected |
+| `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT`, `OTEL_EXPORTER_OTLP_TRACES_HEADERS`, `OTEL_EXPORTER_OTLP_TRACES_INSECURE` | *(unset)* | The same, for spans only, read before the general variable. `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` is the full URL, with no path added. See [Distributed Tracing](../features/distributed-tracing.md#opentelemetry-plugin) |
 | `OTEL_EXPORTER_OTLP_COMPRESSION` | *(unset)* | Compression of the export requests: `gzip`, `zstd`, or `none` (the same as unset), in any letter case. Any other value is logged at warn level and ignored. See [Distributed Tracing](../features/distributed-tracing.md#opentelemetry-plugin) |
 | `OTEL_EXPORTER_OTLP_TRACES_COMPRESSION` | *(unset)* | The same, for spans only; read before `OTEL_EXPORTER_OTLP_COMPRESSION` when set and not empty |
 | `OTEL_SERVICE_NAME` | `oxphp` | Service name in exported spans |
@@ -16523,6 +16529,7 @@ curl -s http://localhost:9090/config | jq .
     },
     "otel": {
       "enabled": true,
+      "endpoint": "http://localhost:4317",
       "protocol": "grpc",
       "service_name": "oxphp"
     }

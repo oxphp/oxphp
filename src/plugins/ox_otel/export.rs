@@ -112,7 +112,10 @@ impl LoggingHttpClient {
 
     fn send(&self, request: Request<Bytes>) -> Result<Response<Bytes>, HttpError> {
         use std::io::Read as _;
-        let mut response = self.0.execute(request.try_into()?)?;
+        let mut response = self
+            .0
+            .execute(request.try_into()?)
+            .map_err(without_credentials)?;
         let status = response.status();
         let headers = std::mem::take(response.headers_mut());
         let mut body = Vec::new();
@@ -135,6 +138,20 @@ impl LoggingHttpClient {
         *answer.headers_mut() = headers;
         Ok(answer)
     }
+}
+
+/// `error` with its URL shown as `/config` shows the endpoint: reqwest names
+/// the URL in its error, and that is logged. A shown URL that no longer parses,
+/// such as one left with no host, becomes the scheme alone.
+fn without_credentials(mut error: reqwest::Error) -> reqwest::Error {
+    if let Some(url) = error.url_mut() {
+        let shown = reqwest::Url::parse(&super::settings::redacted(url.as_str()))
+            .or_else(|_| reqwest::Url::parse(&format!("{}://***", url.scheme())));
+        if let Ok(shown) = shown {
+            *url = shown;
+        }
+    }
+    error
 }
 
 #[async_trait::async_trait]
@@ -248,8 +265,11 @@ fn grpc_connector(timeout: Duration) -> HttpConnector {
     http.set_keepalive(Some(TCP_KEEPALIVE_IDLE));
     http.set_keepalive_interval(Some(TCP_KEEPALIVE_INTERVAL));
     http.set_keepalive_retries(Some(TCP_KEEPALIVE_PROBES));
+    // With no limit the socket keeps the system's own: a `TCP_USER_TIMEOUT`
+    // that long would also stop keepalive closing a connection whose peer is
+    // gone, and nothing else would end an export over it.
     #[cfg(target_os = "linux")]
-    http.set_tcp_user_timeout(Some(timeout));
+    http.set_tcp_user_timeout((timeout < super::settings::NO_LIMIT).then_some(timeout));
     http
 }
 
@@ -394,6 +414,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
+    use super::super::settings::ExportSettings;
     use super::super::spans::{EndedSpan, Sampling, SpanPipeline};
     use super::super::OtelPlugin;
     use crate::config::test_env::with_env;
@@ -732,6 +753,7 @@ mod tests {
         path: String,
         content_type: String,
         content_encoding: Option<String>,
+        headers: http::HeaderMap,
         body: Bytes,
     }
 
@@ -760,6 +782,7 @@ mod tests {
                                 .unwrap_or_default()
                                 .to_string();
                             let content_encoding = header(req.headers(), "content-encoding");
+                            let headers = req.headers().clone();
                             let body = match req.into_body().collect().await {
                                 Ok(collected) => collected.to_bytes(),
                                 Err(_) => Bytes::new(),
@@ -769,6 +792,7 @@ mod tests {
                                 path,
                                 content_type,
                                 content_encoding,
+                                headers,
                                 body,
                             });
                             calls.fetch_add(1, Ordering::SeqCst);
@@ -817,6 +841,7 @@ mod tests {
     struct GrpcReceived {
         encoding: Option<String>,
         compressed: bool,
+        headers: http::HeaderMap,
     }
 
     /// Like [`grpc_server_with`], also recording how each call arrived.
@@ -837,6 +862,7 @@ mod tests {
                         let (calls, received) = (calls.clone(), received.clone());
                         async move {
                             let encoding = header(req.headers(), "grpc-encoding");
+                            let headers = req.headers().clone();
                             let body = match req.into_body().collect().await {
                                 Ok(collected) => collected.to_bytes(),
                                 Err(_) => Bytes::new(),
@@ -847,6 +873,7 @@ mod tests {
                             received.lock().unwrap().push(GrpcReceived {
                                 encoding,
                                 compressed,
+                                headers,
                             });
                             calls.fetch_add(1, Ordering::SeqCst);
                             tokio::time::sleep(delay).await;
@@ -1055,15 +1082,21 @@ mod tests {
     ) -> Result<SpanPipeline, PluginError> {
         let mut vars = vec![
             ("OTEL_EXPORTER_OTLP_PROTOCOL", Some(protocol.name())),
+            ("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", None),
             ("OTEL_EXPORTER_OTLP_ENDPOINT", Some(endpoint)),
+            ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", None),
             ("OTEL_EXPORTER_OTLP_TIMEOUT", None),
+            ("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", None),
             ("OTEL_EXPORTER_OTLP_HEADERS", None),
+            ("OTEL_EXPORTER_OTLP_TRACES_HEADERS", None),
             ("OTEL_EXPORTER_OTLP_COMPRESSION", None),
             ("OTEL_EXPORTER_OTLP_TRACES_COMPRESSION", None),
+            ("OTEL_EXPORTER_OTLP_INSECURE", None),
+            ("OTEL_EXPORTER_OTLP_TRACES_INSECURE", None),
             ("OTEL_TRACES_SAMPLER", Some("always_on")),
         ];
         vars.extend_from_slice(extra);
-        with_env(&vars, || plugin.init_pipeline())
+        with_env(&vars, || plugin.init_pipeline(&ExportSettings::from_env()))
     }
 
     fn end_span(pipeline: &SpanPipeline, name: &'static str) {
@@ -1325,7 +1358,7 @@ mod tests {
         let exporter = OtelPlugin::http_exporter(
             &format!("http://{refused}/v1/traces"),
             Duration::from_secs(2),
-            std::collections::HashMap::new(),
+            &[],
         )
         .expect("exporter");
         let logged = Logged::default();
@@ -1373,7 +1406,7 @@ mod tests {
         let exporter = OtelPlugin::http_exporter(
             &format!("http://{collector}/v1/traces"),
             Duration::from_secs(5),
-            std::collections::HashMap::new(),
+            &[],
         )
         .expect("exporter");
         let logged = Logged::default();
@@ -1428,33 +1461,326 @@ mod tests {
         }
     }
 
-    /// The HTTP exporter is built with its protocol, so a per-signal
-    /// protocol variable naming the other transport does not stop it.
+    /// A collector for `protocol` that records what it was sent: the HTTP
+    /// requests, or the gRPC calls.
+    #[allow(clippy::type_complexity)]
+    fn recording_collector(
+        rt: &tokio::runtime::Runtime,
+        protocol: Protocol,
+    ) -> (
+        SocketAddr,
+        Arc<AtomicUsize>,
+        Arc<Mutex<Vec<Received>>>,
+        Arc<Mutex<Vec<GrpcReceived>>>,
+    ) {
+        rt.block_on(async {
+            match protocol {
+                Protocol::Http => {
+                    let (addr, calls, received) = http_server(200).await;
+                    (addr, calls, received, Arc::default())
+                }
+                Protocol::Grpc => {
+                    let (addr, calls, received) = grpc_recording_server("0", Duration::ZERO).await;
+                    (addr, calls, Arc::default(), received)
+                }
+            }
+        })
+    }
+
+    /// Export one span through a pipeline built with `vars` on top of the
+    /// variables [`pipeline_env`] sets, and return how the flush ended.
+    fn export_one(
+        protocol: Protocol,
+        endpoint: &str,
+        vars: &[(&str, Option<&str>)],
+    ) -> Result<OTelSdkResult, PluginError> {
+        let plugin = OtelPlugin::new();
+        let pipeline = pipeline_env(&plugin, protocol, endpoint, vars)?;
+        end_span(&pipeline, "one");
+        let flushed = pipeline.force_flush();
+        let _ = pipeline.shutdown();
+        Ok(flushed)
+    }
+
+    /// A gRPC endpoint without a scheme is reached without TLS when
+    /// `OTEL_EXPORTER_OTLP_INSECURE` says `true`.
     #[test]
-    fn a_traces_protocol_naming_the_other_transport_does_not_stop_the_export() {
+    fn a_grpc_endpoint_without_a_scheme_is_reached_as_insecure_says() {
+        let rt = runtime();
+        let (collector, calls, _, _) = recording_collector(&rt, Protocol::Grpc);
+        let _guard = rt.enter();
+
+        let flushed = export_one(
+            Protocol::Grpc,
+            &collector.to_string(),
+            &[("OTEL_EXPORTER_OTLP_INSECURE", Some("true"))],
+        )
+        .expect("pipeline");
+
+        assert!(flushed.is_ok(), "{flushed:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// The variables for traces choose the transport and the URL over the
+    /// general ones, and a blank general endpoint stands for no value.
+    #[test]
+    fn the_variables_for_traces_pick_the_transport_and_the_url() {
+        let dead = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
         for protocol in Protocol::BOTH {
             let other = match protocol {
                 Protocol::Grpc => Protocol::Http,
                 Protocol::Http => Protocol::Grpc,
             };
+            for general in [format!("http://{dead}"), "  ".to_string()] {
+                let what = format!("{protocol:?}, general endpoint {general:?}");
+                let rt = runtime();
+                let (collector, calls, http, _) = recording_collector(&rt, protocol);
+                let _guard = rt.enter();
+                let url = match protocol {
+                    Protocol::Grpc => format!("http://{collector}"),
+                    Protocol::Http => format!("http://{collector}/custom/traces"),
+                };
+
+                let flushed = export_one(
+                    other,
+                    &general,
+                    &[
+                        ("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", Some(protocol.name())),
+                        ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", Some(&url)),
+                    ],
+                )
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+
+                assert!(flushed.is_ok(), "{what}: {flushed:?}");
+                assert_eq!(calls.load(Ordering::SeqCst), 1, "{what}");
+                if let Protocol::Http = protocol {
+                    assert_eq!(
+                        http.lock().unwrap()[0].path,
+                        "/custom/traces",
+                        "{what}: the URL for traces is used as is"
+                    );
+                }
+            }
+        }
+    }
+
+    /// `http/json` is exported as `http/protobuf`, to the same endpoint. The
+    /// exporter would otherwise read the protocol variables again, skip
+    /// `http/json`, which it does not support, and refuse to build on the
+    /// `grpc` of the general variable.
+    #[test]
+    fn http_json_is_exported_as_protobuf() {
+        let rt = runtime();
+        let (collector, calls, http, _) = recording_collector(&rt, Protocol::Http);
+        let _guard = rt.enter();
+
+        let flushed = export_one(
+            Protocol::Grpc,
+            &format!("http://{collector}"),
+            &[("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", Some("http/json"))],
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+
+        assert!(flushed.is_ok(), "{flushed:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let received = http.lock().unwrap();
+        assert_eq!(received[0].path, "/v1/traces");
+        assert_eq!(received[0].content_type, "application/x-protobuf");
+    }
+
+    /// The headers of `OTEL_EXPORTER_OTLP_TRACES_HEADERS` replace those of
+    /// `OTEL_EXPORTER_OTLP_HEADERS` unless it is blank, and values are
+    /// percent-decoded.
+    #[test]
+    fn the_headers_come_from_one_variable_percent_decoded() {
+        struct Case {
+            traces: Option<&'static str>,
+            general: &'static str,
+            expected: &'static [(&'static str, &'static str)],
+            absent: &'static [&'static str],
+        }
+        let cases = [
+            Case {
+                traces: None,
+                general: "api-key=k%3Dv,x-both=general",
+                expected: &[("api-key", "k=v"), ("x-both", "general")],
+                absent: &[],
+            },
+            Case {
+                traces: Some("x-both=traces,x-traces=a%20b"),
+                general: "x-general=g,x-both=general",
+                expected: &[("x-both", "traces"), ("x-traces", "a b")],
+                absent: &["x-general"],
+            },
+            // A variable for traces left blank, as a template leaves it, is
+            // unset: the exporter alone would read it as no headers at all.
+            Case {
+                traces: Some(""),
+                general: "x-api-key=k",
+                expected: &[("x-api-key", "k")],
+                absent: &[],
+            },
+            Case {
+                traces: Some("  "),
+                general: "x-api-key=k",
+                expected: &[("x-api-key", "k")],
+                absent: &[],
+            },
+        ];
+        for protocol in Protocol::BOTH {
+            for Case {
+                traces,
+                general,
+                expected,
+                absent,
+            } in &cases
+            {
+                let (traces, general) = (*traces, *general);
+                let what = format!("{protocol:?}, traces {traces:?}, general {general:?}");
+                let headers = sent_headers(protocol, traces, general);
+                for (name, value) in expected.iter() {
+                    let got: Vec<_> = headers.get_all(*name).iter().collect();
+                    assert_eq!(got, [*value], "{what}: {name}");
+                }
+                for name in absent.iter() {
+                    assert!(!headers.contains_key(*name), "{what}: {name} was sent");
+                }
+            }
+        }
+    }
+
+    /// `0` is no limit, not a limit no export can meet.
+    #[test]
+    fn a_zero_timeout_lets_the_export_through() {
+        for protocol in Protocol::BOTH {
             let rt = runtime();
-            let (collector, calls) = rt.block_on(protocol.ok_server());
+            let (collector, calls, _, _) = recording_collector(&rt, protocol);
             let _guard = rt.enter();
-            let plugin = OtelPlugin::new();
-            let pipeline = pipeline_env(
-                &plugin,
+
+            let flushed = export_one(
                 protocol,
                 &format!("http://{collector}"),
-                &[("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", Some(other.name()))],
+                &[("OTEL_EXPORTER_OTLP_TIMEOUT", Some("0"))],
             )
             .unwrap_or_else(|e| panic!("{protocol:?}: {e}"));
 
-            end_span(&pipeline, "one");
-            let flushed = pipeline.force_flush();
-
             assert!(flushed.is_ok(), "{protocol:?}: {flushed:?}");
             assert_eq!(calls.load(Ordering::SeqCst), 1, "{protocol:?}");
-            let _ = pipeline.shutdown();
+        }
+    }
+
+    /// A blank variable for traces sends what an unset one does, where the
+    /// exporter itself reads the general variable: repeated names, names that
+    /// differ only in case, values it cannot decode and `-bin` names included.
+    #[test]
+    fn a_blank_traces_variable_sends_the_general_headers_as_an_unset_one() {
+        // Eight names that differ only in case: which of each pair wins is
+        // left to hash order unless the last one is made to.
+        let cased = ["a", "b", "c", "d", "e", "f", "g", "h"];
+        let general = cased
+            .iter()
+            .map(|n| format!("{n}=1,{}=2,", n.to_ascii_uppercase()))
+            .collect::<String>()
+            + "x-r=1,x-r=2,p=a%2541b,q=%zz,k = v%20w ,s=%E2%82%AC,t=,=u,v=w=x,x-bin=AQ==";
+        let names = cased
+            .iter()
+            .chain(&["x-r", "p", "q", "k", "s", "t", "v", "x-bin"]);
+        for protocol in Protocol::BOTH {
+            let unset = sent_headers(protocol, None, &general);
+            let values = |headers: &http::HeaderMap, name: &str| -> Vec<String> {
+                headers
+                    .get_all(name)
+                    .iter()
+                    .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+                    .collect()
+            };
+            assert_eq!(values(&unset, "p"), ["a%41b"], "{protocol:?}");
+            assert_eq!(values(&unset, "k"), ["v w"], "{protocol:?}");
+            assert!(!values(&unset, "x-r").is_empty(), "{protocol:?}");
+            for blank in ["", "  "] {
+                let sent = sent_headers(protocol, Some(blank), &general);
+                for name in names.clone() {
+                    assert_eq!(
+                        values(&sent, name),
+                        values(&unset, name),
+                        "{protocol:?}, traces {blank:?}: {name}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The headers a collector receives with one export, with the header
+    /// variables set to `traces` and `general`.
+    fn sent_headers(protocol: Protocol, traces: Option<&str>, general: &str) -> http::HeaderMap {
+        let what = format!("{protocol:?}, traces {traces:?}, general {general:?}");
+        let rt = runtime();
+        let (collector, calls, http, grpc) = recording_collector(&rt, protocol);
+        let _guard = rt.enter();
+
+        let flushed = export_one(
+            protocol,
+            &format!("http://{collector}"),
+            &[
+                ("OTEL_EXPORTER_OTLP_TRACES_HEADERS", traces),
+                ("OTEL_EXPORTER_OTLP_HEADERS", Some(general)),
+            ],
+        )
+        .unwrap_or_else(|e| panic!("{what}: {e}"));
+
+        assert!(flushed.is_ok(), "{what}: {flushed:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "{what}");
+        match protocol {
+            Protocol::Http => http.lock().unwrap()[0].headers.clone(),
+            Protocol::Grpc => grpc.lock().unwrap()[0].headers.clone(),
+        }
+    }
+
+    /// reqwest names the URL in its error, and a collector's credentials can
+    /// travel in it.
+    #[test]
+    fn the_no_response_line_hides_the_credentials_in_the_url() {
+        let refused = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        for (url, shown) in [
+            (
+                format!("http://user:secret1@{refused}/v1/traces?token=secret2"),
+                format!("http://***@{refused}/v1/traces?***"),
+            ),
+            // A password with an unencoded `/` in it: the URL names the host
+            // and port before it.
+            (
+                format!("http://{refused}/secret1@collector/v1/traces"),
+                "http://***@collector/v1/traces".to_string(),
+            ),
+            // Shown, it would have no host.
+            (
+                format!("http://{refused}/secret1@:1/v1/traces"),
+                "http://***/".to_string(),
+            ),
+        ] {
+            let exporter =
+                OtelPlugin::http_exporter(&url, Duration::from_secs(2), &[]).expect("exporter");
+            let logged = Logged::default();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(logged.clone())
+                .with_ansi(false)
+                .finish();
+
+            let result = tracing::subscriber::with_default(subscriber, || {
+                block_on(exporter.export(vec![span("refused")]))
+            });
+
+            assert!(result.is_err(), "{url}: {result:?}");
+            let out = String::from_utf8(logged.0.lock().unwrap().clone()).unwrap();
+            assert!(out.contains("OTLP HTTP request got no response"), "{out}");
+            assert!(out.contains(&shown), "{url}: {out}");
+            assert!(!out.contains("secret"), "{url}: {out}");
         }
     }
 
@@ -1466,7 +1792,7 @@ mod tests {
             OtelPlugin::http_exporter(
                 "http://127.0.0.1:4318/v1/traces",
                 Duration::from_secs(1),
-                std::collections::HashMap::new(),
+                &[],
             )
             .map(drop)
         });
@@ -1895,6 +2221,42 @@ mod tests {
         });
     }
 
+    /// With a timeout of `0` the socket keeps the system's `TCP_USER_TIMEOUT`,
+    /// so keepalive still closes a connection whose peer is gone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn no_timeout_leaves_the_socket_to_the_system() {
+        use std::os::fd::AsRawFd;
+        use tonic::codegen::Service as _;
+
+        let vars = [
+            ("OTEL_EXPORTER_OTLP_TIMEOUT", Some("0")),
+            ("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", None),
+        ];
+        let timeout = with_env(&vars, || ExportSettings::from_env().timeout);
+        runtime().block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut connector = grpc_connector(timeout);
+            std::future::poll_fn(|cx| connector.poll_ready(cx))
+                .await
+                .unwrap();
+            let io = connector
+                .call(format!("http://{addr}").parse().unwrap())
+                .await
+                .unwrap();
+
+            assert_eq!(
+                sockopt(
+                    io.inner().as_raw_fd(),
+                    libc::IPPROTO_TCP,
+                    libc::TCP_USER_TIMEOUT
+                ),
+                0,
+            );
+        });
+    }
+
     #[test]
     fn a_unix_socket_endpoint_is_refused_at_startup() {
         let rt = runtime();
@@ -1905,8 +2267,12 @@ mod tests {
                 "OTEL_EXPORTER_OTLP_ENDPOINT",
                 Some("unix:/run/collector.sock"),
             ),
+            ("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", None),
+            ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", None),
         ];
-        let built = with_env(&vars, || OtelPlugin::new().init_pipeline());
+        let built = with_env(&vars, || {
+            OtelPlugin::new().init_pipeline(&ExportSettings::from_env())
+        });
 
         let Err(PluginError::Config(message)) = built else {
             panic!("a unix: endpoint built an exporter, which sends to no socket");
@@ -1915,5 +2281,29 @@ mod tests {
             message.contains("unix:/run/collector.sock"),
             "the error does not name the endpoint: {message}"
         );
+    }
+
+    #[test]
+    fn an_endpoint_refused_at_startup_is_named_without_its_credentials() {
+        for (protocol, shown) in [
+            (Protocol::Grpc, "http://***@collector :4317/?***"),
+            (Protocol::Http, "http://***@collector :4317/v1/traces?***"),
+        ] {
+            let rt = runtime();
+            let _guard = rt.enter();
+
+            let built = pipeline_env(
+                &OtelPlugin::new(),
+                protocol,
+                "http://user:secret1@collector :4317/?token=secret2",
+                &[],
+            );
+
+            let Err(PluginError::Config(message)) = built else {
+                panic!("{protocol:?}: an endpoint with a space in its host built an exporter");
+            };
+            assert!(message.contains(shown), "{protocol:?}: {message}");
+            assert!(!message.contains("secret"), "{protocol:?}: {message}");
+        }
     }
 }
