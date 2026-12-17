@@ -151,6 +151,8 @@ jobs:
           EXPECTED_PHP: ${{ steps.php_patch.outputs.patch }}
         run: ./scripts/smoke-test-image.sh oxphp:ci "$EXPECTED_PHP"
 
+      # ghcr.io now and then fails a push of an image that built and passed its
+      # smoke test with a bare "unknown blob"; a push can be repeated as is.
       - name: Tag and push
         env:
           PHP_MINOR: ${{ matrix.php }}
@@ -159,7 +161,12 @@ jobs:
         run: |
           TAG="${REGISTRY}/${IMAGE_NAME}:php${PHP_MINOR}-nightly${SUFFIX}-${ARCH}"
           docker tag oxphp:ci "$TAG"
-          docker push "$TAG"
+          for attempt in 1 2 3; do
+            docker push "$TAG" && break
+            [[ "$attempt" -lt 3 ]] || exit 1
+            echo "::warning::push of $TAG failed (attempt $attempt of 3), retrying"
+            sleep $((attempt * 15))
+          done
           DIGEST=$(docker buildx imagetools inspect "$TAG" --format '{{.Manifest.Digest}}')
           if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
             echo "::error::could not read the digest of $TAG just pushed: '$DIGEST'"
