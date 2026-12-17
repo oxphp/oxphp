@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -19,9 +18,11 @@ use crate::plugin::handler::{
 use crate::plugin::{Plugin, PluginContext, PluginError, PluginHealth};
 
 mod export;
+mod settings;
 pub(crate) mod spans;
 
 use export::{ExportStats, RetryingExporter};
+use settings::{ExportSettings, Transport};
 use spans::{EndedSpan, Sampling, SpanPipeline};
 
 /// OpenTelemetry plugin — exports HTTP server spans via OTLP.
@@ -32,6 +33,9 @@ use spans::{EndedSpan, Sampling, SpanPipeline};
 /// generates trace/span IDs.
 pub struct OtelPlugin {
     enabled: bool,
+    /// Resolved in `init`, when the plugin is enabled; the pipeline is built
+    /// from it in `on_ready`.
+    export: Option<ExportSettings>,
     spans: Arc<OnceLock<SpanPipeline>>,
     server_address: String,
     export_stats: Arc<ExportStats>,
@@ -47,6 +51,7 @@ impl OtelPlugin {
     pub fn new() -> Self {
         Self {
             enabled: false,
+            export: None,
             spans: Arc::new(OnceLock::new()),
             server_address: String::new(),
             export_stats: Arc::new(ExportStats::default()),
@@ -151,24 +156,6 @@ impl OtelPlugin {
         Resource::builder().with_attributes(kvs).build()
     }
 
-    /// Parse `OTEL_EXPORTER_OTLP_HEADERS` into key=value pairs.
-    fn parse_headers() -> HashMap<String, String> {
-        let mut headers = HashMap::new();
-        if let Ok(raw) = std::env::var("OTEL_EXPORTER_OTLP_HEADERS") {
-            for pair in raw.split(',') {
-                let pair = pair.trim();
-                if let Some((k, v)) = pair.split_once('=') {
-                    let k = k.trim().to_string();
-                    let v = v.trim().to_string();
-                    if !k.is_empty() {
-                        headers.insert(k, v);
-                    }
-                }
-            }
-        }
-        headers
-    }
-
     /// Whether an OTLP endpoint URL uses TLS (an `https://` scheme, matched
     /// case-insensitively). Gates attaching a tonic `ClientTlsConfig`: the
     /// connector — and its eager system-trust-store load — is only wanted for
@@ -179,32 +166,18 @@ impl OtelPlugin {
             .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
     }
 
-    /// The URL the HTTP exporter posts traces to. `OTEL_EXPORTER_OTLP_ENDPOINT`
-    /// is a base URL, and the OTLP specification sends traces to `v1/traces`
-    /// under it. The exporter appends that path itself only to the endpoint it
-    /// takes from `OTEL_EXPORTER_OTLP_ENDPOINT` or to its own default, never to
-    /// one passed to `with_endpoint`, so it is appended here the way the
-    /// exporter appends it: after a slash the base already ends in, or after
-    /// one added when it does not.
-    fn http_traces_url(base: &str) -> String {
-        if base.ends_with('/') {
-            format!("{base}v1/traces")
-        } else {
-            format!("{base}/v1/traces")
-        }
-    }
-
     /// The OTLP/HTTP span exporter, sending to `url`.
     fn http_exporter(
         url: &str,
         timeout: Duration,
-        headers: HashMap<String, String>,
+        headers: &[(String, String)],
     ) -> Result<opentelemetry_otlp::SpanExporter, PluginError> {
         let client = export::LoggingHttpClient::new(timeout)
             .map_err(|e| PluginError::Config(format!("OTLP HTTP exporter: {e}")))?;
-        // The protocol is set because the builder otherwise reads it from
-        // the environment again, OTEL_EXPORTER_OTLP_TRACES_PROTOCOL first,
-        // and refuses to build when that one says `grpc`.
+        // The protocol is set because the builder otherwise reads the
+        // protocol variables again: it takes neither `http/json` nor a value
+        // with spaces around it, both of which OxPHP sends as `http/protobuf`,
+        // and refuses to build when the next variable says `grpc`.
         let mut builder = opentelemetry_otlp::SpanExporter::builder()
             .with_http()
             .with_protocol(opentelemetry_otlp::Protocol::HttpBinary)
@@ -212,48 +185,35 @@ impl OtelPlugin {
             .with_endpoint(url)
             .with_timeout(timeout)
             .with_retry_policy(RetryPolicy::disabled());
-
         if !headers.is_empty() {
-            builder = builder.with_headers(headers);
+            // `with_headers` percent-decodes the values again, and keeps one
+            // value a name: lowercased, the last of the names that differ only
+            // in case wins, as with the variables.
+            builder = builder.with_headers(
+                headers
+                    .iter()
+                    .map(|(name, value)| (name.to_ascii_lowercase(), value.replace('%', "%25")))
+                    .collect(),
+            );
         }
-
-        builder
-            .build()
-            .map_err(|e| PluginError::Config(format!("OTLP HTTP exporter: {e}")))
+        // The exporter names the endpoint in its error as it was given.
+        builder.build().map_err(|e| {
+            let error = e.to_string().replace(url, &settings::redacted(url));
+            PluginError::Config(format!("OTLP HTTP exporter: {error}"))
+        })
     }
 
     /// Build the span pipeline with its OTLP exporter.
-    fn init_pipeline(&self) -> Result<SpanPipeline, PluginError> {
-        let protocol =
-            std::env::var("OTEL_EXPORTER_OTLP_PROTOCOL").unwrap_or_else(|_| "grpc".into());
-
-        let timeout_ms: u64 = std::env::var("OTEL_EXPORTER_OTLP_TIMEOUT")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(10_000);
-        let timeout = Duration::from_millis(timeout_ms);
-
-        let headers = Self::parse_headers();
+    fn init_pipeline(&self, settings: &ExportSettings) -> Result<SpanPipeline, PluginError> {
+        let timeout = settings.timeout;
 
         let resource = Self::build_resource();
         let sampler = Self::build_sampler();
 
-        let exporter = match protocol.as_str() {
-            "http/protobuf" => {
-                // trim(): strips a stray newline/space from templated env values
-                // (e.g. Helm), matching how headers are parsed above.
-                let endpoint = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
-                    .map(|s| s.trim().to_string())
-                    .unwrap_or_else(|_| "http://localhost:4318".into());
-                Self::http_exporter(&Self::http_traces_url(&endpoint), timeout, headers)?
-            }
-            _ => {
-                // Default: gRPC via tonic
-                // trim(): strips a stray newline/space from templated env values
-                // (e.g. Helm) so the scheme check and the URI both see a clean value.
-                let endpoint = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
-                    .map(|s| s.trim().to_string())
-                    .unwrap_or_else(|_| "http://localhost:4317".into());
+        let exporter = match settings.transport {
+            Transport::Http => Self::http_exporter(&settings.url, timeout, &settings.headers)?,
+            Transport::Grpc => {
+                let endpoint = settings.url.clone();
                 let use_tls = Self::endpoint_uses_tls(&endpoint);
 
                 // Attach TLS only for https endpoints. tonic builds the TLS
@@ -272,6 +232,7 @@ impl OtelPlugin {
                         let reason = e
                             .source()
                             .map_or_else(|| e.to_string(), |s| format!("{e}: {s}"));
+                        let endpoint = settings::redacted(&endpoint);
                         PluginError::Config(format!("OTLP gRPC exporter for {endpoint}: {reason}"))
                     })?;
 
@@ -279,27 +240,19 @@ impl OtelPlugin {
                 // timeout and TLS settings. The timeout is still set, to the one
                 // the channel was built with, as the exporter's documentation
                 // asks.
-                let mut builder = opentelemetry_otlp::SpanExporter::builder()
+                // Built as the exporter builds the headers of the variables:
+                // every value of a repeated name kept, `-bin` names included.
+                let headers: http::HeaderMap = settings
+                    .headers
+                    .iter()
+                    .filter_map(|(name, value)| Some((name.parse().ok()?, value.parse().ok()?)))
+                    .collect();
+                opentelemetry_otlp::SpanExporter::builder()
                     .with_tonic()
                     .with_channel(channel)
+                    .with_metadata(tonic::metadata::MetadataMap::from_headers(headers))
                     .with_timeout(timeout)
-                    .with_retry_policy(RetryPolicy::disabled());
-
-                if !headers.is_empty() {
-                    let mut metadata = tonic::metadata::MetadataMap::new();
-                    for (k, v) in &headers {
-                        if let Ok(key) =
-                            k.parse::<tonic::metadata::MetadataKey<tonic::metadata::Ascii>>()
-                        {
-                            if let Ok(val) = v.parse() {
-                                metadata.insert(key, val);
-                            }
-                        }
-                    }
-                    builder = builder.with_metadata(metadata);
-                }
-
-                builder
+                    .with_retry_policy(RetryPolicy::disabled())
                     .build()
                     .map_err(|e| PluginError::Config(format!("OTLP gRPC exporter: {e}")))?
             }
@@ -360,28 +313,19 @@ impl Plugin for OtelPlugin {
         // runtime starts. Until then the handlers find the OnceLock empty and
         // export nothing.
 
-        let protocol =
-            std::env::var("OTEL_EXPORTER_OTLP_PROTOCOL").unwrap_or_else(|_| "grpc".into());
-        let default_endpoint = if protocol == "http/protobuf" {
-            "http://localhost:4318"
-        } else {
-            "http://localhost:4317"
-        };
-
+        let export = ExportSettings::from_env();
+        let endpoint = settings::redacted(&export.url);
         tracing::info!(
             plugin = "otel",
-            endpoint = %std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
-                .unwrap_or_else(|_| default_endpoint.into()),
-            protocol = %protocol,
+            endpoint = %endpoint,
+            protocol = export.transport.name(),
             "OTel plugin initialized (provider deferred to on_ready)"
         );
 
         ctx.expose_config("enabled", true);
-        ctx.expose_config(
-            "endpoint",
-            std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
-                .unwrap_or_else(|_| default_endpoint.into()),
-        );
+        ctx.expose_config("endpoint", endpoint);
+        ctx.expose_config("protocol", export.transport.name());
+        self.export = Some(export);
         ctx.expose_config(
             "service_name",
             std::env::var("OTEL_SERVICE_NAME").unwrap_or_else(|_| "oxphp".into()),
@@ -414,10 +358,10 @@ impl Plugin for OtelPlugin {
     }
 
     fn on_ready(&self) {
-        if !self.enabled {
+        let Some(export) = &self.export else {
             return;
-        }
-        match self.init_pipeline() {
+        };
+        match self.init_pipeline(export) {
             Ok(pipeline) => {
                 if self.spans.set(pipeline).is_err() {
                     tracing::warn!(plugin = "otel", "SdkTracerProvider already initialized");
@@ -804,6 +748,7 @@ mod tests {
     use crate::plugin::handler::{PluginInternalHandler, PluginMetricsCollector};
     use crate::plugin::php::PluginNativeFunctionDef;
     use std::borrow::Cow;
+    use std::collections::HashMap;
 
     // `truncate_attr` is owned by this plugin (the APM plugin re-uses it), so its
     // unit tests live here — an otel-only build still exercises the helper.
@@ -1032,6 +977,58 @@ mod tests {
                 );
             }
         });
+    }
+
+    /// `/config` and the startup line show where spans go, without the
+    /// credentials a URL can carry.
+    #[test]
+    fn the_endpoint_shown_is_where_spans_go_without_credentials() {
+        let vars = [
+            ("OTEL_ENABLED", Some("true")),
+            ("LISTEN_ADDR", None),
+            ("OTEL_EXPORTER_OTLP_PROTOCOL", Some("http/protobuf")),
+            ("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", None),
+            (
+                "OTEL_EXPORTER_OTLP_ENDPOINT",
+                Some("https://user:secret1@otlp.example.com/otlp?token=secret2"),
+            ),
+            ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", None),
+        ];
+        let logged = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = logged.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || LogWriter(writer.clone()))
+            .with_ansi(false)
+            .finish();
+        let config = with_env(&vars, || {
+            tracing::subscriber::with_default(subscriber, || {
+                init_otel_plugin(&mut OtelPlugin::new()).0
+            })
+        });
+
+        assert_eq!(
+            config["endpoint"],
+            "https://***@otlp.example.com/otlp/v1/traces?***"
+        );
+        assert_eq!(config["protocol"], "http/protobuf");
+        let out = String::from_utf8(logged.lock().unwrap().clone()).unwrap();
+        assert!(
+            out.contains("endpoint=https://***@otlp.example.com/otlp/v1/traces?***"),
+            "{out}"
+        );
+        assert!(!out.contains("secret"), "{out}");
+    }
+
+    struct LogWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
 
     #[test]
@@ -1609,63 +1606,6 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_headers_empty() {
-        let vars = [("OTEL_EXPORTER_OTLP_HEADERS", None)];
-        with_env(&vars, || {
-            let headers = OtelPlugin::parse_headers();
-            assert!(headers.is_empty());
-        });
-    }
-
-    #[test]
-    fn test_parse_headers_single() {
-        let vars = [(
-            "OTEL_EXPORTER_OTLP_HEADERS",
-            Some("Authorization=Bearer token123"),
-        )];
-        with_env(&vars, || {
-            let headers = OtelPlugin::parse_headers();
-            assert_eq!(headers.len(), 1);
-            assert_eq!(headers.get("Authorization").unwrap(), "Bearer token123");
-        });
-    }
-
-    #[test]
-    fn test_parse_headers_multiple() {
-        let vars = [(
-            "OTEL_EXPORTER_OTLP_HEADERS",
-            Some("Authorization=Bearer tok,X-Custom=value42"),
-        )];
-        with_env(&vars, || {
-            let headers = OtelPlugin::parse_headers();
-            assert_eq!(headers.len(), 2);
-            assert_eq!(headers.get("Authorization").unwrap(), "Bearer tok");
-            assert_eq!(headers.get("X-Custom").unwrap(), "value42");
-        });
-    }
-
-    #[test]
-    fn test_parse_headers_whitespace_trimming() {
-        let vars = [("OTEL_EXPORTER_OTLP_HEADERS", Some(" key = val , k2 = v2 "))];
-        with_env(&vars, || {
-            let headers = OtelPlugin::parse_headers();
-            assert_eq!(headers.len(), 2);
-            assert_eq!(headers.get("key").unwrap(), "val");
-            assert_eq!(headers.get("k2").unwrap(), "v2");
-        });
-    }
-
-    #[test]
-    fn test_parse_headers_empty_key_skipped() {
-        let vars = [("OTEL_EXPORTER_OTLP_HEADERS", Some("=bad,good=val"))];
-        with_env(&vars, || {
-            let headers = OtelPlugin::parse_headers();
-            assert_eq!(headers.len(), 1);
-            assert_eq!(headers.get("good").unwrap(), "val");
-        });
-    }
-
-    #[test]
     fn test_server_address_stored() {
         let vars = [
             ("OTEL_ENABLED", None),
@@ -1704,24 +1644,6 @@ mod tests {
     }
 
     #[test]
-    fn test_http_traces_url_appends_the_signal_path_to_the_base() {
-        for (base, url) in [
-            ("http://localhost:4318", "http://localhost:4318/v1/traces"),
-            ("http://localhost:4318/", "http://localhost:4318/v1/traces"),
-            (
-                "https://otlp.example.com/otlp",
-                "https://otlp.example.com/otlp/v1/traces",
-            ),
-            (
-                "https://otlp.example.com/otlp/",
-                "https://otlp.example.com/otlp/v1/traces",
-            ),
-        ] {
-            assert_eq!(OtelPlugin::http_traces_url(base), url, "base {base}");
-        }
-    }
-
-    #[test]
     fn test_grpc_plaintext_exporter_builds() {
         // Regression guard for the scheme gate: a plaintext http:// gRPC endpoint
         // must build WITHOUT a ClientTlsConfig, so it succeeds even on a host with
@@ -1746,8 +1668,10 @@ mod tests {
         let vars = [
             ("OTEL_EXPORTER_OTLP_PROTOCOL", Some("grpc")),
             ("OTEL_EXPORTER_OTLP_ENDPOINT", Some("http://localhost:4317")),
+            ("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", None),
+            ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", None),
         ];
-        let http = with_env(&vars, || plugin.init_pipeline());
+        let http = with_env(&vars, || plugin.init_pipeline(&ExportSettings::from_env()));
 
         assert!(
             http.is_ok(),
