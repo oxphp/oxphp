@@ -78,7 +78,8 @@ pub trait ScriptExecutor: Send + Sync {
     fn execute(&self, request: ScriptRequest) -> ExecuteResult;
 
     /// The drain has begun. Called once, at its start: the executor goes on
-    /// serving through the drain, and is stopped when it is dropped.
+    /// serving through the drain, and is stopped when it is dropped or by
+    /// [`stop_workers`](Self::stop_workers).
     fn shutdown(&self);
 
     /// The drain deadline has passed: nothing that is not already running can
@@ -96,6 +97,13 @@ pub trait ScriptExecutor: Send + Sync {
     ///
     /// Default: no-op, for executors with no admission gate to close.
     fn close_admission(&self) {}
+
+    /// Stop the threads that run scripts and join them, for no longer than the
+    /// exit deadline allows, without shutting the engine down. For a stop that
+    /// cannot drop the executor; dropping it does this first.
+    ///
+    /// Default: no-op, for executors with no threads of their own.
+    fn stop_workers(&self) {}
 
     /// Check if the executor is healthy and can accept requests.
     fn is_healthy(&self) -> bool {

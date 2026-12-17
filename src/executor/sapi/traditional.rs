@@ -33,7 +33,7 @@ thread_local! {
 /// must wake periodically to check their per-worker shutdown flag.
 #[derive(Clone, Copy)]
 pub(super) enum WorkerLoopMode {
-    /// Blocking recv — exits only when channel closes (sender dropped).
+    /// Blocking recv — exits only when the channel closes.
     Static,
     /// Timeout-based recv — checks `shutdown` flag between timeouts.
     Dynamic,

@@ -295,10 +295,14 @@ fn main() -> Result<(), types::BoxError> {
     // pool never counts itself stopped, and the waits on that task's answer
     // poll this runtime's timer until it does (`block_on_answer`). Shut down
     // under them, the timer panics inside a PHP callback and aborts the
-    // process; it exits below instead, with both left as they are.
+    // process. So the runtime stays up, and with it the tasks holding the
+    // executor: the workers are stopped without dropping it, and the process
+    // exits below with the engine as it is.
     if executor::thread_exit::left_behind() == 0 {
         drop(runtime);
         drop(executor);
+    } else {
+        executor.stop_workers();
     }
 
     let left_behind = executor::thread_exit::left_behind();
