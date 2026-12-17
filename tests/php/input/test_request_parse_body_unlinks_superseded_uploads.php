@@ -4,11 +4,11 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/../test_helper.php';
 
-// request_parse_body() on a multipart POST parses the body a second time and
-// replaces the request's registry of uploaded files with its own, without
-// deleting what the first parse uploaded: the end of the request then deletes
-// only the files of the second registry. The files of the first are still the
-// request's — $_FILES names them — and have to go with it.
+// request_parse_body() on a multipart POST parses the body a second time. The
+// body is already read, so the parse uploads nothing and adds to the request's
+// registry of uploaded files rather than replacing it (main/rfc1867.c,
+// PHP 8.4.29 / 8.5.14 / 8.6.1). The first parse's files are still the
+// request's — $_FILES names them — and have to go with it, once.
 //
 // Two sightings: a POST that records its upload in a marker file and a GET
 // that checks it is gone. Not by worker-scope state, since traditional routing
@@ -36,7 +36,7 @@ if ($sighting === 1) {
         unlink($marker);
     }
     $t->meta('upload', $tmp);
-    $t->assertFalse('the end of that request deleted the replaced upload', $tmp !== '' && file_exists($tmp));
+    $t->assertFalse('the end of that request deleted the upload', $tmp !== '' && file_exists($tmp));
 }
 
 $t->done();

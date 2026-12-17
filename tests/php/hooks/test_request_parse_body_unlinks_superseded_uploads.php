@@ -5,11 +5,11 @@ declare(strict_types=1);
 require_once __DIR__ . '/../test_helper.php';
 
 // The multipart half of request_parse_body() parsing a POST body a second time.
-// The first parse registered the request's uploads; the second registers its
-// own (none — the body is already read) in their place without deleting the
-// files the first one wrote. The end of a request deletes only the uploads
-// registered at that moment, so the first parse's files have to be released by
-// the end of the request as well, or they stay on disk for good.
+// The first parse registered the request's uploads; the second finds the body
+// already read and adds to that registry rather than replacing it
+// (main/rfc1867.c, PHP 8.4.29 / 8.5.14 / 8.6.1). A worker ends the request
+// itself, so the first parse's files have to be deleted there — once, with the
+// worker going on to serve the next request — or they stay on disk for good.
 //
 // Two sightings on one worker (PHP_WORKERS=1 in this profile): the POST records
 // where its upload went, and the GET after it asks whether the file is gone.
@@ -28,9 +28,9 @@ if ($sighting === 1) {
     $parsed = request_parse_body();
 
     $t->assertSame('the second parse finds the body already read', $parsed, [[], []]);
-    // The premise: the registry the end of the request reads no longer names
-    // this file, so it is the replaced registry that has to release it.
-    $t->assertFalse('and its own registry replaced the first one', is_uploaded_file($tmp));
+    // The premise: the registry the end of the request reads still names this
+    // file.
+    $t->assertTrue('and the second parse keeps it registered', is_uploaded_file($tmp));
     $t->assertTrue('the upload stays on disk while its request runs', is_file($tmp));
 
     $sharedState['request_parse_body_superseded_upload'] = $tmp;
@@ -44,7 +44,7 @@ if ($sighting === 1) {
     unset($sharedState['request_parse_body_superseded_upload']);
 
     $t->meta('upload', $tmp);
-    $t->assertFalse('the end of that request deleted the replaced upload', $tmp !== '' && file_exists($tmp));
+    $t->assertFalse('the end of that request deleted the upload', $tmp !== '' && file_exists($tmp));
 }
 
 $t->done();
