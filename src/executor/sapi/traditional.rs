@@ -492,6 +492,7 @@ fn execute_request(
                 request.profiling_mode,
                 request.trace_id.clone(),
                 request.span_id.clone(),
+                crate::trace_context::traceparent_sampled(&request.traceparent),
             );
         });
     }

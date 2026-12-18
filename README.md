@@ -301,7 +301,7 @@ flowchart LR
 
 - **Trace context** is generated first (priority `-95`) when `TRACE_CONTEXT=true` (auto-enabled by OTel). OTel's request handler at `-80` records `start_us`; APM's handler runs at `-70`.
 - **One span tree per request** — APM hooks, the `#[Trace]` decorator, and the `oxphp_apm_*()` SDK record into the same per-request span tree, handed to the complete handler as `Arc<SpanTree>`.
-- **Shared span pipeline** — OTel registers `otel.spans` as a plugin service; APM fetches the same `Arc<OnceLock<SpanPipeline>>` so both plugins export through the same sampler and batch processor.
+- **Shared span pipeline** — OTel registers `otel.spans` as a plugin service; APM fetches the same `Arc<OnceLock<SpanPipeline>>` so both plugins export through the same batch processor. Neither asks the sampler at export: OTel hands it to the trace context handler, which asks it once per request, and both export a request's spans only when its trace flags say sampled.
 - **Off-hot-path export** — OTel enqueues the root span into the `BatchSpanProcessor`, which exports on its own thread, and APM exports child spans from a `tokio::spawn` task; the HTTP response is returned to the client before spans are sent.
 - **Provider lifecycle** — OTel initializes the `BatchSpanProcessor` in `on_ready()` (after the Tokio runtime starts). On shutdown, the processor's `shutdown()` exports the pending spans. Plugins shut down on a thread of their own, so a gRPC export can still use the Tokio runtime.
 

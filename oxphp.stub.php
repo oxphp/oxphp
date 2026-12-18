@@ -769,7 +769,8 @@ namespace OxPHP\Http {
 
         /**
          * The request's W3C trace context: the ids $_SERVER carries as
-         * OXPHP_TRACE_ID, OXPHP_SPAN_ID and OXPHP_PARENT_SPAN_ID. Null when
+         * OXPHP_TRACE_ID, OXPHP_SPAN_ID and OXPHP_PARENT_SPAN_ID, and the
+         * traceparent it carries as OXPHP_TRACEPARENT. Null when
          * trace context is off: it is on with TRACE_CONTEXT=true or
          * OTEL_ENABLED=true. A new object on every call.
          */
@@ -956,6 +957,16 @@ namespace OxPHP\Http {
          * came in, where OXPHP_PARENT_SPAN_ID carries "".
          */
         public function parentSpanId(): ?string;
+
+        /**
+         * The traceparent to send on an outgoing call made inside this
+         * request: trace id, the span id above, and flags. With
+         * OTEL_ENABLED=true their last bit says whether the server's sampler
+         * sampled the request (`-01`) or not (`-00`); with TRACE_CONTEXT=true
+         * alone it is the incoming parent's, and `-00` for a new trace.
+         * $_SERVER carries the same value as OXPHP_TRACEPARENT.
+         */
+        public function traceparent(): string;
     }
 
     /**
@@ -1054,6 +1065,7 @@ namespace OxPHP\Http {
         public function traceId(): string {}
         public function spanId(): string {}
         public function parentSpanId(): ?string {}
+        public function traceparent(): string {}
     }
 
     /** @internal Native implementation — use AttributesInterface for type hints. */
@@ -2783,7 +2795,9 @@ function oxphp_apm_trace_id(): string {}
 /**
  * Get the span ID of the current active span (16 hex chars).
  *
- * Use for building traceparent headers in manual HTTP calls.
+ * To pass the trace on in an outgoing call, send oxphp_apm_header(): it
+ * carries the request's trace flags, which a header built from this ID
+ * cannot know.
  *
  * @return string Span ID, or "" if no active span
  */
@@ -2792,8 +2806,10 @@ function oxphp_apm_span_id(): string {}
 /**
  * Build a W3C traceparent header value for the current trace context.
  *
- * Format: "00-{trace_id}-{span_id}-01"
- * Uses the current active span's ID for propagation.
+ * Format: "00-{trace_id}-{span_id}-{flags}", the span being the innermost
+ * open one or, with none open, the request's own span. `{flags}` are the
+ * request's trace flags: with OTEL_ENABLED=true, `01` when the sampler
+ * sampled the request and `00` when it did not.
  *
  * @return string Formatted traceparent, or "" if tracing is disabled
  *

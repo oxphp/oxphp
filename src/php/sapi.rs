@@ -537,6 +537,8 @@ pub(crate) struct RequestData {
     trace_id_str: String,
     span_id_str: String,
     parent_span_id_str: String,
+    /// The `traceparent` this hop hands on; empty with trace context off.
+    traceparent_str: String,
 }
 
 impl RequestData {
@@ -578,6 +580,7 @@ impl RequestData {
             trace_id_str: String::new(),
             span_id_str: String::new(),
             parent_span_id_str: String::new(),
+            traceparent_str: String::new(),
         }
     }
 
@@ -1298,6 +1301,8 @@ fn fill_request_data(req: &ScriptRequest) {
         data.span_id_str.push_str(&req.span_id);
         data.parent_span_id_str.clear();
         data.parent_span_id_str.push_str(&req.parent_span_id);
+        data.traceparent_str.clear();
+        data.traceparent_str.push_str(&req.traceparent);
 
         if !sg_enabled {
             // Skip server_vars population — object API fields below are always populated.
@@ -1440,6 +1445,7 @@ fn fill_request_data(req: &ScriptRequest) {
                 push_server_var(vars, "OXPHP_TRACE_ID", &data.trace_id_str);
                 push_server_var(vars, "OXPHP_SPAN_ID", &data.span_id_str);
                 push_server_var(vars, "OXPHP_PARENT_SPAN_ID", &data.parent_span_id_str);
+                push_server_var(vars, "OXPHP_TRACEPARENT", &data.traceparent_str);
             }
         } // end if sg_enabled
 
@@ -1683,6 +1689,7 @@ pub fn clear_request_data() {
         data.trace_id_str.clear();
         data.span_id_str.clear();
         data.parent_span_id_str.clear();
+        data.traceparent_str.clear();
     });
 
     // Clear SG(request_info) and bridge context so PHP doesn't hold stale references.
@@ -3973,6 +3980,7 @@ fn setup_request_tls(req: WorkerIncomingRequest) {
                 req.script.profiling_mode,
                 req.script.trace_id.clone(),
                 req.script.span_id.clone(),
+                crate::trace_context::traceparent_sampled(&req.script.traceparent),
             );
         });
         #[cfg(feature = "plugin-profiler")]
@@ -6283,6 +6291,7 @@ req_str_callback!(req_script_filename_cb, script_filename_str);
 req_str_callback!(req_trace_id_cb, trace_id_str);
 req_str_callback!(req_span_id_cb, span_id_str);
 req_str_callback!(req_parent_span_id_cb, parent_span_id_str);
+req_str_callback!(req_traceparent_cb, traceparent_str);
 
 /// Like `req_str_callback!`, for a field the request may not have: NULL
 /// unless `$present` is set, so an empty value still reads as present.
@@ -6545,6 +6554,7 @@ pub fn register_request_accessors() {
             Some(req_trace_id_cb),
             Some(req_span_id_cb),
             Some(req_parent_span_id_cb),
+            Some(req_traceparent_cb),
         );
     }
 }
@@ -7140,6 +7150,7 @@ mod tests {
             trace_id: Default::default(),
             span_id: Default::default(),
             parent_span_id: Default::default(),
+            traceparent: Default::default(),
             is_tls: false,
             version: http::Version::HTTP_11,
             path_info: None,
@@ -7220,6 +7231,7 @@ mod tests {
         req.trace_id = "0af7651916cd43dd8448eb211c80319c".into();
         req.span_id = "00f067aa0ba902b7".into();
         req.parent_span_id = "b7ad6b7169203331".into();
+        req.traceparent = "00-0af7651916cd43dd8448eb211c80319c-00f067aa0ba902b7-00".into();
         // Not `set_request_data`: see `denied_path_server_var_keeps_leading_slash`.
         fill_request_data(&req);
 
@@ -7255,6 +7267,11 @@ mod tests {
                 req_parent_span_id_cb,
                 "OXPHP_PARENT_SPAN_ID",
                 "b7ad6b7169203331",
+            ),
+            (
+                req_traceparent_cb,
+                "OXPHP_TRACEPARENT",
+                "00-0af7651916cd43dd8448eb211c80319c-00f067aa0ba902b7-00",
             ),
         ] {
             assert_eq!(read_accessor(accessor).as_deref(), Some(id), "{key}");
@@ -7695,6 +7712,7 @@ mod tests {
                 trace_id: Default::default(),
                 span_id: Default::default(),
                 parent_span_id: Default::default(),
+                traceparent: Default::default(),
                 is_tls: false,
                 version: http::Version::HTTP_11,
                 path_info: None,

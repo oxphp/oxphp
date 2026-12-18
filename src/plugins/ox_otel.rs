@@ -2,10 +2,12 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use opentelemetry::trace::{SpanId, SpanKind, Status, TraceFlags, TraceId};
+use opentelemetry::trace::{
+    SpanContext, SpanId, SpanKind, Status, TraceFlags, TraceId, TraceState,
+};
 use opentelemetry::{InstrumentationScope, KeyValue};
 use opentelemetry_otlp::{RetryPolicy, WithExportConfig, WithHttpConfig, WithTonicConfig};
-use opentelemetry_sdk::trace::{BatchSpanProcessor, Sampler};
+use opentelemetry_sdk::trace::{BatchSpanProcessor, Sampler, ShouldSample};
 use opentelemetry_sdk::Resource;
 use opentelemetry_semantic_conventions::trace as semconv;
 use tonic::transport::ClientTlsConfig;
@@ -16,6 +18,7 @@ use crate::plugin::handler::{
     PluginRequestView,
 };
 use crate::plugin::{Plugin, PluginContext, PluginError, PluginHealth};
+use crate::trace_context::{flags_sampled, metadata as keys, HeadSampler, TraceContext};
 
 mod export;
 mod settings;
@@ -23,14 +26,14 @@ pub(crate) mod spans;
 
 use export::{ExportStats, RetryingExporter};
 use settings::{ExportSettings, Transport};
-use spans::{EndedSpan, Sampling, SpanPipeline};
+use spans::{EndedSpan, SpanPipeline};
 
 /// OpenTelemetry plugin — exports HTTP server spans via OTLP.
 ///
 /// Feature-gated behind `plugin-otel`. Reads standard `OTEL_*` env vars
-/// for configuration. When enabled, signals `trace_context=true` via
-/// `PluginContext::set_core_flag` so the built-in trace context handler
-/// generates trace/span IDs.
+/// for configuration. When enabled, it turns the built-in trace context
+/// handler on with its sampler, which decides whether each request is
+/// sampled when the handler creates the request's context.
 pub struct OtelPlugin {
     enabled: bool,
     /// Resolved in `init`, when the plugin is enabled; the pipeline is built
@@ -208,7 +211,6 @@ impl OtelPlugin {
         let timeout = settings.timeout;
 
         let resource = Self::build_resource();
-        let sampler = Self::build_sampler();
 
         let exporter = match settings.transport {
             Transport::Http => Self::http_exporter(&settings.url, timeout, &settings.headers)?,
@@ -272,7 +274,6 @@ impl OtelPlugin {
         let limits = opentelemetry_sdk::trace::Config::default().span_limits;
         Ok(SpanPipeline::new(
             BatchSpanProcessor::builder(exporter).build(),
-            sampler,
             &resource,
             limits,
         ))
@@ -305,8 +306,10 @@ impl Plugin for OtelPlugin {
         // Read server address from LISTEN_ADDR
         self.server_address = std::env::var("LISTEN_ADDR").unwrap_or_default();
 
-        // Enable trace context generation in built-in handler
-        ctx.set_core_flag("trace_context", "true");
+        ctx.enable_trace_context(Arc::new(OtelHeadSampler {
+            sampler: Self::build_sampler(),
+            spans: self.spans.clone(),
+        }));
 
         // The span pipeline is built in on_ready(): the gRPC channel starts its
         // connection task on the Tokio runtime, and init() runs before the
@@ -404,17 +407,55 @@ impl Plugin for OtelPlugin {
     }
 }
 
+// ─── Head sampler ───────────────────────────────────────────
+
+/// The configured sampler, asked about a request when its trace context is
+/// created, as the SDK's tracer asks it about a span when the span starts.
+/// Without a span pipeline, which stays unset when the exporter could not be
+/// built, nothing is exported, and the flag handed on is the incoming
+/// parent's, as with OTel off: dropping it would cut a sampled trace short
+/// downstream.
+struct OtelHeadSampler<S = Sampler> {
+    sampler: S,
+    spans: Arc<OnceLock<SpanPipeline>>,
+}
+
+impl<S: ShouldSample> HeadSampler for OtelHeadSampler<S> {
+    fn sampled(&self, ctx: &TraceContext) -> bool {
+        if self.spans.get().is_none() {
+            return ctx.sampled();
+        }
+        let Ok(trace_id) = TraceId::from_hex(ctx.trace_id()) else {
+            return false;
+        };
+        let parent = ctx
+            .parent_span_id()
+            .and_then(|id| SpanId::from_hex(id).ok())
+            .map(|parent_span_id| {
+                let flags = if ctx.sampled() {
+                    TraceFlags::SAMPLED
+                } else {
+                    TraceFlags::default()
+                };
+                // No sampler the SDK offers reads the parent's trace state
+                // (opentelemetry_sdk 0.33, `trace/sampler.rs`).
+                SpanContext::new(trace_id, parent_span_id, flags, true, TraceState::NONE)
+            });
+        spans::sampled(&self.sampler, trace_id, parent)
+    }
+}
+
 // ─── Request handler ────────────────────────────────────────
 
 struct OtelRequestHandler;
 
 impl PluginRequestHandler for OtelRequestHandler {
     fn handle(&self, view: &PluginRequestView, actions: &mut PluginRequestActions) {
-        let trace_id = match view.metadata("trace_id") {
+        let trace_id = match view.metadata(keys::TRACE_ID) {
             Some(v) if !v.is_empty() => v,
             _ => return,
         };
-        let span_id = match view.metadata("span_id") {
+        let span_id = match view.metadata(keys::SPAN_ID) {
             Some(v) if !v.is_empty() => v,
             _ => return,
         };
@@ -571,14 +612,22 @@ struct OtelCompleteHandler {
 impl PluginCompleteHandler for OtelCompleteHandler {
     fn handle(&self, view: &PluginCompleteView) {
         // Quick guard checks before collecting owned data
-        let trace_id_str = match view.metadata("trace_id") {
+        let trace_id_str = match view.metadata(keys::TRACE_ID) {
             Some(v) if !v.is_empty() => v,
             _ => return,
         };
-        let span_id_str = match view.metadata("span_id") {
+        let span_id_str = match view.metadata(keys::SPAN_ID) {
             Some(v) if !v.is_empty() => v,
             _ => return,
         };
+        // The sampler's decision, taken when the request's context was created.
+        if !view
+            .metadata(keys::TRACE_FLAGS)
+            .and_then(flags_sampled)
+            .unwrap_or(false)
+        {
+            return;
+        }
         let start_us: u64 = match view.metadata("otel.start_us").and_then(|v| v.parse().ok()) {
             Some(v) => v,
             None => return,
@@ -591,14 +640,10 @@ impl PluginCompleteHandler for OtelCompleteHandler {
         let trace_id_owned = trace_id_str.to_string();
         let span_id_owned = span_id_str.to_string();
         let parent_span_id_owned = view
-            .metadata("parent_span_id")
+            .metadata(keys::PARENT_SPAN_ID)
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string());
-        let trace_flags = view
-            .metadata("trace_flags")
-            .and_then(|s| u8::from_str_radix(s, 16).ok())
-            .map(TraceFlags::new)
-            .unwrap_or(TraceFlags::SAMPLED);
+        let trace_state = spans::trace_state(view.metadata(keys::TRACESTATE));
         let method = view.method.to_string();
         let path = view.path.to_string();
         let status_code = view.status;
@@ -703,27 +748,20 @@ impl PluginCompleteHandler for OtelCompleteHandler {
                 Status::Ok
             };
 
-            let sampling = match parent_span_id {
-                Some(parent_span_id) => Sampling::Remote {
-                    parent_span_id,
-                    flags: trace_flags,
-                },
-                None if trace_flags.is_sampled() => Sampling::Sampled,
-                None => Sampling::Root,
-            };
             spans.end(
                 &InstrumentationScope::builder("oxphp").build(),
                 EndedSpan {
                     name: format!("{method} {path}").into(),
                     trace_id,
                     span_id,
+                    parent_span_id,
+                    trace_state,
                     kind: SpanKind::Server,
                     start_time,
                     end_time,
                     attributes,
                     events: unhandled_event.into_iter().collect(),
                     status,
-                    sampling,
                 },
             );
         }
@@ -907,7 +945,7 @@ mod tests {
         let mut php_enums = Vec::new();
         let mut php_attributes = Vec::new();
         let mut php_functions = Vec::new();
-        let mut core_flags = HashMap::new();
+        let mut trace_sampler = None;
         let mut php_thread_handlers = Vec::new();
 
         let mut ctx = PluginContext::new(
@@ -926,7 +964,7 @@ mod tests {
             &mut php_enums,
             &mut php_attributes,
             &mut php_functions,
-            &mut core_flags,
+            &mut trace_sampler,
             &mut php_thread_handlers,
         );
         plugin.init(&mut ctx).unwrap();
@@ -1161,11 +1199,10 @@ mod tests {
     const TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
     const SPAN_ID: &str = "00f067aa0ba902b7";
 
-    /// What the handler hands a pipeline sampling with `sampler`, for a request
-    /// that carried `metadata`, ended with `status`, was refused by admission
-    /// for `shed_reason`, and carried `user_agent`.
+    /// What the handler hands the pipeline for a request that carried
+    /// `metadata`, ended with `status`, was refused by admission for
+    /// `shed_reason`, and carried `user_agent`.
     fn root_spans(
-        sampler: Sampler,
         metadata: &[crate::events::MetadataEntry],
         status: u16,
         shed_reason: Option<crate::executor::admission::ShedReason>,
@@ -1173,7 +1210,7 @@ mod tests {
     ) -> Vec<opentelemetry_sdk::trace::SpanData> {
         let captured = spans::testing::Captured::default();
         let handler = OtelCompleteHandler {
-            spans: Arc::new(OnceLock::from(captured.pipeline(sampler))),
+            spans: Arc::new(OnceLock::from(captured.pipeline())),
             server_address: String::new(),
             message_max: 4096,
             stacktrace_max: 8192,
@@ -1225,7 +1262,6 @@ mod tests {
         user_agent: Option<&http::HeaderValue>,
     ) -> Vec<KeyValue> {
         let mut spans = root_spans(
-            Sampler::ParentBased(Box::new(Sampler::AlwaysOn)),
             &request_metadata("01", None),
             status,
             shed_reason,
@@ -1235,23 +1271,25 @@ mod tests {
         spans.pop().unwrap().attributes
     }
 
-    /// A sampled trace that starts at this server is exported whatever the
-    /// sampler says; any other root span is the sampler's to decide, with the
-    /// request's parent and trace flags as the parent it sees.
+    /// The root span is exported when the request's trace flags say it was
+    /// sampled, with the incoming parent as its remote parent and the
+    /// incoming tracestate as its trace state.
     #[test]
-    fn the_root_span_is_sampled_as_its_trace_flags_and_parent_say() {
-        let parent_based = || Sampler::ParentBased(Box::new(Sampler::AlwaysOn));
+    fn the_root_span_is_exported_as_the_requests_trace_flags_say() {
         let parent = "b7ad6b7169203331";
-        // (sampler, trace flags, parent span ID, spans exported)
-        for (sampler, flags, parent, exported) in [
-            (Sampler::AlwaysOff, "01", None, 1),
-            (Sampler::AlwaysOff, "00", None, 0),
-            (Sampler::AlwaysOn, "00", None, 1),
-            (parent_based(), "00", Some(parent), 0),
-            (parent_based(), "01", Some(parent), 1),
+        // (trace flags, parent span ID, spans exported)
+        for (flags, parent, exported) in [
+            ("01", None, 1),
+            ("01", Some(parent), 1),
+            ("00", None, 0),
+            ("00", Some(parent), 0),
         ] {
-            let what = format!("{sampler:?}, flags {flags}, parent {parent:?}");
-            let spans = root_spans(sampler, &request_metadata(flags, parent), 200, None, None);
+            let what = format!("flags {flags}, parent {parent:?}");
+            let mut metadata = request_metadata(flags, parent);
+            if parent.is_some() {
+                metadata.push(("tracestate".into(), "a=1,b=2".into()));
+            }
+            let spans = root_spans(&metadata, 200, None, None);
 
             assert_eq!(spans.len(), exported, "{what}");
             for span in &spans {
@@ -1274,8 +1312,137 @@ mod tests {
                     "{what}"
                 );
                 assert_eq!(span.parent_span_is_remote, parent.is_some(), "{what}");
+                assert_eq!(
+                    span.span_context.trace_state().header(),
+                    if parent.is_some() { "a=1,b=2" } else { "" },
+                    "{what}"
+                );
             }
         }
+    }
+
+    /// A request whose trace flags are missing or unreadable was not decided
+    /// on, and exports nothing.
+    #[test]
+    fn a_root_span_without_readable_trace_flags_is_not_exported() {
+        let mut metadata = request_metadata("01", None);
+        metadata.retain(|(key, _)| key != "trace_flags");
+        assert!(root_spans(&metadata, 200, None, None).is_empty());
+        assert!(root_spans(&request_metadata("zz", None), 200, None, None).is_empty());
+    }
+
+    /// The decision on a request that came with `headers`, as the core
+    /// handler takes it with OTel's head sampler around `sampler`, its span
+    /// pipeline `spans`.
+    fn head_decision_with(
+        sampler: impl ShouldSample,
+        spans: Arc<OnceLock<SpanPipeline>>,
+        headers: &[(&str, &str)],
+    ) -> bool {
+        let mut map = http::HeaderMap::new();
+        for (name, value) in headers {
+            map.append(
+                http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                http::HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        let ctx = TraceContext::from_headers(&map);
+        OtelHeadSampler { sampler, spans }.sampled(&ctx)
+    }
+
+    /// The decision with the span pipeline up.
+    fn head_decision(sampler: impl ShouldSample, headers: &[(&str, &str)]) -> bool {
+        let spans = Arc::new(OnceLock::from(
+            spans::testing::Captured::default().pipeline(),
+        ));
+        head_decision_with(sampler, spans, headers)
+    }
+
+    /// Without a span pipeline, as when the exporter could not be built,
+    /// nothing is exported, so the sampler is not asked: the flag handed on
+    /// is the incoming parent's, as with trace context on and OTel off.
+    #[test]
+    fn without_a_span_pipeline_the_incoming_flag_is_handed_on() {
+        let sampled = "00-4bf92f3577b34da6a3ce929d0e0e4736-b7ad6b7169203331-01";
+        let unsampled = "00-4bf92f3577b34da6a3ce929d0e0e4736-b7ad6b7169203331-00";
+        // (sampler, incoming traceparent, flag handed on)
+        for (sampler, traceparent, flag) in [
+            (Sampler::AlwaysOn, None, false),
+            (Sampler::AlwaysOn, Some(unsampled), false),
+            (Sampler::AlwaysOff, Some(sampled), true),
+        ] {
+            let what = format!("{sampler:?}, traceparent {traceparent:?}");
+            let headers: Vec<(&str, &str)> = traceparent
+                .map(|tp| ("traceparent", tp))
+                .into_iter()
+                .collect();
+            let spans = Arc::new(OnceLock::new());
+            assert_eq!(head_decision_with(sampler, spans, &headers), flag, "{what}");
+        }
+    }
+
+    /// The sampler sees the incoming parent with its sampled flag, and a
+    /// request without one as a new trace.
+    #[test]
+    fn the_head_sampler_asks_the_sampler_with_the_incoming_parent() {
+        let parent_based = || Sampler::ParentBased(Box::new(Sampler::AlwaysOff));
+        let sampled = "00-4bf92f3577b34da6a3ce929d0e0e4736-b7ad6b7169203331-01";
+        let unsampled = "00-4bf92f3577b34da6a3ce929d0e0e4736-b7ad6b7169203331-00";
+        // (sampler, incoming traceparent, decision)
+        for (sampler, traceparent, decision) in [
+            (parent_based(), Some(sampled), true),
+            (parent_based(), Some(unsampled), false),
+            (parent_based(), None, false),
+            (Sampler::AlwaysOff, Some(sampled), false),
+            (Sampler::AlwaysOn, Some(unsampled), true),
+            (Sampler::AlwaysOn, None, true),
+        ] {
+            let what = format!("{sampler:?}, traceparent {traceparent:?}");
+            let headers: Vec<(&str, &str)> = traceparent
+                .map(|tp| ("traceparent", tp))
+                .into_iter()
+                .collect();
+            assert_eq!(head_decision(sampler, &headers), decision, "{what}");
+        }
+    }
+
+    /// Keeps a span whose parent is remote; drops every other.
+    #[derive(Debug, Clone)]
+    struct KeepsRemoteParent;
+
+    impl ShouldSample for KeepsRemoteParent {
+        fn should_sample(
+            &self,
+            parent: Option<&opentelemetry::Context>,
+            _: TraceId,
+            _: &str,
+            _: &SpanKind,
+            _: &[KeyValue],
+            _: &[opentelemetry::trace::Link],
+        ) -> opentelemetry_sdk::trace::SamplingResult {
+            use opentelemetry::trace::TraceContextExt;
+            let keep = parent.is_some_and(|cx| cx.span().span_context().is_remote());
+            opentelemetry_sdk::trace::SamplingResult {
+                decision: if keep {
+                    opentelemetry_sdk::trace::SamplingDecision::RecordAndSample
+                } else {
+                    opentelemetry_sdk::trace::SamplingDecision::Drop
+                },
+                attributes: Vec::new(),
+                trace_state: Default::default(),
+            }
+        }
+    }
+
+    /// The incoming parent reaches the sampler as a remote span context.
+    #[test]
+    fn the_head_sampler_hands_the_sampler_a_remote_parent() {
+        let parent = (
+            "traceparent",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-b7ad6b7169203331-01",
+        );
+        assert!(head_decision(KeepsRemoteParent, &[parent]));
+        assert!(!head_decision(KeepsRemoteParent, &[]));
     }
 
     fn attribute(attributes: &[KeyValue], key: &str) -> Option<String> {

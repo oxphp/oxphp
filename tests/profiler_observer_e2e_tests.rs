@@ -57,6 +57,7 @@ fn nested_calls_produce_well_formed_tree() {
             ProfilingMode::ProfileAll,
             "trace-e2e".into(),
             "root-e2e".into(),
+            true,
         );
 
         // Mirrors what the C observer would emit for:
@@ -113,6 +114,7 @@ fn split_flush_mid_call_still_pairs_correctly() {
             ProfilingMode::ProfileAll,
             "trace-split".into(),
             "root-split".into(),
+            true,
         );
 
         ctx.apply_events(&[
@@ -146,6 +148,7 @@ fn unmatched_begin_force_closes_as_leaked() {
             ProfilingMode::ProfileAll,
             "trace-leak".into(),
             "root-leak".into(),
+            true,
         );
 
         ctx.apply_events(&[
@@ -175,6 +178,7 @@ fn apm_only_request_skips_observer_events() {
             ProfilingMode::ApmOnly,
             "trace-apm".into(),
             "root-apm".into(),
+            true,
         );
 
         ctx.apply_events(&[ev(KIND_BEGIN, 1, 100, b"should_be_ignored")]);

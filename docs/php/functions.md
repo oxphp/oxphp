@@ -930,7 +930,7 @@ oxphp_apm_header(): string
 
 Returns a W3C `traceparent` header value for the current span context. Use this to propagate trace context to downstream HTTP calls.
 
-**Returns:** A string in the format `00-{trace_id}-{span_id}-01`. Returns an empty string when no trace context is active.
+**Returns:** A string in the format `00-{trace_id}-{span_id}-{flags}`, the span being the innermost open one or, with none open, the request's own span. `{flags}` are the request's trace flags: with `OTEL_ENABLED=true`, `01` when the sampler sampled the request and `00` when it did not. Returns an empty string when no trace context is active.
 
 **Example:**
 

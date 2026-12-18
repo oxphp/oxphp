@@ -4,9 +4,10 @@
 //! were handed to PHP and to downstream services while the request ran, and its
 //! start and end are known by then. The SDK's tracer since 0.32 always draws
 //! its own IDs and takes the end time when a span ends, so these spans do not
-//! go through it. [`SpanPipeline::end`] samples them, applies the span limits
-//! and hands them to the processor the way the tracer of
-//! `opentelemetry_sdk` 0.33 does for its own spans.
+//! go through it. The sampler is asked once per request, by [`sampled`], when
+//! the request's trace context is created; [`SpanPipeline::end`] applies the
+//! span limits to a span of a request it kept and hands it to the processor
+//! the way the tracer of `opentelemetry_sdk` 0.33 does for its own spans.
 
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,46 +19,62 @@ use opentelemetry::trace::{
 use opentelemetry::{Context, InstrumentationScope, KeyValue};
 use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
 use opentelemetry_sdk::trace::{
-    Sampler, SamplingDecision, ShouldSample, SpanData, SpanEvents, SpanLimits, SpanLinks,
-    SpanProcessor,
+    SamplingDecision, ShouldSample, SpanData, SpanEvents, SpanLimits, SpanLinks, SpanProcessor,
 };
 use opentelemetry_sdk::Resource;
 
-/// A span that has ended.
+/// A span that has ended, of a request the sampler kept.
 pub(crate) struct EndedSpan {
     pub name: Cow<'static, str>,
     pub trace_id: TraceId,
     pub span_id: SpanId,
+    /// Recorded as a remote parent, even when it was built in this process.
+    pub parent_span_id: Option<SpanId>,
+    /// The request's incoming `tracestate`: what the SDK's samplers return
+    /// as a span's trace state, the parent's.
+    pub trace_state: TraceState,
     pub kind: SpanKind,
     pub start_time: SystemTime,
     pub end_time: SystemTime,
     pub attributes: Vec<KeyValue>,
     pub events: Vec<Event>,
     pub status: Status,
-    pub sampling: Sampling,
 }
 
-/// Who decides whether a [`EndedSpan`] is sampled.
-pub(crate) enum Sampling {
-    /// The sampler, for a span with a parent, given as that parent's ID and
-    /// trace flags. The sampler sees the parent as remote, and the span
-    /// records it as remote too, even when it was built in this process.
-    Remote {
-        parent_span_id: SpanId,
-        flags: TraceFlags,
-    },
-    /// The sampler, for a span with no parent.
-    Root,
-    /// Nobody: a span with no parent that is sampled without asking.
-    Sampled,
+/// Whether `sampler` keeps a server span of trace `trace_id`, asked as the
+/// SDK's tracer asks about a span when it starts, with `parent`, if any, as a
+/// remote span context. The span's name, attributes and links are not
+/// passed: the samplers the SDK offers read none of them, answer only
+/// `RecordAndSample` or `Drop`, and add no attributes. Building the name
+/// would cost every request two allocations.
+pub(crate) fn sampled(
+    sampler: &impl ShouldSample,
+    trace_id: TraceId,
+    parent: Option<SpanContext>,
+) -> bool {
+    let cx = match parent {
+        Some(parent) => Context::new().with_remote_span_context(parent),
+        None => Context::new(),
+    };
+    sampler
+        .should_sample(Some(&cx), trace_id, "", &SpanKind::Server, &[], &[])
+        .decision
+        == SamplingDecision::RecordAndSample
 }
 
-/// The sampler, the span limits and the processor that every exported span
-/// passes through, with the processor's resource already set.
+/// A `tracestate` value as a [`TraceState`]; empty when there is none or
+/// it does not parse, as the SDK's W3C propagator reads one.
+pub(crate) fn trace_state(tracestate: Option<&str>) -> TraceState {
+    tracestate
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_default()
+}
+
+/// The span limits and the processor that every exported span passes
+/// through, with the processor's resource already set.
 #[derive(Debug)]
 pub(crate) struct SpanPipeline {
     processor: Box<dyn SpanProcessor>,
-    sampler: Sampler,
     limits: SpanLimits,
     shut_down: AtomicBool,
 }
@@ -65,73 +82,25 @@ pub(crate) struct SpanPipeline {
 impl SpanPipeline {
     pub(crate) fn new(
         mut processor: impl SpanProcessor + 'static,
-        sampler: Sampler,
         resource: &Resource,
         limits: SpanLimits,
     ) -> Self {
         processor.set_resource(resource);
         Self {
             processor: Box::new(processor),
-            sampler,
             limits,
             shut_down: AtomicBool::new(false),
         }
     }
 
-    /// Hand `span` to the processor unless the sampler drops it. A span the
-    /// sampler records without sampling reaches the processor marked
-    /// unsampled, as from the SDK's tracer. A call that starts once
+    /// Hand `span` to the processor, sampled. A call that starts once
     /// [`Self::shutdown`] has returned hands it nothing.
     pub(crate) fn end(&self, scope: &InstrumentationScope, span: EndedSpan) {
         if self.shut_down.load(Ordering::Relaxed) {
             return;
         }
-        let (parent, parent_span_id, flags) = match span.sampling {
-            Sampling::Remote {
-                parent_span_id,
-                flags,
-            } => {
-                let parent = SpanContext::new(
-                    span.trace_id,
-                    parent_span_id,
-                    flags,
-                    true,
-                    TraceState::default(),
-                );
-                (Some(parent), parent_span_id, flags)
-            }
-            Sampling::Root | Sampling::Sampled => (None, SpanId::INVALID, TraceFlags::default()),
-        };
-
-        let (decision, extra_attributes, trace_state) = if let Sampling::Sampled = span.sampling {
-            (
-                SamplingDecision::RecordAndSample,
-                Vec::new(),
-                TraceState::default(),
-            )
-        } else {
-            let cx = match &parent {
-                Some(parent) => Context::new().with_remote_span_context(parent.clone()),
-                None => Context::new(),
-            };
-            let result = self.sampler.should_sample(
-                Some(&cx),
-                span.trace_id,
-                &span.name,
-                &span.kind,
-                &span.attributes,
-                &[],
-            );
-            (result.decision, result.attributes, result.trace_state)
-        };
-        let flags = match decision {
-            SamplingDecision::RecordAndSample => flags.with_sampled(true),
-            SamplingDecision::RecordOnly => flags.with_sampled(false),
-            SamplingDecision::Drop => return,
-        };
 
         let mut attributes = span.attributes;
-        attributes.extend(extra_attributes);
         let dropped_attributes_count =
             truncate(&mut attributes, self.limits.max_attributes_per_span);
 
@@ -145,9 +114,15 @@ impl SpanPipeline {
         span_events.events = events;
 
         self.processor.on_end(SpanData {
-            span_context: SpanContext::new(span.trace_id, span.span_id, flags, false, trace_state),
-            parent_span_id,
-            parent_span_is_remote: parent.is_some(),
+            span_context: SpanContext::new(
+                span.trace_id,
+                span.span_id,
+                TraceFlags::SAMPLED,
+                false,
+                span.trace_state,
+            ),
+            parent_span_id: span.parent_span_id.unwrap_or(SpanId::INVALID),
+            parent_span_is_remote: span.parent_span_id.is_some(),
             span_kind: span.kind,
             name: span.name,
             start_time: span.start_time,
@@ -211,12 +186,11 @@ pub(crate) mod testing {
     }
 
     impl Captured {
-        /// A pipeline that hands every span `sampler` keeps to this
-        /// processor, with the SDK's default span limits.
-        pub(crate) fn pipeline(&self, sampler: Sampler) -> SpanPipeline {
+        /// A pipeline that hands every span to this processor, with the
+        /// SDK's default span limits.
+        pub(crate) fn pipeline(&self) -> SpanPipeline {
             SpanPipeline::new(
                 self.clone(),
-                sampler,
                 &Resource::builder_empty().build(),
                 SpanLimits::default(),
             )
@@ -248,7 +222,7 @@ mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
     use opentelemetry::trace::{Span as _, SpanBuilder, Tracer as _, TracerProvider as _};
-    use opentelemetry_sdk::trace::SdkTracerProvider;
+    use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider};
 
     const TRACE: TraceId = TraceId::from_bytes([7; 16]);
     const PARENT: SpanId = SpanId::from_bytes([3; 8]);
@@ -263,12 +237,20 @@ mod tests {
         }
     }
 
-    fn input(sampling: Sampling) -> EndedSpan {
+    fn state() -> TraceState {
+        TraceState::from_key_value([("vendor", "value")]).unwrap()
+    }
+
+    /// The span the tests end, with `parent` as its remote parent and that
+    /// parent's trace state, or with neither.
+    fn input(parent: Option<SpanId>) -> EndedSpan {
         let start = UNIX_EPOCH + Duration::from_secs(10);
         EndedSpan {
             name: "GET /orders".into(),
             trace_id: TRACE,
             span_id: SPAN,
+            parent_span_id: parent,
+            trace_state: parent.map_or_else(TraceState::default, |_| state()),
             kind: SpanKind::Server,
             start_time: start,
             end_time: start + Duration::from_millis(15),
@@ -287,22 +269,27 @@ mod tests {
                 Event::new("dropped", start, Vec::new(), 0),
             ],
             status: Status::error("HTTP 500"),
-            sampling,
         }
     }
 
-    fn through_pipeline(sampler: Sampler, sampling: Sampling) -> Vec<SpanData> {
+    /// The remote parent the tests give a span, sampled as `flags` say.
+    fn parent_context(flags: TraceFlags) -> SpanContext {
+        SpanContext::new(TRACE, PARENT, flags, true, state())
+    }
+
+    /// What reaches the processor when `sampler` is asked about the span as
+    /// a request is, and the pipeline ends it if the sampler keeps it.
+    fn through_pipeline(sampler: Sampler, parent: Option<TraceFlags>) -> Vec<SpanData> {
         let captured = Captured::default();
         let pipeline = SpanPipeline::new(
             captured.clone(),
-            sampler,
             &Resource::builder_empty().build(),
             limits(),
         );
-        pipeline.end(
-            &InstrumentationScope::builder("oxphp").build(),
-            input(sampling),
-        );
+        let span = input(parent.map(|_| PARENT));
+        if sampled(&sampler, TRACE, parent.map(parent_context)) {
+            pipeline.end(&InstrumentationScope::builder("oxphp").build(), span);
+        }
         let spans = captured.spans.lock().unwrap().clone();
         spans
     }
@@ -317,15 +304,9 @@ mod tests {
             .with_span_limits(limits())
             .build();
         let tracer = provider.tracer("oxphp");
-        let input = input(Sampling::Root);
+        let input = input(None);
         let cx = match parent {
-            Some(flags) => Context::new().with_remote_span_context(SpanContext::new(
-                TRACE,
-                PARENT,
-                flags,
-                true,
-                TraceState::default(),
-            )),
+            Some(flags) => Context::new().with_remote_span_context(parent_context(flags)),
             None => Context::new(),
         };
         let mut span = tracer.build_with_context(
@@ -355,28 +336,6 @@ mod tests {
         span
     }
 
-    /// Records without sampling: the span reaches a processor, unsampled.
-    #[derive(Debug, Clone)]
-    struct RecordOnly;
-
-    impl ShouldSample for RecordOnly {
-        fn should_sample(
-            &self,
-            _: Option<&Context>,
-            _: TraceId,
-            _: &str,
-            _: &SpanKind,
-            _: &[KeyValue],
-            _: &[opentelemetry::trace::Link],
-        ) -> opentelemetry_sdk::trace::SamplingResult {
-            opentelemetry_sdk::trace::SamplingResult {
-                decision: SamplingDecision::RecordOnly,
-                attributes: Vec::new(),
-                trace_state: TraceState::default(),
-            }
-        }
-    }
-
     #[test]
     fn a_span_comes_out_as_the_sdk_tracer_builds_it_from_the_same_input() {
         let parent_based = || Sampler::ParentBased(Box::new(Sampler::AlwaysOn));
@@ -386,22 +345,15 @@ mod tests {
             (parent_based(), Some(TraceFlags::default()), 0),
             (parent_based(), None, 1),
             (Sampler::AlwaysOff, None, 0),
+            (Sampler::AlwaysOn, Some(TraceFlags::default()), 1),
             (
                 Sampler::TraceIdRatioBased(0.0),
                 Some(TraceFlags::SAMPLED),
                 0,
             ),
-            (Sampler::ParentBased(Box::new(RecordOnly)), None, 1),
         ] {
             let what = format!("{sampler:?}, parent {parent:?}");
-            let sampling = match parent {
-                Some(flags) => Sampling::Remote {
-                    parent_span_id: PARENT,
-                    flags,
-                },
-                None => Sampling::Root,
-            };
-            let ours = through_pipeline(sampler.clone(), sampling);
+            let ours = through_pipeline(sampler.clone(), parent);
             let sdk = through_sdk_tracer(sampler, parent);
 
             assert_eq!(ours.len(), exported, "{what}");
@@ -421,9 +373,23 @@ mod tests {
     }
 
     #[test]
-    fn a_sampled_span_skips_the_sampler() {
-        let spans = through_pipeline(Sampler::AlwaysOff, Sampling::Sampled);
+    fn a_tracestate_that_does_not_parse_is_an_empty_trace_state() {
+        assert_eq!(trace_state(Some("a=1,b=2")).header(), "a=1,b=2");
+        assert_eq!(trace_state(Some("no separator")), TraceState::default());
+        assert_eq!(trace_state(None), TraceState::default());
+    }
 
+    #[test]
+    fn the_span_limits_apply_to_a_span_without_a_parent() {
+        let captured = Captured::default();
+        SpanPipeline::new(
+            captured.clone(),
+            &Resource::builder_empty().build(),
+            limits(),
+        )
+        .end(&InstrumentationScope::builder("oxphp").build(), input(None));
+
+        let spans = captured.spans.lock().unwrap().clone();
         assert_eq!(spans.len(), 1);
         let span = &spans[0];
         assert!(span.span_context.is_sampled());
@@ -439,14 +405,13 @@ mod tests {
         let captured = Captured::default();
         let pipeline = SpanPipeline::new(
             captured.clone(),
-            Sampler::AlwaysOn,
             &Resource::builder_empty().build(),
             limits(),
         );
         let scope = InstrumentationScope::builder("oxphp").build();
 
         pipeline.shutdown().unwrap();
-        pipeline.end(&scope, input(Sampling::Sampled));
+        pipeline.end(&scope, input(None));
         assert!(matches!(
             pipeline.shutdown(),
             Err(OTelSdkError::AlreadyShutdown)
@@ -462,7 +427,6 @@ mod tests {
         let captured = Captured::default();
         drop(SpanPipeline::new(
             captured.clone(),
-            Sampler::AlwaysOn,
             &Resource::builder_empty().build(),
             limits(),
         ));

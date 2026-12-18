@@ -8,7 +8,12 @@ use serde_json::Value;
 
 fn build_simple_tree() -> oxphp::profiling::SpanTree {
     let mut ctx = ProfilingContext::new();
-    ctx.reset(ProfilingMode::ProfileAll, "trace".into(), "root".into());
+    ctx.reset(
+        ProfilingMode::ProfileAll,
+        "trace".into(),
+        "root".into(),
+        true,
+    );
     // push_with_metrics: (name, attrs, start_ns, cpu_start_ns, mem_enter, mem_peak_enter)
     // pop_with_metrics:  (id,          end_ns,   cpu_end_ns,   mem_exit,  mem_peak_exit)
     let outer = ctx.push_with_metrics("outer".into(), vec![], 1_000, 0, 1000, 1500);
@@ -45,7 +50,12 @@ fn pair_entries_have_5_metrics() {
 #[test]
 fn aggregation_sums_repeated_parent_child_pairs() {
     let mut ctx = ProfilingContext::new();
-    ctx.reset(ProfilingMode::ProfileAll, "trace".into(), "root".into());
+    ctx.reset(
+        ProfilingMode::ProfileAll,
+        "trace".into(),
+        "root".into(),
+        true,
+    );
 
     // Three invocations of the same outer→inner pair.
     for _ in 0..3 {
@@ -65,7 +75,12 @@ fn aggregation_sums_repeated_parent_child_pairs() {
 #[test]
 fn empty_tree_yields_empty_pair_map() {
     let mut ctx = ProfilingContext::new();
-    ctx.reset(ProfilingMode::ProfileAll, "trace".into(), "root".into());
+    ctx.reset(
+        ProfilingMode::ProfileAll,
+        "trace".into(),
+        "root".into(),
+        true,
+    );
     let tree = ctx.finalize().as_ref().clone();
     let bytes = export_xhprof(&tree);
     let v: Value = serde_json::from_slice(&bytes).unwrap();
@@ -77,7 +92,12 @@ fn metric_units_microseconds_for_wt_cpu_and_bytes_for_mu_pmu() {
     // All values (including wt) are now deterministic: start_ns/end_ns
     // flow through from explicit args instead of the wall clock.
     let mut ctx = ProfilingContext::new();
-    ctx.reset(ProfilingMode::ProfileAll, "trace".into(), "root".into());
+    ctx.reset(
+        ProfilingMode::ProfileAll,
+        "trace".into(),
+        "root".into(),
+        true,
+    );
     let id = ctx.push_with_metrics("op".into(), vec![], 0, 1_000_000, 100, 200);
     ctx.pop_with_metrics(id, 0, 1_500_000, 250, 400);
     let tree = ctx.finalize().as_ref().clone();

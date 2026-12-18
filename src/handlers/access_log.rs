@@ -1,6 +1,7 @@
 use crate::config::AccessLogLevel;
 use crate::events::RequestComplete;
 use crate::events::{EventHandler, Priority, Propagation};
+use crate::trace_context::metadata as trace_keys;
 
 /// Tracing target every access log entry is emitted under.
 ///
@@ -32,12 +33,12 @@ impl EventHandler<RequestComplete> for AccessLogHandler {
         let trace_id = event
             .metadata
             .iter()
-            .find(|(k, _)| k == "trace_id")
+            .find(|(k, _)| k == trace_keys::TRACE_ID)
             .map(|(_, v)| &**v);
         let span_id = event
             .metadata
             .iter()
-            .find(|(k, _)| k == "span_id")
+            .find(|(k, _)| k == trace_keys::SPAN_ID)
             .map(|(_, v)| &**v);
         // Absent from the entry when the request sent none.
         let user_agent = event

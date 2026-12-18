@@ -1,8 +1,9 @@
 use std::any::Any;
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::events::EventDispatcher;
+use crate::trace_context::HeadSampler;
 
 use super::builders::definitions::*;
 use super::context::{PluginContext, PluginDecoratorDef};
@@ -36,10 +37,9 @@ pub struct PluginManager {
     php_enums: Vec<PhpEnumDef>,
     php_attributes: Vec<PhpAttributeDef>,
     php_functions: Vec<PhpFunctionDef>,
-    /// Flags set by plugins during `init()` to signal core config changes.
-    /// Read by `main()` after `init_all()` to patch `Config` before the
-    /// runtime starts. Replaces the old pattern of `env::set_var` side-effects.
-    core_flags: HashMap<String, String>,
+    /// Set by a plugin's `init()` that turns trace context on; read by the
+    /// server after `init_all()`.
+    trace_sampler: Option<Arc<dyn HeadSampler>>,
     php_thread_handlers: Vec<Box<dyn PluginPhpThreadHandler>>,
 }
 
@@ -59,14 +59,15 @@ impl PluginManager {
             php_enums: Vec::new(),
             php_attributes: Vec::new(),
             php_functions: Vec::new(),
-            core_flags: HashMap::new(),
+            trace_sampler: None,
             php_thread_handlers: Vec::new(),
         }
     }
 
-    /// Read a core flag set by a plugin during `init()`.
-    pub fn core_flag(&self, key: &str) -> Option<&str> {
-        self.core_flags.get(key).map(|s| s.as_str())
+    /// The sampler of the plugin that turned trace context on during
+    /// `init()`, if one did.
+    pub fn trace_sampler(&self) -> Option<Arc<dyn HeadSampler>> {
+        self.trace_sampler.clone()
     }
 
     /// Register a plugin.
@@ -107,7 +108,7 @@ impl PluginManager {
                 &mut self.php_enums,
                 &mut self.php_attributes,
                 &mut self.php_functions,
-                &mut self.core_flags,
+                &mut self.trace_sampler,
                 &mut self.php_thread_handlers,
             );
 

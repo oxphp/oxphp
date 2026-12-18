@@ -286,6 +286,9 @@ pub struct ProfilingContext {
     number: u32,
     trace_id: Arc<str>,
     root_span_id: Arc<str>,
+    /// The sampled flag of the `traceparent` the request hands on: with
+    /// OTel on, its sampler's decision.
+    sampled: bool,
     /// The open calls the observer recorded: C-side BEGIN seq, the local
     /// id of its span, and its depth in the call chain — 1 for a call with
     /// no recorded caller. Drained by matching END events arriving via
@@ -325,6 +328,7 @@ impl ProfilingContext {
             number: next_context_number(),
             trace_id: Arc::default(),
             root_span_id: Arc::default(),
+            sampled: false,
             seq_to_local: smallvec::SmallVec::new(),
             max_depth: 0,
             depth_dropped: 0,
@@ -351,6 +355,7 @@ impl ProfilingContext {
             number: next_context_number(),
             trace_id: Arc::default(),
             root_span_id: Arc::default(),
+            sampled: false,
             seq_to_local: smallvec::SmallVec::new(),
             max_depth: 0,
             depth_dropped: 0,
@@ -359,8 +364,15 @@ impl ProfilingContext {
     }
 
     /// Reset the stack for a new request, clearing all spans and setting
-    /// the profiling mode + trace context.
-    pub fn reset(&mut self, mode: ProfilingMode, trace_id: Arc<str>, root_span_id: Arc<str>) {
+    /// the profiling mode + trace context. `sampled` is what the flags of
+    /// the request's `traceparent` say.
+    pub fn reset(
+        &mut self,
+        mode: ProfilingMode,
+        trace_id: Arc<str>,
+        root_span_id: Arc<str>,
+        sampled: bool,
+    ) {
         self.mode = mode;
         self.spans.clear();
         self.finished.clear();
@@ -369,6 +381,7 @@ impl ProfilingContext {
         self.number = next_context_number();
         self.trace_id = trace_id;
         self.root_span_id = root_span_id;
+        self.sampled = sampled;
         self.max_depth = max_span_depth();
         self.depth_dropped = 0;
         self.clock_offset_ns = clock_offset_ns();
@@ -816,6 +829,11 @@ impl ProfilingContext {
         &self.root_span_id
     }
 
+    /// The sampled flag of the request's `traceparent`; see [`Self::reset`].
+    pub fn sampled(&self) -> bool {
+        self.sampled
+    }
+
     /// True when this context holds nothing a request would miss: no mode
     /// was set for it and neither the open stack nor the finished buffer
     /// has anything in it.
@@ -1002,7 +1020,12 @@ mod tests {
     #[test]
     fn test_push_pop_basic() {
         let mut stack = ProfilingContext::new();
-        stack.reset(ProfilingMode::ApmOnly, "trace123".into(), "root456".into());
+        stack.reset(
+            ProfilingMode::ApmOnly,
+            "trace123".into(),
+            "root456".into(),
+            true,
+        );
 
         let id = stack.push("my-span".into(), vec![]);
         assert_eq!(id, 1);
@@ -1027,6 +1050,7 @@ mod tests {
             ProfilingMode::ApmOnly,
             "trace-abc".into(),
             "root-def".into(),
+            true,
         );
 
         let outer = stack.push("outer".into(), vec![]);
@@ -1053,7 +1077,7 @@ mod tests {
     #[test]
     fn test_force_close_marks_leaked() {
         let mut stack = ProfilingContext::new();
-        stack.reset(ProfilingMode::ApmOnly, "t1".into(), "r1".into());
+        stack.reset(ProfilingMode::ApmOnly, "t1".into(), "r1".into(), true);
 
         stack.push("span-a".into(), vec![]);
         stack.push("span-b".into(), vec![]);
@@ -1072,7 +1096,7 @@ mod tests {
     #[test]
     fn test_pop_nonexistent_returns_none() {
         let mut stack = ProfilingContext::new();
-        stack.reset(ProfilingMode::ApmOnly, "t".into(), "r".into());
+        stack.reset(ProfilingMode::ApmOnly, "t".into(), "r".into(), true);
 
         assert!(stack.pop(999).is_none());
 
@@ -1083,7 +1107,7 @@ mod tests {
     #[test]
     fn test_reset_clears_all() {
         let mut stack = ProfilingContext::new();
-        stack.reset(ProfilingMode::ApmOnly, "t1".into(), "r1".into());
+        stack.reset(ProfilingMode::ApmOnly, "t1".into(), "r1".into(), true);
 
         let id1 = stack.push("a".into(), vec![]);
         stack.pop(id1).unwrap();
@@ -1092,7 +1116,7 @@ mod tests {
         assert_eq!(stack.open_count(), 1);
         assert_eq!(stack.finished_count(), 1);
 
-        stack.reset(ProfilingMode::ApmOnly, "t2".into(), "r2".into());
+        stack.reset(ProfilingMode::ApmOnly, "t2".into(), "r2".into(), true);
         assert_eq!(stack.open_count(), 0);
         assert_eq!(stack.finished_count(), 0);
         assert_eq!(stack.trace_id(), "t2");
@@ -1109,16 +1133,16 @@ mod tests {
     #[test]
     fn test_reset_preserves_mode_argument() {
         let mut stack = ProfilingContext::new();
-        stack.reset(ProfilingMode::ProfileAll, "t".into(), "r".into());
+        stack.reset(ProfilingMode::ProfileAll, "t".into(), "r".into(), true);
         assert_eq!(stack.mode, ProfilingMode::ProfileAll);
-        stack.reset(ProfilingMode::Off, "t2".into(), "r2".into());
+        stack.reset(ProfilingMode::Off, "t2".into(), "r2".into(), true);
         assert_eq!(stack.mode, ProfilingMode::Off);
     }
 
     #[test]
     fn test_current_mut() {
         let mut stack = ProfilingContext::new();
-        stack.reset(ProfilingMode::ApmOnly, "t".into(), "r".into());
+        stack.reset(ProfilingMode::ApmOnly, "t".into(), "r".into(), true);
 
         let id = stack.push("span".into(), vec![]);
         stack
@@ -1137,7 +1161,7 @@ mod tests {
     #[test]
     fn test_get_mut_specific_span() {
         let mut stack = ProfilingContext::new();
-        stack.reset(ProfilingMode::ApmOnly, "t".into(), "r".into());
+        stack.reset(ProfilingMode::ApmOnly, "t".into(), "r".into(), true);
 
         let outer_id = stack.push("outer".into(), vec![]);
         let _inner_id = stack.push("inner".into(), vec![]);
@@ -1158,7 +1182,7 @@ mod tests {
     #[test]
     fn test_span_id_zero_skipped() {
         let mut stack = ProfilingContext::new();
-        stack.reset(ProfilingMode::ApmOnly, "t".into(), "r".into());
+        stack.reset(ProfilingMode::ApmOnly, "t".into(), "r".into(), true);
 
         // First push should return 1, not 0.
         let id = stack.push("first".into(), vec![]);
@@ -1185,7 +1209,7 @@ mod tests {
         // Regression guard: child span_ids must be random 16-hex, not the
         // former sequential counter (0000000000000001, 0000000000000002, …).
         let mut stack = ProfilingContext::new();
-        stack.reset(ProfilingMode::ApmOnly, "trace".into(), "root".into());
+        stack.reset(ProfilingMode::ApmOnly, "trace".into(), "root".into(), true);
 
         let mut seen = std::collections::HashSet::new();
         for _ in 0..64 {
@@ -1209,7 +1233,7 @@ mod tests {
     #[test]
     fn test_attributes_in_push() {
         let mut stack = ProfilingContext::new();
-        stack.reset(ProfilingMode::ApmOnly, "t".into(), "r".into());
+        stack.reset(ProfilingMode::ApmOnly, "t".into(), "r".into(), true);
 
         let attrs = vec![
             ("db.system".into(), "mysql".into()),
@@ -1229,7 +1253,12 @@ mod tests {
     #[test]
     fn test_finalize_returns_tree_with_finished_spans() {
         let mut stack = ProfilingContext::new();
-        stack.reset(ProfilingMode::ApmOnly, "trace-x".into(), "root-y".into());
+        stack.reset(
+            ProfilingMode::ApmOnly,
+            "trace-x".into(),
+            "root-y".into(),
+            true,
+        );
         let a = stack.push("a".into(), vec![]);
         stack.pop(a).unwrap();
         let b = stack.push("b".into(), vec![]);
@@ -1248,7 +1277,7 @@ mod tests {
     #[test]
     fn test_finalize_force_closes_open_spans_as_leaked() {
         let mut stack = ProfilingContext::new();
-        stack.reset(ProfilingMode::ApmOnly, "t".into(), "r".into());
+        stack.reset(ProfilingMode::ApmOnly, "t".into(), "r".into(), true);
         stack.push("still-open".into(), vec![]);
 
         let tree = stack.finalize();
@@ -1259,7 +1288,7 @@ mod tests {
     #[test]
     fn test_finalize_empty_tree() {
         let mut stack = ProfilingContext::new();
-        stack.reset(ProfilingMode::Off, "t".into(), "r".into());
+        stack.reset(ProfilingMode::Off, "t".into(), "r".into(), true);
         let tree = stack.finalize();
         assert!(tree.is_empty());
         assert_eq!(tree.len(), 0);
@@ -1272,6 +1301,7 @@ mod tests {
             ProfilingMode::ProfileAll,
             "keep-me".into(),
             "preserved".into(),
+            true,
         );
         let id = stack.push("f".into(), vec![]);
         stack.pop(id).unwrap();
@@ -1288,7 +1318,7 @@ mod tests {
     #[test]
     fn test_events_on_span() {
         let mut stack = ProfilingContext::new();
-        stack.reset(ProfilingMode::ApmOnly, "t".into(), "r".into());
+        stack.reset(ProfilingMode::ApmOnly, "t".into(), "r".into(), true);
 
         let id = stack.push("work".into(), vec![]);
         stack.current_mut().unwrap().events.push(SpanEvent {
@@ -1309,7 +1339,7 @@ mod tests {
     #[test]
     fn test_status_on_span() {
         let mut stack = ProfilingContext::new();
-        stack.reset(ProfilingMode::ApmOnly, "t".into(), "r".into());
+        stack.reset(ProfilingMode::ApmOnly, "t".into(), "r".into(), true);
 
         let id = stack.push("failing".into(), vec![]);
         {
@@ -1357,7 +1387,12 @@ mod tests {
         // snapshotted here and drop spans this test expects.
         let _cap = DepthCap::set(0);
         let mut ctx = ProfilingContext::new();
-        ctx.reset(ProfilingMode::ProfileAll, "trace".into(), "root".into());
+        ctx.reset(
+            ProfilingMode::ProfileAll,
+            "trace".into(),
+            "root".into(),
+            true,
+        );
 
         let events = [
             ev(flush::SPAN_EVENT_KIND_BEGIN, 1, b"outer"),
@@ -1382,7 +1417,7 @@ mod tests {
     #[test]
     fn apply_events_skips_when_mode_off() {
         let mut ctx = ProfilingContext::new();
-        ctx.reset(ProfilingMode::ApmOnly, "trace".into(), "root".into());
+        ctx.reset(ProfilingMode::ApmOnly, "trace".into(), "root".into(), true);
         let events = [ev(flush::SPAN_EVENT_KIND_BEGIN, 1, b"a")];
         ctx.apply_events(&events);
         assert_eq!(ctx.open_count(), 0);
@@ -1396,7 +1431,12 @@ mod tests {
         // snapshotted here and drop spans this test expects.
         let _cap = DepthCap::set(0);
         let mut ctx = ProfilingContext::new();
-        ctx.reset(ProfilingMode::ProfileAll, "trace".into(), "root".into());
+        ctx.reset(
+            ProfilingMode::ProfileAll,
+            "trace".into(),
+            "root".into(),
+            true,
+        );
         let events = [
             ev(flush::SPAN_EVENT_KIND_END, 99, b""),
             ev(flush::SPAN_EVENT_KIND_BEGIN, 1, b"a"),
@@ -1417,7 +1457,12 @@ mod tests {
         let _cap = DepthCap::set(0);
         // C side emits seq=0 when its open_stack is empty.
         let mut ctx = ProfilingContext::new();
-        ctx.reset(ProfilingMode::ProfileAll, "trace".into(), "root".into());
+        ctx.reset(
+            ProfilingMode::ProfileAll,
+            "trace".into(),
+            "root".into(),
+            true,
+        );
         let events = [
             ev(flush::SPAN_EVENT_KIND_BEGIN, 1, b"a"),
             ev(flush::SPAN_EVENT_KIND_END, 0, b""),
@@ -1437,7 +1482,12 @@ mod tests {
         // snapshotted here and drop spans this test expects.
         let _cap = DepthCap::set(0);
         let mut ctx = ProfilingContext::new();
-        ctx.reset(ProfilingMode::ProfileAll, "trace".into(), "root".into());
+        ctx.reset(
+            ProfilingMode::ProfileAll,
+            "trace".into(),
+            "root".into(),
+            true,
+        );
         let events = [ev(flush::SPAN_EVENT_KIND_BEGIN, 1, b"leaks")];
         ctx.apply_events(&events);
         let tree = ctx.finalize();
@@ -1477,7 +1527,12 @@ mod tests {
     fn apply_events_stops_recording_below_max_depth() {
         let _cap = DepthCap::set(2);
         let mut ctx = ProfilingContext::new();
-        ctx.reset(ProfilingMode::ProfileAll, "trace".into(), "root".into());
+        ctx.reset(
+            ProfilingMode::ProfileAll,
+            "trace".into(),
+            "root".into(),
+            true,
+        );
 
         // d1 → d2 → d3, well-formed LIFO. Only the first two levels
         // fit under the cap.
@@ -1508,7 +1563,12 @@ mod tests {
     fn max_depth_zero_records_every_frame() {
         let _cap = DepthCap::set(0);
         let mut ctx = ProfilingContext::new();
-        ctx.reset(ProfilingMode::ProfileAll, "trace".into(), "root".into());
+        ctx.reset(
+            ProfilingMode::ProfileAll,
+            "trace".into(),
+            "root".into(),
+            true,
+        );
 
         let events = [
             ev(flush::SPAN_EVENT_KIND_BEGIN, 1, b"d1"),
@@ -1533,7 +1593,12 @@ mod tests {
         // would otherwise shrink the profile by its own nesting.
         let _cap = DepthCap::set(2);
         let mut ctx = ProfilingContext::new();
-        ctx.reset(ProfilingMode::ProfileAll, "trace".into(), "root".into());
+        ctx.reset(
+            ProfilingMode::ProfileAll,
+            "trace".into(),
+            "root".into(),
+            true,
+        );
         let manual = ctx.push(Arc::from("manual"), vec![]);
 
         let events = [
@@ -1559,7 +1624,12 @@ mod tests {
         // cap dropped, must not close the call that is open instead.
         let at = |ts_ns, e: OxSpanEvent| OxSpanEvent { ts_ns, ..e };
         let mut ctx = ProfilingContext::new();
-        ctx.reset(ProfilingMode::ProfileAll, "trace".into(), "root".into());
+        ctx.reset(
+            ProfilingMode::ProfileAll,
+            "trace".into(),
+            "root".into(),
+            true,
+        );
 
         ctx.apply_events(&[
             at(100, ev(flush::SPAN_EVENT_KIND_BEGIN, 1, b"outer")),
@@ -1609,7 +1679,12 @@ mod tests {
         // the resumer's own calls, which the observer names.
         let _cap = DepthCap::set(0);
         let mut ctx = ProfilingContext::new();
-        ctx.reset(ProfilingMode::ProfileAll, "trace".into(), "root".into());
+        ctx.reset(
+            ProfilingMode::ProfileAll,
+            "trace".into(),
+            "root".into(),
+            true,
+        );
         ctx.apply_events(&[
             ev(flush::SPAN_EVENT_KIND_BEGIN, 1, b"main"),
             begin_under(2, b"outer", flush::SPAN_PARENT_LAST, 1),
@@ -1638,7 +1713,12 @@ mod tests {
     fn begin_with_no_recorded_parent_hangs_under_the_span_the_observer_did_not_open() {
         let _cap = DepthCap::set(0);
         let mut ctx = ProfilingContext::new();
-        ctx.reset(ProfilingMode::ProfileAll, "trace".into(), "root".into());
+        ctx.reset(
+            ProfilingMode::ProfileAll,
+            "trace".into(),
+            "root".into(),
+            true,
+        );
         let manual = ctx.push(Arc::from("manual"), vec![]);
         ctx.apply_events(&[
             ev(flush::SPAN_EVENT_KIND_BEGIN, 1, b"suspended"),
@@ -1672,7 +1752,12 @@ mod tests {
         // entry, so the bridge names `too_deep` by seq.
         let _cap = DepthCap::set(2);
         let mut ctx = ProfilingContext::new();
-        ctx.reset(ProfilingMode::ProfileAll, "trace".into(), "root".into());
+        ctx.reset(
+            ProfilingMode::ProfileAll,
+            "trace".into(),
+            "root".into(),
+            true,
+        );
         ctx.apply_events(&[
             ev(flush::SPAN_EVENT_KIND_BEGIN, 1, b"d1"),
             begin_under(2, b"d2", flush::SPAN_PARENT_LAST, 1),
@@ -1701,7 +1786,12 @@ mod tests {
         // open, and c, at the fourth level, is not recorded.
         let _cap = DepthCap::set(3);
         let mut ctx = ProfilingContext::new();
-        ctx.reset(ProfilingMode::ProfileAll, "trace".into(), "root".into());
+        ctx.reset(
+            ProfilingMode::ProfileAll,
+            "trace".into(),
+            "root".into(),
+            true,
+        );
         ctx.apply_events(&[
             ev(flush::SPAN_EVENT_KIND_BEGIN, 1, b"main"),
             begin_under(2, b"closure", flush::SPAN_PARENT_LAST, 1),
@@ -1724,16 +1814,35 @@ mod tests {
     }
 
     #[test]
+    fn reset_records_whether_the_request_was_sampled() {
+        let mut ctx = ProfilingContext::new();
+        ctx.reset(ProfilingMode::ApmOnly, "trace".into(), "root".into(), true);
+        assert!(ctx.sampled());
+        ctx.reset(ProfilingMode::ApmOnly, "trace".into(), "root".into(), false);
+        assert!(!ctx.sampled());
+    }
+
+    #[test]
     fn reset_clears_depth_dropped() {
         let _cap = DepthCap::set(1);
         let mut ctx = ProfilingContext::new();
-        ctx.reset(ProfilingMode::ProfileAll, "trace".into(), "root".into());
+        ctx.reset(
+            ProfilingMode::ProfileAll,
+            "trace".into(),
+            "root".into(),
+            true,
+        );
         ctx.apply_events(&[
             ev(flush::SPAN_EVENT_KIND_BEGIN, 1, b"d1"),
             begin_under(2, b"d2", flush::SPAN_PARENT_LAST, 1),
         ]);
         assert_eq!(ctx.depth_dropped, 1);
-        ctx.reset(ProfilingMode::ProfileAll, "trace".into(), "root".into());
+        ctx.reset(
+            ProfilingMode::ProfileAll,
+            "trace".into(),
+            "root".into(),
+            true,
+        );
         assert_eq!(ctx.finalize().depth_dropped, 0);
     }
 
@@ -1746,7 +1855,12 @@ mod tests {
         // has no `catch_unwind` above it: the process goes, not the profile.
         let _cap = DepthCap::set(0);
         let mut ctx = ProfilingContext::new();
-        ctx.reset(ProfilingMode::ProfileAll, "trace".into(), "root".into());
+        ctx.reset(
+            ProfilingMode::ProfileAll,
+            "trace".into(),
+            "root".into(),
+            true,
+        );
 
         let events: Vec<OxSpanEvent> = (1..=u64::from(u16::MAX) + 16)
             .map(|seq| begin_under(seq, b"f", flush::SPAN_PARENT_LAST, seq - 1))
@@ -1771,7 +1885,12 @@ mod tests {
         let limit = flush::OBSERVER_OPEN_FRAMES_MAX;
         let _cap = DepthCap::set(limit);
         let mut ctx = ProfilingContext::new();
-        ctx.reset(ProfilingMode::ProfileAll, "trace".into(), "root".into());
+        ctx.reset(
+            ProfilingMode::ProfileAll,
+            "trace".into(),
+            "root".into(),
+            true,
+        );
 
         // A chain that never returns: every recorded frame stays open.
         let events: Vec<OxSpanEvent> = (1..=u64::from(limit))
@@ -1812,7 +1931,12 @@ mod tests {
         let _cap = DepthCap::set(5);
         let mut ctx = ProfilingContext::new();
         assert_eq!(ctx.max_depth, 0, "a fresh context carries no cap");
-        ctx.reset(ProfilingMode::ProfileAll, "trace".into(), "root".into());
+        ctx.reset(
+            ProfilingMode::ProfileAll,
+            "trace".into(),
+            "root".into(),
+            true,
+        );
         assert_eq!(ctx.max_depth, 5);
     }
 
@@ -1823,7 +1947,12 @@ mod tests {
         // snapshotted here and drop spans this test expects.
         let _cap = DepthCap::set(0);
         let mut ctx = ProfilingContext::new();
-        ctx.reset(ProfilingMode::ProfileAll, "trace".into(), "root".into());
+        ctx.reset(
+            ProfilingMode::ProfileAll,
+            "trace".into(),
+            "root".into(),
+            true,
+        );
         let events = [ev(255, 1, b"junk")];
         ctx.apply_events(&events);
         assert_eq!(ctx.open_count(), 0);
@@ -1844,7 +1973,7 @@ mod tests {
     #[test]
     fn attach_mark_appends_event_to_current_span() {
         let mut ctx = ProfilingContext::new();
-        ctx.reset(ProfilingMode::ProfileAll, "t".into(), "r".into());
+        ctx.reset(ProfilingMode::ProfileAll, "t".into(), "r".into(), true);
         let id = ctx.push("outer".into(), vec![]);
         ctx.attach_mark_on_current(
             "checkpoint".into(),
@@ -1863,7 +1992,7 @@ mod tests {
     #[test]
     fn attach_mark_with_no_open_span_is_noop() {
         let mut ctx = ProfilingContext::new();
-        ctx.reset(ProfilingMode::ProfileAll, "t".into(), "r".into());
+        ctx.reset(ProfilingMode::ProfileAll, "t".into(), "r".into(), true);
         ctx.attach_mark_on_current("orphan".into(), vec![]);
         assert_eq!(ctx.open_count(), 0);
         assert_eq!(ctx.finished_count(), 0);
@@ -1872,7 +2001,7 @@ mod tests {
     #[test]
     fn attach_metric_appends_metric_dotted_attribute() {
         let mut ctx = ProfilingContext::new();
-        ctx.reset(ProfilingMode::ProfileAll, "t".into(), "r".into());
+        ctx.reset(ProfilingMode::ProfileAll, "t".into(), "r".into(), true);
         let id = ctx.push("op".into(), vec![]);
         ctx.attach_metric_on_current("rows", 1234.0);
         ctx.attach_metric_on_current("price", 9.99);
@@ -1890,7 +2019,7 @@ mod tests {
     #[test]
     fn attach_metric_with_no_open_span_is_noop() {
         let mut ctx = ProfilingContext::new();
-        ctx.reset(ProfilingMode::ProfileAll, "t".into(), "r".into());
+        ctx.reset(ProfilingMode::ProfileAll, "t".into(), "r".into(), true);
         ctx.attach_metric_on_current("orphan", 1.0);
         assert_eq!(ctx.open_count(), 0);
         assert_eq!(ctx.finished_count(), 0);
@@ -1901,7 +2030,7 @@ mod tests {
         // An APM-only request has spans of its own, and a mark or metric meant
         // for a profile must not land on them.
         let mut ctx = ProfilingContext::new();
-        ctx.reset(ProfilingMode::ApmOnly, "t".into(), "r".into());
+        ctx.reset(ProfilingMode::ApmOnly, "t".into(), "r".into(), true);
         let id = ctx.push("apm-span".into(), vec![]);
         ctx.attach_mark_on_current("checkpoint".into(), vec![]);
         ctx.attach_metric_on_current("rows", 1.0);
@@ -1918,7 +2047,7 @@ mod tests {
         // as Unix time by every exporter, APM included.
         let _cap = DepthCap::set(0);
         let mut ctx = ProfilingContext::new();
-        ctx.reset(ProfilingMode::ProfileAll, "t".into(), "r".into());
+        ctx.reset(ProfilingMode::ProfileAll, "t".into(), "r".into(), true);
         let t0 = monotonic_ns();
         let mut begin = ev(flush::SPAN_EVENT_KIND_BEGIN, 1, b"f");
         begin.ts_ns = t0;
@@ -1940,7 +2069,7 @@ mod tests {
     fn force_closed_observer_span_lasts_until_finalize() {
         let _cap = DepthCap::set(0);
         let mut ctx = ProfilingContext::new();
-        ctx.reset(ProfilingMode::ProfileAll, "t".into(), "r".into());
+        ctx.reset(ProfilingMode::ProfileAll, "t".into(), "r".into(), true);
         let mut begin = ev(flush::SPAN_EVENT_KIND_BEGIN, 1, b"never-returns");
         begin.ts_ns = monotonic_ns();
         ctx.apply_events(&[begin]);
@@ -1962,7 +2091,7 @@ mod tests {
         // observer's scale, not jump to the new wall time.
         let _cap = DepthCap::set(0);
         let mut ctx = ProfilingContext::new();
-        ctx.reset(ProfilingMode::ProfileAll, "t".into(), "r".into());
+        ctx.reset(ProfilingMode::ProfileAll, "t".into(), "r".into(), true);
         ctx.clock_offset_ns = 0;
         let t0 = monotonic_ns();
         let mut begin = ev(flush::SPAN_EVENT_KIND_BEGIN, 1, b"observed");
@@ -1989,7 +2118,7 @@ mod tests {
     #[test]
     fn push_with_metrics_carries_cpu_and_mem_through_pop() {
         let mut ctx = ProfilingContext::new();
-        ctx.reset(ProfilingMode::ProfileAll, "t".into(), "r".into());
+        ctx.reset(ProfilingMode::ProfileAll, "t".into(), "r".into(), true);
         let id = ctx.push_with_metrics("op".into(), vec![], 100, 1000, 50_000, 75_000);
         ctx.pop_with_metrics(id, 300, 1500, 60_000, 80_000);
         let tree = ctx.finalize();
@@ -2009,7 +2138,7 @@ mod tests {
         // Result span reports zeros — the honest "no measurement"
         // signal that exporters can detect and skip.
         let mut ctx = ProfilingContext::new();
-        ctx.reset(ProfilingMode::ApmOnly, "t".into(), "r".into());
+        ctx.reset(ProfilingMode::ApmOnly, "t".into(), "r".into(), true);
         let id = ctx.push("trace".into(), vec![]);
         ctx.pop(id);
         let tree = ctx.finalize();
@@ -2026,7 +2155,7 @@ mod tests {
         // on virtualised platforms). saturating_sub keeps cpu_ns at 0
         // instead of underflowing to ~u64::MAX.
         let mut ctx = ProfilingContext::new();
-        ctx.reset(ProfilingMode::ProfileAll, "t".into(), "r".into());
+        ctx.reset(ProfilingMode::ProfileAll, "t".into(), "r".into(), true);
         let id = ctx.push_with_metrics("regress".into(), vec![], 100, 5000, 0, 0);
         ctx.pop_with_metrics(id, 200, 1000, 0, 0);
         let tree = ctx.finalize();
@@ -2040,7 +2169,7 @@ mod tests {
         // snapshotted here and drop spans this test expects.
         let _cap = DepthCap::set(0);
         let mut ctx = ProfilingContext::new();
-        ctx.reset(ProfilingMode::ProfileAll, "t".into(), "r".into());
+        ctx.reset(ProfilingMode::ProfileAll, "t".into(), "r".into(), true);
 
         let begin = OxSpanEvent {
             kind: flush::SPAN_EVENT_KIND_BEGIN,
@@ -2085,7 +2214,12 @@ mod tests {
     fn take_profiling_context_moves_the_request_off_the_thread() {
         PROFILING_CONTEXT.with(|cell| {
             let mut ctx = cell.borrow_mut();
-            ctx.reset(ProfilingMode::ProfileAll, "trace-o".into(), "root-o".into());
+            ctx.reset(
+                ProfilingMode::ProfileAll,
+                "trace-o".into(),
+                "root-o".into(),
+                true,
+            );
             let done = ctx.push("done".into(), vec![]);
             ctx.pop(done).unwrap();
             ctx.push("still-open".into(), vec![]);
@@ -2127,7 +2261,7 @@ mod tests {
         // matching resume, and every parked fiber holds one of its own.
         PROFILING_CONTEXT.with(|cell| {
             let mut ctx = cell.borrow_mut();
-            ctx.reset(ProfilingMode::ApmOnly, "t".into(), "r".into());
+            ctx.reset(ProfilingMode::ApmOnly, "t".into(), "r".into(), true);
             let id = ctx.push("s".into(), vec![]);
             ctx.pop(id).unwrap();
         });
@@ -2155,7 +2289,7 @@ mod tests {
         // off still owns whatever it recorded before that.
         PROFILING_CONTEXT.with(|cell| {
             let mut ctx = cell.borrow_mut();
-            ctx.reset(ProfilingMode::ApmOnly, "t".into(), "r".into());
+            ctx.reset(ProfilingMode::ApmOnly, "t".into(), "r".into(), true);
             let id = ctx.push("recorded".into(), vec![]);
             ctx.pop(id).unwrap();
             ctx.mode = ProfilingMode::Off;
@@ -2169,7 +2303,7 @@ mod tests {
     fn take_profiling_context_parks_an_off_context_that_still_has_frames_open() {
         PROFILING_CONTEXT.with(|cell| {
             let mut ctx = cell.borrow_mut();
-            ctx.reset(ProfilingMode::ApmOnly, "t".into(), "r".into());
+            ctx.reset(ProfilingMode::ApmOnly, "t".into(), "r".into(), true);
             ctx.push("open".into(), vec![]);
             ctx.mode = ProfilingMode::Off;
         });
@@ -2185,7 +2319,7 @@ mod tests {
         // first span would come back recording nothing.
         PROFILING_CONTEXT.with(|cell| {
             let mut ctx = cell.borrow_mut();
-            ctx.reset(ProfilingMode::ProfileAll, "t".into(), "r".into());
+            ctx.reset(ProfilingMode::ProfileAll, "t".into(), "r".into(), true);
         });
 
         let parked = take_profiling_context().expect("a mode parks with or without spans");
@@ -2213,7 +2347,12 @@ mod tests {
         // go on recording into that one.
         PROFILING_CONTEXT.with(|cell| {
             let mut ctx = cell.borrow_mut();
-            ctx.reset(ProfilingMode::ProfileAll, "neighbour".into(), "root".into());
+            ctx.reset(
+                ProfilingMode::ProfileAll,
+                "neighbour".into(),
+                "root".into(),
+                true,
+            );
             ctx.push("neighbour-open".into(), vec![]);
         });
 

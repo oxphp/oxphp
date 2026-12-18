@@ -69,7 +69,8 @@ pub fn register_functions(
                 if ctx.mode != ProfilingMode::ProfileAll {
                     let trace_id = ctx.trace_id().into();
                     let root = ctx.root_span_id().into();
-                    ctx.reset(ProfilingMode::ProfileAll, trace_id, root);
+                    let sampled = ctx.sampled();
+                    ctx.reset(ProfilingMode::ProfileAll, trace_id, root, sampled);
                 }
             });
             Ok(())

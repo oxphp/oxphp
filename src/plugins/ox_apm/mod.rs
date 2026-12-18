@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::UNIX_EPOCH;
 
-use opentelemetry::trace::{SpanId, SpanKind, Status, TraceFlags, TraceId};
+use opentelemetry::trace::{SpanId, SpanKind, Status, TraceId};
 use opentelemetry::{InstrumentationScope, KeyValue};
 
 use crate::decorator::types::{
@@ -26,11 +26,12 @@ use crate::plugin::{
 };
 
 use crate::profiling::{now_ns, CompletedSpanTree, SpanEvent, SpanEventKind, PROFILING_CONTEXT};
+use crate::trace_context::{flags_sampled, metadata as keys};
 
 // The per-attribute truncation helper is owned by the OTel plugin (which this
 // plugin depends on) so both the root-span and child-span exception-event paths
 // share one implementation and cannot drift apart.
-use crate::plugins::ox_otel::spans::{EndedSpan, Sampling, SpanPipeline};
+use crate::plugins::ox_otel::spans::{EndedSpan, SpanPipeline};
 use crate::plugins::ox_otel::{strip_nul, truncate_attr};
 
 thread_local! {
@@ -386,6 +387,16 @@ impl PluginCompleteHandler for ApmCompleteHandler {
         }
 
         // ── Export child spans off the hot path via tokio::spawn ──
+        // Only for a request the sampler kept when its context was created:
+        // the root of the others is not exported, so their children would
+        // arrive as orphans.
+        if !view
+            .metadata(keys::TRACE_FLAGS)
+            .and_then(flags_sampled)
+            .unwrap_or(false)
+        {
+            return;
+        }
         let tree = match view.span_tree() {
             Some(CompletedSpanTree::Ready(t)) if t.is_empty() => return,
             Some(tree) => tree,
@@ -397,6 +408,8 @@ impl PluginCompleteHandler for ApmCompleteHandler {
 
         let spans = self.spans.clone();
         let request_id = view.request_id.to_string();
+        let trace_state =
+            crate::plugins::ox_otel::spans::trace_state(view.metadata(keys::TRACESTATE));
 
         tokio::spawn(async move {
             // A response sent before its script ended: its spans are known
@@ -451,26 +464,20 @@ impl PluginCompleteHandler for ApmCompleteHandler {
                 let events: Vec<opentelemetry::trace::Event> =
                     span.events.iter().map(map_span_event).collect();
 
-                let sampling = match parent_span_id {
-                    Some(parent_span_id) => Sampling::Remote {
-                        parent_span_id,
-                        flags: TraceFlags::SAMPLED,
-                    },
-                    None => Sampling::Sampled,
-                };
                 spans.end(
                     &scope,
                     EndedSpan {
                         name: span.name.to_string().into(),
                         trace_id,
                         span_id,
+                        parent_span_id,
+                        trace_state: trace_state.clone(),
                         kind: SpanKind::Internal,
                         start_time,
                         end_time,
                         attributes,
                         events,
                         status,
-                        sampling,
                     },
                 );
                 exported += 1;
@@ -684,6 +691,7 @@ mod tests {
                 crate::profiling::ProfilingMode::ApmOnly,
                 "t".into(),
                 "r".into(),
+                true,
             )
         });
         let trace = TraceDecorator;
@@ -722,6 +730,7 @@ mod tests {
                     crate::profiling::ProfilingMode::ApmOnly,
                     "t".into(),
                     "r".into(),
+                    true,
                 )
             })
         };
@@ -898,7 +907,7 @@ mod tests {
             let mut php_enums = Vec::new();
             let mut php_attributes = Vec::new();
             let mut php_functions = Vec::new();
-            let mut core_flags = HashMap::new();
+            let mut trace_sampler = None;
             let mut php_thread_handlers = Vec::new();
 
             let mut ctx = PluginContext::new(
@@ -917,7 +926,7 @@ mod tests {
                 &mut php_enums,
                 &mut php_attributes,
                 &mut php_functions,
-                &mut core_flags,
+                &mut trace_sampler,
                 &mut php_thread_handlers,
             );
             plugin.init(&mut ctx).unwrap();
@@ -1118,11 +1127,10 @@ mod tests {
         handler.handle(&view); // should not panic even without a span pipeline
     }
 
-    /// A child span is sampled through its parent, which is sampled by the
-    /// time its children are built, and one without a parent is exported
-    /// without asking the sampler.
+    /// The child spans of a request its trace flags mark unsampled are not
+    /// exported: their root is not either, so they would arrive as orphans.
     #[test]
-    fn child_spans_are_sampled_through_their_parent_or_kept_without_one() {
+    fn a_request_that_was_not_sampled_exports_no_child_spans() {
         use crate::profiling::{FinishedSpan, ProfilingMode, SpanTree};
 
         let span = |span_id: &str, parent_span_id: &str| FinishedSpan {
@@ -1155,13 +1163,101 @@ mod tests {
             depth_dropped: 0,
         });
         let captured = crate::plugins::ox_otel::spans::testing::Captured::default();
-        // Would drop every span it is asked about without a sampled parent.
-        let sampler = opentelemetry_sdk::trace::Sampler::ParentBased(Box::new(
-            opentelemetry_sdk::trace::Sampler::AlwaysOff,
-        ));
         let handler = ApmCompleteHandler {
-            spans: Arc::new(OnceLock::from(captured.pipeline(sampler))),
+            spans: Arc::new(OnceLock::from(captured.pipeline())),
         };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = rt.enter();
+        // Flags that say not sampled, and none at all: a request nobody
+        // decided on is not exported either.
+        for flags in [Some("00"), None] {
+            let mut metadata: Vec<crate::events::MetadataEntry> = vec![
+                ("trace_id".into(), "aaaaaaaaaaaaaaaabbbbbbbbbbbbbbbb".into()),
+                ("span_id".into(), "2222222222222222".into()),
+            ];
+            if let Some(flags) = flags {
+                metadata.push(("trace_flags".into(), flags.into()));
+            }
+            let view = PluginCompleteView::new(
+                "req-1",
+                "GET",
+                "/test",
+                200,
+                std::time::Duration::from_millis(10),
+                "127.0.0.1:8080".parse().unwrap(),
+                0,
+                0,
+                &metadata,
+                &[],
+                Some(&tree),
+                None,
+                None,
+                None,
+                None,
+            );
+            handler.handle(&view);
+            // On this runtime a task the handler spawned runs while the loop
+            // yields, and exporting takes it no await of its own.
+            rt.block_on(async {
+                for _ in 0..20 {
+                    tokio::task::yield_now().await;
+                }
+            });
+
+            let spans = captured.spans.lock().unwrap().clone();
+            assert!(spans.is_empty(), "flags {flags:?}: {spans:?}");
+        }
+    }
+
+    /// The child spans of a request the sampler kept are exported with their
+    /// parent, built in this process, and with the request's incoming
+    /// tracestate.
+    #[test]
+    fn child_spans_of_a_sampled_request_keep_their_parent_and_tracestate() {
+        use crate::profiling::{FinishedSpan, ProfilingMode, SpanTree};
+
+        let span = |span_id: &str, parent_span_id: &str| FinishedSpan {
+            local_id: 1,
+            trace_id: "aaaaaaaaaaaaaaaabbbbbbbbbbbbbbbb".into(),
+            span_id: span_id.into(),
+            parent_span_id: parent_span_id.into(),
+            name: "test.span".into(),
+            start_ns: 1700000000000000,
+            end_ns: 1700000000000500,
+            cpu_ns: 0,
+            mem_enter: 0,
+            mem_exit: 0,
+            mem_peak: 0,
+            attributes: vec![],
+            events: vec![],
+            status_code: 0,
+            status_message: None,
+            leaked: false,
+        };
+        let tree = Arc::new(SpanTree {
+            finished: vec![
+                span("1111111111111111", "2222222222222222"),
+                span("3333333333333333", ""),
+            ],
+            trace_id: "aaaaaaaaaaaaaaaabbbbbbbbbbbbbbbb".into(),
+            root_span_id: "2222222222222222".into(),
+            mode: ProfilingMode::ApmOnly,
+            truncated: false,
+            depth_dropped: 0,
+        });
+        let captured = crate::plugins::ox_otel::spans::testing::Captured::default();
+        let handler = ApmCompleteHandler {
+            spans: Arc::new(OnceLock::from(captured.pipeline())),
+        };
+        let metadata: Vec<crate::events::MetadataEntry> = vec![
+            ("trace_id".into(), "aaaaaaaaaaaaaaaabbbbbbbbbbbbbbbb".into()),
+            ("span_id".into(), "2222222222222222".into()),
+            ("trace_flags".into(), "01".into()),
+            ("tracestate".into(), "a=1,b=2".into()),
+        ];
         let view = PluginCompleteView::new(
             "req-1",
             "GET",
@@ -1171,7 +1267,7 @@ mod tests {
             "127.0.0.1:8080".parse().unwrap(),
             0,
             0,
-            &[],
+            &metadata,
             &[],
             Some(&tree),
             None,
@@ -1202,6 +1298,7 @@ mod tests {
             assert!(span.span_context.is_sampled());
             assert_eq!(span.instrumentation_scope.name(), "oxphp-apm");
             assert_eq!(span.span_kind, SpanKind::Internal);
+            assert_eq!(span.span_context.trace_state().header(), "a=1,b=2");
         }
         assert_eq!(
             spans[0].parent_span_id,
@@ -1323,6 +1420,7 @@ mod tests {
                 crate::profiling::ProfilingMode::ApmOnly,
                 "trace-1".into(),
                 "root-1".into(),
+                true,
             )
         });
 
@@ -1357,6 +1455,7 @@ mod tests {
                 crate::profiling::ProfilingMode::ApmOnly,
                 "trace-2".into(),
                 "root-2".into(),
+                true,
             )
         });
 
@@ -1405,6 +1504,7 @@ mod tests {
                 crate::profiling::ProfilingMode::ApmOnly,
                 "trace-3".into(),
                 "root-3".into(),
+                true,
             )
         });
 
@@ -1458,6 +1558,7 @@ mod tests {
                 crate::profiling::ProfilingMode::ApmOnly,
                 "trace-x".into(),
                 "root-x".into(),
+                true,
             )
         });
         let id = PROFILING_CONTEXT.with(|s| s.borrow_mut().push(Arc::from("f"), vec![]));
@@ -1493,6 +1594,7 @@ mod tests {
                 crate::profiling::ProfilingMode::ApmOnly,
                 "trace-y".into(),
                 "root-y".into(),
+                true,
             )
         });
         let id = PROFILING_CONTEXT.with(|s| s.borrow_mut().push(Arc::from("g"), vec![]));
@@ -1513,6 +1615,7 @@ mod tests {
                 crate::profiling::ProfilingMode::ApmOnly,
                 "trace-w".into(),
                 "root-w".into(),
+                true,
             )
         });
         let id = PROFILING_CONTEXT.with(|s| s.borrow_mut().push(Arc::from("i"), vec![]));
@@ -1536,6 +1639,7 @@ mod tests {
                 crate::profiling::ProfilingMode::ApmOnly,
                 "trace-z".into(),
                 "root-z".into(),
+                true,
             )
         });
         let id = PROFILING_CONTEXT.with(|s| s.borrow_mut().push(Arc::from("h"), vec![]));
