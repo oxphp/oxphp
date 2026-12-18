@@ -172,7 +172,7 @@ impl OtelPlugin {
         timeout: Duration,
         headers: &[(String, String)],
     ) -> Result<opentelemetry_otlp::SpanExporter, PluginError> {
-        let client = export::LoggingHttpClient::new(timeout)
+        let client = export::LoggingHttpClient::new(timeout, Self::endpoint_uses_tls(url))
             .map_err(|e| PluginError::Config(format!("OTLP HTTP exporter: {e}")))?;
         // The protocol is set because the builder otherwise reads the
         // protocol variables again: it takes neither `http/json` nor a value
