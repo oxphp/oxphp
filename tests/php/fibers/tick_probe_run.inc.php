@@ -9,6 +9,6 @@ declare(ticks=1);
 if (!function_exists('oxphp_tick_probe_run')) {
     function oxphp_tick_probe_run(): void
     {
-        $ticks = 1;
+        getmypid(); // a call, since PHP 8.6 runs no tick after an assignment
     }
 }

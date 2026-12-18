@@ -4,7 +4,8 @@ declare(strict_types=1);
 
 // A declare(ticks) function that counts its calls and, once armed, fatals in the
 // next. Pulled in with require_once, so in worker mode it outlives a single
-// request and all that read it read the same one.
+// request and all that read it read the same one. Arm it before registering it: that
+// call is a statement PHP runs a tick after, and an assignment is not one on PHP 8.6.
 //
 // Declared conditionally for the reason fixture_closure_fatal.php gives.
 

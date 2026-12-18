@@ -50,8 +50,8 @@ $handler = new class () implements SessionHandlerInterface {
     public function close(): bool
     {
         if ($this->fatal) {
-            register_tick_function([OxphpTickProbe::class, 'tick']);
             OxphpTickProbe::$armed = true;
+            register_tick_function([OxphpTickProbe::class, 'tick']);
             oxphp_tick_probe_run();
         }
 

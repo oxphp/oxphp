@@ -48,8 +48,8 @@ session_set_save_handler(new class implements SessionHandlerInterface {
 
     public function write(string $id, string $data): bool
     {
-        register_tick_function([OxphpTickProbe::class, 'tick']);
         OxphpTickProbe::$armed = true;
+        register_tick_function([OxphpTickProbe::class, 'tick']);
 
         return true;
     }

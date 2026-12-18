@@ -59,8 +59,8 @@ $handler = new class ((string) ($_GET['in'] ?? 'tick')) implements SessionHandle
         if ($this->in === 'serialize') {
             serialize(new OxphpSerializeFatal());
         }
-        register_tick_function([OxphpTickProbe::class, 'tick']);
         OxphpTickProbe::$armed = true;
+        register_tick_function([OxphpTickProbe::class, 'tick']);
 
         return true;
     }
