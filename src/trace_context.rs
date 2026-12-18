@@ -152,11 +152,18 @@ impl TraceContext {
         };
 
         // Only attach tracestate if we have a valid traceparent.
-        if let Some(ts) = headers.get("tracestate").and_then(|v| v.to_str().ok()) {
+        if let Some(ts) = combined_tracestate(headers) {
             ctx.tracestate = Some(truncate_tracestate(ts));
         }
 
         ctx
+    }
+
+    /// Set the sampled flag (bit 0) of this hop's trace flags, which the
+    /// `traceparent` this context hands on carries.
+    pub fn set_sampled(&mut self, sampled: bool) {
+        self.trace_flags = (self.trace_flags & !0x01) | u8::from(sampled);
+        self.traceparent_cache = build_traceparent(&self.trace_id, &self.span_id, self.trace_flags);
     }
 
     // ── Accessors ────────────────────────────────────────────────────
@@ -213,7 +220,74 @@ impl TraceContext {
     }
 }
 
+/// Decides whether a request is sampled, once, when its trace context is
+/// created. The decision becomes the context's sampled flag, so the
+/// `traceparent` handed to PHP, to the response and to downstream services
+/// says what was decided.
+pub trait HeadSampler: Send + Sync {
+    /// `ctx` has not been decided yet: its flags are the incoming parent's
+    /// when a valid `traceparent` came in.
+    fn sampled(&self, ctx: &TraceContext) -> bool;
+}
+
+/// Keys of the request metadata entries the trace context handler writes,
+/// with trace context on.
+pub mod metadata {
+    /// The `traceparent` this hop hands on, sampled flag included.
+    pub const TRACEPARENT: &str = "traceparent";
+    pub const TRACE_ID: &str = "trace_id";
+    /// This hop's span ID.
+    pub const SPAN_ID: &str = "span_id";
+    /// The incoming parent's span ID; empty for a new trace.
+    pub const PARENT_SPAN_ID: &str = "parent_span_id";
+    /// This hop's trace flags as two hex digits.
+    pub const TRACE_FLAGS: &str = "trace_flags";
+    /// Present only when a `tracestate` came in with a valid `traceparent`.
+    pub const TRACESTATE: &str = "tracestate";
+}
+
+/// Whether trace flags written as two hex digits, as under
+/// [`metadata::TRACE_FLAGS`] or at the end of a `traceparent`, have the
+/// sampled bit set. `None` when they are not two hex digits.
+pub fn flags_sampled(flags: &str) -> Option<bool> {
+    match flags.as_bytes() {
+        [hi, lo] => parse_hex_byte(*hi, *lo).map(|flags| flags & 0x01 != 0),
+        _ => None,
+    }
+}
+
+/// Whether the flags at the end of a `traceparent` the server built have the
+/// sampled bit set; false for an empty one, as with trace context off.
+pub fn traceparent_sampled(traceparent: &str) -> bool {
+    traceparent
+        .rsplit('-')
+        .next()
+        .and_then(flags_sampled)
+        .unwrap_or(false)
+}
+
 // ── Helper Functions ─────────────────────────────────────────────────
+
+/// Every `tracestate` field line combined into one list, in the order they
+/// arrived (W3C Trace Context §3.3.1.1). `None` when none came in, or when
+/// one is not text: the others alone are not the list that was sent.
+fn combined_tracestate(headers: &HeaderMap) -> Option<String> {
+    let mut combined: Option<String> = None;
+    for line in headers.get_all("tracestate") {
+        let line = line.to_str().ok()?.trim();
+        if line.is_empty() {
+            continue;
+        }
+        match &mut combined {
+            Some(list) => {
+                list.push(',');
+                list.push_str(line);
+            }
+            None => combined = Some(line.to_string()),
+        }
+    }
+    combined
+}
 
 /// Generate a 128-bit random trace ID as 32 lowercase hex chars.
 fn generate_trace_id() -> [u8; 32] {
@@ -297,34 +371,30 @@ fn hex_digit_value(c: u8) -> Option<u8> {
 /// Per W3C:
 /// - First remove entries > 128 chars.
 /// - Then truncate whole entries from the right until <= 512 chars.
-fn truncate_tracestate(ts: &str) -> String {
+///
+/// Dropping entries from the right until the rest fits keeps the longest
+/// prefix that fits, so this stops at the first entry that does not: one pass,
+/// however many entries the header carries.
+fn truncate_tracestate(ts: String) -> String {
     if ts.len() <= 512 {
-        return ts.to_string();
+        return ts;
     }
 
-    // Split into entries (comma-separated), trim whitespace.
-    let entries: Vec<&str> = ts.split(',').map(|e| e.trim()).collect();
-
-    // First pass: remove entries > 128 chars.
-    let mut filtered: Vec<&str> = entries.into_iter().filter(|e| e.len() <= 128).collect();
-
-    // Second pass: remove entries from the right until total fits.
-    loop {
-        let total: usize = if filtered.is_empty() {
-            0
-        } else {
-            // Each entry plus comma separator (n-1 commas).
-            filtered.iter().map(|e| e.len()).sum::<usize>() + filtered.len() - 1
-        };
-
-        if total <= 512 || filtered.is_empty() {
+    let mut kept = String::with_capacity(512);
+    // Every entry before the first that does not fit is kept, so the index
+    // counts the kept ones.
+    let fitting = ts.split(',').map(str::trim).filter(|e| e.len() <= 128);
+    for (index, entry) in fitting.enumerate() {
+        let comma = usize::from(index > 0);
+        if kept.len() + comma + entry.len() > 512 {
             break;
         }
-
-        filtered.pop();
+        if comma == 1 {
+            kept.push(',');
+        }
+        kept.push_str(entry);
     }
-
-    filtered.join(",")
+    kept
 }
 
 // ── Tests ────────────────────────────────────────────────────────────
@@ -504,6 +574,75 @@ mod tests {
         assert_eq!(ctx.tracestate(), Some("vendor1=value1,vendor2=value2"));
     }
 
+    /// W3C Trace Context §3.3.1.1: several `tracestate` header fields are
+    /// combined into one, in the order they arrived.
+    #[test]
+    fn tracestate_on_several_lines_is_one_list_in_their_order() {
+        let mut headers = HeaderMap::new();
+        headers.insert("traceparent", HeaderValue::from_static(VALID_TRACEPARENT));
+        headers.append("tracestate", HeaderValue::from_static("a=1"));
+        headers.append("tracestate", HeaderValue::from_static(""));
+        headers.append("tracestate", HeaderValue::from_static("b=2,c=3"));
+        let ctx = TraceContext::from_headers(&headers);
+        assert_eq!(ctx.tracestate(), Some("a=1,b=2,c=3"));
+    }
+
+    /// A line that is not text cannot be combined, and passing the others on
+    /// alone would pass on a list that is not the one that arrived.
+    #[test]
+    fn a_tracestate_line_that_is_not_text_drops_the_whole_list() {
+        let mut headers = HeaderMap::new();
+        headers.insert("traceparent", HeaderValue::from_static(VALID_TRACEPARENT));
+        headers.append("tracestate", HeaderValue::from_static("a=1"));
+        headers.append("tracestate", HeaderValue::from_bytes(b"b=\xff").unwrap());
+        let ctx = TraceContext::from_headers(&headers);
+        assert_eq!(ctx.tracestate(), None);
+    }
+
+    #[test]
+    fn setting_the_sampled_flag_changes_the_traceparent_handed_on() {
+        let mut ctx = TraceContext::parse(VALID_TRACEPARENT).unwrap();
+        let span_id = ctx.span_id().to_string();
+
+        ctx.set_sampled(false);
+        assert!(!ctx.sampled());
+        assert_eq!(ctx.trace_flags_hex(), "00");
+        assert_eq!(
+            ctx.traceparent(),
+            format!("00-4bf92f3577b34da6a3ce929d0e0e4736-{span_id}-00")
+        );
+
+        ctx.set_sampled(true);
+        assert!(ctx.sampled());
+        assert_eq!(
+            ctx.traceparent(),
+            format!("00-4bf92f3577b34da6a3ce929d0e0e4736-{span_id}-01")
+        );
+    }
+
+    #[test]
+    fn flags_sampled_reads_bit_zero_of_two_hex_digits() {
+        assert_eq!(flags_sampled("01"), Some(true));
+        assert_eq!(flags_sampled("03"), Some(true));
+        assert_eq!(flags_sampled("00"), Some(false));
+        assert_eq!(flags_sampled("02"), Some(false));
+        assert_eq!(flags_sampled("1"), None);
+        assert_eq!(flags_sampled("0g"), None);
+        assert_eq!(flags_sampled(""), None);
+    }
+
+    #[test]
+    fn traceparent_sampled_reads_the_flags_at_its_end() {
+        assert!(traceparent_sampled(VALID_TRACEPARENT));
+        assert!(!traceparent_sampled(
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"
+        ));
+        assert!(!traceparent_sampled(""));
+        assert!(!traceparent_sampled(
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-1"
+        ));
+    }
+
     #[test]
     fn test_from_headers_tracestate_without_traceparent_discarded() {
         let mut headers = HeaderMap::new();
@@ -535,7 +674,7 @@ mod tests {
         let ts = format!("{},{}", long_entry, entries.join(","));
         assert!(ts.len() > 512);
 
-        let result = truncate_tracestate(&ts);
+        let result = truncate_tracestate(ts);
         assert!(result.len() <= 512);
     }
 
@@ -547,10 +686,74 @@ mod tests {
         let ts = format!("{},{}", long_entry, short_entries.join(","));
 
         if ts.len() > 512 {
-            let result = truncate_tracestate(&ts);
+            let result = truncate_tracestate(ts);
             // The long entry should not be in the result.
             assert!(!result.contains("long="));
         }
+    }
+
+    /// The rule the one-pass truncation must agree with, as its doc states it:
+    /// drop entries over 128 chars, then drop entries from the right until
+    /// the rest fits.
+    fn truncate_by_popping(ts: &str) -> String {
+        if ts.len() <= 512 {
+            return ts.to_owned();
+        }
+        let mut kept: Vec<&str> = ts
+            .split(',')
+            .map(str::trim)
+            .filter(|e| e.len() <= 128)
+            .collect();
+        while !kept.is_empty() && kept.iter().map(|e| e.len()).sum::<usize>() + kept.len() - 1 > 512
+        {
+            kept.pop();
+        }
+        kept.join(",")
+    }
+
+    /// One `tracestate` list member, sized around the limits: empty, short,
+    /// either side of 128 chars and over 512, with whitespace around it.
+    fn tracestate_member() -> impl proptest::strategy::Strategy<Value = String> {
+        use proptest::prelude::*;
+        (
+            prop_oneof![Just(0usize), 1usize..20, 120usize..=136, 300usize..=520],
+            prop_oneof![Just(""), Just(" "), Just("\t ")],
+            prop_oneof![Just(""), Just(" ")],
+        )
+            .prop_map(|(len, before, after)| {
+                let member = match len {
+                    0 => String::new(),
+                    1 => "k".to_owned(),
+                    n => format!("k={}", "v".repeat(n - 2)),
+                };
+                format!("{before}{member}{after}")
+            })
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_truncation_keeps_what_dropping_from_the_right_keeps(
+            members in proptest::collection::vec(tracestate_member(), 0..80),
+        ) {
+            let ts = members.join(",");
+            proptest::prop_assert_eq!(truncate_tracestate(ts.clone()), truncate_by_popping(&ts));
+        }
+    }
+
+    /// A value that fits is kept as it came, a member over 128 chars included.
+    #[test]
+    fn a_tracestate_of_exactly_512_chars_is_kept_whole() {
+        let ts = format!("long={},b=1", "x".repeat(503));
+        assert_eq!(ts.len(), 512);
+        assert_eq!(truncate_tracestate(ts.clone()), ts);
+    }
+
+    /// A list of a few hundred thousand empty members, as one HTTP/1 header
+    /// line can carry, is cut to the first 513 in one pass.
+    #[test]
+    fn a_tracestate_of_400k_empty_members_keeps_the_first_513() {
+        let result = truncate_tracestate(",".repeat(400_000));
+        assert_eq!(result, ",".repeat(512));
     }
 
     #[test]

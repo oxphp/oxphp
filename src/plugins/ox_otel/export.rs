@@ -444,7 +444,7 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     use super::super::settings::ExportSettings;
-    use super::super::spans::{EndedSpan, Sampling, SpanPipeline};
+    use super::super::spans::{EndedSpan, SpanPipeline};
     use super::super::OtelPlugin;
     use crate::config::test_env::with_env;
     use crate::plugin::PluginError;
@@ -1140,13 +1140,14 @@ mod tests {
                 name: name.into(),
                 trace_id: TraceId::from(1),
                 span_id: SpanId::from(1),
+                parent_span_id: None,
+                trace_state: Default::default(),
                 kind: SpanKind::Internal,
                 start_time: now,
                 end_time: now,
                 attributes,
                 events: Vec::new(),
                 status: Status::Unset,
-                sampling: Sampling::Root,
             },
         );
     }

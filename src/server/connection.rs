@@ -19,6 +19,7 @@ use crate::server::response::static_file;
 use crate::server::routing::RouteResult;
 use crate::server::write_progress::WriteProgress;
 use crate::server::Server;
+use crate::trace_context::metadata as trace_keys;
 use crate::types::{full_body, ResponseBody, ScriptRequest};
 
 /// Maximum request body size for POST/PUT/PATCH (10 MB).
@@ -1052,9 +1053,10 @@ async fn dispatch_request(
                 document_root: server.route_config.document_root_arc(),
                 path_policy: server.route_config.path_policy(),
                 cancel_state,
-                trace_id: metadata_shared(metadata, "trace_id"),
-                span_id: metadata_shared(metadata, "span_id"),
-                parent_span_id: metadata_shared(metadata, "parent_span_id"),
+                trace_id: metadata_shared(metadata, trace_keys::TRACE_ID),
+                span_id: metadata_shared(metadata, trace_keys::SPAN_ID),
+                parent_span_id: metadata_shared(metadata, trace_keys::PARENT_SPAN_ID),
+                traceparent: metadata_shared(metadata, trace_keys::TRACEPARENT),
                 is_tls: server.is_tls(),
                 version: parts.version,
                 path_info,

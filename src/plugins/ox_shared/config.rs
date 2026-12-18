@@ -176,7 +176,7 @@ mod tests {
         php_enums: &'a mut Vec<crate::plugin::builders::definitions::PhpEnumDef>,
         php_attributes: &'a mut Vec<crate::plugin::builders::definitions::PhpAttributeDef>,
         php_functions: &'a mut Vec<crate::plugin::builders::definitions::PhpFunctionDef>,
-        core_flags: &'a mut std::collections::HashMap<String, String>,
+        trace_sampler: &'a mut Option<std::sync::Arc<dyn crate::trace_context::HeadSampler>>,
         php_thread_handlers: &'a mut Vec<
             Box<dyn crate::plugin::php_thread::PluginPhpThreadHandler>,
         >,
@@ -197,7 +197,7 @@ mod tests {
             php_enums,
             php_attributes,
             php_functions,
-            core_flags,
+            trace_sampler,
             php_thread_handlers,
         )
     }
@@ -217,7 +217,7 @@ mod tests {
             let mut php_enums = Vec::new();
             let mut php_attributes = Vec::new();
             let mut php_functions = Vec::new();
-            let mut core_flags = std::collections::HashMap::new();
+            let mut trace_sampler = None;
             let mut php_thread_handlers = Vec::new();
             let ctx = build_ctx(
                 &mut dispatcher,
@@ -233,7 +233,7 @@ mod tests {
                 &mut php_enums,
                 &mut php_attributes,
                 &mut php_functions,
-                &mut core_flags,
+                &mut trace_sampler,
                 &mut php_thread_handlers,
             );
             ($body)(&ctx)
