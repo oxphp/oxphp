@@ -39,6 +39,7 @@ impl ScriptExecutor for StubExecutor {
             cancel_reason: 0,
             refused: false,
             shed_reason: None,
+            route: None,
         })
     }
 

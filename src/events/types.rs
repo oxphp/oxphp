@@ -148,6 +148,9 @@ pub struct RequestComplete {
     /// Why admission refused the request, when it did. `None` for every
     /// response the request was not refused with.
     pub shed_reason: Option<crate::executor::admission::ShedReason>,
+    /// The route template the script set before its response left; `None`
+    /// when it set none, or no answer of a script reached this side.
+    pub route: Option<Box<str>>,
     /// The request's `User-Agent` as the client sent it — the first field line
     /// where there was more than one. Read it as text through
     /// [`user_agent_text`].

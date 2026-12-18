@@ -152,6 +152,7 @@ impl<H: PluginCompleteHandler + 'static> EventHandler<RequestComplete>
                 event.user_agent.as_ref(),
             )
             .with_late_profile_tree(event.late_profile_tree.as_ref())
+            .with_route(event.route.as_deref())
             .with_target(RequestTarget {
                 uri: &event.uri,
                 version: event.version,
@@ -281,6 +282,7 @@ mod tests {
             queue_wait_us: None,
             php_exec_us: None,
             shed_reason: None,
+            route: None,
             user_agent: None,
             host: None,
             version: http::Version::HTTP_11,
@@ -393,6 +395,7 @@ mod tests {
             queue_wait_us: None,
             php_exec_us: None,
             shed_reason: None,
+            route: None,
             user_agent: None,
             host: None,
             version: http::Version::HTTP_11,
@@ -439,6 +442,7 @@ mod tests {
             queue_wait_us: None,
             php_exec_us: None,
             shed_reason: Some(ShedReason::WaitingBytes),
+            route: None,
             user_agent: None,
             host: None,
             version: http::Version::HTTP_11,
@@ -482,6 +486,7 @@ mod tests {
             queue_wait_us: None,
             php_exec_us: None,
             shed_reason: None,
+            route: None,
             user_agent,
             host: None,
             version: http::Version::HTTP_11,

@@ -4265,7 +4265,7 @@ The APM plugin adds three layers of tracing on top of the OTel foundation:
 
 - **Automatic instrumentation** — internal PHP functions (PDO, mysqli, cURL, Redis, Memcached, file I/O) are hooked at the engine level; every call becomes a span with zero code changes
 - **Attribute-based tracing** — annotate any PHP function or method with `#[OxPHP\Apm\Trace]` to create spans automatically
-- **PHP SDK** — 10 `oxphp_apm_*()` functions for manual span creation, attributes, events, and error recording
+- **PHP SDK** — 11 `oxphp_apm_*()` functions for manual span creation, attributes, events, error recording, and the request's route
 
 ## How It Works
 
@@ -4314,6 +4314,7 @@ The OTel plugin is a compile-time feature (`plugin-otel`). When enabled, it auto
 | `OTEL_SPAN_EVENT_COUNT_LIMIT` | `128` | Events a span may carry. The first ones are kept, and the span counts the rest as dropped |
 | `OTEL_TRACES_SAMPLER` | `parentbased_traceidratio` | Sampling strategy: `always_on`, `always_off`, `traceidratio`, `parentbased_always_on`, `parentbased_always_off`, `parentbased_traceidratio` |
 | `OTEL_TRACES_SAMPLER_ARG` | `1.0` | Sampling ratio (0.0–1.0) for ratio-based samplers |
+| `OTEL_INSTRUMENTATION_HTTP_KNOWN_METHODS` | *(unset)* | The HTTP methods a request's span names as they are, comma-separated and case-sensitive: `GET,POST,PROPFIND`. The list replaces the default — the methods of RFC 9110, `PATCH` and `QUERY` — whole; any other method is `_OTHER` (see [Span Name](#span-name)). Each name is trimmed; an empty or spaces-only value is the same as unset. `/config` shows the list in force as `http_known_methods` |
 
 > **Note:** Invalid or out-of-range `OTEL_TRACES_SAMPLER_ARG` values are clamped to `[0.0, 1.0]` and logged at warn level. Unknown `OTEL_TRACES_SAMPLER` values fall back to `parentbased_traceidratio` and are logged.
 
@@ -4327,7 +4328,7 @@ The APM plugin is a compile-time feature (`plugin-apm`) that depends on the OTel
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `OTEL_APM_ENABLED` | `false` | Enable APM: auto-instrumentation, error capture, PHP SDK. Requires `OTEL_ENABLED=true`. Boolean — see [Boolean values](../operations/configuration.md#boolean-values) |
+| `OTEL_APM_ENABLED` | `false` | Enable APM: auto-instrumentation, error capture, the PHP SDK's span functions (`oxphp_apm_route()` works without it). Requires `OTEL_ENABLED=true`. Boolean — see [Boolean values](../operations/configuration.md#boolean-values) |
 | `OTEL_APM_SLOW_QUERY_MS` | `100` | Slow query threshold in milliseconds. Queries above this get `oxphp.db.slow=true` on their spans |
 | `OTEL_APM_DB_CAPTURE_PARAMS_ENABLED` | `false` | Record bind parameters in the `db.params` span attribute. **Values are recorded raw — unlike `db.statement`, they are not obfuscated, so this can place PII (emails, tokens, etc.) in your traces. Enable only where that is acceptable.** Boolean — see [Boolean values](../operations/configuration.md#boolean-values) |
 | `OTEL_APM_STACKTRACE_MAX_BYTES` | `8192` | Maximum size in bytes of the `exception.stacktrace` attribute. Over the cap the stacktrace is truncated from the tail (the root frame is kept) with a `…(truncated)` marker. `0` disables truncation |
@@ -4414,13 +4415,23 @@ If the incoming request included a `tracestate` header, it is forwarded in the r
 
 When the OTel plugin is enabled, each HTTP request becomes a span exported to your tracing backend via OTLP.
 
+### Span Name
+
+A request's span is named `{method} {route}` once the application has set its route with [`oxphp_apm_route()`](../php/functions.md#oxphp_apm_route), such as `GET /users/{id}`, and `{method} {path}` without one, such as `GET /users/42`. The route has to be set before the response leaves; one set after `oxphp_finish_request()`, or once a stream has started, is not used.
+
+Naming a span by its path departs from the HTTP semantic conventions, which name a span without a route by its method alone, such as `GET`. The path keeps a list of traces readable, but a backend that groups spans by name gets one group per distinct path. New Relic's transactions do not come from the span name: it names a transaction `WebTransaction/server/{method} {route}` from the `http.request.method` and `http.route` attributes, and its documentation shows `unknown` where the route is missing. Set the route to give each of the application's routes a transaction of its own.
+
+`{method}` is the request method when the span knows it: by default the methods of RFC 9110 (`GET`, `HEAD`, `POST`, `PUT`, `DELETE`, `CONNECT`, `OPTIONS`, `TRACE`), `PATCH` and `QUERY`, compared case-sensitively, or those `OTEL_INSTRUMENTATION_HTTP_KNOWN_METHODS` lists. For any other method it is `HTTP`, `http.request.method` is `_OTHER` and `http.request.method_original` keeps what the client sent, as the HTTP semantic conventions require: a client can send any token as a method, and each one would otherwise become a span name of its own. A request whose method was `get` is named `HTTP …`. To keep a method such as WebDAV's `PROPFIND` in the name, list it in the variable together with every default method you still want: the list replaces the default.
+
 ### Span Attributes
 
 Exported spans include standard HTTP semantic convention attributes and OxPHP's own `oxphp.*` attributes:
 
 | Attribute | Description |
 |-----------|-------------|
-| `http.request.method` | HTTP method (GET, POST, etc.) |
+| `http.request.method` | HTTP method (GET, POST, etc.) when the span knows it, `_OTHER` otherwise — see [Span Name](#span-name) |
+| `http.request.method_original` | The method the client sent, on a request whose `http.request.method` is `_OTHER` — unless the client sent `_OTHER` itself. Absent otherwise |
+| `http.route` | The route the application set with [`oxphp_apm_route()`](../php/functions.md#oxphp_apm_route). Absent when it set none |
 | `url.path` | Request path |
 | `http.response.status_code` | Response status code |
 | `client.address` | Client IP address |
@@ -4437,7 +4448,7 @@ Exported spans include standard HTTP semantic convention attributes and OxPHP's 
 | `oxphp.php_exec_us` | Microseconds of PHP execution. Present on every request the PHP pool or its admission answered, and `0` where no script ran — a refused request, or one whose client left before a worker ran it — so there it is not an execution time. Absent on a `500 PHP Worker Error`, where the request's answer was lost, and on a request PHP did not handle |
 | `oxphp.shed_reason` | Why admission refused the request, on a request it refused: `queue_full`, `wait_timeout`, `waiting_full` or `waiting_bytes` on a `529`, `shutting_down` on a `503`, `pool_unavailable` on a `500` — the values of the `reason` label on `oxphp_admission_refused_total`. Absent otherwise, including on a `529` the application returned itself |
 
-5xx responses are marked as error spans.
+A `5xx` response marks the span as an error, without a status message: the status code gives it. Below `500`, `4xx` included, the span's status is left unset, as the HTTP semantic conventions require for a server span.
 
 The query string is not exported. The semantic conventions call for `url.query` whenever a request has one, but a query routinely carries session tokens, password-reset links and API keys, and the keys whose values the conventions redact by default are only the signing parameters of cloud signed URLs, such as `X-Amz-Signature` and `sig`.
 
@@ -4566,7 +4577,7 @@ A call ended by `exit()` or `die()`, or by the destruction of a `Fiber` suspende
 
 ## APM: PHP Tracing SDK
 
-The APM plugin registers 10 `oxphp_apm_*()` functions for manual span management. They are all registered whether or not APM is enabled, so your code works without modification in any environment. With APM disabled the span functions become no-ops returning sentinel values (`0` for IDs, `""` for strings); the one exception is `oxphp_apm_trace()`, which still runs the callback it was given and still returns its value — a tracing helper that swallowed business logic when tracing happens to be off would be worse than no helper at all.
+The APM plugin registers 11 `oxphp_apm_*()` functions for manual span management. They are all registered whether or not APM is enabled, so your code works without modification in any environment. With APM disabled the span functions become no-ops returning sentinel values (`0` for IDs, `""` for strings); the one exception is `oxphp_apm_trace()`, which still runs the callback it was given and still returns its value — a tracing helper that swallowed business logic when tracing happens to be off would be worse than no helper at all. `oxphp_apm_route()` is not a span function: it names the request's own span, which the OTel plugin exports with APM on or off, so it records the route either way.
 
 ### Creating Spans
 
@@ -4639,6 +4650,17 @@ $response = file_get_contents('https://api.example.com/data', false,
     ])
 );
 ```
+
+### Naming the Request's Route
+
+```php
+<?php
+// Once the router has matched, before the handler runs
+oxphp_apm_route('/users/{id}');
+// The request's span is now "GET /users/{id}", with http.route "/users/{id}"
+```
+
+See [Span Name](#span-name) for when the route is used.
 
 ### Function Reference
 
@@ -14431,6 +14453,7 @@ OxPHP registers its functions through the `oxphp_sapi` extension, which loads au
 - [oxphp_apm_trace_id()](#oxphp_apm_trace_id)
 - [oxphp_apm_span_id()](#oxphp_apm_span_id)
 - [oxphp_apm_header()](#oxphp_apm_header)
+- [oxphp_apm_route()](#oxphp_apm_route)
 - [OxPHP\\Profile\\is_active()](#oxphpprofileis_active)
 - [OxPHP\\Profile\\start()](#oxphpprofilestart)
 - [OxPHP\\Profile\\stop()](#oxphpprofilestop)
@@ -15346,6 +15369,36 @@ oxphp_apm_end($spanId);
 
 ---
 
+## oxphp_apm_route()
+
+```php
+oxphp_apm_route(string $route): void
+```
+
+Sets the route template of the current request: the route as your router matched it, with a placeholder for each part that varies, such as `/users/{id}`. With `OTEL_ENABLED=true`, the request's span is then named `{method} {route}` and carries the route as `http.route`; with no route set, it is named `{method} {path}`. New Relic names its transactions from `http.route`, not from the span name: without a route, its documentation shows `unknown` in a transaction's name where the route goes.
+
+Unlike the span functions, it records the route whether or not APM is enabled: `OTEL_APM_ENABLED` does not apply.
+
+**Parameters:**
+- `$route` — Route template. An empty string takes back a route set earlier
+
+**Returns:** `void`
+
+The last call before the response leaves wins. A call made once the response has left — after `oxphp_finish_request()`, or once a stream has started — is not used, so set the route when the router has matched, before the handler runs. A task run with `oxphp_async()` runs on a thread of the async pool, apart from the request, so a route it sets is not the request's. A template is the point: a route that carries an ID or anything else that varies per request makes every distinct value a span name of its own.
+
+**Example:**
+
+```php
+<?php
+oxphp_worker(function () use ($router) {
+    $match = $router->match($_SERVER['REQUEST_METHOD'], $_SERVER['REQUEST_URI']);
+    oxphp_apm_route($match->pattern); // e.g. "/users/{id}"
+    $match->dispatch();
+});
+```
+
+---
+
 ## OxPHP\Profile\is_active()
 
 ```php
@@ -15579,6 +15632,7 @@ print_r($functions);
 //     [26] => oxphp_apm_trace_id
 //     [27] => oxphp_apm_span_id
 //     [28] => oxphp_apm_header
+//     [29] => oxphp_apm_route
 // )
 ```
 
@@ -16389,6 +16443,7 @@ A coding is offered when `COMPRESSION_ENCODINGS` lists it **and** its level is n
 | `OTEL_SPAN_EVENT_COUNT_LIMIT` | `128` | Events a span may carry; the rest are dropped and counted |
 | `OTEL_TRACES_SAMPLER` | `parentbased_traceidratio` | Sampling strategy: `always_on`, `always_off`, `traceidratio`, `parentbased_always_on`, `parentbased_always_off`, `parentbased_traceidratio` |
 | `OTEL_TRACES_SAMPLER_ARG` | `1.0` | Sampling ratio (0.0–1.0) for ratio-based samplers |
+| `OTEL_INSTRUMENTATION_HTTP_KNOWN_METHODS` | *(unset)* | The HTTP methods a request's span names as they are, comma-separated and case-sensitive; replaces the default (RFC 9110's methods, `PATCH`, `QUERY`) whole, and any other method is `_OTHER` — see [Span Name](../features/distributed-tracing.md#span-name) |
 
 > **Note:** Invalid or out-of-range `OTEL_TRACES_SAMPLER_ARG` values are clamped to `[0.0, 1.0]` and logged at warn level. Unknown `OTEL_TRACES_SAMPLER` values fall back to `parentbased_traceidratio` and are logged.
 
@@ -16396,13 +16451,13 @@ A coding is offered when `COMPRESSION_ENCODINGS` lists it **and** its level is n
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `OTEL_APM_ENABLED` | `false` | Enable APM: automatic instrumentation, error capture, and the PHP tracing SDK. Requires `OTEL_ENABLED=true`. Boolean — see [Boolean values](#boolean-values) |
+| `OTEL_APM_ENABLED` | `false` | Enable APM: automatic instrumentation, error capture, and the PHP tracing SDK's span functions (`oxphp_apm_route()` works without it). Requires `OTEL_ENABLED=true`. Boolean — see [Boolean values](#boolean-values) |
 | `OTEL_APM_SLOW_QUERY_MS` | `100` | Slow query threshold in milliseconds. Database queries exceeding this get an `oxphp.db.slow=true` span attribute |
 | `OTEL_APM_DB_CAPTURE_PARAMS_ENABLED` | `false` | Record bind parameters in the `db.params` span attribute. Disable in production if parameters may contain sensitive data. Boolean — see [Boolean values](#boolean-values) |
 | `OTEL_APM_STACKTRACE_MAX_BYTES` | `8192` | Maximum size in bytes of the `exception.stacktrace` attribute. Over the cap the stacktrace is truncated from the tail with a `…(truncated)` marker. `0` disables truncation |
 | `OTEL_APM_MESSAGE_MAX_BYTES` | `4096` | Maximum size in bytes of the `exception.message` attribute (default matches New Relic's per-attribute value limit). Over the cap the message is truncated from the tail with a `…(truncated)` marker. `0` disables truncation |
 
-When APM is enabled, OxPHP automatically hooks 33 internal PHP functions (PDO, mysqli, cURL, Redis, Memcached, file I/O) to create child spans. The `oxphp_apm_*()` PHP functions are registered regardless of whether APM is enabled — when disabled, the span functions are no-ops returning sentinel values. `oxphp_apm_trace()` is the exception: it still runs its callback and returns the callback's value, so disabling APM never changes what your application computes.
+When APM is enabled, OxPHP automatically hooks 33 internal PHP functions (PDO, mysqli, cURL, Redis, Memcached, file I/O) to create child spans. The `oxphp_apm_*()` PHP functions are registered regardless of whether APM is enabled — when disabled, the span functions are no-ops returning sentinel values. `oxphp_apm_trace()` is the exception: it still runs its callback and returns the callback's value, so disabling APM never changes what your application computes. `oxphp_apm_route()` is not a span function either: it names the request's own span, which the OTel plugin exports with APM on or off, so it records the route either way.
 
 ## Async Workers
 
@@ -16570,6 +16625,7 @@ curl -s http://localhost:9090/config | jq .
       "enabled": true,
       "endpoint": "http://localhost:4317",
       "event_attribute_count_limit": 128,
+      "http_known_methods": ["GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH", "QUERY"],
       "message_max_bytes": 4096,
       "protocol": "grpc",
       "service_instance_id": "0b6e5c1e-3f0d-4c47-9a51-2f0e7d9c8a14",
