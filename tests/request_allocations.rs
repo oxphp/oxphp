@@ -17,6 +17,7 @@ use std::sync::Arc;
 use oxphp::events::EventDispatcher;
 use oxphp::handlers;
 use oxphp::metrics::Metrics;
+use oxphp::trace_context::{HeadSampler, TraceContext};
 
 struct CountingAlloc;
 
@@ -57,8 +58,33 @@ unsafe impl GlobalAlloc for CountingAlloc {
 #[global_allocator]
 static COUNTING: CountingAlloc = CountingAlloc;
 
+/// How a case's server creates trace contexts.
+#[derive(Clone, Copy)]
+enum Tracing {
+    Off,
+    /// `TRACE_CONTEXT=true`: no sampler.
+    On,
+    /// OTel's head sampler, which asks a sampler about every request.
+    Sampled,
+}
+
+/// A sampler that keeps every request without allocating, so a case measures
+/// what asking costs the handler.
+struct KeepAll;
+
+impl HeadSampler for KeepAll {
+    fn sampled(&self, _ctx: &TraceContext) -> bool {
+        true
+    }
+}
+
 /// The handlers `main` registers on a default configuration.
-fn default_handlers(metrics: &Arc<Metrics>, trace_context: bool) -> EventDispatcher {
+fn default_handlers(metrics: &Arc<Metrics>, tracing: Tracing) -> EventDispatcher {
+    let trace_context = !matches!(tracing, Tracing::Off);
+    let sampler: Option<Arc<dyn HeadSampler>> = match tracing {
+        Tracing::Sampled => Some(Arc::new(KeepAll)),
+        Tracing::Off | Tracing::On => None,
+    };
     let mut dispatcher = EventDispatcher::new();
     dispatcher.on(handlers::request_id::RequestIdGenerator);
     dispatcher.on(handlers::metrics::MetricsRequestHandler::new(Arc::clone(
@@ -73,6 +99,7 @@ fn default_handlers(metrics: &Arc<Metrics>, trace_context: bool) -> EventDispatc
     ));
     dispatcher.on(handlers::trace_context::TraceContextRequestHandler::new(
         trace_context,
+        sampler,
     ));
     dispatcher.on(handlers::trace_context::TraceContextResponseHandler::new(
         trace_context,
@@ -161,7 +188,7 @@ async fn measure(case: &Case) -> f64 {
     std::fs::write(dir.path().join("style.css"), "body { color: red }\n").unwrap();
     std::fs::write(dir.path().join("big.bin"), vec![0u8; PAST_THE_FILE_CACHE]).unwrap();
     let metrics = Arc::new(Metrics::new());
-    let dispatcher = default_handlers(&metrics, case.trace_context);
+    let dispatcher = default_handlers(&metrics, case.tracing);
     let (addr, _server) = common::start_test_server(
         dir.path(),
         &oxphp::config::H2Config::default(),
@@ -184,7 +211,7 @@ async fn measure(case: &Case) -> f64 {
 async fn allocations_while_idle() -> u64 {
     let dir = tempfile::TempDir::new().unwrap();
     let metrics = Arc::new(Metrics::new());
-    let dispatcher = default_handlers(&metrics, false);
+    let dispatcher = default_handlers(&metrics, Tracing::Off);
     let (_addr, _server) = common::start_test_server(
         dir.path(),
         &oxphp::config::H2Config::default(),
@@ -234,6 +261,15 @@ Accept-Encoding: gzip, deflate, br\r\n\
 Cookie: session=abc123; theme=dark\r\n\
 \r\n";
 
+/// A call from a traced service, its `tracestate` within the length kept whole.
+const PARENT_REQUEST: &[u8] = b"GET /index.php?page=2&sort=name HTTP/1.1\r\n\
+Host: example.test\r\n\
+User-Agent: Mozilla/5.0 (X11; Linux x86_64) Gecko/20100101 Firefox/128.0\r\n\
+Accept: text/html,application/xhtml+xml\r\n\
+traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n\
+tracestate: rojo=00f067aa0ba902b7,congo=t61rcWkgMzE\r\n\
+\r\n";
+
 const STATIC_REQUEST: &[u8] = b"GET /style.css HTTP/1.1\r\n\
 Host: example.test\r\n\
 User-Agent: Mozilla/5.0 (X11; Linux x86_64) Gecko/20100101 Firefox/128.0\r\n\
@@ -281,7 +317,7 @@ struct Case {
     name: &'static str,
     request: &'static [u8],
     entry: Option<&'static str>,
-    trace_context: bool,
+    tracing: Tracing,
     status: u16,
     ceiling: f64,
 }
@@ -294,7 +330,7 @@ async fn allocations_per_request_stay_under_their_ceilings() {
             name: "script",
             request: SCRIPT_REQUEST,
             entry: None,
-            trace_context: false,
+            tracing: Tracing::Off,
             status: 200,
             ceiling: 16.5,
         },
@@ -302,7 +338,7 @@ async fn allocations_per_request_stay_under_their_ceilings() {
             name: "routed script",
             request: ROUTED_REQUEST,
             entry: Some("index.php"),
-            trace_context: false,
+            tracing: Tracing::Off,
             status: 200,
             ceiling: 16.5,
         },
@@ -310,15 +346,31 @@ async fn allocations_per_request_stay_under_their_ceilings() {
             name: "traced script",
             request: SCRIPT_REQUEST,
             entry: None,
-            trace_context: true,
+            tracing: Tracing::On,
             status: 200,
             ceiling: 22.5,
+        },
+        Case {
+            name: "sampled script",
+            request: SCRIPT_REQUEST,
+            entry: None,
+            tracing: Tracing::Sampled,
+            status: 200,
+            ceiling: 22.5,
+        },
+        Case {
+            name: "traced script with a parent and a tracestate",
+            request: PARENT_REQUEST,
+            entry: None,
+            tracing: Tracing::On,
+            status: 200,
+            ceiling: 28.5,
         },
         Case {
             name: "cached static file",
             request: STATIC_REQUEST,
             entry: None,
-            trace_context: false,
+            tracing: Tracing::Off,
             status: 200,
             ceiling: 8.5,
         },
@@ -326,7 +378,7 @@ async fn allocations_per_request_stay_under_their_ceilings() {
             name: "304 on a cached file",
             request: NOT_MODIFIED_REQUEST,
             entry: None,
-            trace_context: false,
+            tracing: Tracing::Off,
             status: 304,
             ceiling: 10.5,
         },
@@ -334,7 +386,7 @@ async fn allocations_per_request_stay_under_their_ceilings() {
             name: "304 on a cached compressed copy",
             request: WEAK_NOT_MODIFIED_REQUEST,
             entry: None,
-            trace_context: false,
+            tracing: Tracing::Off,
             status: 304,
             ceiling: 10.5,
         },
@@ -342,7 +394,7 @@ async fn allocations_per_request_stay_under_their_ceilings() {
             name: "304 on a file past the cache",
             request: UNCACHED_NOT_MODIFIED_REQUEST,
             entry: None,
-            trace_context: false,
+            tracing: Tracing::Off,
             status: 304,
             ceiling: 25.5,
         },

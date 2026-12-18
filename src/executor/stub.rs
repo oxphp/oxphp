@@ -71,6 +71,7 @@ mod tests {
             trace_id: Default::default(),
             span_id: Default::default(),
             parent_span_id: Default::default(),
+            traceparent: Default::default(),
             is_tls: false,
             version: http::Version::HTTP_11,
             path_info: None,

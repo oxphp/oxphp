@@ -175,13 +175,9 @@ fn main() -> Result<(), types::BoxError> {
     oxphp::plugins::add_serve_plugins(&mut plugin_manager);
     plugin_manager.init_all(&mut dispatcher)?;
 
-    // Apply core flags set by plugins during init (e.g. OTel enables trace context).
-    if !config.trace_context
-        && plugin_manager
-            .core_flag("trace_context")
-            .map(|v| v == "true" || v == "1")
-            .unwrap_or(false)
-    {
+    // A plugin that turned trace context on during init (OTel) decides
+    // whether each request is sampled.
+    if plugin_manager.trace_sampler().is_some() && !config.trace_context {
         Arc::get_mut(&mut config)
             .expect("config Arc not yet shared")
             .trace_context = true;
@@ -503,6 +499,7 @@ async fn async_main(
 
     dispatcher.on(handlers::trace_context::TraceContextRequestHandler::new(
         config.trace_context,
+        plugin_manager.trace_sampler(),
     ));
     dispatcher.on(handlers::trace_context::TraceContextResponseHandler::new(
         config.trace_context,

@@ -4269,12 +4269,13 @@ The APM plugin adds three layers of tracing on top of the OTel foundation:
 
 ## How It Works
 
-1. **Incoming request** — OxPHP reads the `traceparent` and `tracestate` headers per the W3C Trace Context specification
+1. **Incoming request** — OxPHP reads the `traceparent` and `tracestate` headers per the W3C Trace Context specification. A `tracestate` sent on several header lines is read as one list, the lines joined with `,` in the order they came
 2. **New span** — a new span ID is generated for this hop. The incoming span ID becomes the parent
-3. **Propagation to PHP** — trace IDs are injected into `$_SERVER['OXPHP_TRACE_ID']`, `$_SERVER['OXPHP_SPAN_ID']`, and `$_SERVER['OXPHP_PARENT_SPAN_ID']`
-4. **Access log** — structured JSON logs include `trace_id` and `span_id` fields for log correlation
-5. **Response headers** — the updated `traceparent` header (with OxPHP's span ID) is added to the response, so downstream services can continue the trace
-6. **OTel export** (optional) — when the OTel plugin is enabled, each request becomes a span exported via OTLP with HTTP semantic convention attributes
+3. **Sampling decision** — with the OTel plugin enabled, the configured sampler (`OTEL_TRACES_SAMPLER`) decides now, from the incoming parent, whether the request is sampled. The decision is the sampled flag of the `traceparent` this hop hands on: in `$_SERVER`, in `oxphp_apm_header()` and in the response
+4. **Propagation to PHP** — trace IDs are injected into `$_SERVER['OXPHP_TRACE_ID']`, `$_SERVER['OXPHP_SPAN_ID']`, and `$_SERVER['OXPHP_PARENT_SPAN_ID']`, and the `traceparent` to send downstream into `$_SERVER['OXPHP_TRACEPARENT']`
+5. **Access log** — structured JSON logs include `trace_id` and `span_id` fields for log correlation
+6. **Response headers** — the updated `traceparent` header (with OxPHP's span ID) is added to the response, so downstream services can continue the trace
+7. **OTel export** (optional) — when the OTel plugin is enabled, each sampled request becomes a span exported via OTLP with HTTP semantic convention attributes. A request the sampler did not sample exports nothing: neither its own span nor the APM spans recorded inside it
 
 If no `traceparent` header is present, OxPHP generates a new trace ID and span ID, starting a fresh trace.
 
@@ -4309,7 +4310,7 @@ The OTel plugin is a compile-time feature (`plugin-otel`). When enabled, it auto
 
 > **Note:** Invalid or out-of-range `OTEL_TRACES_SAMPLER_ARG` values are clamped to `[0.0, 1.0]` and logged at warn level. Unknown `OTEL_TRACES_SAMPLER` values fall back to `parentbased_traceidratio` and are logged.
 
-> **Note:** An empty value, or one of spaces only, of a protocol, endpoint, timeout, headers or insecure variable is the same as unset. A protocol or timeout value that OxPHP cannot use is logged at warn level, with the variable's name, and ignored: the general variable is read next, then the default. An endpoint is not checked ahead: one that is not a valid URL is logged at error level at startup, and no spans are exported; one that is valid but leads nowhere fails each export.
+> **Note:** An empty value, or one of spaces only, of a protocol, endpoint, timeout, headers or insecure variable is the same as unset. A protocol or timeout value that OxPHP cannot use is logged at warn level, with the variable's name, and ignored: the general variable is read next, then the default. An endpoint is not checked ahead: one that is not a valid URL is logged at error level at startup, and no spans are exported, and the `traceparent` OxPHP hands on carries the incoming parent's sampled flag, as with `TRACE_CONTEXT=true` alone; one that is valid but leads nowhere fails each export.
 
 ### APM Plugin
 
@@ -4325,27 +4326,24 @@ The APM plugin is a compile-time feature (`plugin-apm`) that depends on the OTel
 
 ## Trace Context in PHP
 
-When `TRACE_CONTEXT=true`, three `$_SERVER` variables are available in your PHP scripts:
+When trace context is on (`TRACE_CONTEXT=true` or `OTEL_ENABLED=true`), four `$_SERVER` variables are available in your PHP scripts:
 
 | Variable | Description | Example |
 |----------|-------------|---------|
 | `OXPHP_TRACE_ID` | W3C trace ID (32 hex chars) | `4bf92f3577b34da6a3ce929d0e0e4736` |
 | `OXPHP_SPAN_ID` | OxPHP's span ID for this request (16 hex chars) | `00f067aa0ba902b7` |
 | `OXPHP_PARENT_SPAN_ID` | Incoming parent span ID (16 hex chars, empty if new trace) | `a3ce929d0e0e4736` |
+| `OXPHP_TRACEPARENT` | The `traceparent` to send on a call made from this request: trace ID, OxPHP's span ID, and flags. With the OTel plugin enabled, the flags end in `1` when the sampler sampled the request and `0` when it did not; with `TRACE_CONTEXT=true` alone they carry the incoming parent's sampled flag, and are `00` for a new trace | `00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01` |
 
-The same ids are on the request object, with `SUPERGLOBALS_ENABLED=false` too: `oxphp_http_request()->traceContext()` returns them as `traceId()`, `spanId()` and `parentSpanId()`, the last `null` rather than empty for a new trace, and returns `null` itself when trace context is off. See [Trace Context](../php/request-api.md#trace-context).
+The same values are on the request object, with `SUPERGLOBALS_ENABLED=false` too: `oxphp_http_request()->traceContext()` returns them as `traceId()`, `spanId()`, `parentSpanId()` and `traceparent()`, the parent `null` rather than empty for a new trace, and returns `null` itself when trace context is off. See [Trace Context](../php/request-api.md#trace-context).
 
-Use these to propagate trace context to downstream services:
+Send `OXPHP_TRACEPARENT` to downstream services, rather than a header built from the ids: with the OTel plugin enabled it carries the sampling decision, so a service that samples by its parent keeps or drops the trace as OxPHP did.
 
 ```php
 <?php
-$traceId  = $_SERVER['OXPHP_TRACE_ID'] ?? '';
-$spanId   = $_SERVER['OXPHP_SPAN_ID'] ?? '';
+$traceparent = $_SERVER['OXPHP_TRACEPARENT'] ?? '';
 
-if ($traceId) {
-    // Build a traceparent header for downstream calls
-    $traceparent = "00-{$traceId}-{$spanId}-01";
-
+if ($traceparent !== '') {
     $response = file_get_contents('https://api.example.com/data', false,
         stream_context_create([
             'http' => [
@@ -4360,13 +4358,10 @@ if ($traceId) {
 
 ```php
 <?php
-$traceId = $_SERVER['OXPHP_TRACE_ID'] ?? '';
-$spanId  = $_SERVER['OXPHP_SPAN_ID'] ?? '';
-
 $client = new \GuzzleHttp\Client();
 $response = $client->get('https://api.example.com/users', [
     'headers' => [
-        'traceparent' => "00-{$traceId}-{$spanId}-01",
+        'traceparent' => $_SERVER['OXPHP_TRACEPARENT'] ?? '',
     ],
 ]);
 ```
@@ -4398,13 +4393,13 @@ This enables searching logs by trace ID in log aggregation systems (Loki, Elasti
 
 ## Response Headers
 
-OxPHP adds the `traceparent` header to every response, with OxPHP's own span ID:
+OxPHP adds the `traceparent` header to every response, with OxPHP's own span ID and the same flags as `OXPHP_TRACEPARENT`:
 
 ```http
 traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
 ```
 
-If the incoming request included a `tracestate` header, it is forwarded in the response as well.
+If the incoming request included a `tracestate` header, it is forwarded in the response as well, as one line when it came on several.
 
 ## OpenTelemetry Integration
 
@@ -4605,9 +4600,10 @@ try {
 $traceId = oxphp_apm_trace_id();
 $currentSpanId = oxphp_apm_span_id();
 
-// Or get a ready-to-use traceparent header value
+// Or get a ready-to-use traceparent header value, its flags saying
+// whether the request was sampled
 $traceparent = oxphp_apm_header();
-// "00-{trace_id}-{span_id}-01"
+// "00-{trace_id}-{span_id}-01", or "-00" for a request not sampled
 
 // Propagate to downstream services
 $response = file_get_contents('https://api.example.com/data', false,
@@ -4742,7 +4738,7 @@ All three share the same `trace_id` and `request_id`, enabling seamless drill-do
 
 Trace context is disabled, or the variables are being checked outside of OxPHP.
 
-**Check:** The `OXPHP_TRACE_ID`, `OXPHP_SPAN_ID`, and `OXPHP_PARENT_SPAN_ID` variables only exist when `TRACE_CONTEXT=true` and the request is served by OxPHP. Test with:
+**Check:** The `OXPHP_TRACE_ID`, `OXPHP_SPAN_ID`, `OXPHP_PARENT_SPAN_ID` and `OXPHP_TRACEPARENT` variables only exist when trace context is on (`TRACE_CONTEXT=true` or `OTEL_ENABLED=true`) and the request is served by OxPHP. Test with:
 
 ```php
 <?php
@@ -4800,6 +4796,8 @@ OTEL_TRACES_SAMPLER_ARG=0.1   # Sample 10% of traces
 ```
 
 Parent-based sampling means that if an incoming request carries a sampled trace, it will always be sampled regardless of the ratio. New traces started at OxPHP are sampled at the configured rate. If `OTEL_TRACES_SAMPLER` is set to an unknown value, OxPHP logs a warning and falls back to `parentbased_traceidratio`.
+
+The sampler decides once per request, when the request arrives. A request it does not sample exports no spans at all, APM spans included, and the `traceparent` it hands on (`OXPHP_TRACEPARENT`, `oxphp_apm_header()`, the response header) ends in `-00`, so the services it calls can drop the trace too.
 
 ## See Also
 
@@ -13659,6 +13657,7 @@ Returns the request's W3C trace context, or `null` when trace context is off. It
 | `traceId()` | `OXPHP_TRACE_ID` | 32 lowercase hex chars: the incoming trace id, or a new one when no valid `traceparent` came in |
 | `spanId()` | `OXPHP_SPAN_ID` | 16 lowercase hex chars: the span this server opened for the request |
 | `parentSpanId()` | `OXPHP_PARENT_SPAN_ID` | 16 lowercase hex chars from the incoming `traceparent`, or `null` when no valid one came in (`$_SERVER` carries `""`) |
+| `traceparent()` | `OXPHP_TRACEPARENT` | The `traceparent` to send on a call made from this request: `00-{traceId}-{spanId}-{flags}`; with `OTEL_ENABLED=true` the flags say whether the server sampled the request — see [Trace Context in PHP](../features/distributed-tracing.md#trace-context-in-php) |
 
 ```php
 <?php
@@ -15295,7 +15294,7 @@ oxphp_apm_header(): string
 
 Returns a W3C `traceparent` header value for the current span context. Use this to propagate trace context to downstream HTTP calls.
 
-**Returns:** A string in the format `00-{trace_id}-{span_id}-01`. Returns an empty string when no trace context is active.
+**Returns:** A string in the format `00-{trace_id}-{span_id}-{flags}`, the span being the innermost open one or, with none open, the request's own span. `{flags}` are the request's trace flags: with `OTEL_ENABLED=true`, `01` when the sampler sampled the request and `00` when it did not. Returns an empty string when no trace context is active.
 
 **Example:**
 
@@ -15679,6 +15678,7 @@ When distributed tracing is enabled, OxPHP adds trace context variables to `$_SE
 | `OXPHP_TRACE_ID` | W3C trace ID for the current request | `4bf92f3577b34da6a3ce929d0e0e4736` |
 | `OXPHP_SPAN_ID` | Span ID for the OxPHP server span | `00f067aa0ba902b7` |
 | `OXPHP_PARENT_SPAN_ID` | Parent span ID from the upstream service (empty if root) | `b9c7c989f97918e1` |
+| `OXPHP_TRACEPARENT` | The `traceparent` to send downstream: trace ID, span ID, and trace flags, which say whether the server sampled the request when OTel is enabled | `00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01` |
 
 These variables are only present when a valid `traceparent` header arrives or when OxPHP generates a new trace. If tracing is not configured, these keys are absent.
 

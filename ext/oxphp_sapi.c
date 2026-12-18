@@ -1032,6 +1032,8 @@ ZEND_METHOD(OxPHP_Http_Request, traceContext) {
     const char *span = oxphp_req_span_id(&span_len);
     size_t parent_len = 0;
     const char *parent = oxphp_req_parent_span_id(&parent_len);
+    size_t traceparent_len = 0;
+    const char *traceparent = oxphp_req_traceparent(&traceparent_len);
 
     object_init_ex(return_value, oxphp_http_trace_context_ce);
     zend_object *obj = Z_OBJ_P(return_value);
@@ -1044,6 +1046,10 @@ ZEND_METHOD(OxPHP_Http_Request, traceContext) {
     if (parent && parent_len > 0) {
         zend_update_property_stringl(oxphp_http_trace_context_ce, obj,
             "parentSpanId", sizeof("parentSpanId")-1, parent, parent_len);
+    }
+    if (traceparent) {
+        zend_update_property_stringl(oxphp_http_trace_context_ce, obj,
+            "traceparent", sizeof("traceparent")-1, traceparent, traceparent_len);
     }
 }
 /* }}} */
@@ -1814,6 +1820,15 @@ ZEND_METHOD(OxPHP_Http_TraceContext, parentSpanId) {
     ZEND_PARSE_PARAMETERS_NONE();
     zval *val = zend_read_property(oxphp_http_trace_context_ce, Z_OBJ_P(ZEND_THIS),
         "parentSpanId", sizeof("parentSpanId")-1, 1, NULL);
+    RETURN_COPY_DEREF(val);
+}
+/* }}} */
+
+/* {{{ OxPHP\Http\TraceContext::traceparent(): string */
+ZEND_METHOD(OxPHP_Http_TraceContext, traceparent) {
+    ZEND_PARSE_PARAMETERS_NONE();
+    zval *val = zend_read_property(oxphp_http_trace_context_ce, Z_OBJ_P(ZEND_THIS),
+        "traceparent", sizeof("traceparent")-1, 1, NULL);
     RETURN_COPY_DEREF(val);
 }
 /* }}} */
@@ -13214,10 +13229,14 @@ ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_tc_parentSpanId, 0, 0, IS_STRING, 1)
 ZEND_END_ARG_INFO()
 
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_tc_traceparent, 0, 0, IS_STRING, 0)
+ZEND_END_ARG_INFO()
+
 static const zend_function_entry oxphp_http_trace_context_methods[] = {
     ZEND_ME(OxPHP_Http_TraceContext, traceId,      arginfo_tc_traceId,      ZEND_ACC_PUBLIC)
     ZEND_ME(OxPHP_Http_TraceContext, spanId,       arginfo_tc_spanId,       ZEND_ACC_PUBLIC)
     ZEND_ME(OxPHP_Http_TraceContext, parentSpanId, arginfo_tc_parentSpanId, ZEND_ACC_PUBLIC)
+    ZEND_ME(OxPHP_Http_TraceContext, traceparent,  arginfo_tc_traceparent,  ZEND_ACC_PUBLIC)
     PHP_FE_END
 };
 
@@ -13257,6 +13276,7 @@ static const zend_function_entry oxphp_http_trace_context_iface_methods[] = {
     ZEND_ABSTRACT_ME(TraceContextInterface, traceId,      arginfo_tc_traceId)
     ZEND_ABSTRACT_ME(TraceContextInterface, spanId,       arginfo_tc_spanId)
     ZEND_ABSTRACT_ME(TraceContextInterface, parentSpanId, arginfo_tc_parentSpanId)
+    ZEND_ABSTRACT_ME(TraceContextInterface, traceparent,  arginfo_tc_traceparent)
     PHP_FE_END
 };
 
@@ -15088,6 +15108,11 @@ PHP_MINIT_FUNCTION(oxphp_sapi)
         zend_string_release(name);
 
         name = zend_string_init("spanId", sizeof("spanId")-1, 1);
+        zend_declare_typed_property(oxphp_http_trace_context_ce, name, &def,
+            ZEND_ACC_PROTECTED, NULL, (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_STRING));
+        zend_string_release(name);
+
+        name = zend_string_init("traceparent", sizeof("traceparent")-1, 1);
         zend_declare_typed_property(oxphp_http_trace_context_ce, name, &def,
             ZEND_ACC_PROTECTED, NULL, (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_STRING));
         zend_string_release(name);

@@ -2344,6 +2344,7 @@ static oxphp_req_str_fn_t     g_req_denied_pattern_fn = NULL;
 static oxphp_req_str_fn_t     g_req_trace_id_fn = NULL;
 static oxphp_req_str_fn_t     g_req_span_id_fn = NULL;
 static oxphp_req_str_fn_t     g_req_parent_span_id_fn = NULL;
+static oxphp_req_str_fn_t     g_req_traceparent_fn = NULL;
 
 void oxphp_bridge_set_request_accessors(
     oxphp_req_str_fn_t      method_fn,
@@ -2371,7 +2372,8 @@ void oxphp_bridge_set_request_accessors(
     oxphp_req_str_fn_t      denied_pattern_fn,
     oxphp_req_str_fn_t      trace_id_fn,
     oxphp_req_str_fn_t      span_id_fn,
-    oxphp_req_str_fn_t      parent_span_id_fn
+    oxphp_req_str_fn_t      parent_span_id_fn,
+    oxphp_req_str_fn_t      traceparent_fn
 ) {
     g_req_method_fn = method_fn;
     g_req_path_fn = path_fn;
@@ -2399,6 +2401,7 @@ void oxphp_bridge_set_request_accessors(
     g_req_trace_id_fn = trace_id_fn;
     g_req_span_id_fn = span_id_fn;
     g_req_parent_span_id_fn = parent_span_id_fn;
+    g_req_traceparent_fn = traceparent_fn;
 }
 
 /* Convenience wrappers — call through registered function pointers */
@@ -2479,6 +2482,9 @@ const char* oxphp_req_span_id(size_t *out_len) {
 }
 const char* oxphp_req_parent_span_id(size_t *out_len) {
     return g_req_parent_span_id_fn ? g_req_parent_span_id_fn(out_len) : NULL;
+}
+const char* oxphp_req_traceparent(size_t *out_len) {
+    return g_req_traceparent_fn ? g_req_traceparent_fn(out_len) : NULL;
 }
 
 /* ─── Document Root ─── */

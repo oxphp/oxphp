@@ -33,7 +33,7 @@ fn paused_flag_wrappers_are_callable() {
 fn mark_attaches_to_current_span() {
     PROFILING_CONTEXT.with(|cell| {
         let mut ctx = cell.borrow_mut();
-        ctx.reset(ProfilingMode::ProfileAll, "t".into(), "r".into());
+        ctx.reset(ProfilingMode::ProfileAll, "t".into(), "r".into(), true);
         let id = ctx.push("op".into(), vec![]);
         ctx.attach_mark_on_current(
             "user_loaded".into(),
@@ -52,7 +52,7 @@ fn mark_attaches_to_current_span() {
 fn metric_appends_dotted_attribute_with_natural_formatting() {
     PROFILING_CONTEXT.with(|cell| {
         let mut ctx = cell.borrow_mut();
-        ctx.reset(ProfilingMode::ProfileAll, "t".into(), "r".into());
+        ctx.reset(ProfilingMode::ProfileAll, "t".into(), "r".into(), true);
         let id = ctx.push("query".into(), vec![]);
         ctx.attach_metric_on_current("rows", 1234.0);
         ctx.attach_metric_on_current("ratio", 0.875);
@@ -72,7 +72,7 @@ fn metric_appends_dotted_attribute_with_natural_formatting() {
 fn mark_and_metric_are_noop_without_open_span() {
     PROFILING_CONTEXT.with(|cell| {
         let mut ctx = cell.borrow_mut();
-        ctx.reset(ProfilingMode::ProfileAll, "t".into(), "r".into());
+        ctx.reset(ProfilingMode::ProfileAll, "t".into(), "r".into(), true);
         ctx.attach_mark_on_current("orphan_mark".into(), vec![]);
         ctx.attach_metric_on_current("orphan_metric", 1.0);
         assert_eq!(ctx.open_count(), 0);
@@ -90,7 +90,7 @@ fn open_spans_close_naturally_after_stop() {
 
     PROFILING_CONTEXT.with(|cell| {
         let mut ctx = cell.borrow_mut();
-        ctx.reset(ProfilingMode::ProfileAll, "t".into(), "r".into());
+        ctx.reset(ProfilingMode::ProfileAll, "t".into(), "r".into(), true);
         let id = ctx.push("outer".into(), vec![]);
 
         // PHP calls stop(); span stays open.

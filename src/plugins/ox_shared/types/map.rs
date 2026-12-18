@@ -3367,7 +3367,7 @@ mod tests {
         let mut php_enums = Vec::new();
         let mut php_attributes = Vec::new();
         let mut php_functions = Vec::new();
-        let mut core_flags = HashMap::new();
+        let mut trace_sampler = None;
         let mut php_thread_handlers = Vec::new();
 
         {
@@ -3387,7 +3387,7 @@ mod tests {
                 &mut php_enums,
                 &mut php_attributes,
                 &mut php_functions,
-                &mut core_flags,
+                &mut trace_sampler,
                 &mut php_thread_handlers,
             );
             register_class(&mut ctx).unwrap();

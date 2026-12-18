@@ -86,6 +86,7 @@ When distributed tracing is enabled, OxPHP adds trace context variables to `$_SE
 | `OXPHP_TRACE_ID` | W3C trace ID for the current request | `4bf92f3577b34da6a3ce929d0e0e4736` |
 | `OXPHP_SPAN_ID` | Span ID for the OxPHP server span | `00f067aa0ba902b7` |
 | `OXPHP_PARENT_SPAN_ID` | Parent span ID from the upstream service (empty if root) | `b9c7c989f97918e1` |
+| `OXPHP_TRACEPARENT` | The `traceparent` to send downstream: trace ID, span ID, and trace flags, which say whether the server sampled the request when OTel is enabled | `00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01` |
 
 These variables are only present when a valid `traceparent` header arrives or when OxPHP generates a new trace. If tracing is not configured, these keys are absent.
 

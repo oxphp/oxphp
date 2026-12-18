@@ -8,7 +8,12 @@ use oxphp::profiling::{ProfilingContext, ProfilingMode};
 /// Builds a 3-span tree shaped outer → middle → inner.
 fn build_simple_tree() -> oxphp::profiling::SpanTree {
     let mut ctx = ProfilingContext::new();
-    ctx.reset(ProfilingMode::ProfileAll, "trace".into(), "root".into());
+    ctx.reset(
+        ProfilingMode::ProfileAll,
+        "trace".into(),
+        "root".into(),
+        true,
+    );
     // push_with_metrics signature: (name, attrs, start_ns, cpu_start_ns, mem_enter, mem_peak_enter)
     // pop_with_metrics  signature: (id,          end_ns,  cpu_end_ns,   mem_exit,  mem_peak_exit)
     let outer = ctx.push_with_metrics("outer".into(), vec![], 1_000, 0, 1000, 1500);
@@ -63,7 +68,12 @@ fn each_line_counts_the_call_without_its_callees() {
 #[test]
 fn calls_shorter_than_a_microsecond_add_up_on_their_stack() {
     let mut ctx = ProfilingContext::new();
-    ctx.reset(ProfilingMode::ProfileAll, "trace".into(), "root".into());
+    ctx.reset(
+        ProfilingMode::ProfileAll,
+        "trace".into(),
+        "root".into(),
+        true,
+    );
     let outer = ctx.push_with_metrics("outer".into(), vec![], 0, 0, 0, 0);
     for i in 0..10u64 {
         let start = 100 + i * 1_000;
@@ -83,7 +93,12 @@ fn calls_shorter_than_a_microsecond_add_up_on_their_stack() {
 #[test]
 fn sibling_callees_are_all_taken_out_of_the_caller() {
     let mut ctx = ProfilingContext::new();
-    ctx.reset(ProfilingMode::ProfileAll, "trace".into(), "root".into());
+    ctx.reset(
+        ProfilingMode::ProfileAll,
+        "trace".into(),
+        "root".into(),
+        true,
+    );
     let outer = ctx.push_with_metrics("outer".into(), vec![], 0, 0, 0, 0);
     let first = ctx.push_with_metrics("first".into(), vec![], 1_000, 0, 0, 0);
     ctx.pop_with_metrics(first, 3_000, 0, 0, 0);
@@ -102,7 +117,12 @@ fn sibling_callees_are_all_taken_out_of_the_caller() {
 #[test]
 fn callee_longer_than_its_caller_leaves_the_caller_at_zero() {
     let mut ctx = ProfilingContext::new();
-    ctx.reset(ProfilingMode::ProfileAll, "trace".into(), "root".into());
+    ctx.reset(
+        ProfilingMode::ProfileAll,
+        "trace".into(),
+        "root".into(),
+        true,
+    );
     let outer = ctx.push_with_metrics("outer".into(), vec![], 1_000, 0, 0, 0);
     for _ in 0..12 {
         let child = ctx.push_with_metrics("leaked".into(), vec![], 0, 0, 0, 0);
@@ -119,7 +139,12 @@ fn callee_longer_than_its_caller_leaves_the_caller_at_zero() {
 #[test]
 fn empty_tree_yields_empty_output() {
     let mut ctx = ProfilingContext::new();
-    ctx.reset(ProfilingMode::ProfileAll, "trace".into(), "root".into());
+    ctx.reset(
+        ProfilingMode::ProfileAll,
+        "trace".into(),
+        "root".into(),
+        true,
+    );
     let tree = ctx.finalize();
     assert!(export_collapsed(&tree).is_empty());
 }
@@ -127,7 +152,12 @@ fn empty_tree_yields_empty_output() {
 #[test]
 fn semicolon_in_name_is_escaped() {
     let mut ctx = ProfilingContext::new();
-    ctx.reset(ProfilingMode::ProfileAll, "trace".into(), "root".into());
+    ctx.reset(
+        ProfilingMode::ProfileAll,
+        "trace".into(),
+        "root".into(),
+        true,
+    );
     let id = ctx.push_with_metrics("weird;name".into(), vec![], 0, 0, 0, 0);
     ctx.pop_with_metrics(id, 0, 0, 0, 0);
     let tree = ctx.finalize();

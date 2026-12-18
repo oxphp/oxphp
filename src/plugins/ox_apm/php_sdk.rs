@@ -445,13 +445,19 @@ pub fn register_functions(
                     call.ret_str("");
                     return;
                 }
-                let header = format!("00-{trace_id}-{span_id}-01");
-                call.ret_str(&header);
+                call.ret_str(&outgoing_traceparent(trace_id, span_id, stack.sampled()));
             });
             Ok(())
         })?;
 
     Ok(())
+}
+
+/// The `traceparent` for a call made from span `span_id`, with the sampled
+/// flag of the request's own.
+fn outgoing_traceparent(trace_id: &str, span_id: &str, sampled: bool) -> String {
+    let flags = if sampled { "01" } else { "00" };
+    format!("00-{trace_id}-{span_id}-{flags}")
 }
 
 /// Turn the result of invoking the `oxphp_apm_trace()` callback into the
@@ -585,7 +591,7 @@ mod tests {
         let mut php_enums = Vec::new();
         let mut php_attributes = Vec::new();
         let mut php_functions: Vec<PhpFunctionDef> = Vec::new();
-        let mut core_flags: HashMap<String, String> = HashMap::new();
+        let mut trace_sampler = None;
         let mut php_thread_handlers = Vec::new();
 
         let mut ctx = PluginContext::new(
@@ -604,12 +610,25 @@ mod tests {
             &mut php_enums,
             &mut php_attributes,
             &mut php_functions,
-            &mut core_flags,
+            &mut trace_sampler,
             &mut php_thread_handlers,
         );
         register_functions(&mut ctx, enabled).unwrap();
         drop(ctx);
         php_functions
+    }
+
+    #[test]
+    fn the_outgoing_traceparent_carries_the_requests_decision() {
+        let trace = "4bf92f3577b34da6a3ce929d0e0e4736";
+        assert_eq!(
+            outgoing_traceparent(trace, "00f067aa0ba902b7", true),
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+        );
+        assert_eq!(
+            outgoing_traceparent(trace, "00f067aa0ba902b7", false),
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"
+        );
     }
 
     #[test]

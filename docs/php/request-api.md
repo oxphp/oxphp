@@ -479,6 +479,7 @@ Returns the request's W3C trace context, or `null` when trace context is off. It
 | `traceId()` | `OXPHP_TRACE_ID` | 32 lowercase hex chars: the incoming trace id, or a new one when no valid `traceparent` came in |
 | `spanId()` | `OXPHP_SPAN_ID` | 16 lowercase hex chars: the span this server opened for the request |
 | `parentSpanId()` | `OXPHP_PARENT_SPAN_ID` | 16 lowercase hex chars from the incoming `traceparent`, or `null` when no valid one came in (`$_SERVER` carries `""`) |
+| `traceparent()` | `OXPHP_TRACEPARENT` | The `traceparent` to send on a call made from this request: `00-{traceId}-{spanId}-{flags}`; with `OTEL_ENABLED=true` the flags say whether the server sampled the request — see [Trace Context in PHP](../features/distributed-tracing.md#trace-context-in-php) |
 
 ```php
 <?php
