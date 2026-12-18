@@ -20,6 +20,7 @@ use crate::php::request_decode::{header_field_value, parse_cookie_pairs, value_p
 use crate::php::response_spool::{self, Spool, Spooled};
 use crate::php::stream_wait::{NoRoom, StreamSender};
 use crate::plugin::php::{PluginNativeFunction, PluginNativeFunctionDef};
+use crate::request_origin;
 use crate::types::{ScriptRequest, ScriptResponse};
 
 /// Per-request response state consolidated in a single thread-local
@@ -667,35 +668,15 @@ fn push_server_var_fmt(vars: &mut PackedPairs, key: &str, val: std::fmt::Argumen
     );
 }
 
-/// Split a host as `Host` carries it into the name and the port, an IPv6
-/// literal keeping its brackets (RFC 3986 section 3.2.2). A port that is empty
-/// or not a number up to 65535 in digits is `None`, the scheme's default: RFC
-/// 9110 section 4.2.3 reads an empty one that way. `$_SERVER` and the request
-/// object both split the host here, so `SERVER_PORT` and `port()` read the
-/// same port.
-fn parse_host(host: &str) -> (&str, Option<u16>) {
-    let split = if host.starts_with('[') {
-        host.find(']')
-            .and_then(|end| Some((&host[..=end], host[end + 1..].strip_prefix(':')?)))
-    } else {
-        host.rsplit_once(':')
+/// Where `req` was addressed, as `$_SERVER` and the request object give it.
+fn request_origin(req: &ScriptRequest) -> request_origin::Origin<'_> {
+    let forwarded = request_origin::Forwarded {
+        proto: req.forwarded_proto.as_deref(),
+        host: req.forwarded_host.as_deref(),
+        port: req.forwarded_port,
     };
-    match split {
-        Some((name, port)) => {
-            // `parse` takes a leading `+`, which RFC 3986 section 3.2.3 does not.
-            let digits = port.bytes().all(|b| b.is_ascii_digit());
-            (name, port.parse().ok().filter(|_| digits))
-        }
-        None => (host, None),
-    }
-}
-
-/// The host a request is for: the one a trusted proxy forwards, else `Host`.
-/// A `Host` that is not text counts as none.
-fn request_host(req: &ScriptRequest) -> Option<&str> {
-    req.forwarded_host
-        .as_deref()
-        .or_else(|| req.headers.get(header::HOST).and_then(|v| v.to_str().ok()))
+    let host = req.headers.get(header::HOST).and_then(|v| v.to_str().ok());
+    request_origin::resolve(forwarded, host, req.is_tls)
 }
 
 /// Set minimal $_SERVER variables for the worker mode boot phase.
@@ -1362,35 +1343,17 @@ fn fill_request_data(req: &ScriptRequest) {
             push_server_var(vars, "REMOTE_ADDR", &data.remote_addr_str);
             push_server_var_fmt(vars, "REMOTE_PORT", format_args!("{}", data.remote_port));
 
+            let origin = request_origin(req);
             // HTTPS indicator (CGI/1.1: "on" when TLS is active)
-            // Check forwarded proto first, then direct TLS
-            let effective_tls = req
-                .forwarded_proto
-                .as_deref()
-                .map(|p| p.eq_ignore_ascii_case("https"))
-                .unwrap_or(req.is_tls);
-
-            if effective_tls {
+            if origin.secure {
                 push_server_var(vars, "HTTPS", "on");
             }
 
             // REQUEST_SCHEME: "http" or "https" (PHP-FPM / nginx convention)
-            push_server_var(
-                vars,
-                "REQUEST_SCHEME",
-                if effective_tls { "https" } else { "http" },
-            );
+            push_server_var(vars, "REQUEST_SCHEME", origin.scheme());
 
-            // SERVER_NAME and SERVER_PORT. Port priority: X-Forwarded-Port >
-            // port suffix of forwarded/Host header > scheme default.
-            let (name, port) = request_host(req).map_or(("localhost", None), parse_host);
-            push_server_var(vars, "SERVER_NAME", name);
-            let default_port: u16 = if effective_tls { 443 } else { 80 };
-            push_server_var_fmt(
-                vars,
-                "SERVER_PORT",
-                format_args!("{}", req.forwarded_port.or(port).unwrap_or(default_port)),
-            );
+            push_server_var(vars, "SERVER_NAME", origin.host.unwrap_or("localhost"));
+            push_server_var_fmt(vars, "SERVER_PORT", format_args!("{}", origin.port));
 
             // CONTENT_TYPE and CONTENT_LENGTH (no HTTP_ prefix per CGI spec)
             if let Some(ct) = header_field_value(&req.headers, &header::CONTENT_TYPE) {
@@ -1471,43 +1434,25 @@ fn fill_request_data(req: &ScriptRequest) {
         reset_string(&mut data.path_str);
         data.path_str.push_str(req.uri.path());
 
-        // is_secure: forwarded proto takes priority
-        let effective_tls = req
-            .forwarded_proto
-            .as_deref()
-            .map(|p| p.eq_ignore_ascii_case("https"))
-            .unwrap_or(req.is_tls);
-
-        data.is_secure = effective_tls;
+        let origin = request_origin(req);
+        data.is_secure = origin.secure;
         data.scheme_str.clear();
-        data.scheme_str
-            .push_str(if effective_tls { "https" } else { "http" });
+        data.scheme_str.push_str(origin.scheme());
 
         reset_string(&mut data.host_str);
-        let (host, port) = request_host(req).map_or(("", None), parse_host);
-        data.host_str.push_str(host);
-        // X-Forwarded-Port overrides any port derived from the host above.
-        data.port_val = req
-            .forwarded_port
-            .or(port)
-            .unwrap_or(if effective_tls { 443 } else { 80 });
+        data.host_str.push_str(origin.host.unwrap_or(""));
+        data.port_val = origin.port;
 
         reset_string(&mut data.query_string_raw);
         data.query_string_raw.push_str(query_string);
 
         data.protocol_version_str.clear();
-        data.protocol_version_str.push_str(match req.version {
-            http::Version::HTTP_09 => "0.9",
-            http::Version::HTTP_10 => "1.0",
-            http::Version::HTTP_11 => "1.1",
-            http::Version::HTTP_2 => "2",
-            http::Version::HTTP_3 => "3",
-            _ => "1.1",
-        });
+        data.protocol_version_str
+            .push_str(request_origin::protocol_version(req.version));
 
         // Build full URI: scheme://host[:port]/path[?query]
         {
-            let default_port: u16 = if effective_tls { 443 } else { 80 };
+            let default_port: u16 = if origin.secure { 443 } else { 80 };
             let uri = &mut data.full_uri_str;
             reset_string(uri);
             let _ = write!(uri, "{}://{}", data.scheme_str, data.host_str);
@@ -7070,59 +7015,6 @@ mod tests {
         WORKER_RX.with(|slot| {
             *slot.borrow_mut() = None;
         });
-    }
-
-    #[test]
-    fn parse_host_ipv6_bare() {
-        assert_eq!(parse_host("[::1]"), ("[::1]", None));
-    }
-
-    #[test]
-    fn parse_host_ipv6_with_port() {
-        assert_eq!(parse_host("[::1]:8080"), ("[::1]", Some(8080)));
-    }
-
-    #[test]
-    fn parse_host_ipv6_full_bare() {
-        assert_eq!(parse_host("[2001:db8::1]"), ("[2001:db8::1]", None));
-    }
-
-    #[test]
-    fn parse_host_ipv6_full_with_port() {
-        assert_eq!(
-            parse_host("[2001:db8::1]:9000"),
-            ("[2001:db8::1]", Some(9000))
-        );
-    }
-
-    #[test]
-    fn parse_host_domain_with_port() {
-        assert_eq!(parse_host("example.com:8080"), ("example.com", Some(8080)));
-    }
-
-    #[test]
-    fn parse_host_domain_without_port() {
-        assert_eq!(parse_host("example.com"), ("example.com", None));
-    }
-
-    #[test]
-    fn parse_host_ipv4_with_port() {
-        assert_eq!(parse_host("127.0.0.1:3000"), ("127.0.0.1", Some(3000)));
-    }
-
-    #[test]
-    fn parse_host_ipv4_without_port() {
-        assert_eq!(parse_host("127.0.0.1"), ("127.0.0.1", None));
-    }
-
-    #[test]
-    fn parse_host_empty_or_non_numeric_port_is_none() {
-        assert_eq!(parse_host("a.example:"), ("a.example", None));
-        assert_eq!(parse_host("[::1]:"), ("[::1]", None));
-        assert_eq!(parse_host("a.example:abc"), ("a.example", None));
-        assert_eq!(parse_host("a.example:65536"), ("a.example", None));
-        assert_eq!(parse_host("a.example:+80"), ("a.example", None));
-        assert_eq!(parse_host(":80"), ("", Some(80)));
     }
 
     #[test]

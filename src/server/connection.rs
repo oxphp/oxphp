@@ -14,6 +14,7 @@ use crate::executor::ExecuteResult;
 use crate::metrics::Metrics;
 use crate::php::response_spool;
 use crate::php::worker_registry::cancel_request;
+use crate::request_origin::{self, metadata as origin_keys};
 use crate::server::compression;
 use crate::server::response::static_file;
 use crate::server::routing::RouteResult;
@@ -76,22 +77,15 @@ fn is_query_method(method: &Method) -> bool {
 fn host_from_authority(
     parts: &mut http::request::Parts,
 ) -> Result<(), (StatusCode, &'static [u8])> {
-    let Some(authority) = parts.uri.authority() else {
+    let Some(host) = request_origin::target_authority(&parts.uri, parts.version) else {
         return Ok(());
     };
-    if parts.version != http::Version::HTTP_2 && parts.uri.scheme().is_none() {
-        return Ok(());
-    }
-    if authority.host().is_empty() {
+    if parts.uri.host().is_some_and(str::is_empty) {
         return Err((
             StatusCode::BAD_REQUEST,
             b"400 Bad Request: empty host in the request target",
         ));
     }
-    let authority = authority.as_str();
-    let host = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
     if !host_is_valid(host.as_bytes()) {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -487,6 +481,9 @@ pub async fn handle_request(
                 .headers
                 .get(header::USER_AGENT)
                 .cloned(),
+            host: received_event.parts.headers.get(header::HOST).cloned(),
+            version: received_event.parts.version,
+            is_tls: server.is_tls(),
         };
         server.dispatcher.dispatch(&mut complete_event);
 
@@ -501,6 +498,8 @@ pub async fn handle_request(
     // The headers go to the executor with the request. Cloning the value
     // shares its bytes rather than copying them.
     let user_agent = parts.headers.get(header::USER_AGENT).cloned();
+    let host = parts.headers.get(header::HOST).cloned();
+    let version = parts.version;
     crate::plugin::cookies::strip_plugin_cookies(&mut parts);
 
     // Per-request cancellation state. Worker holds one Arc (stashed in its
@@ -649,6 +648,9 @@ pub async fn handle_request(
         php_exec_us: php_exec.php_exec_us,
         shed_reason: php_exec.shed_reason,
         user_agent,
+        host,
+        version,
+        is_tls: server.is_tls(),
     };
     server.dispatcher.dispatch(&mut complete_event);
 
@@ -1062,15 +1064,15 @@ async fn dispatch_request(
                 path_info,
                 forwarded_proto: metadata
                     .iter()
-                    .find(|(k, _)| k == "forwarded_proto")
+                    .find(|(k, _)| k == origin_keys::FORWARDED_PROTO)
                     .map(|(_, v)| v.clone()),
                 forwarded_host: metadata
                     .iter()
-                    .find(|(k, _)| k == "forwarded_host")
+                    .find(|(k, _)| k == origin_keys::FORWARDED_HOST)
                     .map(|(_, v)| v.clone()),
                 forwarded_port: metadata
                     .iter()
-                    .find(|(k, _)| k == "forwarded_port")
+                    .find(|(k, _)| k == origin_keys::FORWARDED_PORT)
                     .and_then(|(_, v)| v.parse::<u16>().ok()),
                 denied_meta,
                 profiling_mode,

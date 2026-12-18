@@ -4302,13 +4302,20 @@ The OTel plugin is a compile-time feature (`plugin-otel`). When enabled, it auto
 | `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT`, `OTEL_EXPORTER_OTLP_TRACES_HEADERS`, `OTEL_EXPORTER_OTLP_TRACES_INSECURE` | *(unset)* | The same settings, for spans only. Each is read before its general variable, which these pages name wherever they mean whichever of the two is in effect. `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` is the full URL spans are sent to, with no path added: `https://collector/otlp/v1/traces`. The headers of `OTEL_EXPORTER_OTLP_TRACES_HEADERS` replace those of `OTEL_EXPORTER_OTLP_HEADERS` rather than adding to them |
 | `OTEL_EXPORTER_OTLP_COMPRESSION` | *(unset)* | Compression of the export requests: `gzip`, `zstd`, or `none`, in any letter case. Unset, empty or `none` sends them uncompressed. Over gRPC the message is compressed and named in `grpc-encoding`, over `http/protobuf` the body is, with `Content-Encoding`. Any other value is logged at warn level and ignored |
 | `OTEL_EXPORTER_OTLP_TRACES_COMPRESSION` | *(unset)* | The same, for spans only. When set and not empty it is read first: `none` there sends uncompressed whatever `OTEL_EXPORTER_OTLP_COMPRESSION` says, and a value it ignores leaves the choice to `OTEL_EXPORTER_OTLP_COMPRESSION` |
-| `OTEL_SERVICE_NAME` | `oxphp` | Service name in exported spans |
-| `OTEL_SERVICE_VERSION` | *(unset)* | Service version attribute |
-| `OTEL_RESOURCE_ATTRIBUTES` | *(unset)* | Additional resource attributes: `env=prod,region=us-east-1` |
+| `OTEL_SERVICE_NAME` | `oxphp` | The `service.name` resource attribute. When set and not empty it wins over a `service.name` in `OTEL_RESOURCE_ATTRIBUTES` |
+| `OTEL_SERVICE_VERSION` | *(unset)* | The `service.version` resource attribute. When set and not empty it wins over a `service.version` in `OTEL_RESOURCE_ATTRIBUTES`. OxPHP's own variable: the OpenTelemetry specification has none for it |
+| `OTEL_RESOURCE_ATTRIBUTES` | *(unset)* | More resource attributes: `deployment.environment=prod,cloud.region=us-east-1`. Keys and values are trimmed and percent-decoded: write a comma in either as `%2C`, an `=` in a key as `%3D`, a space as `%20`. A list with an error in it — a pair without `=` or without a key, a `%` not followed by two hex digits, a key or value that does not decode to UTF-8 — is logged at error level and ignored whole. See [Resource](#resource) |
+| `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT` | *(unset: no limit)* | Characters a string attribute value of a span or span event may have, each string of a string array counted alone. A longer one is cut to that many. Resource attributes are never cut |
+| `OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT` | *(unset)* | The same, read before `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT` |
+| `OTEL_ATTRIBUTE_COUNT_LIMIT` | `128` | Attributes a span or span event may carry. The first ones are kept, and the span or event counts the rest as dropped |
+| `OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT`, `OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT` | *(unset)* | The same, for spans and for span events, each read before `OTEL_ATTRIBUTE_COUNT_LIMIT` |
+| `OTEL_SPAN_EVENT_COUNT_LIMIT` | `128` | Events a span may carry. The first ones are kept, and the span counts the rest as dropped |
 | `OTEL_TRACES_SAMPLER` | `parentbased_traceidratio` | Sampling strategy: `always_on`, `always_off`, `traceidratio`, `parentbased_always_on`, `parentbased_always_off`, `parentbased_traceidratio` |
 | `OTEL_TRACES_SAMPLER_ARG` | `1.0` | Sampling ratio (0.0–1.0) for ratio-based samplers |
 
 > **Note:** Invalid or out-of-range `OTEL_TRACES_SAMPLER_ARG` values are clamped to `[0.0, 1.0]` and logged at warn level. Unknown `OTEL_TRACES_SAMPLER` values fall back to `parentbased_traceidratio` and are logged.
+
+> **Note:** A limit variable whose value is empty or spaces only is the same as unset; one that is not a whole number from 0 to 4294967295 is logged at warn level and ignored. No span is exported with links, so the link limits of the specification are not read. `/config` shows the limits in force.
 
 > **Note:** An empty value, or one of spaces only, of a protocol, endpoint, timeout, headers or insecure variable is the same as unset. A protocol or timeout value that OxPHP cannot use is logged at warn level, with the variable's name, and ignored: the general variable is read next, then the default. An endpoint is not checked ahead: one that is not a valid URL is logged at error level at startup, and no spans are exported, and the `traceparent` OxPHP hands on carries the incoming parent's sampled flag, as with `TRACE_CONTEXT=true` alone; one that is valid but leads nowhere fails each export.
 
@@ -4399,7 +4406,7 @@ OxPHP adds the `traceparent` header to every response, with OxPHP's own span ID 
 traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
 ```
 
-If the incoming request included a `tracestate` header, it is forwarded in the response as well, as one line when it came on several.
+If the incoming request included a `tracestate` header, it is forwarded in the response as well, as one line when it came on several. A list of more than 32 members or longer than 512 characters is cut first, as the W3C specification allows: its empty members and those longer than 128 characters go, then every member after the 32nd, then members from the right until it fits; a list with nothing left is not forwarded.
 
 ## OpenTelemetry Integration
 
@@ -4416,7 +4423,10 @@ Exported spans include standard HTTP semantic convention attributes and OxPHP's 
 | `http.response.status_code` | Response status code |
 | `client.address` | Client IP address |
 | `user_agent.original` | The request's `User-Agent` header, cut to 512 bytes, a `…(truncated)` marker included, when longer. Absent when the request carried none. Bytes that are not valid UTF-8 are replaced with U+FFFD |
-| `server.address` | Server listen address |
+| `url.scheme` | `https` or `http`, as `$_SERVER['REQUEST_SCHEME']` has it: the scheme a [trusted proxy](../security/trusted-proxies.md) forwards, else whether the connection is TLS |
+| `server.address` | The host the client addressed, as `$_SERVER['SERVER_NAME']` has it, but an IPv6 address without its brackets: a trusted proxy's forwarded host, else the HTTP/2 `:authority` or the host of an absolute-form request target, else `Host`; cut to 512 bytes, a `…(truncated)` marker included, when longer. Absent when the request named no host (`SERVER_NAME` is then `localhost`) or an empty one |
+| `server.port` | The port the client addressed, as `$_SERVER['SERVER_PORT']` has it: `X-Forwarded-Port` from a trusted proxy, else the port of the host above, else `443` for `https` and `80` for `http`. Absent when `server.address` is |
+| `network.protocol.version` | The HTTP version: `1.0`, `1.1` or `2` |
 | `oxphp.request_id` | OxPHP request ID |
 | `http.request.body.size` | Request body size in bytes (if non-zero) |
 | `http.response.body.size` | Response body size in bytes (if non-zero) |
@@ -4426,6 +4436,17 @@ Exported spans include standard HTTP semantic convention attributes and OxPHP's 
 | `oxphp.shed_reason` | Why admission refused the request, on a request it refused: `queue_full`, `wait_timeout`, `waiting_full` or `waiting_bytes` on a `529`, `shutting_down` on a `503`, `pool_unavailable` on a `500` — the values of the `reason` label on `oxphp_admission_refused_total`. Absent otherwise, including on a `529` the application returned itself |
 
 5xx responses are marked as error spans.
+
+The query string is not exported. The semantic conventions call for `url.query` whenever a request has one, but a query routinely carries session tokens, password-reset links and API keys, and the keys whose values the conventions redact by default are only the signing parameters of cloud signed URLs, such as `X-Amz-Signature` and `sig`.
+
+### Resource
+
+Every span carries the same resource, built once at startup. Each layer below goes over the ones before it:
+
+1. `telemetry.sdk.name` (`opentelemetry`), `telemetry.sdk.language` (`rust`, the language of the OpenTelemetry library that exports the spans) and `telemetry.sdk.version`.
+2. `service.name` `oxphp`; `service.instance.id`, a random UUID v4 drawn when the process starts, which `/config` shows; `process.runtime.name` `php` and `process.runtime.version`, the `PHP_VERSION` of the PHP the server runs.
+3. `OTEL_RESOURCE_ATTRIBUTES`, which can set any of the values above, such as `service.instance.id=pod-1` for an ID that outlives a restart.
+4. `OTEL_SERVICE_NAME` and `OTEL_SERVICE_VERSION`, when set and not empty.
 
 ### Span Events
 
@@ -13109,6 +13130,7 @@ When `TRUSTED_PROXIES` is configured and the connecting IP is trusted:
 | `$_SERVER['REQUEST_SCHEME']` | `http` or `https` from TLS | From forwarded protocol |
 | `$_SERVER['SERVER_NAME']` | From `Host` header | From `Forwarded: host=` or `X-Forwarded-Host` |
 | `$_SERVER['SERVER_PORT']` | From `Host` header | From `X-Forwarded-Port`, else port of `X-Forwarded-Host` / `Forwarded: host=`, else 443/80 |
+| OTel root span `url.scheme`, `server.address`, `server.port` | As `REQUEST_SCHEME`, `SERVER_NAME` and `SERVER_PORT`, an IPv6 address without brackets; no address or port for an empty host | The same, from the forwarded values |
 | Rate limiting | Per-proxy IP | Per-client IP |
 | Access log | Proxy IP | Real client IP |
 
@@ -16348,9 +16370,14 @@ A coding is offered when `COMPRESSION_ENCODINGS` lists it **and** its level is n
 | `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT`, `OTEL_EXPORTER_OTLP_TRACES_HEADERS`, `OTEL_EXPORTER_OTLP_TRACES_INSECURE` | *(unset)* | The same, for spans only, read before the general variable. `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` is the full URL, with no path added. See [Distributed Tracing](../features/distributed-tracing.md#opentelemetry-plugin) |
 | `OTEL_EXPORTER_OTLP_COMPRESSION` | *(unset)* | Compression of the export requests: `gzip`, `zstd`, or `none` (the same as unset), in any letter case. Any other value is logged at warn level and ignored. See [Distributed Tracing](../features/distributed-tracing.md#opentelemetry-plugin) |
 | `OTEL_EXPORTER_OTLP_TRACES_COMPRESSION` | *(unset)* | The same, for spans only; read before `OTEL_EXPORTER_OTLP_COMPRESSION` when set and not empty |
-| `OTEL_SERVICE_NAME` | `oxphp` | Service name in exported spans |
-| `OTEL_SERVICE_VERSION` | *(unset)* | Service version attribute |
-| `OTEL_RESOURCE_ATTRIBUTES` | *(unset)* | Additional resource attributes: `env=prod,region=us-east-1` |
+| `OTEL_SERVICE_NAME` | `oxphp` | The `service.name` resource attribute; when set and not empty it wins over a `service.name` in `OTEL_RESOURCE_ATTRIBUTES` |
+| `OTEL_SERVICE_VERSION` | *(unset)* | The `service.version` resource attribute; when set and not empty it wins over a `service.version` in `OTEL_RESOURCE_ATTRIBUTES` |
+| `OTEL_RESOURCE_ATTRIBUTES` | *(unset)* | More resource attributes: `deployment.environment=prod,cloud.region=us-east-1`, percent-decoded. A list with an error in it is logged at error level and ignored whole. See [Resource](../features/distributed-tracing.md#resource) |
+| `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT` | *(unset: no limit)* | Characters a string attribute value of a span or span event may have; a longer one is cut. Resource attributes are never cut |
+| `OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT` | *(unset)* | The same, read before `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT` |
+| `OTEL_ATTRIBUTE_COUNT_LIMIT` | `128` | Attributes a span or span event may carry; the rest are dropped and counted |
+| `OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT`, `OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT` | *(unset)* | The same, for spans and for span events, each read before `OTEL_ATTRIBUTE_COUNT_LIMIT` |
+| `OTEL_SPAN_EVENT_COUNT_LIMIT` | `128` | Events a span may carry; the rest are dropped and counted |
 | `OTEL_TRACES_SAMPLER` | `parentbased_traceidratio` | Sampling strategy: `always_on`, `always_off`, `traceidratio`, `parentbased_always_on`, `parentbased_always_off`, `parentbased_traceidratio` |
 | `OTEL_TRACES_SAMPLER_ARG` | `1.0` | Sampling ratio (0.0–1.0) for ratio-based samplers |
 
@@ -16525,13 +16552,22 @@ curl -s http://localhost:9090/config | jq .
       "db_capture_params": false,
       "enabled": true,
       "hooks_registered": 33,
-      "slow_query_ms": 100
+      "message_max_bytes": 4096,
+      "slow_query_ms": 100,
+      "stacktrace_max_bytes": 8192
     },
     "otel": {
       "enabled": true,
       "endpoint": "http://localhost:4317",
+      "event_attribute_count_limit": 128,
+      "message_max_bytes": 4096,
       "protocol": "grpc",
-      "service_name": "oxphp"
+      "service_instance_id": "0b6e5c1e-3f0d-4c47-9a51-2f0e7d9c8a14",
+      "service_name": "oxphp",
+      "span_attribute_count_limit": 128,
+      "span_attribute_value_length_limit": null,
+      "span_event_count_limit": 128,
+      "stacktrace_max_bytes": 8192
     }
   },
   "queue_capacity": 1024,

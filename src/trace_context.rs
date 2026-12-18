@@ -91,6 +91,12 @@ impl TraceContext {
 
         // Parse trace-flags (positions 53..55): 2 hex chars.
         let raw_flags = parse_hex_byte(bytes[53], bytes[54])?;
+
+        // A higher version may add fields after the flags, each after a dash
+        // (W3C Trace Context, "Versioning of traceparent").
+        if bytes.len() > 55 && bytes[55] != b'-' {
+            return None;
+        }
         // Mask to bit 0 only on outgoing.
         let trace_flags = raw_flags & 0x01;
 
@@ -138,8 +144,8 @@ impl TraceContext {
     /// - If `traceparent` is absent, generates a new context.
     /// - If `traceparent` is invalid, generates a new context and discards `tracestate`.
     /// - If `tracestate` is present without valid `traceparent`, it is discarded (W3C requirement).
-    /// - If `tracestate` is present with valid `traceparent`, it is stored as passthrough
-    ///   (with size-based truncation if > 512 chars).
+    /// - If `tracestate` is present with valid `traceparent`, it is stored as passthrough,
+    ///   cut to the W3C limits by `truncate_tracestate`.
     pub fn from_headers(headers: &HeaderMap) -> Self {
         let traceparent = headers.get("traceparent").and_then(|v| v.to_str().ok());
 
@@ -153,7 +159,7 @@ impl TraceContext {
 
         // Only attach tracestate if we have a valid traceparent.
         if let Some(ts) = combined_tracestate(headers) {
-            ctx.tracestate = Some(truncate_tracestate(ts));
+            ctx.tracestate = truncate_tracestate(ts);
         }
 
         ctx
@@ -366,25 +372,29 @@ fn hex_digit_value(c: u8) -> Option<u8> {
     }
 }
 
-/// Truncate a tracestate value to fit within the 512-char limit.
+/// Cut a `tracestate` value to what W3C Trace Context lets a vendor hand on:
+/// at most 32 list members in at most 512 chars. A value within both is kept
+/// as it came. Any other loses its empty members and those over 128 chars,
+/// then members from the right until the rest fits; `None` when nothing is
+/// left.
 ///
-/// Per W3C:
-/// - First remove entries > 128 chars.
-/// - Then truncate whole entries from the right until <= 512 chars.
-///
-/// Dropping entries from the right until the rest fits keeps the longest
-/// prefix that fits, so this stops at the first entry that does not: one pass,
-/// however many entries the header carries.
-fn truncate_tracestate(ts: String) -> String {
-    if ts.len() <= 512 {
-        return ts;
+/// Dropping members from the right until the rest fits keeps the longest
+/// prefix that fits, so this stops at the first member that does not: one
+/// pass, however many members the header carries.
+fn truncate_tracestate(ts: String) -> Option<String> {
+    // 31 commas separate 32 members.
+    if ts.len() <= 512 && ts.bytes().filter(|&b| b == b',').count() < 32 {
+        return Some(ts);
     }
 
     let mut kept = String::with_capacity(512);
-    // Every entry before the first that does not fit is kept, so the index
+    // Every member before the first that does not fit is kept, so the index
     // counts the kept ones.
-    let fitting = ts.split(',').map(str::trim).filter(|e| e.len() <= 128);
-    for (index, entry) in fitting.enumerate() {
+    let fitting = ts
+        .split(',')
+        .map(str::trim)
+        .filter(|e| !e.is_empty() && e.len() <= 128);
+    for (index, entry) in fitting.take(32).enumerate() {
         let comma = usize::from(index > 0);
         if kept.len() + comma + entry.len() > 512 {
             break;
@@ -394,7 +404,7 @@ fn truncate_tracestate(ts: String) -> String {
         }
         kept.push_str(entry);
     }
-    kept
+    (!kept.is_empty()).then_some(kept)
 }
 
 // ── Tests ────────────────────────────────────────────────────────────
@@ -466,6 +476,109 @@ mod tests {
         let ctx = TraceContext::parse(header).expect("should parse future version");
         assert_eq!(ctx.trace_id(), "4bf92f3577b34da6a3ce929d0e0e4736");
         assert!(ctx.sampled());
+    }
+
+    /// W3C Trace Context, "Versioning of traceparent": in a higher version
+    /// the flags end the header or are followed by a dash.
+    #[test]
+    fn a_higher_version_with_more_after_its_flags_than_a_field_is_rejected() {
+        let header = "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01x";
+        assert!(TraceContext::parse(header).is_none());
+    }
+
+    /// The fields of a `traceparent` read as W3C Trace Context reads them,
+    /// "Versioning of traceparent" included: trace ID, parent ID and the
+    /// sampled bit.
+    fn parse_by_the_spec(header: &str) -> Option<(String, String, bool)> {
+        let lower_hex = |s: &&str| s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        let not_zero = |s: &&str| s.bytes().any(|b| b != b'0');
+        let field = |from: usize, to: usize| header.get(from..to).filter(lower_hex);
+        let dash_at = |at: usize| header.get(at..at + 1) == Some("-");
+
+        if header.len() < 55 || !dash_at(2) {
+            return None;
+        }
+        let version = field(0, 2)?;
+        if version == "ff" || (version == "00" && header.len() != 55) {
+            return None;
+        }
+        let trace_id = field(3, 35).filter(not_zero)?;
+        let parent_id = field(36, 52).filter(not_zero)?;
+        let flags = u8::from_str_radix(field(53, 55)?, 16).ok()?;
+        if !dash_at(35) || !dash_at(52) || (header.len() > 55 && !dash_at(55)) {
+            return None;
+        }
+        Some((trace_id.to_owned(), parent_id.to_owned(), flags & 1 == 1))
+    }
+
+    /// `len` hex digits: lowercase, uppercase, all zero, or one short.
+    fn hex_field(len: usize) -> impl proptest::strategy::Strategy<Value = String> {
+        use proptest::prelude::*;
+        let digits = move |n: usize, upper: bool| {
+            proptest::collection::vec(0u8..16, n).prop_map(move |d| {
+                let s: String = d.iter().map(|&v| HEX_CHARS[v as usize] as char).collect();
+                if upper {
+                    s.to_ascii_uppercase()
+                } else {
+                    s
+                }
+            })
+        };
+        prop_oneof![
+            4 => digits(len, false),
+            1 => digits(len, true),
+            1 => Just("0".repeat(len)),
+            1 => digits(len - 1, false),
+        ]
+    }
+
+    /// A `traceparent` built from its grammar, with the deviations a header
+    /// can carry around each field.
+    fn traceparent_header() -> impl proptest::strategy::Strategy<Value = String> {
+        use proptest::prelude::*;
+        let version = prop_oneof![
+            Just("00"),
+            Just("01"),
+            Just("fe"),
+            Just("ff"),
+            Just("0A"),
+            Just("g0")
+        ];
+        let dash = || prop_oneof![8 => Just("-"), 1 => Just("_")];
+        let tail = prop_oneof![
+            Just(""),
+            Just("-"),
+            Just("-x"),
+            Just("x"),
+            Just("-future-field")
+        ];
+        (
+            version,
+            dash(),
+            hex_field(32),
+            dash(),
+            hex_field(16),
+            dash(),
+            hex_field(2),
+            tail,
+        )
+            .prop_map(|(v, d1, trace, d2, parent, d3, flags, tail)| {
+                format!("{v}{d1}{trace}{d2}{parent}{d3}{flags}{tail}")
+            })
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_a_traceparent_is_read_as_the_spec_reads_it(header in traceparent_header()) {
+            let ours = TraceContext::parse(&header).map(|ctx| {
+                (
+                    ctx.trace_id().to_owned(),
+                    ctx.parent_span_id().unwrap().to_owned(),
+                    ctx.sampled(),
+                )
+            });
+            proptest::prop_assert_eq!(ours, parse_by_the_spec(&header));
+        }
     }
 
     #[test]
@@ -674,7 +787,7 @@ mod tests {
         let ts = format!("{},{}", long_entry, entries.join(","));
         assert!(ts.len() > 512);
 
-        let result = truncate_tracestate(ts);
+        let result = truncate_tracestate(ts).unwrap();
         assert!(result.len() <= 512);
     }
 
@@ -686,29 +799,32 @@ mod tests {
         let ts = format!("{},{}", long_entry, short_entries.join(","));
 
         if ts.len() > 512 {
-            let result = truncate_tracestate(ts);
+            let result = truncate_tracestate(ts).unwrap();
             // The long entry should not be in the result.
             assert!(!result.contains("long="));
         }
     }
 
     /// The rule the one-pass truncation must agree with, as its doc states it:
-    /// drop entries over 128 chars, then drop entries from the right until
-    /// the rest fits.
-    fn truncate_by_popping(ts: &str) -> String {
-        if ts.len() <= 512 {
-            return ts.to_owned();
+    /// a list of at most 32 members and 512 chars is kept as it came; any
+    /// other loses its empty members and those over 128 chars, then members
+    /// from the right until at most 32 are left and they fit in 512 chars.
+    fn truncate_by_popping(ts: &str) -> Option<String> {
+        if ts.len() <= 512 && ts.matches(',').count() < 32 {
+            return Some(ts.to_owned());
         }
         let mut kept: Vec<&str> = ts
             .split(',')
             .map(str::trim)
-            .filter(|e| e.len() <= 128)
+            .filter(|e| !e.is_empty() && e.len() <= 128)
             .collect();
-        while !kept.is_empty() && kept.iter().map(|e| e.len()).sum::<usize>() + kept.len() - 1 > 512
+        while kept.len() > 32
+            || (!kept.is_empty()
+                && kept.iter().map(|e| e.len()).sum::<usize>() + kept.len() - 1 > 512)
         {
             kept.pop();
         }
-        kept.join(",")
+        (!kept.is_empty()).then(|| kept.join(","))
     }
 
     /// One `tracestate` list member, sized around the limits: empty, short,
@@ -745,15 +861,50 @@ mod tests {
     fn a_tracestate_of_exactly_512_chars_is_kept_whole() {
         let ts = format!("long={},b=1", "x".repeat(503));
         assert_eq!(ts.len(), 512);
-        assert_eq!(truncate_tracestate(ts.clone()), ts);
+        assert_eq!(truncate_tracestate(ts.clone()), Some(ts));
     }
 
     /// A list of a few hundred thousand empty members, as one HTTP/1 header
-    /// line can carry, is cut to the first 513 in one pass.
+    /// line can carry, is read in one pass and leaves nothing to hand on.
     #[test]
-    fn a_tracestate_of_400k_empty_members_keeps_the_first_513() {
-        let result = truncate_tracestate(",".repeat(400_000));
-        assert_eq!(result, ",".repeat(512));
+    fn a_tracestate_of_400k_empty_members_is_dropped() {
+        assert_eq!(tracestate_handed_on(&",".repeat(400_000)), None);
+    }
+
+    /// The `tracestate` a request that came with `value` hands on.
+    fn tracestate_handed_on(value: &str) -> Option<String> {
+        let mut headers = HeaderMap::new();
+        headers.insert("traceparent", HeaderValue::from_static(VALID_TRACEPARENT));
+        headers.insert("tracestate", HeaderValue::from_str(value).unwrap());
+        TraceContext::from_headers(&headers)
+            .tracestate()
+            .map(str::to_owned)
+    }
+
+    /// W3C Trace Context, "tracestate Header Field Values": a list has at
+    /// most 32 members; the ones past the 32nd are dropped from the right.
+    #[test]
+    fn a_tracestate_of_more_than_32_members_keeps_the_first_32() {
+        let members: Vec<String> = (0..40).map(|i| format!("k{i}=v")).collect();
+        for count in [33, 40] {
+            assert_eq!(
+                tracestate_handed_on(&members[..count].join(",")),
+                Some(members[..32].join(",")),
+                "{count} members"
+            );
+        }
+        assert_eq!(
+            tracestate_handed_on(&members[..32].join(",")),
+            Some(members[..32].join(","))
+        );
+    }
+
+    /// Empty members count among the 32 a list may have, and carry nothing,
+    /// so a list cut down loses them first.
+    #[test]
+    fn a_list_cut_down_loses_its_empty_members() {
+        let value = format!("a=1,{}b=2", ",".repeat(40));
+        assert_eq!(tracestate_handed_on(&value), Some("a=1,b=2".to_owned()));
     }
 
     #[test]

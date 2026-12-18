@@ -13,6 +13,7 @@ pub mod php;
 pub mod plugin;
 pub mod plugins;
 pub mod profiling;
+pub mod request_origin;
 pub mod server;
 pub mod trace_context;
 pub mod types;

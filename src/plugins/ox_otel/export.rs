@@ -443,9 +443,8 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
-    use super::super::settings::ExportSettings;
     use super::super::spans::{EndedSpan, SpanPipeline};
-    use super::super::OtelPlugin;
+    use super::super::{OtelPlugin, PipelineSettings};
     use crate::config::test_env::with_env;
     use crate::plugin::PluginError;
 
@@ -1125,7 +1124,9 @@ mod tests {
             ("OTEL_TRACES_SAMPLER", Some("always_on")),
         ];
         vars.extend_from_slice(extra);
-        with_env(&vars, || plugin.init_pipeline(&ExportSettings::from_env()))
+        with_env(&vars, || {
+            plugin.init_pipeline(&PipelineSettings::from_env())
+        })
     }
 
     fn end_span(pipeline: &SpanPipeline, name: &'static str) {
@@ -1140,7 +1141,7 @@ mod tests {
                 name: name.into(),
                 trace_id: TraceId::from(1),
                 span_id: SpanId::from(1),
-                parent_span_id: None,
+                parent: None,
                 trace_state: Default::default(),
                 kind: SpanKind::Internal,
                 start_time: now,
@@ -1568,7 +1569,6 @@ mod tests {
         let endpoint = format!("http://{collector}");
         let vars = [
             ("OTEL_ENABLED", Some("true")),
-            ("LISTEN_ADDR", None),
             ("OTEL_EXPORTER_OTLP_PROTOCOL", Some("grpc")),
             ("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", None),
             ("OTEL_EXPORTER_OTLP_ENDPOINT", Some(endpoint.as_str())),
@@ -1764,6 +1764,14 @@ mod tests {
                 general: "x-api-key=k",
                 expected: &[("x-api-key", "k")],
                 absent: &[],
+            },
+            // The exporter reads `%+f` as the byte 0x0f, which no header value
+            // may hold, and drops the header.
+            Case {
+                traces: None,
+                general: "x-sign=a%+fb,x-api-key=k",
+                expected: &[("x-api-key", "k")],
+                absent: &["x-sign"],
             },
         ];
         for protocol in Protocol::BOTH {
@@ -2424,7 +2432,9 @@ mod tests {
             ("OTEL_EXPORTER_OTLP_TIMEOUT", Some("0")),
             ("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", None),
         ];
-        let timeout = with_env(&vars, || ExportSettings::from_env().timeout);
+        let timeout = with_env(&vars, || {
+            super::super::settings::ExportSettings::from_env().timeout
+        });
         runtime().block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
@@ -2462,7 +2472,7 @@ mod tests {
             ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", None),
         ];
         let built = with_env(&vars, || {
-            OtelPlugin::new().init_pipeline(&ExportSettings::from_env())
+            OtelPlugin::new().init_pipeline(&PipelineSettings::from_env())
         });
 
         let Err(PluginError::Config(message)) = built else {

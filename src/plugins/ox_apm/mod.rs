@@ -31,7 +31,7 @@ use crate::trace_context::{flags_sampled, metadata as keys};
 // The per-attribute truncation helper is owned by the OTel plugin (which this
 // plugin depends on) so both the root-span and child-span exception-event paths
 // share one implementation and cannot drift apart.
-use crate::plugins::ox_otel::spans::{EndedSpan, SpanPipeline};
+use crate::plugins::ox_otel::spans::{EndedSpan, SpanParent, SpanPipeline};
 use crate::plugins::ox_otel::{strip_nul, truncate_attr};
 
 thread_local! {
@@ -293,14 +293,8 @@ fn push_exception_event(
 
 /// Parse a byte-cap env var (falling back to `default`), publish it to `cell`
 /// (the single source of truth read by the decorator and SDK on the exception
-/// path), and expose it on the internal config endpoint. Shared by the two
-/// exception-attribute caps so their parsing cannot drift apart.
-///
-/// Read as a *bare* env var, NOT through `PluginContext::config`: these
-/// `OTEL_APM_*_MAX_BYTES` knobs are shared with the root-span path in `ox_otel`,
-/// and `config` would prepend the plugin name to the already-namespaced key
-/// (`APM_OTEL_APM_…`), so a plugin-prefixed override could split this cap from the
-/// root-span one. `ox_otel::read_byte_cap` reads the same key the same way.
+/// path), and expose it on the internal config endpoint. The root-span path of
+/// the OTel plugin reads the same variables through the same parser.
 fn read_cap(
     ctx: &mut PluginContext,
     env: &str,
@@ -308,28 +302,7 @@ fn read_cap(
     cell: &AtomicUsize,
     default: usize,
 ) {
-    let value = match std::env::var(env).ok().as_deref().map(str::trim) {
-        // Unset, or set-but-blank (e.g. `OTEL_APM_MESSAGE_MAX_BYTES=` in a
-        // compose file): treat as "use the default", silently — matching the
-        // sibling caps (SLOW_QUERY_MS, TLS_MIN_VERSION).
-        None | Some("") => default,
-        Some(trimmed) => match trimmed.parse() {
-            Ok(v) => v,
-            Err(_) => {
-                // A typo'd cap (e.g. "8k", "0x2000") would otherwise silently
-                // apply the default, leaving the operator to wonder why their
-                // exception.message is truncated. Surface it.
-                tracing::warn!(
-                    plugin = "apm",
-                    env,
-                    value = %trimmed,
-                    default,
-                    "invalid byte cap; expected a non-negative integer, using default"
-                );
-                default
-            }
-        },
-    };
+    let value = crate::plugins::ox_otel::read_byte_cap("apm", env, default);
     cell.store(value, Ordering::Relaxed);
     ctx.expose_config(expose_key, value as u64);
 }
@@ -431,7 +404,11 @@ impl PluginCompleteHandler for ApmCompleteHandler {
                     Ok(id) => id,
                     Err(_) => continue,
                 };
-                let parent_span_id = SpanId::from_hex(&span.parent_span_id).ok();
+                // Every parent an APM span has is a span of this process:
+                // the request's own, or another APM span.
+                let parent = SpanId::from_hex(&span.parent_span_id)
+                    .ok()
+                    .map(SpanParent::Local);
 
                 let start_time = UNIX_EPOCH + std::time::Duration::from_nanos(span.start_ns);
                 let end_time = UNIX_EPOCH + std::time::Duration::from_nanos(span.end_ns);
@@ -470,7 +447,7 @@ impl PluginCompleteHandler for ApmCompleteHandler {
                         name: span.name.to_string().into(),
                         trace_id,
                         span_id,
-                        parent_span_id,
+                        parent,
                         trace_state: trace_state.clone(),
                         kind: SpanKind::Internal,
                         start_time,
@@ -1304,7 +1281,8 @@ mod tests {
             spans[0].parent_span_id,
             SpanId::from_hex("2222222222222222").unwrap()
         );
-        assert!(spans[0].parent_span_is_remote);
+        // Its parent is the request's span, built in this process.
+        assert!(!spans[0].parent_span_is_remote);
         assert_eq!(spans[1].parent_span_id, SpanId::INVALID);
         assert!(!spans[1].parent_span_is_remote);
     }

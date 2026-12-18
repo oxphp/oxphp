@@ -141,6 +141,9 @@ extern "C" {
     ) -> zend_result;
     pub fn php_module_shutdown();
 
+    /// `PHP_VERSION` of the loaded libphp.
+    pub fn php_version() -> *const c_char;
+
     // Request lifecycle
     pub fn php_request_startup() -> zend_result;
     pub fn php_request_shutdown(dummy: *mut c_void);
