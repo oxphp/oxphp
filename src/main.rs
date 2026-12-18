@@ -862,7 +862,7 @@ async fn async_main(
     // / APM events from requests finishing inside the drain window still
     // reach live plugins. Worst case this runs DRAIN_TIMEOUT_SECONDS + 2s
     // after SIGTERM — the orchestrator's grace period must exceed that.
-    plugin_manager.shutdown_all();
+    Arc::clone(&plugin_manager).shutdown_all_async().await;
 
     // Shutdown async worker pool
     if let Some(ref mut pool) = async_pool {

@@ -86,7 +86,25 @@ fn collector_did_not_answer(error: &str) -> bool {
 /// collector's answer, and goes to the exporter as that status with an empty
 /// body: failed in the client, it would be retried as if no answer had come.
 #[derive(Debug)]
-pub(super) struct LoggingHttpClient(reqwest::blocking::Client);
+pub(super) struct LoggingHttpClient(Option<reqwest::blocking::Client>);
+
+/// The client is dropped on a thread of its own: dropping reqwest's blocking
+/// client waits for every name lookup it started, and a lookup an export gave
+/// up on keeps running until the resolver answers or gives up. The batch
+/// processor's thread drops the exporter, and with it the client, when it
+/// exits, and the processor's shutdown joins that thread without a time limit
+/// (opentelemetry_sdk 0.33.1).
+impl Drop for LoggingHttpClient {
+    fn drop(&mut self) {
+        if let Some(client) = self.0.take() {
+            // Should the thread not start, the closure and the client in it
+            // are dropped here instead.
+            let _ = std::thread::Builder::new()
+                .name("otel-http-client-drop".into())
+                .spawn(move || drop(client));
+        }
+    }
+}
 
 /// The largest response body read, as in opentelemetry-http's own clients.
 const MAX_RESPONSE_BODY: u64 = 4 * 1024 * 1024;
@@ -106,7 +124,7 @@ impl LoggingHttpClient {
             .map_err(|e| format!("cannot start the thread building the HTTP client: {e}"))?
             .join()
             .map_err(|_| "the thread building the HTTP client panicked".to_string())?
-            .map(Self)
+            .map(|client| Self(Some(client)))
             .map_err(|e| e.to_string())
     }
 
@@ -114,6 +132,8 @@ impl LoggingHttpClient {
         use std::io::Read as _;
         let mut response = self
             .0
+            .as_ref()
+            .expect("the client is taken only when dropped")
             .execute(request.try_into()?)
             .map_err(without_credentials)?;
         let status = response.status();
@@ -1500,6 +1520,112 @@ mod tests {
         let flushed = pipeline.force_flush();
         let _ = pipeline.shutdown();
         Ok(flushed)
+    }
+
+    /// Dropping the client does not wait for a name lookup that an export which
+    /// timed out left running: the batch processor's thread drops it on exit,
+    /// and the shutdown that joins the thread would wait out the resolver.
+    /// Needs a resolver that never answers.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs a resolver that never answers, such as nameserver 192.0.2.1"]
+    fn dropping_the_client_does_not_wait_for_a_name_lookup() {
+        let client = LoggingHttpClient::new(Duration::from_millis(500)).expect("client");
+        let request = Request::post("http://otel-collector.invalid:4318/v1/traces")
+            .body(Bytes::new())
+            .unwrap();
+        let sent = client.send(request);
+
+        let error = sent.expect_err("the name resolved");
+        assert!(
+            error_chain(error.as_ref()).contains("timed out"),
+            "the lookup ended before the timeout: {}",
+            error_chain(error.as_ref())
+        );
+        let started = Instant::now();
+        drop(client);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "dropping the client took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Ends one span through an OTel plugin exporting over gRPC to `collector`,
+    /// then shuts the plugins down as the server does, on `rt`. Returns how
+    /// long the shutdown took.
+    fn shut_down_after_one_span(rt: &tokio::runtime::Runtime, collector: SocketAddr) -> Duration {
+        let endpoint = format!("http://{collector}");
+        let vars = [
+            ("OTEL_ENABLED", Some("true")),
+            ("LISTEN_ADDR", None),
+            ("OTEL_EXPORTER_OTLP_PROTOCOL", Some("grpc")),
+            ("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", None),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", Some(endpoint.as_str())),
+            ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", None),
+            ("OTEL_EXPORTER_OTLP_TIMEOUT", None),
+            ("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", None),
+            ("OTEL_TRACES_SAMPLER", Some("always_on")),
+        ];
+        with_env(&vars, || {
+            rt.block_on(async {
+                let plugin = OtelPlugin::new();
+                let spans = Arc::clone(&plugin.spans);
+                let mut manager = crate::plugin::PluginManager::new();
+                manager.add(Box::new(plugin));
+                manager
+                    .init_all(&mut crate::events::EventDispatcher::new())
+                    .expect("init");
+                manager.on_ready_all();
+                end_span(spans.get().expect("pipeline built"), "last");
+
+                let started = Instant::now();
+                Arc::new(manager).shutdown_all_async().await;
+                started.elapsed()
+            })
+        })
+    }
+
+    fn single_threaded_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// On a single-threaded runtime the final export at shutdown goes out over
+    /// a gRPC channel whose tasks run on that same thread.
+    #[test]
+    fn shutdown_flushes_over_grpc_on_a_single_threaded_runtime() {
+        let rt = single_threaded_runtime();
+        let (collector, calls, _) = rt.block_on(grpc_recording_server("0", Duration::ZERO));
+
+        let took = shut_down_after_one_span(&rt, collector);
+
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the last span was not exported"
+        );
+        assert!(took < Duration::from_secs(3), "shutdown took {took:?}");
+    }
+
+    /// A collector that takes the last export and never answers holds the
+    /// shutdown for the batch processor's own limit, 5 seconds, and only once.
+    #[test]
+    fn a_collector_that_never_answers_holds_shutdown_once() {
+        let rt = single_threaded_runtime();
+        let (collector, calls, _) =
+            rt.block_on(grpc_recording_server("0", Duration::from_secs(60)));
+
+        let took = shut_down_after_one_span(&rt, collector);
+
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the last span was not sent"
+        );
+        assert!(took < Duration::from_secs(7), "shutdown took {took:?}");
     }
 
     /// A gRPC endpoint without a scheme is reached without TLS when
