@@ -8928,6 +8928,43 @@ static void oxphp_exception_handler_hooks_restore(void)
 #endif
 }
 
+/* set_error_handler() and restore_error_handler(), past which a call of the
+ * handler that has returned is not told from one cut short: see
+ * oxphp_fiber_error_handler_changing() in ext/oxphp_fiber.c. Swapped on the
+ * startup thread, as the session gate is. */
+static zif_handler oxphp_orig_set_error_handler = NULL;
+static zif_handler oxphp_orig_restore_error_handler = NULL;
+
+static ZEND_NAMED_FUNCTION(oxphp_set_error_handler_hook)
+{
+    oxphp_fiber_error_handler_changing();
+    oxphp_orig_set_error_handler(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+    oxphp_fiber_error_handler_changed();
+}
+
+static ZEND_NAMED_FUNCTION(oxphp_restore_error_handler_hook)
+{
+    oxphp_fiber_error_handler_changing();
+    oxphp_orig_restore_error_handler(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+    oxphp_fiber_error_handler_changed();
+}
+
+static void oxphp_error_handler_hooks_install(void)
+{
+    oxphp_hook_swap("set_error_handler", sizeof("set_error_handler") - 1,
+                    oxphp_set_error_handler_hook, &oxphp_orig_set_error_handler);
+    oxphp_hook_swap("restore_error_handler", sizeof("restore_error_handler") - 1,
+                    oxphp_restore_error_handler_hook, &oxphp_orig_restore_error_handler);
+}
+
+static void oxphp_error_handler_hooks_restore(void)
+{
+    oxphp_hook_restore("set_error_handler", sizeof("set_error_handler") - 1,
+                       oxphp_orig_set_error_handler);
+    oxphp_hook_restore("restore_error_handler", sizeof("restore_error_handler") - 1,
+                       oxphp_orig_restore_error_handler);
+}
+
 #ifdef HAVE_PUTENV
 /* putenv(), with the request that called it recorded against the name it set,
  * so that a worker can put the variable back when that request ends — see
@@ -11155,12 +11192,12 @@ static void oxphp_soft_reset(void) {
      * Matches PHP-FPM behavior: always write session data, even on crash.
      * This ensures the file lock is released and data is persisted.
      *
-     * Unconditional here: this path runs with nothing else on the worker, so
-     * whatever session state is standing belongs to a request that has ended.
+     * This path runs with nothing else on the worker, so whatever session
+     * state is standing belongs to a request that has ended.
      * The event loop shares the same release, run as each request ends, and
      * takes each request's session off the thread while the request is
      * parked — see oxphp_session_after_slice(). */
-    oxphp_session_release_request_state();
+    oxphp_session_release_orphan();
 
     /* Undo the ini directives the last request changed.
      * ini_set(), set_time_limit(), error_reporting() and `@` all write into one
@@ -15246,6 +15283,7 @@ PHP_MINIT_FUNCTION(oxphp_sapi)
     oxphp_array_multisort_guard_install();
     oxphp_session_gate_install();
     oxphp_exception_handler_hooks_install();
+    oxphp_error_handler_hooks_install();
 #ifdef HAVE_PUTENV
     oxphp_putenv_hook_install();
 #endif
@@ -15284,6 +15322,7 @@ PHP_MSHUTDOWN_FUNCTION(oxphp_sapi)
     oxphp_runtime_hooks_restore();
     oxphp_session_gate_restore();
     oxphp_exception_handler_hooks_restore();
+    oxphp_error_handler_hooks_restore();
     oxphp_curl_hooks_restore();
     oxphp_define_hook_restore();
     oxphp_setlocale_hook_restore();

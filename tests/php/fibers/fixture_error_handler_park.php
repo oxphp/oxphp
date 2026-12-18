@@ -29,10 +29,12 @@ declare(strict_types=1);
 //                 goes. No park.
 //   ?mode=single  parks once, inside the handler, and leaves the worker with
 //                 whatever handler stands once the handler has returned.
-//   ?mode=next    as `drop`, with an object that throws as it goes while armed,
-//                 then raises another error, armed, under a handler of its own,
-//                 and reports whether the object was still held at that error,
-//                 what the error threw and what the handler heard. No park.
+//   ?mode=next    has a handler install another inside its call and return, which
+//                 has PHP let go of the first: what the server keeps of it is the
+//                 last thing holding an object that throws as it goes while armed.
+//                 Then raises another error, armed, and reports whether the object
+//                 was still held at that error, what the error threw and what the
+//                 second handler heard. No park.
 //   ?mode=pages   raises its error again and again, from a frame four arguments
 //                 wider each time, so the handler's frame steps across a VM stack
 //                 page four slots at a time and past its end on some steps, where
@@ -46,11 +48,13 @@ declare(strict_types=1);
 //                 thing holding an object that marks itself released as it goes.
 //                 With no such backtrace the destructor runs as the call returns.
 //                 No park.
-//   ?mode=saturate has nine handler objects, not Closures, each set, heard once
-//                 from the same statement and removed — one more call than the
-//                 server keeps a record of while the copies of removed handlers
-//                 are kept. The ninth parks inside its call, whose frame lands
-//                 where the eighth's did.
+//   ?mode=turns   has nine handler objects, not Closures, each set, heard once
+//                 from the same statement and removed. The ninth parks inside its
+//                 call. With ?fibers=1, the ninth alone, heard in nine Fibers first.
+//   ?mode=nest    has nine such handlers, each but the last set inside the call
+//                 of the one before it — one more call inside another than the
+//                 server keeps a record of. The eighth takes itself off first, so
+//                 that the ninth, which parks, stands at its depth.
 //   ?mode=via-call has a handler that, inside its call, puts back the one under
 //                 it and installs one PHP reaches through __call(), then raises
 //                 an error that one hears and parks in. Reports the handler that
@@ -314,21 +318,22 @@ if (($_GET['mode'] ?? '') === 'pages') {
 }
 
 if (($_GET['mode'] ?? '') === 'next') {
+    $heard = [];
+    $next = static function (int $severity, string $message) use (&$heard): bool {
+        $heard[] = $message;
+
+        return true;
+    };
     $marker = new OxphpErrorModeReleaseMarker("released-$run", "armed-$run");
-    set_error_handler(static function () use ($marker): bool {
+    set_error_handler(static function () use ($marker, $next): bool {
+        set_error_handler($next);
+
         return true;
     });
     unset($marker);
     trigger_error("dropped-$run", E_USER_NOTICE);
-    restore_error_handler();
     $held = !(OxphpErrorModeProbe::$inWindow["released-$run"] ?? false);
 
-    $heard = [];
-    set_error_handler(static function (int $severity, string $message) use (&$heard): bool {
-        $heard[] = $message;
-
-        return true;
-    });
     OxphpErrorModeProbe::$inWindow["armed-$run"] = true;
     try {
         trigger_error("next-$run", E_USER_NOTICE);
@@ -337,6 +342,7 @@ if (($_GET['mode'] ?? '') === 'next') {
         $thrown = get_class($e) . ':' . $e->getMessage();
     }
     OxphpErrorModeProbe::$inWindow["armed-$run"] = false;
+    restore_error_handler();
     restore_error_handler();
     echo 'HELD:', $held ? 'yes' : 'no', "\n";
     echo 'THROWN:', $thrown, "\n";
@@ -366,12 +372,52 @@ if (($_GET['mode'] ?? '') === 'late') {
     return;
 }
 
-if (($_GET['mode'] ?? '') === 'saturate') {
+if (($_GET['mode'] ?? '') === 'turns') {
+    $fibers = [];
+    if (isset($_GET['fibers'])) {
+        set_error_handler(new OxphpErrorHandlerCollector(9, $run, $park));
+        // Held, so that each has a stack of its own.
+        for ($i = 1; $i <= 9; $i++) {
+            $fibers[] = $fiber = new Fiber(static fn () => trigger_error("warm-$run", E_USER_NOTICE));
+            $fiber->start();
+        }
+        trigger_error("collect-$run", E_USER_NOTICE);
+        restore_error_handler();
+        echo "DONE\n";
+
+        return;
+    }
     for ($i = 1; $i <= 9; $i++) {
         set_error_handler(new OxphpErrorHandlerCollector($i, $run, $i === 9 ? $park : null));
         trigger_error("collect-$run", E_USER_NOTICE);
         restore_error_handler();
     }
+    echo "DONE\n";
+
+    return;
+}
+
+if (($_GET['mode'] ?? '') === 'nest') {
+    $nest = static function (int $id) use (&$nest, $run, $park): OxphpErrorHandlerCollector {
+        return new OxphpErrorHandlerCollector($id, $run, static function (string $what) use (&$nest, $id, $run, $park): void {
+            if ($id === 9) {
+                $park($what);
+
+                return;
+            }
+            if ($id === 8) {
+                restore_error_handler();
+            }
+            set_error_handler($nest($id + 1));
+            trigger_error("collect-$run", E_USER_NOTICE);
+            if ($id !== 8) {
+                restore_error_handler();
+            }
+        });
+    };
+    set_error_handler($nest(1));
+    trigger_error("collect-$run", E_USER_NOTICE);
+    restore_error_handler();
     echo "DONE\n";
 
     return;
@@ -425,6 +471,7 @@ if (($_GET['mode'] ?? '') === 'drop') {
     unset($marker);
     trigger_error("heard-$run", E_USER_NOTICE);
     restore_error_handler();
+    echo 'RELEASED:', (OxphpErrorModeProbe::$inWindow["released-$run"] ?? false) ? 'yes' : 'no', "\n";
     echo "DROPPED\n";
 
     return;
