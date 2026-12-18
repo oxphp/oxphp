@@ -2822,6 +2822,32 @@ function oxphp_apm_span_id(): string {}
  */
 function oxphp_apm_header(): string {}
 
+/**
+ * Set the route template of the current request: the route as the router
+ * matched it, with a placeholder for each part that varies, such as
+ * "/users/{id}". With OTEL_ENABLED=true it names the request's span
+ * "{method} {route}" and becomes its http.route attribute; with no route set,
+ * the span is named "{method} {path}".
+ *
+ * Recorded whether or not APM is enabled: OTEL_APM_ENABLED does not apply.
+ * The last call before the response leaves wins, and an empty string takes
+ * the route back. A call made once the response has left, after
+ * oxphp_finish_request() or once a stream started, is not used. A route that
+ * carries an id or anything else that varies per request defeats its purpose:
+ * every distinct value becomes a span name of its own.
+ *
+ * @param string $route Route template, e.g. "/users/{id}"; one longer than
+ *                      512 bytes is cut
+ *
+ * @throws \TypeError If $route is not a string, null and Stringable objects
+ *                    included, whether or not strict_types is declared
+ * @throws \ArgumentCountError If called with other than one argument
+ *
+ * @example
+ * oxphp_apm_route('/users/{id}');
+ */
+function oxphp_apm_route(string $route): void {}
+
 }
 
 // ═══════════════════════════════════════════════════════════════

@@ -139,6 +139,28 @@ impl<'a> NativeCall<'a> {
         Ok(unsafe { &mut *(ptr as *mut T) })
     }
 
+    // ── Argument errors ──
+
+    /// Throw the `ArgumentCountError` PHP's parameter parsing throws for this
+    /// call, to a function that takes `min` to `max` arguments. Return `Ok`
+    /// from the handler after it: an `Err` would replace the exception.
+    pub fn throw_arg_count_error(&self, min: u32, max: u32) {
+        // SAFETY: a handler runs inside the call it was dispatched for, which
+        // is the function the engine names in the message.
+        unsafe { ffi::oxphp_throw_arg_count_error(min, max) }
+    }
+
+    /// Throw the `TypeError` PHP's parameter parsing throws for this call's
+    /// argument `idx`, which has to be a string. Return `Ok` from the handler
+    /// after it: an `Err` would replace the exception.
+    pub fn throw_arg_not_string(&self, idx: u32) -> Result<(), PhpError> {
+        self.check_idx(idx)?;
+        // SAFETY: `idx` is below `argc`, so it names one of the call's
+        // argument zvals, and the handler runs inside that call.
+        unsafe { ffi::oxphp_throw_arg_not_string(self.args, idx) };
+        Ok(())
+    }
+
     // ── Argument reading ──
 
     /// Type of argument at index.

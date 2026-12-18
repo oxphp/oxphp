@@ -631,6 +631,15 @@ void oxphp_throw_exception(const char *class_fqn, const char *message, int64_t c
 /** Check if a PHP exception is pending. Returns 1 if pending, 0 otherwise. */
 int oxphp_exception_pending(void);
 
+/** Throw the ArgumentCountError PHP's parameter parsing throws for the
+ *  function being called, which takes min_args to max_args arguments. */
+void oxphp_throw_arg_count_error(uint32_t min_args, uint32_t max_args);
+
+/** Throw the TypeError PHP's parameter parsing throws for argument idx
+ *  (0-based, at most the count passed less one) of the function being
+ *  called, which takes a string there. */
+void oxphp_throw_arg_not_string(void *args, uint32_t idx);
+
 /** Get the current pending exception details. Strings are temporary. */
 void oxphp_exception_get(const char **class_out, const char **message_out, int64_t *code_out);
 

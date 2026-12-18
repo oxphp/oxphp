@@ -21,6 +21,7 @@ use crate::plugin::{Plugin, PluginContext, PluginError, PluginHealth};
 use crate::trace_context::{flags_sampled, metadata as keys, HeadSampler, TraceContext};
 
 mod export;
+mod method;
 mod resource;
 mod settings;
 pub(crate) mod spans;
@@ -383,12 +384,19 @@ impl Plugin for OtelPlugin {
         ctx.expose_config("message_max_bytes", message_max as u64);
         ctx.expose_config("stacktrace_max_bytes", stacktrace_max as u64);
 
+        let known_methods = method::KnownMethods::from_env(settings::env_var);
+        ctx.expose_config(
+            "http_known_methods",
+            known_methods.names().collect::<Vec<_>>(),
+        );
+
         // Register handlers
         ctx.on_request(OtelRequestHandler);
         ctx.on_complete(OtelCompleteHandler {
             spans: self.spans.clone(),
             message_max,
             stacktrace_max,
+            known_methods,
         });
 
         Ok(())
@@ -550,6 +558,18 @@ pub(crate) fn read_byte_cap(plugin: &'static str, env: &str, default: usize) -> 
 /// in it would be lost.
 const CLIENT_VALUE_MAX_BYTES: usize = 512;
 
+/// Byte cap for the request path in the root span's name and `url.path`, the
+/// `…(truncated)` marker included. The path is the client's to choose, as
+/// [`CLIENT_VALUE_MAX_BYTES`] says of other values, runs to the length of a
+/// request target, and the span carries it twice.
+const PATH_MAX_BYTES: usize = 2048;
+
+/// Byte cap for the route in the root span's name, its `http.route` and the
+/// metric's, the `…(truncated)` marker included. The application sets it, but
+/// one that passes the request path by mistake hands it to the client; a
+/// template is far shorter.
+const ROUTE_MAX_BYTES: usize = 512;
+
 /// Truncate a string to at most `max_bytes` on a UTF-8 boundary, keeping the head
 /// (so a stacktrace's root frame `#0` survives) and appending a `…(truncated)`
 /// marker when the cap leaves room for it. `0` disables truncation. This is the
@@ -647,6 +667,8 @@ struct OtelCompleteHandler {
     /// `0` disables truncation. Shared knob names with the APM plugin.
     message_max: usize,
     stacktrace_max: usize,
+    /// The methods the span names as they are; any other is `_OTHER`.
+    known_methods: method::KnownMethods,
 }
 
 impl PluginCompleteHandler for OtelCompleteHandler {
@@ -685,7 +707,11 @@ impl PluginCompleteHandler for OtelCompleteHandler {
             .map(|s| s.to_string());
         let trace_state = spans::trace_state(view.metadata(keys::TRACESTATE));
         let method = view.method.to_string();
-        let path = view.path.to_string();
+        let known_method = self.known_methods.contains(&method);
+        let path = truncate_attr(view.path, PATH_MAX_BYTES).into_owned();
+        let route = view
+            .route()
+            .map(|route| truncate_attr(route, ROUTE_MAX_BYTES).into_owned());
         let status_code = view.status;
         let remote_addr = view.remote_addr.ip().to_string();
         let request_id = view.request_id.to_string();
@@ -739,13 +765,34 @@ impl PluginCompleteHandler for OtelCompleteHandler {
             let start_time = std::time::UNIX_EPOCH + std::time::Duration::from_micros(start_us);
             let end_time = std::time::SystemTime::now();
 
+            let name = format!(
+                "{} {}",
+                if known_method { &method } else { "HTTP" },
+                route.as_deref().unwrap_or(&path),
+            );
             let mut attributes = vec![
-                KeyValue::new(semconv::HTTP_REQUEST_METHOD, method.clone()),
-                KeyValue::new(semconv::URL_PATH, path.clone()),
+                KeyValue::new(
+                    semconv::HTTP_REQUEST_METHOD,
+                    if known_method {
+                        method.clone()
+                    } else {
+                        "_OTHER".to_owned()
+                    },
+                ),
+                KeyValue::new(semconv::URL_PATH, path),
                 KeyValue::new(semconv::HTTP_RESPONSE_STATUS_CODE, i64::from(status_code)),
                 KeyValue::new(semconv::CLIENT_ADDRESS, remote_addr),
                 KeyValue::new("oxphp.request_id", request_id),
             ];
+            if !known_method && method != "_OTHER" {
+                attributes.push(KeyValue::new(
+                    semconv::HTTP_REQUEST_METHOD_ORIGINAL,
+                    truncate_attr(&method, CLIENT_VALUE_MAX_BYTES).into_owned(),
+                ));
+            }
+            if let Some(route) = route {
+                attributes.push(KeyValue::new(semconv::HTTP_ROUTE, route));
+            }
             if let Some(origin) = origin {
                 attributes.push(KeyValue::new(semconv::URL_SCHEME, origin.scheme()));
                 if let Some(host) = origin.host.filter(|host| !host.is_empty()) {
@@ -804,16 +851,18 @@ impl PluginCompleteHandler for OtelCompleteHandler {
                 attributes.push(KeyValue::new("oxphp.shed_reason", reason.as_str()));
             }
 
+            // HTTP server span conventions: the status stays unset below 500,
+            // and an error carries no description the status code already gives.
             let status = if status_code >= 500 {
-                Status::error(format!("HTTP {status_code}"))
+                Status::error("")
             } else {
-                Status::Ok
+                Status::Unset
             };
 
             spans.end(
                 &InstrumentationScope::builder("oxphp").build(),
                 EndedSpan {
-                    name: format!("{method} {path}").into(),
+                    name: name.into(),
                     trace_id,
                     span_id,
                     parent: parent_span_id.map(SpanParent::Remote),
@@ -1192,6 +1241,7 @@ mod tests {
             spans: Arc::new(OnceLock::new()),
             message_max: 4096,
             stacktrace_max: 8192,
+            known_methods: default_methods(),
         };
         assert_eq!(handler.priority(), -80);
     }
@@ -1202,6 +1252,7 @@ mod tests {
             spans: Arc::new(OnceLock::new()),
             message_max: 4096,
             stacktrace_max: 8192,
+            known_methods: default_methods(),
         };
         let view = PluginCompleteView::new(
             "req1",
@@ -1229,6 +1280,7 @@ mod tests {
             spans: Arc::new(OnceLock::new()),
             message_max: 4096,
             stacktrace_max: 8192,
+            known_methods: default_methods(),
         };
         let metadata = vec![
             ("trace_id".into(), "4bf92f3577b34da6a3ce929d0e0e4736".into()),
@@ -1271,6 +1323,7 @@ mod tests {
             spans: Arc::new(OnceLock::from(captured.pipeline())),
             message_max: 4096,
             stacktrace_max: 8192,
+            known_methods: default_methods(),
         };
         let view = PluginCompleteView::new(
             "req1",
@@ -1339,6 +1392,7 @@ mod tests {
             spans: Arc::new(OnceLock::from(captured.pipeline())),
             message_max: 4096,
             stacktrace_max: 8192,
+            known_methods: default_methods(),
         };
         let mut entries = request_metadata("01", None);
         entries.extend(metadata.iter().map(|(k, v)| ((*k).into(), (*v).into())));
@@ -1366,6 +1420,205 @@ mod tests {
             .into_iter()
             .map(|kv| (kv.key.to_string(), kv.value))
             .collect()
+    }
+
+    fn default_methods() -> method::KnownMethods {
+        method::KnownMethods::from_env(|_| None)
+    }
+
+    /// The root span of a sampled `method` request for `path` whose script
+    /// set `route`, named with `known_methods`.
+    fn named_root_span(
+        method: &str,
+        path: &str,
+        route: Option<&str>,
+        known_methods: method::KnownMethods,
+    ) -> opentelemetry_sdk::trace::SpanData {
+        let captured = spans::testing::Captured::default();
+        let handler = OtelCompleteHandler {
+            spans: Arc::new(OnceLock::from(captured.pipeline())),
+            message_max: 4096,
+            stacktrace_max: 8192,
+            known_methods,
+        };
+        let metadata = request_metadata("01", None);
+        let view = PluginCompleteView::new(
+            "req1",
+            method,
+            path,
+            200,
+            std::time::Duration::from_millis(1),
+            "127.0.0.1:50000".parse().unwrap(),
+            0,
+            0,
+            &metadata,
+            &[],
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .with_route(route);
+        handler.handle(&view);
+        let mut spans = captured.spans.lock().unwrap().clone();
+        assert_eq!(spans.len(), 1, "one root span per request");
+        spans.pop().unwrap()
+    }
+
+    /// HTTP server span conventions: the name is `{method} {route}` once the
+    /// application gave a route, and the route is `http.route`; `url.path`
+    /// stays the path the request asked for.
+    #[test]
+    fn a_route_names_the_root_span_and_is_its_http_route() {
+        let span = named_root_span("GET", "/users/42", Some("/users/{id}"), default_methods());
+        assert_eq!(span.name, "GET /users/{id}");
+        assert_eq!(
+            attribute(&span.attributes, "http.route").as_deref(),
+            Some("/users/{id}")
+        );
+        assert_eq!(
+            attribute(&span.attributes, "url.path").as_deref(),
+            Some("/users/42")
+        );
+    }
+
+    #[test]
+    fn without_a_route_the_root_span_is_named_by_its_path() {
+        let span = named_root_span("GET", "/users/42", None, default_methods());
+        assert_eq!(span.name, "GET /users/42");
+        assert_eq!(attribute(&span.attributes, "http.route"), None);
+    }
+
+    /// A method the span does not know is `_OTHER`, keeps its spelling in
+    /// `http.request.method_original`, and `HTTP` stands for it in the name.
+    /// Case counts: `get` is not `GET`.
+    #[test]
+    fn a_method_the_span_does_not_know_is_other() {
+        for sent in ["FOO", "get"] {
+            for (route, name) in [
+                (None, "HTTP /users/42"),
+                (Some("/users/{id}"), "HTTP /users/{id}"),
+            ] {
+                let span = named_root_span(sent, "/users/42", route, default_methods());
+                assert_eq!(span.name, name, "{sent}");
+                assert_eq!(
+                    attribute(&span.attributes, "http.request.method").as_deref(),
+                    Some("_OTHER"),
+                    "{sent}"
+                );
+                assert_eq!(
+                    attribute(&span.attributes, "http.request.method_original").as_deref(),
+                    Some(sent)
+                );
+            }
+        }
+        let span = named_root_span("PATCH", "/users/42", None, default_methods());
+        assert_eq!(
+            attribute(&span.attributes, "http.request.method").as_deref(),
+            Some("PATCH")
+        );
+        assert_eq!(
+            attribute(&span.attributes, "http.request.method_original"),
+            None
+        );
+    }
+
+    /// The client chooses the path, up to the size of a request target, and
+    /// it goes into both the name and `url.path`: both keep its head, and the
+    /// cut is marked. A route the application set is not the client's.
+    #[test]
+    fn a_long_path_is_cut_in_the_name_and_url_path() {
+        let path = format!("/{}", "p".repeat(65_000));
+        let span = named_root_span("GET", &path, None, default_methods());
+        let url_path = attribute(&span.attributes, "url.path").unwrap();
+        assert_eq!(url_path.len(), PATH_MAX_BYTES, "{url_path}");
+        assert!(url_path.starts_with("/ppp"), "{url_path}");
+        assert!(url_path.ends_with("…(truncated)"), "{url_path}");
+        assert_eq!(span.name, format!("GET {url_path}"));
+
+        let span = named_root_span("GET", &path, Some("/{page}"), default_methods());
+        assert_eq!(span.name, "GET /{page}");
+    }
+
+    /// A route is the application's, but one that carries the request path
+    /// by mistake grows with it: the name and `http.route` keep its head, and
+    /// the cut is marked.
+    #[test]
+    fn a_long_route_is_cut_in_the_name_and_http_route() {
+        let route = format!("/{}", "r".repeat(10_000));
+        let span = named_root_span("GET", "/x", Some(&route), default_methods());
+        let http_route = attribute(&span.attributes, "http.route").unwrap();
+        assert_eq!(http_route.len(), ROUTE_MAX_BYTES, "{http_route}");
+        assert!(http_route.starts_with("/rrr"), "{http_route}");
+        assert!(http_route.ends_with("…(truncated)"), "{http_route}");
+        assert_eq!(span.name, format!("GET {http_route}"));
+    }
+
+    /// The client chooses a method the span does not know, up to the size of
+    /// a request head: `http.request.method_original` keeps its head, and the
+    /// cut is marked.
+    #[test]
+    fn a_long_unknown_method_is_cut_in_method_original() {
+        let method = "M".repeat(300_000);
+        let span = named_root_span(&method, "/x", None, default_methods());
+        let original = attribute(&span.attributes, "http.request.method_original").unwrap();
+        assert_eq!(original.len(), CLIENT_VALUE_MAX_BYTES, "{original}");
+        assert!(original.starts_with("MMM"), "{original}");
+        assert!(original.ends_with("…(truncated)"), "{original}");
+        assert_eq!(span.name, "HTTP /x");
+    }
+
+    /// A client that sends `_OTHER` itself has nothing to keep: the original
+    /// goes only where it differs from `http.request.method`.
+    #[test]
+    fn a_method_spelled_other_has_no_original() {
+        let span = named_root_span("_OTHER", "/x", None, default_methods());
+        assert_eq!(span.name, "HTTP /x");
+        assert_eq!(
+            attribute(&span.attributes, "http.request.method").as_deref(),
+            Some("_OTHER")
+        );
+        assert_eq!(
+            attribute(&span.attributes, "http.request.method_original"),
+            None
+        );
+    }
+
+    /// HTTP server span conventions: the status of a server span stays unset
+    /// below `500`, `4xx` included, and a `5xx` is an error without a
+    /// description, which the status code already gives.
+    #[test]
+    fn only_a_5xx_sets_the_root_span_status() {
+        use opentelemetry::trace::Status;
+        let status = |code: u16| {
+            let mut spans = root_spans(&request_metadata("01", None), code, None, None);
+            assert_eq!(spans.len(), 1);
+            spans.pop().unwrap().status
+        };
+        for code in [101, 200, 304, 404, 499] {
+            assert_eq!(status(code), Status::Unset, "{code}");
+        }
+        for code in [500, 503] {
+            assert_eq!(status(code), Status::error(""), "{code}");
+        }
+    }
+
+    #[test]
+    fn the_known_methods_are_those_the_variable_lists() {
+        let known = || method::KnownMethods::from_env(|_| Some("FOO".into()));
+        let span = named_root_span("FOO", "/x", Some("/{page}"), known());
+        assert_eq!(span.name, "FOO /{page}");
+        assert_eq!(
+            attribute(&span.attributes, "http.request.method_original"),
+            None
+        );
+        let span = named_root_span("GET", "/x", None, known());
+        assert_eq!(span.name, "HTTP /x");
+        assert_eq!(
+            attribute(&span.attributes, "http.request.method_original").as_deref(),
+            Some("GET")
+        );
     }
 
     /// HTTP server span semantic conventions: `url.scheme` is the scheme the

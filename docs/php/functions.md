@@ -38,6 +38,7 @@ OxPHP registers its functions through the `oxphp_sapi` extension, which loads au
 - [oxphp_apm_trace_id()](#oxphp_apm_trace_id)
 - [oxphp_apm_span_id()](#oxphp_apm_span_id)
 - [oxphp_apm_header()](#oxphp_apm_header)
+- [oxphp_apm_route()](#oxphp_apm_route)
 - [OxPHP\\Profile\\is_active()](#oxphpprofileis_active)
 - [OxPHP\\Profile\\start()](#oxphpprofilestart)
 - [OxPHP\\Profile\\stop()](#oxphpprofilestop)
@@ -953,6 +954,38 @@ oxphp_apm_end($spanId);
 
 ---
 
+## oxphp_apm_route()
+
+```php
+oxphp_apm_route(string $route): void
+```
+
+Sets the route template of the current request: the route as your router matched it, with a placeholder for each part that varies, such as `/users/{id}`. With `OTEL_ENABLED=true`, the request's span is then named `{method} {route}` and carries the route as `http.route`; with no route set, it is named `{method} {path}`. New Relic names its transactions from `http.route`, not from the span name: without a route, its documentation shows `unknown` in a transaction's name where the route goes.
+
+Unlike the span functions, it records the route whether or not APM is enabled: `OTEL_APM_ENABLED` does not apply.
+
+**Parameters:**
+- `$route` — Route template, cut to 512 bytes, a `…(truncated)` marker included, when longer. An empty string takes back a route set earlier
+
+**Returns:** `void`
+
+**Throws:** `TypeError` when `$route` is not a string, with or without `declare(strict_types=1)`: an integer, `null` and an object with `__toString()` are refused, not converted. `ArgumentCountError` when it is called with other than one argument. Either way the route set earlier stays. A router that has no route for a request, and gives `null` for it, needs a string passed in its place: `oxphp_apm_route($route ?? '')` takes back a route set earlier.
+
+The last call before the response leaves wins. A call made once the response has left — after `oxphp_finish_request()`, or once a stream has started — is not used, so set the route when the router has matched, before the handler runs. A task run with `oxphp_async()` runs on a thread of the async pool, apart from the request, so a route it sets is not the request's. A template is the point: a route that carries an ID or anything else that varies per request makes every distinct value a span name of its own.
+
+**Example:**
+
+```php
+<?php
+oxphp_worker(function () use ($router) {
+    $match = $router->match($_SERVER['REQUEST_METHOD'], $_SERVER['REQUEST_URI']);
+    oxphp_apm_route($match->pattern); // e.g. "/users/{id}"
+    $match->dispatch();
+});
+```
+
+---
+
 ## OxPHP\Profile\is_active()
 
 ```php
@@ -1186,6 +1219,7 @@ print_r($functions);
 //     [26] => oxphp_apm_trace_id
 //     [27] => oxphp_apm_span_id
 //     [28] => oxphp_apm_header
+//     [29] => oxphp_apm_route
 // )
 ```
 
