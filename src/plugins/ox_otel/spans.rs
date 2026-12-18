@@ -7,11 +7,13 @@
 //! go through it. The sampler is asked once per request, by [`sampled`], when
 //! the request's trace context is created; [`SpanPipeline::end`] applies the
 //! span limits to a span of a request it kept and hands it to the processor
-//! the way the tracer of `opentelemetry_sdk` 0.33 does for its own spans.
+//! the way the tracer of `opentelemetry_sdk` 0.33 does for its own spans, once
+//! [`ExportQueue`] has room for it.
 
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::SystemTime;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use opentelemetry::trace::{
     Event, SpanContext, SpanId, SpanKind, Status, TraceContextExt, TraceFlags, TraceId, TraceState,
@@ -19,9 +21,12 @@ use opentelemetry::trace::{
 use opentelemetry::{Array, Context, InstrumentationScope, KeyValue, StringValue, Value};
 use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
 use opentelemetry_sdk::trace::{
-    SamplingDecision, ShouldSample, SpanData, SpanEvents, SpanLinks, SpanProcessor,
+    BatchConfigBuilder, BatchSpanProcessor, SamplingDecision, ShouldSample, SpanData, SpanEvents,
+    SpanExporter, SpanLinks, SpanProcessor,
 };
 use opentelemetry_sdk::Resource;
+
+use super::export::ExportStats;
 
 /// A span that has ended, of a request the sampler kept.
 pub(crate) struct EndedSpan {
@@ -152,24 +157,158 @@ pub(crate) fn trace_state(tracestate: Option<&str>) -> TraceState {
         .unwrap_or_default()
 }
 
+/// The spans handed to the batch processor and not yet to its exporter.
+///
+/// The processor drops a span that finds its queue full and keeps the count to
+/// itself: opentelemetry_sdk 0.33.1 logs the first drop, and the total only at
+/// shutdown. A span is admitted here first, against the same size. The
+/// processor's queue never holds more spans than this count, so it never fills,
+/// and a span that does not fit is dropped here, where it is counted.
+#[derive(Debug)]
+struct ExportQueue {
+    capacity: usize,
+    queued: AtomicUsize,
+    stats: Arc<ExportStats>,
+    warned: AtomicBool,
+}
+
+impl ExportQueue {
+    fn new(capacity: usize, stats: Arc<ExportStats>) -> Self {
+        Self {
+            capacity,
+            queued: AtomicUsize::new(0),
+            stats,
+            warned: AtomicBool::new(false),
+        }
+    }
+
+    /// Take a place for one span: false, and counted, when there is none.
+    fn admit(&self) -> bool {
+        let admitted = self
+            .queued
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
+                (queued < self.capacity).then_some(queued + 1)
+            })
+            .is_ok();
+        if !admitted {
+            self.stats.queue_full();
+            if !self.warned.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    plugin = "otel",
+                    queue_size = self.capacity,
+                    "OTel export queue is full, spans are dropped; \
+                     oxphp_otel_export_queue_dropped_spans_total counts them, \
+                     and this is logged once"
+                );
+            }
+        }
+        admitted
+    }
+
+    /// `count` admitted spans have left the processor's queue for its exporter.
+    fn taken(&self, count: usize) {
+        let _ = self
+            .queued
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
+                debug_assert!(queued >= count, "{count} spans taken, {queued} queued");
+                // Saturating: a count gone below zero would wrap and fill
+                // the queue for good.
+                Some(queued.saturating_sub(count))
+            });
+    }
+}
+
+/// The exporter the batch processor hands its batches to: tells the queue a
+/// batch has left it, then hands the batch on.
+#[derive(Debug)]
+struct Dequeued<E> {
+    inner: E,
+    queue: Arc<ExportQueue>,
+}
+
+impl<E: SpanExporter> SpanExporter for Dequeued<E> {
+    async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
+        self.queue.taken(batch.len());
+        self.inner.export(batch).await
+    }
+
+    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
+        self.inner.shutdown_with_timeout(timeout)
+    }
+
+    fn shutdown(&self) -> OTelSdkResult {
+        self.inner.shutdown()
+    }
+
+    fn force_flush(&self) -> OTelSdkResult {
+        self.inner.force_flush()
+    }
+
+    fn set_resource(&mut self, resource: &Resource) {
+        self.inner.set_resource(resource);
+    }
+}
+
 /// The span limits and the processor that every exported span passes
 /// through, with the processor's resource already set.
 #[derive(Debug)]
 pub(crate) struct SpanPipeline {
     processor: Box<dyn SpanProcessor>,
+    queue: Arc<ExportQueue>,
     limits: Limits,
     shut_down: AtomicBool,
 }
 
 impl SpanPipeline {
+    /// A pipeline over `processor`, which takes every span it is handed.
+    #[cfg(test)]
     pub(crate) fn new(
+        processor: impl SpanProcessor + 'static,
+        resource: &Resource,
+        limits: Limits,
+    ) -> Self {
+        let queue = ExportQueue::new(usize::MAX, Arc::default());
+        Self::with_queue(processor, Arc::new(queue), resource, limits)
+    }
+
+    /// A pipeline over a batch processor exporting through `exporter`, whose
+    /// queue holds `queue_size` spans and whose exports carry up to
+    /// `batch_size`, cut to `queue_size`. The processor's other settings come
+    /// from the `OTEL_BSP_*` variables, as the SDK reads them. A span that
+    /// finds the queue full is counted in `stats`.
+    pub(super) fn batched(
+        exporter: impl SpanExporter + 'static,
+        queue_size: usize,
+        batch_size: usize,
+        stats: Arc<ExportStats>,
+        resource: &Resource,
+        limits: Limits,
+    ) -> Self {
+        let queue = Arc::new(ExportQueue::new(queue_size, stats));
+        let exporter = Dequeued {
+            inner: exporter,
+            queue: Arc::clone(&queue),
+        };
+        let config = BatchConfigBuilder::default()
+            .with_max_queue_size(queue_size)
+            .with_max_export_batch_size(batch_size)
+            .build();
+        let processor = BatchSpanProcessor::builder(exporter)
+            .with_batch_config(config)
+            .build();
+        Self::with_queue(processor, queue, resource, limits)
+    }
+
+    fn with_queue(
         mut processor: impl SpanProcessor + 'static,
+        queue: Arc<ExportQueue>,
         resource: &Resource,
         limits: Limits,
     ) -> Self {
         processor.set_resource(resource);
         Self {
             processor: Box::new(processor),
+            queue,
             limits,
             shut_down: AtomicBool::new(false),
         }
@@ -178,7 +317,7 @@ impl SpanPipeline {
     /// Hand `span` to the processor, sampled. A call that starts once
     /// [`Self::shutdown`] has returned hands it nothing.
     pub(crate) fn end(&self, scope: &InstrumentationScope, span: EndedSpan) {
-        if self.shut_down.load(Ordering::Relaxed) {
+        if self.shut_down.load(Ordering::Relaxed) || !self.queue.admit() {
             return;
         }
 
