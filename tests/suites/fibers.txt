@@ -30,6 +30,10 @@ fibers/test_write_cancel_releases_frames
 fibers/test_write_cancel_release_runs_past_a_destructor_that_writes
 fibers/test_write_cancel_release_lets_a_destructor_start_a_fiber
 fibers/test_write_cancel_release_destructors
+fibers/test_frame_release_goes_on_after_a_destructor_that_bails_out
+# A request paused as its worker is replaced: what its frames held, and the next.
+fibers/test_frames_of_a_request_ended_by_a_recycle_are_released >> ?action=trigger
+fibers/test_frames_of_a_request_ended_by_a_recycle_are_released >> ?action=check
 # Compiles OPcache leaves to the engine, one ending in a compile error and one
 # in a fatal while its errors are reported, then a warning on the same thread:
 # from PHP 8.5 the engine records a compile's errors and reports them after it.
@@ -38,6 +42,17 @@ fibers/test_compile_error_keeps_later_warnings_reported
 # being passed, and in the default of a parameter it skipped by name.
 fibers/test_fatal_in_an_argument_warning_leaves_its_slot_alone
 fibers/test_fatal_in_a_default_argument_leaves_the_call_alone
+# In a method PHP calls itself, whose object is someone else's.
+fibers/test_fatal_in_a_called_method_leaves_its_object_alone
+# And as a __call() takes its arguments over, on the time limit.
+fibers/test_time_limit_on_entry_to_a_magic_call_releases_it
+# Fatals that leave something half done: a file being opened, a chain of
+# generators, a `finally` block, the statics of an include being destroyed.
+fibers/test_fatal_in_a_splfileobject_open_leaves_its_path_alone
+fibers/test_stream_being_opened_is_named_for_its_own_request
+fibers/test_fatal_in_a_delegated_generator_releases_the_chain
+fibers/test_fatal_in_a_finally_block_releases_what_it_put_off
+fibers/test_fatal_in_a_static_destructor_leaves_the_include_usable
 # A compile interrupted by its error handler, which has another compile on the
 # same thread fail: through opcache_compile_file(), and in another request.
 fibers/test_compile_error_during_a_compile_leaves_its_syntax_tree

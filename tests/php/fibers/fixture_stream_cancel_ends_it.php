@@ -17,7 +17,7 @@ declare(strict_types=1);
 // ?open=1 sends the headers before the park, as a real event stream does.
 // That changes the path out: once its headers are sent a stream is no longer
 // watched for its client leaving, so the park ends unnoticed, and it is the next
-// flush that finds the client gone and interrupts the request. Without it the
+// flush that finds the client gone and ends the request. Without it the
 // headers are still unsent at the park, the leaving marks the request cancelled
 // there, and it is the write that has to end it.
 

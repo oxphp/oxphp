@@ -223,10 +223,16 @@ temporaries="${base}/fixture_fatal_temporaries.php"
 check_fatal "a fatal with nothing in flight costs no more than its message" \
 	"$ALLOWED_PER_FATAL" "${temporaries}?form=bare"
 bare_cost="$fatal_cost"
-for form in foreach top operand icall pending trampoline rope rope_init rope_end; do
+for form in foreach top operand icall pending trampoline rope rope_init rope_end \
+	generator delegated waiting waiting_delegated; do
 	check_fatal "a fatal gives back what its frames held in flight: ${form}" \
 		"$bare_cost" "${temporaries}?form=${form}"
 done
+
+# Raised in the error handler, so the message of the error it was called for is
+# left as well.
+check_fatal "a fatal gives back the arguments of a call reported as deprecated" \
+	"$((bare_cost + 160))" "${temporaries}?form=reported"
 
 # An ordinary request that leaves the Content-Type to the engine. Not a
 # difference between two paths: the whole cost.
