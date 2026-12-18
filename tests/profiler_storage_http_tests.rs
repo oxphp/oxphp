@@ -273,3 +273,67 @@ async fn http_push_retries_a_transient_status() {
         assert!(hits.load(Ordering::SeqCst) > 1, "{status} was not retried");
     }
 }
+
+/// Set in the copy of the test binary that runs with no CA certificates.
+#[cfg(target_os = "linux")]
+const NO_CA_CERTIFICATES_CHILD: &str = "OXPHP_TEST_PROFILER_PUSH_NO_CA_CERTIFICATES_CHILD";
+
+/// With no CA certificates on the host, a run still reaches an `http://`
+/// receiver, and an `https://` URL fails naming the cause. When
+/// `SSL_CERT_FILE` or `SSL_CERT_DIR` is set, rustls-native-certs 0.8.3 loads
+/// certificates from there alone, so a copy of the test binary runs with both
+/// pointing nowhere: the tests next to this one keep theirs.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn http_push_without_ca_certificates_reaches_an_http_url() {
+    if std::env::var_os(NO_CA_CERTIFICATES_CHILD).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "http_push_without_ca_certificates_reaches_an_http_url",
+                "--nocapture",
+            ])
+            .env(NO_CA_CERTIFICATES_CHILD, "1")
+            .env("SSL_CERT_FILE", "/nonexistent")
+            .env("SSL_CERT_DIR", "/nonexistent")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stdout}\n{stderr}");
+        // A name that matches no test passes as well.
+        assert!(stdout.contains("1 passed"), "{stdout}");
+        return;
+    }
+
+    let (port, hits, _) = spawn_mock_server().await;
+    let pusher = Arc::new(
+        HttpPusher::new(
+            format!("http://127.0.0.1:{port}/"),
+            OutputFormat::Collapsed,
+            None,
+            StorageMetrics::new(),
+        )
+        .expect("an http:// pusher with no CA certificates"),
+    );
+    pusher.push(&empty_meta(), &empty_tree()).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "the run was not pushed");
+
+    // The scheme is matched whatever its case, as reqwest reads it.
+    for url in ["https://127.0.0.1:1/", "HTTPS://127.0.0.1:1/"] {
+        let built = HttpPusher::new(
+            url.into(),
+            OutputFormat::Collapsed,
+            None,
+            StorageMetrics::new(),
+        );
+        let Err(error) = built else {
+            panic!("{url} built a pusher with no CA certificates");
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains("No CA certificates were loaded from the system"),
+            "{message}"
+        );
+    }
+}

@@ -25,7 +25,7 @@ span holds, the export formats and where runs are stored and served. The
 | `PROFILER_OUTPUT_FORMATS` | `xhprof,collapsed` | CSV subset of `xhprof`, `collapsed`. An unknown name is skipped with a startup warning; a list with no known name writes both. |
 | `PROFILER_RETENTION_COUNT` | `100` | How many runs to keep (both on disk and in LRU). Background trim every 5 seconds. |
 | `PROFILER_DISK_MAX_PER_SEC` | `10` | Token bucket protecting the disk. Overflow is dropped and increments `oxphp_profiler_disk_drops_total`. |
-| `PROFILER_EXPORT_URL` | *(unset)* | POST URL for each captured run. The body is exactly the `PROFILER_EXPORT_FORMAT` output. |
+| `PROFILER_EXPORT_URL` | *(unset)* | POST URL for each captured run. The body is exactly the `PROFILER_EXPORT_FORMAT` output. An `http://` URL needs no CA certificates on the host, unless it is reached through an `https://` proxy or redirects to `https://`. An `https://` URL does: on a Linux host without them the profiler pushes no run, and the error it logs names the cause. |
 | `PROFILER_EXPORT_FORMAT` | `xhprof` | `xhprof` or `collapsed`. An unknown value falls back to `xhprof` with a startup warning. |
 | `PROFILER_EXPORT_AUTH_TOKEN` | *(unset)* | Bearer token for the push target. |
 
