@@ -261,6 +261,8 @@ Database hooks (PDO, mysqli) decorate their spans with OpenTelemetry semantic-co
 | `oxphp.db.slow` | `true` when the call's wall-time meets or exceeds `OTEL_APM_SLOW_QUERY_MS` | `true` |
 | `db.params` | Bound parameters, recorded **raw (not obfuscated)** — so they can contain PII; **only** when `OTEL_APM_DB_CAPTURE_PARAMS_ENABLED=true` | `[1, active]` |
 
+`db.system`, `server.address`, `server.port` and `db.name` are read from the arguments of the `PDO` or `mysqli` constructor, and stay with the object. A query on a connection the constructor never saw — opened by `mysqli_connect()`, or by `mysqli_init()` and `real_connect()` — carries none of them. One opened by `real_connect()` after `new mysqli()` with no arguments carries only `db.system` and the default port `3306`, and a later `connect()`, `real_connect()` or `select_db()` changes none of them.
+
 `db.statement` is read from each `query` / `exec` / `prepare` call's own arguments, so it appears on that span. On a `PDOStatement::execute` span it is *also* present, read from the statement object's own `queryString` property (so it can never be another statement's SQL). A `mysqli_stmt::execute` span has no `db.statement` — mysqli exposes no such property — but the SQL is on the preceding `mysqli::prepare` span. Every `execute` span carries the timing (and thus the slow-query flag) and, for PDO, `db.params`. Cache (Redis, Memcached), HTTP-client (cURL), and file-I/O hooks emit a bare timing span.
 
 ### How It Works
