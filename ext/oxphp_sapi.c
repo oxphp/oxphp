@@ -8949,6 +8949,19 @@ static ZEND_NAMED_FUNCTION(oxphp_restore_error_handler_hook)
     oxphp_fiber_error_handler_changed();
 }
 
+/* pcntl_signal() allocates the entries signals are queued in when it has none to
+ * spare; see oxphp_fiber_pcntl_note_entries(). */
+static zif_handler oxphp_orig_pcntl_signal = NULL;
+
+static ZEND_NAMED_FUNCTION(oxphp_pcntl_signal_hook)
+{
+    const bool allocates = oxphp_fiber_pcntl_is_out_of_entries();
+    oxphp_orig_pcntl_signal(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+    if (allocates) {
+        oxphp_fiber_pcntl_note_entries();
+    }
+}
+
 static void oxphp_error_handler_hooks_install(void)
 {
     oxphp_hook_swap("set_error_handler", sizeof("set_error_handler") - 1,
@@ -11183,90 +11196,37 @@ static void oxphp_ini_keep_opcache_disabled(void) {
     zend_hash_del(EG(modified_ini_directives), entry->name);
 }
 
-/**
- * Reset per-request PHP state without destroying the PHP heap.
- * Called between worker mode requests to prevent response bleed.
- */
-static void oxphp_soft_reset(void) {
-    /* 0. Session cleanup — MUST come before CG(unclean_shutdown) reset.
-     * Matches PHP-FPM behavior: always write session data, even on crash.
-     * This ensures the file lock is released and data is persisted.
-     *
-     * This path runs with nothing else on the worker, so whatever session
-     * state is standing belongs to a request that has ended.
-     * The event loop shares the same release, run as each request ends, and
-     * takes each request's session off the thread while the request is
-     * parked — see oxphp_session_after_slice(). */
+/* Let go of what the requests before and the PHP the worker ran since left on the
+ * thread, with nothing in flight. Ahead of the wait for the next request rather
+ * than in the reset after it, because letting go of it runs PHP, and the wait
+ * sets that request's response up: see oxphp_fiber_release_between_requests(). */
+static void oxphp_release_before_wait(const oxphp_fiber_scheduler *sched) {
     oxphp_session_release_orphan();
 
-    /* Undo the ini directives the last request changed.
+    /* Undo the ini directives changed since the last request put its own back.
      * ini_set(), set_time_limit(), error_reporting() and `@` all write into one
-     * thread-wide set that the engine unwinds at request shutdown — which a
-     * worker runs once per worker rather than once per request, so without this
-     * a request that turned display_errors on turned it on for every later
-     * request the worker served. What the boot script set is not in that set any
-     * more; oxphp_ini_take_baseline() took it out before the first request.
+     * thread-wide set that the engine unwinds at request shutdown, which a
+     * worker runs once. What the boot script set is not in that set any more;
+     * oxphp_ini_take_baseline() took it out before the first request.
      *
-     * Here, next to the session write, rather than further down: both run PHP.
-     * Restoring a directive calls its on_modify handler, and a handler is
-     * allowed to diagnose — session.sid_length and session.use_trans_sid
-     * deprecate any value but their own, and every quantity directive warns on
-     * a malformed one — which reaches an error handler the application
-     * installed at bootstrap and which, in worker mode, is still installed. Run
-     * below the three cleanups that follow, anything such a handler left behind
-     * would be the next request's problem: a throw would sit in EG(exception)
-     * where the fast path never clears it again, and the fiber it is handed to
-     * returns without entering the request at all — a request answered with
-     * nothing, no log line, no status. A fatal would leave CG(unclean_shutdown)
-     * up, and a mere warning would leave PG(last_error_*) for the next
-     * request's error_get_last() to report as its own. Run here, all three are
-     * cleaned up by the steps below, which is the same reason the session write
-     * above goes first.
-     *
-     * One directive is taken out of the set first rather than restored by the
-     * unwind, for a reason given where that is done.
-     *
-     * Under zend_try because the hash walk itself runs on the worker's own
-     * stack, where an escaping bailout has nothing to land on — the engine
-     * wraps its own call for the same reason. */
+     * Ahead of the releases below, since a directive's on_modify handler can
+     * diagnose — session.sid_length and session.use_trans_sid deprecate any
+     * value but their own, and every quantity directive warns on a malformed one
+     * — which reaches the error handler the application installed, and so can
+     * leave behind what they release. One directive is taken out of the set
+     * first rather than restored, for a reason given where that is done. */
     oxphp_ini_keep_opcache_disabled();
-    zend_try {
-        zend_ini_deactivate();
-    } zend_end_try();
+    oxphp_fiber_release_unowned(zend_ini_deactivate);
 
-#if PHP_VERSION_ID >= 80500
-    /* And the backtrace PHP 8.5 keeps of the last fatal, which error_get_last()
-     * reports beside the last error. A request lets go of its own as it ends;
-     * one standing here was raised after that — late in the request's own end,
-     * or by the session write or the ini rollback above — and the next request
-     * would start with it standing, keeping alive what its frames were given.
-     * Here, above the cleanups that follow, for the reason the rollback is:
-     * letting go of it can run a destructor, and the steps below clean up the
-     * header, the exception, the last error and the unclean-shutdown flag that
-     * can leave. Under zend_try for the same reason as well, and with the same
-     * gap: a bailout from that destructor lands here, but the collector's guard
-     * it raises stays up. */
-    if (!Z_ISUNDEF(EG(last_fatal_error_backtrace))) {
-        zend_try {
-            oxphp_fatal_backtrace_release();
-        } zend_end_try();
-    }
-#endif
+    oxphp_fiber_release_between_requests(sched);
+}
 
-    /* And a header callback that the request which ended left registered: one
-     * registered while its headers were being sent, which the engine keeps
-     * until a request starts, and a worker does not start one per request.
-     * Here and under zend_try for the reason the backtrace above is: letting
-     * go of it can run a destructor. */
-    zend_try {
-        oxphp_fiber_release_header_callback();
-    } zend_end_try();
-
-    /* And a body or php://input streams that the PHP run above left on the
-     * thread, which the next request would take for its own. Each close is
-     * guarded on its own. */
-    oxphp_release_foreign_input();
-
+/**
+ * Reset per-request PHP state without destroying the PHP heap.
+ * Called between worker mode requests to prevent response bleed. Runs with the
+ * next request's response set up; see oxphp_release_before_wait().
+ */
+static void oxphp_soft_reset(void) {
     /* memory_limit is the one directive that restore cannot finish on its own.
      * Lowering the allocator's ceiling is refused outright while more than the
      * restored value is mapped, and at the deactivate stage that refusal is
@@ -11282,31 +11242,6 @@ static void oxphp_soft_reset(void) {
      * worker left holding what the request that raised the limit allocated.
      * SYNC: php-src/main/main.c php_request_shutdown() step 15 */
     zend_set_memory_limit(PG(memory_limit));
-
-    /* 1. Clear stale engine state from previous bailout or exit/die.
-     * Without this, a leftover UnwindExit exception or unclean_shutdown flag
-     * would corrupt subsequent requests. */
-    CG(unclean_shutdown) = 0;
-    /* A bailout has nothing to land in here: this runs on the worker's own
-     * stack between requests, and the one target between it and oxphp_worker()'s
-     * caller re-raises, ending the serve loop. Dropping an exception left pending
-     * by whatever the worker ran outside a request runs its destructor, which can
-     * fatal, so the drop runs with the recovery the serve loop's other windows
-     * give one.
-     *
-     * Draining matters more on this path than on any other, because nothing
-     * behind it would catch what a throwing destructor left: the request that
-     * follows gets no second discard — the one ahead of a new request in
-     * oxphp_scheduler_tick() belongs to the event-loop branch — so an exception
-     * still standing here is read as that request's own, zend_call_function
-     * returns without calling the handler, and the 500 that comes back is
-     * blamed on an application that never ran. The ceiling inside the drain
-     * matters more here too: the ini rollback a few lines up disarms the
-     * execution timer and does not arm it again — where the engine keeps a
-     * timer per thread, nothing arms it before the next request starts running,
-     * and elsewhere step 5 below is what does — so this is the one discard with
-     * no deadline over it at all. */
-    oxphp_serve_loop_discard_exception();
 
     /* 1. Output: discard all buffers, re-activate clean.
      * Skip end_all if no output buffers exist (avoids iterating empty stack). */
@@ -11483,9 +11418,9 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
     }
 
     /* Boot has returned — everything it configured through ini_set() becomes the
-     * baseline the per-request rollback in oxphp_soft_reset() restores to. Both
-     * entry points reach the loop through here, so this is the one place that is
-     * past the whole boot script and ahead of every request. */
+     * baseline oxphp_release_before_wait() rolls back to. Both entry points reach
+     * the loop through here, so this is the one place that is past the whole boot
+     * script and ahead of every request. */
     oxphp_ini_take_baseline();
 
     /* Prevent handler closure from being GC'd during worker lifetime */
@@ -11564,6 +11499,7 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
                  * by the last request is reclaimed without waiting for the next
                  * one to arrive. ──────────────────────────────────────────── */
 
+                oxphp_release_before_wait(&sched);
                 int wait_rc = oxphp_bridge_worker_wait();
                 if (wait_rc < 0) {
                     ctx->exit_reason = 0;
@@ -15284,6 +15220,8 @@ PHP_MINIT_FUNCTION(oxphp_sapi)
     oxphp_session_gate_install();
     oxphp_exception_handler_hooks_install();
     oxphp_error_handler_hooks_install();
+    oxphp_hook_swap("pcntl_signal", sizeof("pcntl_signal") - 1,
+                    oxphp_pcntl_signal_hook, &oxphp_orig_pcntl_signal);
 #ifdef HAVE_PUTENV
     oxphp_putenv_hook_install();
 #endif
@@ -15323,6 +15261,7 @@ PHP_MSHUTDOWN_FUNCTION(oxphp_sapi)
     oxphp_session_gate_restore();
     oxphp_exception_handler_hooks_restore();
     oxphp_error_handler_hooks_restore();
+    oxphp_hook_restore("pcntl_signal", sizeof("pcntl_signal") - 1, oxphp_orig_pcntl_signal);
     oxphp_curl_hooks_restore();
     oxphp_define_hook_restore();
     oxphp_setlocale_hook_restore();
@@ -15379,6 +15318,8 @@ PHP_RSHUTDOWN_FUNCTION(oxphp_sapi)
      * the heap is still live — freeing fiber C stacks and task payload that
      * would otherwise leak across worker respawns. No-op on HTTP/CLI threads. */
     oxphp_async_sched_shutdown();
+
+    oxphp_fiber_pcntl_forget_entries();
 
     /* Cleanup any outstanding promises not awaited by user code. */
     oxphp_bridge_cleanup_outstanding_promises();

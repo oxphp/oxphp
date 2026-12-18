@@ -1,0 +1,71 @@
+<?php
+
+declare(strict_types=1);
+
+// An entry script can enter the serve loop from inside a call PHP blocks fiber
+// switching for, a declare(ticks) function here. The block is that call's, and
+// PHP lifts it as the call returns: taking it off with what a fatal between two
+// requests left would have PHP lift one more than there is, and no Fiber would
+// start on the thread again.
+//
+//   ?step=arm    has the worker that replaces this one enter its loop so;
+//                fixture_header_callback_left_fatal.php?do=caught then leaves it
+//                the fatal;
+//   ?step=leave  is the request after that, and ends that worker;
+//   ?step=read   reads what the entry script found after the loop.
+
+// require_once, not require: PHP_WORKERS=1 in this profile, so every test in it
+// hits the same persistent worker and a bare require re-declares TestCase.
+require_once __DIR__ . '/../test_helper.php';
+require_once __DIR__ . '/destruct_probe.php';
+
+$step = (string) ($_GET['step'] ?? '');
+$entry = sys_get_temp_dir() . '/oxphp-entry-loop-in-a-tick';
+$marks = ['left_destructed', 'compile-failed'];
+$t = new TestCase('loop_in_a_tick_function_outlives_a_caught_fatal_' . $step, 'fibers');
+
+if ($step === 'arm') {
+    OxphpDestructProbe::reset($marks);
+    foreach (["$entry.said", "$entry.boot"] as $file) {
+        if (is_file($file)) {
+            unlink($file);
+        }
+    }
+    $t->assertTrue('the next worker is told', touch("$entry.armed"));
+    OxPHP\Server\Worker::current()->scheduleExit();
+} elseif ($step === 'leave') {
+    $error = null;
+    try {
+        (new Fiber(static fn () => null))->start();
+    } catch (FiberError $e) {
+        $error = $e->getMessage();
+    }
+    $t->assertSame('fiber switching is blocked all through the loop', $error, 'Cannot switch fibers in current execution context');
+    $t->assertTrue('the worker let go of what the request before it left', OxphpDestructProbe::destructed('left_destructed'));
+    $t->assertTrue('and PHP caught the fatal in it', OxphpDestructProbe::destructed('compile-failed'));
+    $t->assertTrue(
+        'a shutdown function the entry script registered ran as the request before it ended',
+        is_file("$entry.boot")
+    );
+    OxPHP\Server\Worker::current()->scheduleExit();
+} else {
+    $said = null;
+    $deadline = microtime(true) + 5.0;
+    while ($said === null && microtime(true) < $deadline) {
+        clearstatcache();
+        if (is_file("$entry.said")) {
+            $said = (string) file_get_contents("$entry.said");
+        } else {
+            usleep(10_000);
+        }
+    }
+    $t->assertSame('a Fiber starts once the tick function has returned', $said, 'started');
+    foreach (["$entry.said", "$entry.boot", sys_get_temp_dir() . '/oxphp-left-'] as $file) {
+        if (is_file($file)) {
+            unlink($file);
+        }
+    }
+    OxphpDestructProbe::reset($marks);
+}
+
+$t->done();

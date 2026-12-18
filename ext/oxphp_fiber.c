@@ -478,6 +478,13 @@ static void oxphp_disarm_abandoned_generators(zend_execute_data *from,
     }
 }
 
+static bool oxphp_error_handler_calls_cut_short(oxphp_error_handler_calls *calls,
+                                                const zend_fiber_context *context,
+                                                const zend_execute_data *from,
+                                                const zend_execute_data *bottom,
+                                                bool abandoned);
+static oxphp_error_handler_calls *oxphp_error_handler_calls_here(void);
+
 /* A fiber the bailout is leaving, at the one moment the engine lets anything
  * look at it: zend_fiber_destroy_context notifies its observers before it runs
  * the context's cleanup, and the switch that leaves a dead fiber reaches that
@@ -533,7 +540,9 @@ static void oxphp_fiber_hand_on_bailout_frame(zend_fiber_context *destroying) {
      * read for a fiber it was never about. The fiber's bottom frame is still
      * named at this point, because the cleanup that unnames it is what runs
      * after this. */
+    const zend_execute_data *frame = NULL;
     if (oxphp_bailout_frame.context == destroying) {
+        frame = oxphp_bailout_frame.frame;
         if (fiber->flags & ZEND_FIBER_FLAG_BAILOUT) {
             oxphp_disarm_abandoned_generators(oxphp_bailout_frame.frame, fiber->stack_bottom);
         }
@@ -544,6 +553,11 @@ static void oxphp_fiber_hand_on_bailout_frame(zend_fiber_context *destroying) {
     if (!(fiber->flags & ZEND_FIBER_FLAG_BAILOUT)) {
         return;
     }
+
+    /* The last moment its calls of the error handler can be told from those a
+     * Fiber still suspended is inside. */
+    oxphp_error_handler_calls_cut_short(oxphp_error_handler_calls_here(), destroying,
+                                        frame, fiber->stack_bottom, true);
 
     /* Handed on whether or not anything was recorded inside the fiber: the
      * bailout travels to the caller either way. */
@@ -1138,6 +1152,12 @@ typedef struct {
 /* Defined with the application's error handler. */
 static void oxphp_error_handler_put_back(const oxphp_vm_stack_mark *mark);
 static void oxphp_error_handler_put_back_swallowed(void);
+static void oxphp_error_handler_calls_of_nobody_note(void);
+
+/* The scheduler's own frame as the thread's first scheduler was made. Not a
+ * blank one: the serve loop can be entered from inside a call that is still to
+ * return — of a declare(ticks) function, for which PHP blocks fiber switching. */
+static __thread oxphp_vm_stack_mark oxphp_scheduler_mark;
 
 /* How many times fiber switching is blocked on this thread. The engine keeps the
  * count private and answers only whether it is above zero, so it is read by
@@ -1159,33 +1179,162 @@ static uint32_t oxphp_switch_blocks(void) {
  * its scheduler was made. */
 static __thread sigset_t oxphp_thread_signals;
 
-/* Undo what pcntl puts on the thread around the handlers of pcntl_signal() and
- * takes off only as they return: every signal blocked, the one the engine's time
- * limit arrives as among them, and the note that keeps the dispatch from being
- * entered again. The note is private to pcntl, which declares it right behind
- * its table of handlers. Nothing to undo where the note is down: the abandoned
- * call was a declare(ticks) function of the application's.
- * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 ext/pcntl/pcntl.c
- *       pcntl_signal_dispatch(), ext/pcntl/php_pcntl.h */
-static void oxphp_pcntl_dispatch_abandoned(void) {
-    typedef struct {
-        HashTable php_signal_table;
-#if PHP_VERSION_ID < 80500
-        int processing_signal_queue;
-#else
-        bool processing_signal_queue;
-#endif
-    } pcntl_globals_head;
+/* pcntl's globals, private to it. An entry is a signal received, or one to
+ * receive the next in; what follows the link is not read here.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 ext/pcntl/php_pcntl.h */
+typedef struct oxphp_pcntl_entry {
+    struct oxphp_pcntl_entry *next;
+} oxphp_pcntl_entry;
 
+typedef struct {
+    HashTable php_signal_table;
+#if PHP_VERSION_ID < 80500
+    int processing_signal_queue;
+    oxphp_pcntl_entry *head, *tail, *spares;
+    int last_error;
+    volatile char pending_signals;
+    bool async_signals;
+    unsigned num_signals;
+#else
+    bool processing_signal_queue;
+    volatile bool pending_signals;
+    bool async_signals;
+    uint16_t num_signals;
+    int last_error;
+    oxphp_pcntl_entry *head, *tail, *spares;
+#endif
+} oxphp_pcntl_globals;
+
+/* NULL without the extension, or with one laid out otherwise. */
+static oxphp_pcntl_globals *oxphp_pcntl_globals_here(void) {
     zend_module_entry *pcntl = zend_hash_str_find_ptr(&module_registry, ZEND_STRL("pcntl"));
-    if (pcntl == NULL || pcntl->globals_size < sizeof(pcntl_globals_head)) {
+    if (pcntl == NULL || pcntl->globals_size != sizeof(oxphp_pcntl_globals)) {
+        return NULL;
+    }
+    return TSRMG_BULK(*pcntl->globals_id_ptr, oxphp_pcntl_globals *);
+}
+
+/* Every entry pcntl has allocated on this thread. It allocates them in
+ * pcntl_signal() alone, when it has no spare one, and a dispatch keeps the queue
+ * it runs in a C local: past a bailout out of a handler nothing else names the
+ * entries of that queue. Allocated outside the request's memory, which can be
+ * what has run out. */
+static __thread struct {
+    oxphp_pcntl_entry **items;
+    uint32_t count;
+} oxphp_pcntl_entries;
+
+bool oxphp_fiber_pcntl_is_out_of_entries(void) {
+    const oxphp_pcntl_globals *globals = oxphp_pcntl_globals_here();
+    return globals != NULL && globals->spares == NULL;
+}
+
+static bool oxphp_pcntl_list_has(const oxphp_pcntl_entry *list, const oxphp_pcntl_entry *entry) {
+    while (list != NULL && list != entry) {
+        list = list->next;
+    }
+    return list != NULL;
+}
+
+static bool oxphp_pcntl_entry_noted(const oxphp_pcntl_entry *entry) {
+    for (uint32_t i = 0; i < oxphp_pcntl_entries.count; i++) {
+        if (oxphp_pcntl_entries.items[i] == entry) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void oxphp_fiber_pcntl_note_entries(void) {
+    oxphp_pcntl_globals *globals = oxphp_pcntl_globals_here();
+    if (globals == NULL) {
         return;
     }
-    pcntl_globals_head *globals = TSRMG_BULK(*pcntl->globals_id_ptr, pcntl_globals_head *);
-    if (globals->processing_signal_queue) {
-        globals->processing_signal_queue = 0;
-        pthread_sigmask(SIG_SETMASK, &oxphp_thread_signals, NULL);
+    /* A signal moves an entry from one list to the other. */
+    sigset_t all, standing;
+    sigfillset(&all);
+    pthread_sigmask(SIG_BLOCK, &all, &standing);
+    oxphp_pcntl_entry *lists[] = {globals->spares, globals->head};
+    uint32_t found = 0;
+    for (int i = 0; i < 2; i++) {
+        for (oxphp_pcntl_entry *entry = lists[i]; entry != NULL; entry = entry->next) {
+            found++;
+        }
     }
+    oxphp_pcntl_entry **items = realloc(oxphp_pcntl_entries.items,
+                                        (oxphp_pcntl_entries.count + found) * sizeof(*items));
+    if (items != NULL) {
+        oxphp_pcntl_entries.items = items;
+        for (int i = 0; i < 2; i++) {
+            for (oxphp_pcntl_entry *entry = lists[i]; entry != NULL; entry = entry->next) {
+                if (!oxphp_pcntl_entry_noted(entry)) {
+                    items[oxphp_pcntl_entries.count++] = entry;
+                }
+            }
+        }
+    }
+    pthread_sigmask(SIG_SETMASK, &standing, NULL);
+}
+
+void oxphp_fiber_pcntl_forget_entries(void) {
+    free(oxphp_pcntl_entries.items);
+    oxphp_pcntl_entries.items = NULL;
+    oxphp_pcntl_entries.count = 0;
+}
+
+/* Put the queue of an abandoned dispatch back, as pcntl does after a handler that
+ * threw: the signal whose handler ran is done with, and those behind it wait for
+ * the next dispatch, ahead of any that came since. They are the entries on
+ * neither list, still linked in the order they came in. Signals are blocked. */
+static void oxphp_pcntl_queue_put_back(oxphp_pcntl_globals *globals) {
+    oxphp_pcntl_entry *handled = NULL;
+    for (uint32_t i = 0; i < oxphp_pcntl_entries.count; i++) {
+        oxphp_pcntl_entry *entry = oxphp_pcntl_entries.items[i];
+        /* The first of them is the one the rest of the queue hangs from. */
+        if (!oxphp_pcntl_list_has(globals->spares, entry)
+                && !oxphp_pcntl_list_has(globals->head, entry)
+                && (handled == NULL || oxphp_pcntl_list_has(entry, handled))) {
+            handled = entry;
+        }
+    }
+    if (handled != NULL) {
+        oxphp_pcntl_entry *rest = handled->next;
+        handled->next = globals->spares;
+        globals->spares = handled;
+        if (rest != NULL) {
+            oxphp_pcntl_entry *last = rest;
+            while (last->next != NULL) {
+                last = last->next;
+            }
+            last->next = globals->head;
+            if (globals->head == NULL) {
+                globals->tail = last;
+            }
+            globals->head = rest;
+        }
+    }
+    globals->pending_signals = globals->head != NULL;
+    if (globals->pending_signals && globals->async_signals) {
+        zend_atomic_bool_store_ex(&EG(vm_interrupt), true);
+    }
+}
+
+/* Undo what pcntl puts on the thread around the handlers of pcntl_signal() and
+ * takes off only as they return: every signal blocked, the one the engine's time
+ * limit arrives as among them, the note that keeps the dispatch from being
+ * entered again, and the queue it took off the thread. Nothing to undo where the
+ * note is down: the abandoned call was a declare(ticks) function of the
+ * application's.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 ext/pcntl/pcntl.c
+ *       pcntl_signal_dispatch() */
+static void oxphp_pcntl_dispatch_abandoned(void) {
+    oxphp_pcntl_globals *globals = oxphp_pcntl_globals_here();
+    if (globals == NULL || !globals->processing_signal_queue) {
+        return;
+    }
+    oxphp_pcntl_queue_put_back(globals);
+    globals->processing_signal_queue = 0;
+    pthread_sigmask(SIG_SETMASK, &oxphp_thread_signals, NULL);
 }
 
 /* Take the mark of a running call off the declare(ticks) functions. PHP takes it
@@ -2626,21 +2775,34 @@ static void oxphp_recover_from_bailout(const oxphp_vm_stack_mark *mark) {
  *
  * A fatal that PHP caught itself in that code ended nothing, so it does not count
  * as one; but no catch saw it either, and its marks are not the next request's.
- * Nor are the blocks on fiber switching it left: the scheduler's own frame, which
- * this is called on, holds none, and every mark taken later would keep them. */
+ * Nor is what the calls it ended left on the thread, which every mark taken later
+ * would keep, nor the frame it recorded, which the next recovery here would walk.
+ *
+ * Every switch into a fiber passes here, so the calls of the error handler made
+ * on this frame that have returned are noted as over here: what runs next can
+ * leave the thread without its handler, which would then say they were cut
+ * short. */
 static bool oxphp_recover_from_reported_oom(void) {
     if (UNEXPECTED(CG(unclean_shutdown))) {
+        oxphp_drop_swallowed_bailout_frame();
         oxphp_swallowed_fatal_lift();
-        oxphp_switch_blocks_return_to(0);
-        oxphp_error_handler_put_back_swallowed();
+        oxphp_recovery_put_back(&oxphp_scheduler_mark);
     }
-    if (!oxphp_engine_reported_oom()) {
-        return false;
+    bool ran_out = oxphp_engine_reported_oom();
+    if (UNEXPECTED(ran_out)) {
+        oxphp_vm_stack_mark mark;
+        oxphp_vm_stack_save(&mark);
+        oxphp_recover(&mark, true);
     }
-    oxphp_vm_stack_mark mark;
-    oxphp_vm_stack_save(&mark);
-    oxphp_recover(&mark, true);
-    return true;
+    oxphp_error_handler_calls_of_nobody_note();
+    return ran_out;
+}
+
+/* The mark a window on the scheduler's own frame recovers to. What the window
+ * finds standing is not its own, and goes first: the mark would keep it. */
+static void oxphp_window_mark(oxphp_vm_stack_mark *mark) {
+    oxphp_recover_from_reported_oom();
+    oxphp_vm_stack_save(mark);
 }
 
 /* ─── Pending-exception discard ────────────────────────── */
@@ -2827,12 +2989,8 @@ static bool oxphp_serve_loop_drop_exception(oxphp_vm_stack_mark *mark);
  * on its way out. */
 bool oxphp_serve_loop_collect_cycles(void) {
     oxphp_vm_stack_mark mark;
-    oxphp_vm_stack_save(&mark);
+    oxphp_window_mark(&mark);
     bool completed = true;
-
-    /* What the window finds standing is not its own — see
-     * oxphp_serve_loop_window(). */
-    oxphp_recover_from_reported_oom();
 
     zend_try {
         gc_collect_cycles();
@@ -2866,17 +3024,6 @@ static bool oxphp_serve_loop_drop_exception(oxphp_vm_stack_mark *mark) {
         } zend_end_try();
     }
     return completed;
-}
-
-/* For the reset a worker runs on its own stack before the next request, where
- * a bailout has nothing to land on but the serve loop's caller. */
-void oxphp_serve_loop_discard_exception(void) {
-    if (EXPECTED(EG(exception) == NULL)) {
-        return;
-    }
-    oxphp_vm_stack_mark mark;
-    oxphp_vm_stack_save(&mark);
-    oxphp_serve_loop_drop_exception(&mark);
 }
 
 /* Give up the output handlers standing on the thread, the way
@@ -2942,17 +3089,15 @@ static bool oxphp_serve_loop_free_shutdown_functions(oxphp_vm_stack_mark *mark) 
  * swallows the bailout itself, and is looked for at the end, as the
  * collector's window looks for it. False then.
  *
- * What that userland opens for a request is opened for none. An output buffer
- * it leaves open would be ended — flushed — by the reset before the next
- * request, after that request's response has been cleared, so into it; a
- * shutdown function it registers would run as that request ends, into its
- * response and over its superglobals. So the step gets an output stack and a
- * shutdown list of its own, and whatever it leaves on either is given up
- * without being run. What the worker had on them before — its boot script's,
- * until the first request — is put back as it was. */
+ * What that userland opens for a request is opened for none. Ahead of the
+ * worker's first request the output buffers and the shutdown functions on the
+ * thread are the boot script's, which that request takes over, and one the step
+ * left among them would go with them: the buffer into its response, the function
+ * run as it ends. So the step gets an output stack and a shutdown list of its
+ * own, and whatever it leaves on either is given up without being run. What the
+ * worker had on them before is put back as it was. */
 static bool oxphp_serve_loop_window(void (*step)(void)) {
     oxphp_vm_stack_mark mark;
-    oxphp_vm_stack_save(&mark);
     bool completed = true;
 
     zend_stack ob_handlers = OG(handlers);
@@ -2970,7 +3115,7 @@ static bool oxphp_serve_loop_window(void (*step)(void)) {
      * callback the step calls, and the look at the end would answer false for
      * it. Past the swap above, so what that recovery's own user code opens is
      * the step's to give up. */
-    oxphp_recover_from_reported_oom();
+    oxphp_window_mark(&mark);
 
     zend_try {
         step();
@@ -3433,6 +3578,7 @@ void oxphp_scheduler_init(oxphp_fiber_scheduler *sched) {
         /* A script a fatal ended leaves its calls here, and their handlers went
          * with its heap. */
         memset(&oxphp_error_handler_calls_of_nobody, 0, sizeof(oxphp_error_handler_calls_of_nobody));
+        oxphp_vm_stack_save(&oxphp_scheduler_mark);
     }
     pthread_sigmask(SIG_SETMASK, NULL, &oxphp_thread_signals);
     oxphp_fiber_error_handler_changed();
@@ -3546,7 +3692,7 @@ static void oxphp_header_callback_drop(oxphp_header_callback *cb) {
 
 /* Let go of a header callback still registered. Taken off the thread first: a
  * destructor that letting go of it runs may register another. */
-void oxphp_fiber_release_header_callback(void) {
+static void oxphp_fiber_release_header_callback(void) {
     oxphp_header_callback held;
 
     oxphp_header_callback_take(&held);
@@ -4189,7 +4335,7 @@ static void oxphp_close_input_handles(oxphp_stream_handles *list) {
  * release. */
 #define OXPHP_FOREIGN_INPUT_ROUNDS 4
 
-void oxphp_release_foreign_input(void) {
+static void oxphp_release_foreign_input(void) {
     for (int round = 0; round < OXPHP_FOREIGN_INPUT_ROUNDS; round++) {
         if (oxphp_foreign_input_handles.count == 0 && oxphp_owned_body_res == NULL
             && oxphp_stray_body_res == NULL && SG(request_info).request_body == NULL
@@ -4913,53 +5059,87 @@ static void oxphp_error_handler_call_take(oxphp_error_handler_calls *calls, int 
     memmove(rec, rec + 1, (calls->count - i) * sizeof(*rec));
 }
 
-/* The handler of the innermost call that has not returned back on the thread, as
- * the engine puts it as the call returns: not over one set inside the call, but
- * over none, as after a set_error_handler(null) in there. With no handler on the
- * thread the last call not noted as over is that one, since what takes a handler
- * off once its call has returned takes the call off the list first.
+/* Note the calls on `context` that a bailout cut short, and give back for each
+ * the reference on its handler that the engine holds until the call returns: it
+ * went with the C frame. The list still holds one, so nothing is freed.
  *
- * A call found on the abandoned frames, from `from` to `bottom`, has left its
- * reference behind, and the list's goes. One only known not to have returned may
- * be suspended in a Fiber of the application's and still return, so the slot
- * keeps a reference of its own.
+ * Told by the frames from `from` to `bottom`: a call running on them, if they are
+ * `abandoned`. And, with no handler on the thread, the last call not noted as
+ * over, where its frame is gone: the engine puts the handler back as a call
+ * returns, unless PHP bailed out first — in an E_USER_ERROR that the handler left
+ * to it, or in the call, when PHP caught the bailout itself.
+ *
+ * Whether that last call is one cut short.
  * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend.c zend_error_zstr_at();
  *       8.4.29 ext/opcache/ZendAccelerator.c opcache_compile_file() takes the
  *       handler off for a compile, and puts it back after a bailout out of one
  *       as well */
-static void oxphp_error_handler_put_back_of(oxphp_error_handler_calls *calls,
-                                            const zend_fiber_context *context,
-                                            const zend_execute_data *from,
-                                            const zend_execute_data *bottom) {
-    if (!Z_ISUNDEF(EG(user_error_handler))) {
-        return;
-    }
+static bool oxphp_error_handler_calls_cut_short(oxphp_error_handler_calls *calls,
+                                                const zend_fiber_context *context,
+                                                const zend_execute_data *from,
+                                                const zend_execute_data *bottom,
+                                                bool abandoned) {
+    bool last = true;
+    bool last_cut_short = false;
     for (int i = calls->count - 1; i >= 0; i--) {
-        const oxphp_error_handler_call *rec = &calls->items[i];
+        oxphp_error_handler_call *rec = &calls->items[i];
         if (rec->returned) {
             continue;
         }
-        bool abandoned = from != NULL
-            && oxphp_error_handler_call_state_from(rec, context, from, bottom)
-                == OXPHP_ERROR_HANDLER_CALL_RUNNING;
-        oxphp_error_handler_call_take(calls, i, &EG(user_error_handler));
-        if (abandoned) {
-            Z_TRY_DELREF(EG(user_error_handler));
+        if (!rec->cut_short) {
+            oxphp_error_handler_call_state state =
+                oxphp_error_handler_call_state_from(rec, context, from, bottom);
+            if (state == OXPHP_ERROR_HANDLER_CALL_RUNNING
+                    ? abandoned
+                    : state == OXPHP_ERROR_HANDLER_CALL_RETURNED
+                        && last && Z_ISUNDEF(EG(user_error_handler))) {
+                ZEND_ASSERT(!Z_REFCOUNTED(rec->handler) || Z_REFCOUNT(rec->handler) > 1);
+                Z_TRY_DELREF(rec->handler);
+                rec->cut_short = true;
+            }
         }
-        return;
+        if (last) {
+            last_cut_short = rec->cut_short;
+            last = false;
+        }
+    }
+    return last_cut_short;
+}
+
+/* The handler of the innermost call that has not returned back on the thread, as
+ * the engine puts it as the call returns: not over one set inside the call, but
+ * over none, as after a set_error_handler(null) in there. With no handler on the
+ * thread the last call not noted as over is that one, since what takes a handler
+ * off once its call has returned takes the call off the list first. It may be
+ * suspended in a Fiber of the application's and still return, with a reference of
+ * its own. Every other call cut short is over with that. */
+static void oxphp_error_handler_put_back_of(oxphp_error_handler_calls *calls) {
+    for (int i = calls->count - 1; i >= 0 && Z_ISUNDEF(EG(user_error_handler)); i--) {
+        if (!calls->items[i].returned) {
+            oxphp_error_handler_call_take(calls, i, &EG(user_error_handler));
+        }
+    }
+    for (int i = 0; i < calls->count; i++) {
+        calls->items[i].returned |= calls->items[i].cut_short;
     }
 }
 
 /* After a bailout. */
 static void oxphp_error_handler_put_back(const oxphp_vm_stack_mark *mark) {
     bool frames = oxphp_bailout_frame.frame != NULL && oxphp_bailout_frame.context == mark->context;
-    oxphp_error_handler_put_back_of(oxphp_error_handler_calls_here(), mark->context,
-                                    frames ? oxphp_bailout_frame.frame : NULL, mark->execute_data);
+    oxphp_error_handler_calls *calls = oxphp_error_handler_calls_here();
+    oxphp_error_handler_calls_cut_short(calls, mark->context,
+                                        frames ? oxphp_bailout_frame.frame : NULL,
+                                        mark->execute_data, true);
+    oxphp_error_handler_put_back_of(calls);
 }
 
 /* After one that PHP caught itself, whose frames are gone. */
 static void oxphp_error_handler_put_back_swallowed(void) {
-    oxphp_error_handler_put_back_of(oxphp_error_handler_calls_here(), NULL, NULL, NULL);
+    oxphp_error_handler_calls *calls = oxphp_error_handler_calls_here();
+    oxphp_error_handler_calls_cut_short(calls, EG(current_fiber_context),
+                                        EG(current_execute_data), NULL, false);
+    oxphp_error_handler_put_back_of(calls);
 }
 
 /* Whether a call is over, asked while a handler stands to tell it by: a call puts
@@ -5013,12 +5193,10 @@ void oxphp_fiber_error_handler_changing(void) {
     oxphp_error_handler_mask_put_back();
 #endif
     oxphp_error_handler_calls *calls = oxphp_error_handler_calls_here();
-    if (UNEXPECTED(CG(unclean_shutdown)) && calls->count > 0
-            && oxphp_error_handler_call_state_from(&calls->items[calls->count - 1],
-                                                   EG(current_fiber_context),
-                                                   EG(current_execute_data), NULL)
-                == OXPHP_ERROR_HANDLER_CALL_RETURNED) {
-        oxphp_error_handler_put_back_swallowed();
+    if (UNEXPECTED(CG(unclean_shutdown))
+            && oxphp_error_handler_calls_cut_short(calls, EG(current_fiber_context),
+                                                   EG(current_execute_data), NULL, false)) {
+        oxphp_error_handler_put_back_of(calls);
     }
     oxphp_error_handler_calls_settle(calls);
     if (calls != &oxphp_error_handler_calls_of_nobody) {
@@ -5086,6 +5264,7 @@ static void oxphp_error_handler_call_observer(int type, zend_string *file, uint3
     rec->caller = EG(current_execute_data);
     rec->depth = zend_stack_count(&EG(user_error_handlers));
     rec->returned = false;
+    rec->cut_short = false;
 }
 
 /* At a park inside a call: the handler goes back on the thread for what the
@@ -5160,6 +5339,19 @@ static void oxphp_error_handler_calls_mark_returned(oxphp_request_fiber *fiber) 
     }
 }
 
+/* The same for the calls made with no request or task running. */
+static void oxphp_error_handler_calls_of_nobody_note(void) {
+    oxphp_error_handler_calls *calls = &oxphp_error_handler_calls_of_nobody;
+    if (EXPECTED(calls->count == 0) || Z_ISUNDEF(EG(user_error_handler))) {
+        return;
+    }
+    for (int i = 0; i < calls->count; i++) {
+        oxphp_error_handler_call *rec = &calls->items[i];
+        rec->returned = oxphp_error_handler_call_is_over(rec, EG(current_fiber_context),
+                                                         EG(current_execute_data), NULL);
+    }
+}
+
 /* Where a fatal that PHP caught itself ended the call, nothing else will put the
  * handler back for the worker. */
 static void oxphp_error_handler_park(oxphp_request_fiber *fiber) {
@@ -5172,7 +5364,9 @@ static void oxphp_error_handler_park(oxphp_request_fiber *fiber) {
     }
     oxphp_error_handler_lend(fiber);
     if (UNEXPECTED(fiber->php_state.unclean_shutdown)) {
-        oxphp_error_handler_put_back_of(&fiber->error_handler_calls, NULL, NULL, NULL);
+        oxphp_error_handler_calls_cut_short(&fiber->error_handler_calls, &fiber->zf->context,
+                                            fiber->zf->execute_data, fiber->zf->stack_bottom, false);
+        oxphp_error_handler_put_back_of(&fiber->error_handler_calls);
     }
 }
 
@@ -7460,6 +7654,7 @@ static ZEND_NAMED_FUNCTION(oxphp_fiber_loop_handler) {
             if (EG(current_execute_data) != frame) {
                 oxphp_file_late_bailout(fiber, &mark, "bailout writing the session");
             }
+            oxphp_file_late_swallowed(fiber, &mark);
             /* A save handler that throws leaves the exception here, where a
              * shutdown function's would be, and it is reported the same way. */
             oxphp_report_late_exception(fiber, &mark);
@@ -8720,12 +8915,12 @@ void oxphp_release_request_post_state(void) {
  * the save handler's open state, and which handler and serializer are in use.
  * Every other SAPI gives the request's part of it back at the end of the
  * request; a worker reaches that only when it is torn down, so between requests
- * it is this file's and oxphp_soft_reset()'s to give back instead.
+ * it is this file's to give back instead.
  *
- * The blocking path can release it unconditionally — it only runs with nothing
- * else on the worker. The event loop runs requests side by side on the one
- * thread, and keeps each of them to its own session by moving the session with
- * its request: whatever a request's session has on the thread is taken off it
+ * Ahead of a wait for the next request it can be released unconditionally, with
+ * nothing else on the worker. The event loop runs requests side by side on the
+ * one thread, and keeps each of them to its own session by moving the session
+ * with its request: whatever a request's session has on the thread is taken off it
  * as the request parks and put back as it resumes, as its superglobals are
  * (oxphp_session_after_slice(), oxphp_session_restore()). Left on the thread it
  * would be the next request's. session_start() on a thread where a session is
@@ -8987,17 +9182,6 @@ void oxphp_session_release_request_state(void) {
         oxphp_bailout_frame.frame = held.frame;
     }
     oxphp_exception_handler_show(hid_handler);
-
-    /* The write and the handler close above run PHP, each behind a zend_try, and
-     * a zend_try swallows a bailout without undoing what raising it set: the
-     * engine marks the shutdown unclean on its way out and nothing here lowers
-     * that again. Left standing
-     * it is read as the next request's own fatal — that request is filed as
-     * failed, counted toward the run of failures that retires a worker, and
-     * answers with someone else's death. The blocking path clears it a few steps
-     * further on for its own reasons; the event loop has nothing that would.
-     * SYNC: php-src/Zend/zend.c _zend_bailout() */
-    CG(unclean_shutdown) = 0;
 }
 
 /* Is a session open on this thread: active, or with its save handler open where
@@ -9354,18 +9538,19 @@ static void oxphp_session_settle(oxphp_request_fiber *fiber) {
  * oxphp_session_after_slice() and oxphp_scheduler_destroy_active(). Either
  * way, before another request's state is installed: the release runs PHP,
  * which would write into it. A fatal in there is nobody's request to file and is
- * recovered from here; the cleared frame tells of one, as it does at the end of
- * a request. */
+ * recovered from here, one PHP caught itself included; the cleared frame tells of
+ * the other, as it does at the end of a request. */
 void oxphp_session_release_orphan(void) {
     if (!oxphp_session_state_present()) {
         return;
     }
     oxphp_vm_stack_mark mark;
-    oxphp_vm_stack_save(&mark);
+    oxphp_window_mark(&mark);
     oxphp_session_release_request_state();
     if (EG(current_execute_data) != mark.execute_data) {
         oxphp_recover_from_bailout(&mark);
     }
+    oxphp_recover_from_reported_oom();
 }
 
 /* At the end of one of `fiber`'s slices, take its session off the thread. An
@@ -9890,23 +10075,19 @@ void oxphp_scheduler_start_fiber(oxphp_fiber_scheduler *sched, oxphp_request_fib
     oxphp_fiber_save_php_state(fiber);
 }
 
-/* Let go of what stands on the thread before a resume installs the state of
- * the request it brings back. What stands belongs to no request that is still
- * running — one that parked took its own with it — but ending a request does
- * not always empty a slot: php_output_end() answers FAILURE for a handler that
- * cannot be removed, and the loop that ends a request stops on the first of
- * those.
+/* Let go of what stands on the thread before the state of a request is put on
+ * it, be it a new one or one a resume brings back. What stands belongs to no
+ * request that is still running — one that parked took its own with it — but
+ * ending a request does not always empty a slot: php_output_end() answers
+ * FAILURE for a handler that cannot be removed, and the loop that ends a request
+ * stops on the first of those.
  *
- * Every step can run a destructor. Run here, with nothing of the
- * resumed request installed, what one writes or sends lands in no request's
- * response; run during the install, it would land in the resumed request's,
- * its headers sent ahead of its own code. What these destructors leave — a
- * buffer they start, a shutdown function or a header callback they register —
- * the install overwrites without running, and what it holds stays until the
- * worker exits. The shutdown list goes last, so it takes the registrations made
- * by the destructors the steps before it ran.
- *
- * Unguarded: a fatal a destructor raises here ends the serve loop. */
+ * Every step can run a destructor. Run here, with nothing of that request
+ * installed, what one writes or sends lands in no request's response; run during
+ * the install, it would land in that request's, its headers sent ahead of its
+ * own code. The shutdown list goes last, so it takes the registrations made by
+ * the destructors the steps before it ran; what else they leave is the caller's
+ * to look for, see oxphp_fiber_release_between_requests(). */
 static void oxphp_fiber_release_what_stands(void) {
     oxphp_fiber_release_header_callback();
     oxphp_end_request_superglobals();
@@ -9937,7 +10118,7 @@ static void oxphp_scheduler_drop_exception(void) {
         return;
     }
     oxphp_vm_stack_mark mark;
-    oxphp_vm_stack_save(&mark);
+    oxphp_window_mark(&mark);
     if (!oxphp_serve_loop_drop_exception(&mark)) {
         char msg[256];
         snprintf(msg, sizeof(msg),
@@ -9950,31 +10131,107 @@ static void oxphp_scheduler_drop_exception(void) {
     }
 }
 
-void oxphp_scheduler_resume_fiber(oxphp_fiber_scheduler *sched, oxphp_request_fiber *fiber, zval *value) {
-    /* The fiber's session back on the thread, which holds no request's session
-     * between two slices. Anything standing there is given back first, before
-     * sched->current is set, so a save handler it calls writes into no
-     * request. */
-    oxphp_session_release_orphan();
-    /* The rest of what stands, for the same reason. */
-    oxphp_fiber_release_what_stands();
-    /* A destructor that ran can have opened a session, which belongs to nobody
-     * either. */
-    oxphp_session_release_orphan();
+/* How often a release is gone back to, after a fatal in a destructor it ran or for
+ * what one left. */
+#define OXPHP_RELEASE_ROUNDS 4
+
+/* Run `release`, which lets go of what belongs to no request, on the scheduler's
+ * own frame. A fatal in a destructor it runs is nobody's, and unguarded would end
+ * the serve loop and every request the worker holds. The release takes each thing
+ * off the thread before it lets go of it, so run again it goes on past that
+ * one; bounded, since a destructor can leave another in its place. */
+void oxphp_fiber_release_unowned(void (*release)(void)) {
+    oxphp_vm_stack_mark mark;
+    oxphp_window_mark(&mark);
+    volatile bool done = false;
+    for (volatile int round = 0; !done && round < OXPHP_RELEASE_ROUNDS; round++) {
+        zend_try {
+            release();
+            done = true;
+        } zend_catch {
+            oxphp_recover_from_bailout(&mark);
+        } zend_end_try();
+        oxphp_recover_from_reported_oom();
+    }
+}
+
+/* What stands ahead of a worker's first request, short of its superglobals, its
+ * output buffers and its shutdown functions: those are the boot script's, which
+ * the first request takes over. */
+static void oxphp_fiber_release_beside_boot(void) {
+    oxphp_fiber_release_header_callback();
+    oxphp_release_foreign_input();
 #if PHP_VERSION_ID >= 80500
-    /* Giving it back runs PHP, and an error of the fatal class raised there can
-     * leave a backtrace even when an error handler takes the error over. The
-     * install drops what stands unreleased, so the backtrace would keep what
-     * its frames were given until the worker exits. A session that a destructor
-     * run by letting go of it opens is given back after it, as on admission. */
     oxphp_fatal_backtrace_release();
-    oxphp_session_release_orphan();
 #endif
-    /* An exception that the releases above, or PHP the worker ran since the
-     * last slice, left pending is not this request's either. EG(exception) is
-     * thread-wide, and a fiber resumed with one standing takes it as thrown by
-     * the call it parked in. Drained, as on admission (oxphp_scheduler_tick()). */
-    oxphp_scheduler_drop_exception();
+}
+
+/* Does anything stand that the releases let go of? One of them can run a
+ * destructor that leaves it where they have already been: an error of the fatal
+ * class leaves a backtrace even when an error handler takes it over.
+ * `boot_stands`: the boot script's superglobals, output buffers and shutdown
+ * functions do, and are not theirs. */
+static bool oxphp_fiber_unowned_stands(bool boot_stands) {
+    if (oxphp_session_state_present()) {
+        return true;
+    }
+#if PHP_VERSION_ID >= 80600
+    if (ZEND_FCC_INITIALIZED(SG(send_header_fcc))) {
+        return true;
+    }
+#else
+    if (!Z_ISUNDEF(SG(callback_func))) {
+        return true;
+    }
+#endif
+#if PHP_VERSION_ID >= 80500
+    if (!Z_ISUNDEF(EG(last_fatal_error_backtrace))) {
+        return true;
+    }
+#endif
+    if (boot_stands) {
+        return false;
+    }
+    if (OG(active) != NULL || BG(user_shutdown_function_names) != NULL) {
+        return true;
+    }
+    for (size_t i = 0; i < OXPHP_SYMBOL_GLOBAL_COUNT; i++) {
+        if (zend_hash_str_exists(&EG(symbol_table), oxphp_symbol_global_names[i].name,
+                                 oxphp_symbol_global_names[i].len)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Let go of what stands on the thread ahead of a request, a new one or one a
+ * resume brings back, with no request's state on it: every request took its own
+ * with it as it parked or let go of it as it ended, so whatever is left belongs to
+ * nobody. Letting go of it runs PHP — save handlers, filters, destructors — so
+ * this goes before the request's response is set up or put back: after that their
+ * output would land in it, an oxphp_finish_request() from one would answer that
+ * request, and a fatal in one would fail it. Again for what that PHP leaves in its
+ * turn, which would reach the request the same way; bounded, since it can leave
+ * something every time. */
+void oxphp_fiber_release_between_requests(const oxphp_fiber_scheduler *sched) {
+    const bool boot_stands = !sched->first_started;
+    int round = 0;
+    do {
+        oxphp_session_release_orphan();
+        oxphp_fiber_release_unowned(boot_stands ? oxphp_fiber_release_beside_boot
+                                                : oxphp_fiber_release_what_stands);
+        /* zend_call_function() returns on sight of a pending exception without
+         * calling anything, so a new request's handler would never be reached,
+         * and a fiber resumed with one standing takes it as thrown by the call it
+         * parked in. */
+        oxphp_scheduler_drop_exception();
+    } while (oxphp_fiber_unowned_stands(boot_stands) && ++round < OXPHP_RELEASE_ROUNDS);
+}
+
+void oxphp_scheduler_resume_fiber(oxphp_fiber_scheduler *sched, oxphp_request_fiber *fiber, zval *value) {
+    /* Before sched->current is set, so that what this runs writes into no
+     * request. */
+    oxphp_fiber_release_between_requests(sched);
     oxphp_session_restore(fiber);
 
     sched->current = fiber;
@@ -11314,62 +11571,7 @@ int oxphp_scheduler_tick(oxphp_fiber_scheduler *sched) {
          * oxphp_fiber_init_request_state() does a targeted per-fiber init
          * (fresh superglobals, clean SAPI headers) without tearing down the
          * output layer. */
-        /* Session state is the one thing prepare_request and the targeted init
-         * below both leave alone, and it is thread-wide. No request's own can
-         * be standing here — each is taken off the thread as its request
-         * parks — so whatever is, belongs to no request, and is given back
-         * rather than handed to this one.
-         *
-         * Before either of them, because the release belongs to nobody, not to
-         * the request arriving. It runs PHP — a userland save handler
-         * gets both the write and the close — and PHP run after prepare_request
-         * writes into the arriving request: its output would land in that
-         * request's body, an oxphp_finish_request() from it would answer that
-         * request, and it would read the cookie header through a pointer
-         * prepare_request has just replaced. Run first, all of that belongs to
-         * nobody, which is what it is.
-         *
-         * What a save handler throws is discarded below, and the init below
-         * clears the PG(last_error_*) one can leave, so the arriving request
-         * does not start able to read them as its own. */
-        oxphp_session_release_orphan();
-
-        /* And a header callback that a request which has ended left
-         * registered. Here for the reason the release above is: letting go of
-         * it can run a destructor. */
-        oxphp_fiber_release_header_callback();
-
-        /* And a body or php://input streams that PHP run outside any request
-         * left on the thread, which the new request would otherwise take for
-         * its own. Closing one runs its filters, so here for the same reason. */
-        oxphp_release_foreign_input();
-
-#if PHP_VERSION_ID >= 80500
-        /* And the backtrace PHP 8.5 keeps of the last fatal, which
-         * error_get_last() reports beside the last error. Every request lets go
-         * of its own as it ends, so one standing here was raised after that —
-         * by a save handler the release above has just run, say, or by PHP the
-         * worker ran outside any request. Here for the reason the release above
-         * is: letting go of it can run a destructor, and what that writes or
-         * answers belongs to nobody only before prepare_request. What one
-         * throws is discarded below, and the init below clears the header and
-         * the last error one can leave. Unguarded, as
-         * oxphp_fiber_release_what_stands() is, and for the same reason. */
-        oxphp_fatal_backtrace_release();
-#endif
-        /* A destructor that either step ran can have opened a session, which
-         * belongs to nobody either. */
-        oxphp_session_release_orphan();
-
-        /* Nor does an exception left pending by PHP the worker ran between two
-         * slices, here or where the last slice ended. EG(exception) is
-         * thread-wide, and zend_call_function returns on sight of one without
-         * calling anything, so the fiber would never reach this request's
-         * handler. Drained, since the release of one can run a destructor that
-         * throws another; and before prepare_request, since that destructor is
-         * PHP run for nobody, whose output and headers would otherwise go into
-         * the arriving request's response. */
-        oxphp_scheduler_drop_exception();
+        oxphp_fiber_release_between_requests(sched);
 
         oxphp_bridge_prepare_request();
 
@@ -11991,13 +12193,6 @@ uint64_t oxphp_async_sched_next_deadline_ns(void) {
         free(oxphp_bridge_pop_fatal());           \
     } zend_end_try()
 
-static void oxphp_task_window_open(oxphp_vm_stack_mark *mark) {
-    oxphp_vm_stack_save(mark);
-    /* What the window finds standing is not its own — see
-     * oxphp_serve_loop_window(). */
-    oxphp_recover_from_reported_oom();
-}
-
 /* The close drops what the steps left standing: an exception, the last error,
  * and on 8.5 the backtrace of the last fatal. That backtrace can also be a
  * sleeping task's, since tasks share it, which loses it here as it would to any
@@ -12024,7 +12219,7 @@ static void oxphp_task_poll_drains_guarded(void) {
         return;
     }
     oxphp_vm_stack_mark mark;
-    oxphp_task_window_open(&mark);
+    oxphp_window_mark(&mark);
     OXPHP_TASK_WINDOW_STEP(&mark, oxphp_bridge_poll_deferred_drains());
     oxphp_task_window_close(&mark);
 }
@@ -12205,7 +12400,7 @@ static void oxphp_task_release_payload_guarded(oxphp_request_fiber *fiber) {
     fiber->task_static_vars = NULL;
 
     oxphp_vm_stack_mark mark;
-    oxphp_task_window_open(&mark);
+    oxphp_window_mark(&mark);
     OXPHP_TASK_WINDOW_STEP(&mark, zval_ptr_dtor(&closure));
     OXPHP_TASK_WINDOW_STEP(&mark, zval_ptr_dtor(&retval));
     /* Once even with no copy kept: the mark of a call gone unrecorded can outlast
@@ -12229,7 +12424,7 @@ static void oxphp_task_release_payload_guarded(oxphp_request_fiber *fiber) {
  * bailout the cleanup held back, hence the window. */
 static void oxphp_task_end_orphans_guarded(oxphp_request_fiber *fiber) {
     oxphp_vm_stack_mark mark;
-    oxphp_task_window_open(&mark);
+    oxphp_window_mark(&mark);
     OXPHP_TASK_WINDOW_STEP(&mark,
         oxphp_bridge_cleanup_promises_for_fiber(fiber->fiber_id));
     oxphp_task_window_close(&mark);

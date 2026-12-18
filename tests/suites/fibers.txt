@@ -129,10 +129,19 @@ fibers/test_error_handler_outlives_a_fatal_inside_it >> ?pairfiber=1
 fibers/test_error_handler_outlives_a_fatal_inside_it >> ?pairmagic=1
 fibers/test_error_handler_outlives_a_fatal_inside_it >> ?pairmany=1
 fibers/test_error_handler_outlives_a_fatal_inside_it >> ?suspended=1
+fibers/test_error_handler_outlives_a_fatal_inside_it >> ?refused=1
 fibers/test_error_handler_outlives_a_fatal_php_caught_itself
 fibers/test_error_handler_outlives_a_fatal_php_caught_itself >> ?parked=1
 fibers/test_error_handler_outlives_a_fatal_php_caught_itself >> ?pair=1
 fibers/test_error_handler_outlives_a_fatal_php_caught_itself >> ?parked=1&pair=1
+# The call lets go of the handler it held, and a request that is inside a call of
+# it is not given it back by a fatal between two requests.
+fibers/test_fatal_in_an_error_handler_lets_go_of_the_handler
+fibers/test_fatal_in_an_error_handler_lets_go_of_the_handler >> ?fiber=1
+fibers/test_fatal_in_an_error_handler_lets_go_of_the_handler >> ?refused=1
+fibers/test_fatal_in_an_error_handler_lets_go_of_the_handler >> ?caught=1
+fibers/test_fatal_php_caught_between_requests_spares_a_handler_a_request_is_inside
+fibers/test_error_handler_a_request_is_inside_stays_out_past_a_caught_fatal
 fibers/test_error_handler_that_went_while_a_request_was_parked_is_not_read
 fibers/test_error_handler_a_request_is_parked_inside_is_not_put_back_for_a_neighbour
 fibers/test_error_handler_a_neighbour_took_off_is_not_put_back
@@ -320,6 +329,8 @@ fibers/test_fatal_releasing_a_tasks_closure_keeps_other_destructors >> ?swallowe
 # the release of the session runs after one free to start a Fiber.
 fibers/test_tick_function_outlives_a_fatal_inside_it
 fibers/test_tick_fatal_php_caught_between_requests_leaves_fibers_to_start
+fibers/test_tick_fatal_php_caught_as_a_session_goes_leaves_fibers_to_start
+fibers/test_fatal_php_caught_in_serialize_between_requests_ends_the_call
 fibers/test_session_release_after_a_tick_fatal_may_start_a_fiber
 
 # A fatal inside an output handler takes that handler's buffer, and not the output
@@ -400,6 +411,28 @@ fibers/test_multiplexed_streams_keep_their_own_chunks
 fibers/test_header_callback_stays_with_its_request
 fibers/test_header_callback_stays_with_its_request >> ?action=trigger
 fibers/test_header_callback_stays_with_its_request >> ?action=check | GET | | 200 | X-Header-Callback:missing
+# A fatal as the worker lets go of one a finished request left is nobody's: the
+# worker, the requests on it and the next response are spared.
+fibers/test_tick_fatal_letting_go_of_a_header_callback_spares_the_worker
+fibers/test_tick_fatal_letting_go_of_a_header_callback_spares_the_worker >> ?action=admit
+fibers/test_tick_fatal_letting_go_of_a_header_callback_spares_the_worker >> ?action=leave | GET | | 200 |
+fibers/test_tick_fatal_letting_go_of_a_header_callback_spares_the_worker >> ?action=after
+fibers/test_what_a_destructor_leaves_between_requests_is_nobodys >> ?leave=get | GET | | 200 |
+fibers/test_what_a_destructor_leaves_between_requests_is_nobodys
+fibers/test_what_a_destructor_leaves_between_requests_is_nobodys >> ?leave=shutdown | GET | | 200 |
+fibers/test_what_a_destructor_leaves_between_requests_is_nobodys
+fibers/test_what_a_destructor_leaves_between_requests_is_nobodys >> ?leave=buffer | GET | | 200 |
+fibers/test_what_a_destructor_leaves_between_requests_is_nobodys
+fibers/test_what_a_destructor_leaves_between_requests_is_nobodys >> ?leave=get&late=1 | GET | | 200 |
+fibers/test_what_a_destructor_leaves_between_requests_is_nobodys
+fibers/test_what_a_destructor_leaves_between_requests_is_nobodys >> ?leave=shutdown&late=1 | GET | | 200 |
+fibers/test_what_a_destructor_leaves_between_requests_is_nobodys
+fibers/test_what_a_destructor_leaves_between_requests_is_nobodys >> ?leave=buffer&late=1 | GET | | 200 |
+fibers/test_what_a_destructor_leaves_between_requests_is_nobodys
+fibers/test_loop_in_a_tick_function_outlives_a_caught_fatal >> ?step=arm
+fibers/fixture_header_callback_left_fatal >> ?do=caught | GET | | 200 |
+fibers/test_loop_in_a_tick_function_outlives_a_caught_fatal >> ?step=leave
+fibers/test_loop_in_a_tick_function_outlives_a_caught_fatal >> ?step=read
 fibers/test_default_content_type_stays_with_its_request
 fibers/test_last_http_headers_and_strtok_stay_with_their_request
 fibers/test_last_http_headers_and_strtok_stay_with_their_request >> ?action=trigger
