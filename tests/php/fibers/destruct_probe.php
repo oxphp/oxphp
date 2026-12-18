@@ -55,6 +55,30 @@ if (!class_exists('OxphpDestructProbe', false)) {
     }
 }
 
+if (!class_exists('OxphpCompileFatalOnRelease', false)) {
+    /**
+     * Raises a fatal that PHP catches itself as the last reference to it goes, and
+     * goes on: marks "compile-failed" and leaves the time in the file it was given.
+     */
+    final class OxphpCompileFatalOnRelease
+    {
+        public function __construct(private readonly string $file)
+        {
+        }
+
+        public function __destruct()
+        {
+            $source = $this->file . '.php';
+            file_put_contents($source, '<?php abstract class OxphpCompileFatal { abstract function f() {} }');
+            if (@opcache_compile_file($source) === false) {
+                OxphpDestructProbe::mark('compile-failed');
+            }
+            unlink($source);
+            file_put_contents($this->file, (string) microtime(true));
+        }
+    }
+}
+
 if (!function_exists('oxphp_destruct_probe_fatal')) {
     // A fatal the engine bails out of: a class declared at run time fails with
     // E_COMPILE_ERROR once its name is taken. Called twice so that it fails on a

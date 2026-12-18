@@ -1,0 +1,10 @@
+# profile: pcntl
+# description: A fatal inside a pcntl signal handler leaves the worker its signals
+
+# pcntl blocks every signal of the thread while its handlers run. The probe reads
+# that they are unblocked again after a fatal in one and that a later signal's
+# handler is called; the last line, that the time limit, which arrives as a
+# signal, still ends a request.
+pcntl/test_fatal_in_a_signal_handler | GET | | 500 |
+pcntl/test_fatal_in_a_signal_handler_probe
+pcntl/test_time_limit_ends_a_request | GET | | 504 |

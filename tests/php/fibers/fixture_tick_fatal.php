@@ -1,0 +1,18 @@
+<?php
+
+declare(strict_types=1);
+declare(ticks=1);
+
+// Inner self-request for fibers/test_tick_function_outlives_a_fatal_inside_it.
+//
+// Registers a declare(ticks) function and fatals inside a call of it. With
+// ?again=1 only runs code that calls what is registered.
+
+require_once __DIR__ . '/tick_probe.php';
+
+if (!isset($_GET['again'])) {
+    register_tick_function([OxphpTickProbe::class, 'tick']);
+    OxphpTickProbe::$armed = true;
+}
+
+echo 'went on';

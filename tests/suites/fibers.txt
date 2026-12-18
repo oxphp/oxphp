@@ -108,8 +108,40 @@ fibers/test_error_handler_dropped_by_a_request_is_not_released_inside_a_later_er
 fibers/test_error_handler_called_as_a_request_ends_is_let_go_of_by_its_end
 fibers/test_async_task_error_handlers_that_throw_as_they_go_are_all_let_go_of
 fibers/test_error_handler_is_not_lent_once_a_call_goes_unrecorded
+fibers/test_error_handler_is_lent_after_the_request_took_many_off
+fibers/test_error_handler_is_lent_after_the_request_took_many_off >> ?fibers=1
 fibers/test_error_handler_is_not_lent_from_outside_a_call_made_through_call
 fibers/test_error_handler_is_lent_from_a_call_once_a_handler_it_installed_has_returned
+# And it stays with the worker after a fatal inside a call of it, whoever set it
+# and wherever the call was made; so do the levels it is called for, which PHP 8.5
+# sets to none while it shows the errors recorded ahead of a fatal.
+fibers/test_error_handler_outlives_a_fatal_inside_it
+fibers/test_error_handler_outlives_a_fatal_inside_it >> ?own=1
+fibers/test_error_handler_outlives_a_fatal_inside_it >> ?nested=1
+fibers/test_error_handler_outlives_a_fatal_inside_it >> ?nestedfiber=1
+fibers/test_error_handler_outlives_a_fatal_inside_it >> ?set=1
+fibers/test_error_handler_outlives_a_fatal_inside_it >> ?none=1
+fibers/test_error_handler_outlives_a_fatal_inside_it >> ?fiber=1
+fibers/test_error_handler_outlives_a_fatal_inside_it >> ?magic=1
+fibers/test_error_handler_outlives_a_fatal_inside_it >> ?dropped=1
+fibers/test_error_handler_outlives_a_fatal_inside_it >> ?droppedfiber=1
+fibers/test_error_handler_outlives_a_fatal_inside_it >> ?pairfiber=1
+fibers/test_error_handler_outlives_a_fatal_inside_it >> ?pairmagic=1
+fibers/test_error_handler_outlives_a_fatal_inside_it >> ?pairmany=1
+fibers/test_error_handler_outlives_a_fatal_inside_it >> ?suspended=1
+fibers/test_error_handler_outlives_a_fatal_php_caught_itself
+fibers/test_error_handler_outlives_a_fatal_php_caught_itself >> ?parked=1
+fibers/test_error_handler_outlives_a_fatal_php_caught_itself >> ?pair=1
+fibers/test_error_handler_outlives_a_fatal_php_caught_itself >> ?parked=1&pair=1
+fibers/test_error_handler_that_went_while_a_request_was_parked_is_not_read
+fibers/test_error_handler_a_request_is_parked_inside_is_not_put_back_for_a_neighbour
+fibers/test_error_handler_a_neighbour_took_off_is_not_put_back
+fibers/test_error_handler_a_neighbour_took_off_is_not_put_back >> ?fiber=1
+fibers/test_error_handler_a_neighbour_took_off_is_not_put_back >> ?get=1
+fibers/test_error_handler_that_sets_the_next_outlives_a_fatal_inside_it
+fibers/test_error_handler_that_sets_the_next_outlives_a_fatal_inside_it >> ?closure=1
+fibers/test_error_handler_hears_after_a_fatal_while_recorded_errors_show
+fibers/test_error_handler_hears_after_a_fatal_while_recorded_errors_show >> ?pair=1
 fibers/test_fatal_inside_an_error_mode_window_between_tasks_spares_the_next_task
 fibers/test_write_cancel_in_a_fiber_releases_frames
 fibers/test_fatal_while_releasing_a_held_fiber_keeps_the_request_fiber
@@ -265,8 +297,43 @@ fibers/test_fatal_keeps_a_parked_requests_destructors
 fibers/test_fatal_keeps_a_parked_requests_destructors >> ?oom=1
 fibers/test_fatal_keeps_a_parked_requests_destructors >> ?timeout=1
 fibers/test_task_fatal_keeps_a_parked_tasks_destructors
+fibers/test_task_fatal_keeps_a_parked_tasks_destructors >> ?swallowed=1
 fibers/test_fatal_report_runs_no_other_request
 fibers/test_fatal_releasing_a_tasks_closure_keeps_other_destructors
+# And for a fatal PHP catches itself, in the close() that session_destroy() calls,
+# after which the request goes on: it is that request's alone, the third line's
+# neighbours are not filed as failed for it. The last line's request fails later
+# on its own account.
+fibers/test_fatal_swallowed_by_session_destroy_stays_with_its_request
+fibers/test_fatal_swallowed_by_session_destroy_stays_with_its_request >> ?then=fatal
+fibers/test_fatal_swallowed_by_session_destroy_stays_with_its_request >> ?at=flush
+fibers/test_fatal_swallowed_by_session_destroy_stays_with_its_request >> ?at=release
+fibers/test_fatal_swallowed_by_session_destroy_stays_with_its_request >> ?within=1
+fibers/test_fatal_swallowed_by_session_destroy_is_not_counted_for_a_neighbour
+fibers/test_fatal_after_a_swallowed_one_spares_the_destructor_of_what_was_made_between
+# Nor does one in the close() of a session the worker closes with no request left
+# to hold it, which PHP 8.5 leaves open past a request's end.
+fibers/test_fatal_closing_a_session_no_request_holds
+fibers/test_fatal_releasing_a_tasks_closure_keeps_other_destructors >> ?swallowed=1
+fibers/test_fatal_releasing_a_tasks_closure_keeps_other_destructors >> ?swallowed=handler
+# A fatal inside a declare(ticks) function leaves the function callable, and what
+# the release of the session runs after one free to start a Fiber.
+fibers/test_tick_function_outlives_a_fatal_inside_it
+fibers/test_tick_fatal_php_caught_between_requests_leaves_fibers_to_start
+fibers/test_session_release_after_a_tick_fatal_may_start_a_fiber
+
+# A fatal inside an output handler takes that handler's buffer, and not the output
+# of every request the worker serves after it.
+fibers/test_fatal_inside_an_output_handler_leaves_the_worker_its_output
+fibers/test_fatal_inside_an_output_handler_leaves_the_worker_its_output >> ?how=end
+fibers/test_fatal_inside_an_output_handler_leaves_the_worker_its_output >> ?how=timeout
+fibers/test_fatal_inside_an_output_handler_leaves_the_worker_its_output >> ?how=start
+fibers/test_oom_between_requests_spares_a_waiting_output_handler
+fibers/test_task_fatal_inside_an_output_handler_leaves_the_next_its_output
+fibers/test_task_fatal_inside_an_output_handler_leaves_the_next_its_output >> ?waited=1
+fibers/test_task_fatal_spares_the_output_handler_another_task_waits_in
+fibers/test_task_fatal_spares_the_output_handler_another_task_waits_in >> ?other=ob
+fibers/test_task_can_await_inside_an_output_handler
 
 # A request ended inside a cURL transfer, by a fatal or its time limit raised in
 # one of the transfer's callbacks, retires the worker; one that fails after the
