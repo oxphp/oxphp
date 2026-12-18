@@ -996,6 +996,8 @@ pub unsafe fn oxphp_throw_exception(
 pub unsafe fn oxphp_exception_pending() -> c_int {
     0
 }
+pub unsafe fn oxphp_throw_arg_count_error(_min_args: u32, _max_args: u32) {}
+pub unsafe fn oxphp_throw_arg_not_string(_args: *mut c_void, _idx: u32) {}
 pub unsafe fn oxphp_exception_get(
     _class_out: *mut *const c_char,
     _message_out: *mut *const c_char,

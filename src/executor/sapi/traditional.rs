@@ -626,7 +626,7 @@ fn execute_request(
     note_if_abandoned(request);
 
     // Single batched TLS lookup for all response data.
-    let (body, headers, status, spool) = sapi::take_response();
+    let (body, headers, status, spool, route) = sapi::take_response();
 
     Ok(Some(ScriptResponse {
         status,
@@ -641,5 +641,6 @@ fn execute_request(
         cancel_reason: request.cancel_state.get() as u8,
         refused: false,
         shed_reason: None,
+        route,
     }))
 }

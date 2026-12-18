@@ -476,6 +476,7 @@ pub async fn handle_request(
             queue_wait_us: None,
             php_exec_us: None,
             shed_reason: None,
+            route: None,
             user_agent: received_event
                 .parts
                 .headers
@@ -647,6 +648,7 @@ pub async fn handle_request(
         queue_wait_us: php_exec.queue_wait_us,
         php_exec_us: php_exec.php_exec_us,
         shed_reason: php_exec.shed_reason,
+        route: php_exec.route.take(),
         user_agent,
         host,
         version,
@@ -723,6 +725,8 @@ struct PhpExecData {
     cancel_reason: Option<u8>,
     /// Why admission refused the request, when the answer says it did.
     shed_reason: Option<crate::executor::admission::ShedReason>,
+    /// The route template the script set.
+    route: Option<Box<str>>,
 }
 
 /// Wait for the pool's answer, and no longer than the request is allowed to
@@ -1232,6 +1236,7 @@ async fn dispatch_request(
                 late_profile_tree: script_response.late_profile_tree.take(),
                 cancel_reason: Some(script_response.cancel_reason),
                 shed_reason: script_response.shed_reason,
+                route: script_response.route.take(),
                 ..exec_data
             };
 

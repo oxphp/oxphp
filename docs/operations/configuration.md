@@ -216,6 +216,7 @@ A coding is offered when `COMPRESSION_ENCODINGS` lists it **and** its level is n
 | `OTEL_SPAN_EVENT_COUNT_LIMIT` | `128` | Events a span may carry; the rest are dropped and counted |
 | `OTEL_TRACES_SAMPLER` | `parentbased_traceidratio` | Sampling strategy: `always_on`, `always_off`, `traceidratio`, `parentbased_always_on`, `parentbased_always_off`, `parentbased_traceidratio` |
 | `OTEL_TRACES_SAMPLER_ARG` | `1.0` | Sampling ratio (0.0–1.0) for ratio-based samplers |
+| `OTEL_INSTRUMENTATION_HTTP_KNOWN_METHODS` | *(unset)* | The HTTP methods a request's span names as they are, comma-separated and case-sensitive; replaces the default (RFC 9110's methods, `PATCH`, `QUERY`) whole, and any other method is `_OTHER` — see [Span Name](../features/distributed-tracing.md#span-name) |
 
 > **Note:** Invalid or out-of-range `OTEL_TRACES_SAMPLER_ARG` values are clamped to `[0.0, 1.0]` and logged at warn level. Unknown `OTEL_TRACES_SAMPLER` values fall back to `parentbased_traceidratio` and are logged.
 
@@ -223,13 +224,13 @@ A coding is offered when `COMPRESSION_ENCODINGS` lists it **and** its level is n
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `OTEL_APM_ENABLED` | `false` | Enable APM: automatic instrumentation, error capture, and the PHP tracing SDK. Requires `OTEL_ENABLED=true`. Boolean — see [Boolean values](#boolean-values) |
+| `OTEL_APM_ENABLED` | `false` | Enable APM: automatic instrumentation, error capture, and the PHP tracing SDK's span functions (`oxphp_apm_route()` works without it). Requires `OTEL_ENABLED=true`. Boolean — see [Boolean values](#boolean-values) |
 | `OTEL_APM_SLOW_QUERY_MS` | `100` | Slow query threshold in milliseconds. Database queries exceeding this get an `oxphp.db.slow=true` span attribute |
 | `OTEL_APM_DB_CAPTURE_PARAMS_ENABLED` | `false` | Record bind parameters in the `db.params` span attribute. Disable in production if parameters may contain sensitive data. Boolean — see [Boolean values](#boolean-values) |
 | `OTEL_APM_STACKTRACE_MAX_BYTES` | `8192` | Maximum size in bytes of the `exception.stacktrace` attribute. Over the cap the stacktrace is truncated from the tail with a `…(truncated)` marker. `0` disables truncation |
 | `OTEL_APM_MESSAGE_MAX_BYTES` | `4096` | Maximum size in bytes of the `exception.message` attribute (default matches New Relic's per-attribute value limit). Over the cap the message is truncated from the tail with a `…(truncated)` marker. `0` disables truncation |
 
-When APM is enabled, OxPHP automatically hooks 33 internal PHP functions (PDO, mysqli, cURL, Redis, Memcached, file I/O) to create child spans. The `oxphp_apm_*()` PHP functions are registered regardless of whether APM is enabled — when disabled, the span functions are no-ops returning sentinel values. `oxphp_apm_trace()` is the exception: it still runs its callback and returns the callback's value, so disabling APM never changes what your application computes.
+When APM is enabled, OxPHP automatically hooks 34 internal PHP functions (PDO, mysqli, cURL, Redis, Memcached, file I/O) to create child spans. The `oxphp_apm_*()` PHP functions are registered regardless of whether APM is enabled — when disabled, the span functions are no-ops returning sentinel values. `oxphp_apm_trace()` is the exception: it still runs its callback and returns the callback's value, so disabling APM never changes what your application computes. `oxphp_apm_route()` is not a span function either: it names the request's own span, which the OTel plugin exports with APM on or off, so it records the route either way.
 
 ## Async Workers
 
@@ -387,7 +388,7 @@ curl -s http://localhost:9090/config | jq .
     "apm": {
       "db_capture_params": false,
       "enabled": true,
-      "hooks_registered": 33,
+      "hooks_registered": 34,
       "message_max_bytes": 4096,
       "slow_query_ms": 100,
       "stacktrace_max_bytes": 8192
@@ -397,6 +398,7 @@ curl -s http://localhost:9090/config | jq .
       "enabled": true,
       "endpoint": "http://localhost:4317",
       "event_attribute_count_limit": 128,
+      "http_known_methods": ["GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH", "QUERY"],
       "message_max_bytes": 4096,
       "protocol": "grpc",
       "service_instance_id": "0b6e5c1e-3f0d-4c47-9a51-2f0e7d9c8a14",
