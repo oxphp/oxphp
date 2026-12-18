@@ -54,6 +54,17 @@ impl PluginPhpThreadHandler for ApmThreadHooks {
         // Before the startup, which can already construct a connection: a
         // session that `session.auto_start` decodes wakes its objects up.
         connection_meta::clear();
+        hooks::forget_connection_objects();
+    }
+
+    fn request_frame_closed(&self) {
+        // The connection objects are freed by now; the set holding them is not.
+        hooks::forget_connection_objects();
+    }
+
+    fn thread_stopping(&self) {
+        // A thread whose request startup failed closes no frame.
+        hooks::forget_connection_objects();
     }
 
     fn fiber_parked(&self, fiber_id: u64) {
@@ -809,10 +820,10 @@ mod tests {
             9,
             connection_meta::parse_pdo_dsn("mysql:host=db;dbname=app"),
         );
-        assert!(connection_meta::get(9).is_some());
+        assert!(connection_meta::get(9, true).is_some());
 
         handlers[0].request_frame_opening(RequestScope::EachRequest);
-        assert!(connection_meta::get(9).is_none());
+        assert!(connection_meta::get(9, true).is_none());
     }
 
     /// The startup can open connections of its own (a session's objects wake
@@ -831,7 +842,7 @@ mod tests {
         );
 
         handlers[0].request_frame_opened(RequestScope::EachRequest);
-        assert!(connection_meta::get(10).is_some());
+        assert!(connection_meta::get(10, true).is_some());
     }
 
     /// With APM off nothing pushes onto these stacks or that map, so nothing

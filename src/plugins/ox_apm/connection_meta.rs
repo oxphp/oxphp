@@ -7,16 +7,12 @@ use std::collections::HashMap;
 /// PDO instance can look up connection attributes (db.system, server.address,
 /// server.port, db.name) for span decoration.
 ///
-/// Keying by the raw PHP object handle is sound here **only because a
-/// connection object is created exclusively through a hooked constructor**
-/// (`PDO::__construct` / `mysqli::__construct`). PHP recycles object handles
-/// from a free list, but every (re)use of a handle by a connection runs
-/// `store()` first, overwriting any stale entry before a `get()` can read it.
-/// This is why there is deliberately no statement store: a statement can be
-/// created by paths that are not hooked (e.g. `stmt_init()`), so a
-/// handle-keyed statement map could serve a recycled handle's stale SQL to an
-/// unrelated `execute`. Statement SQL is instead read from each `query` /
-/// `prepare` call's own arguments.
+/// PHP hands a freed object's handle to the next object, and a connection
+/// object can be made without the hooked constructors (`mysqli_connect()`,
+/// `mysqli_init()`, reflection), so an entry may belong to a dead object at the
+/// same handle: [`get`] gives one out only when the caller has checked the
+/// object is the one it was stored for. Statement SQL is never stored at all:
+/// it is read from each `query` / `prepare` call's own arguments.
 #[derive(Debug, Clone)]
 pub struct ConnectionMeta {
     /// Database system identifier: "mysql", "postgresql", "sqlite", "oracle", "mssql", "unknown"
@@ -40,9 +36,18 @@ pub fn store(object_handle: u32, meta: ConnectionMeta) {
     });
 }
 
-/// Retrieve a clone of the connection metadata for a given object handle.
-pub fn get(object_handle: u32) -> Option<ConnectionMeta> {
-    CONN_META.with(|m| m.borrow().get(&object_handle).cloned())
+/// The connection metadata stored at `object_handle`, when `same_object`: the
+/// object at that handle now is the one it was stored for. Otherwise the entry
+/// is another object's, and it is dropped.
+pub fn get(object_handle: u32, same_object: bool) -> Option<ConnectionMeta> {
+    CONN_META.with(|m| {
+        let mut m = m.borrow_mut();
+        if !same_object {
+            m.remove(&object_handle);
+            return None;
+        }
+        m.get(&object_handle).cloned()
+    })
 }
 
 /// Clear all stored connection metadata. Called as a PHP request opens,
@@ -183,7 +188,7 @@ mod tests {
         };
         store(42, meta);
 
-        let retrieved = get(42);
+        let retrieved = get(42, true);
         assert!(retrieved.is_some());
         let retrieved = retrieved.unwrap();
         assert_eq!(retrieved.db_system, "mysql");
@@ -192,7 +197,21 @@ mod tests {
         assert_eq!(retrieved.database, "test");
 
         // Nonexistent handle returns None
-        assert!(get(999).is_none());
+        assert!(get(999, true).is_none());
+    }
+
+    /// An object that took over a dead connection's handle gets nothing, and
+    /// the dead connection's entry goes, so the next check cannot find it.
+    #[test]
+    fn an_entry_is_given_only_to_the_object_it_was_stored_for() {
+        clear();
+        store(7, parse_pdo_dsn("mysql:host=gone.example;dbname=old"));
+
+        assert!(get(7, false).is_none());
+        assert!(get(7, true).is_none());
+
+        store(7, parse_pdo_dsn("mysql:host=db;dbname=app"));
+        assert_eq!(get(7, true).map(|meta| meta.host), Some("db".to_string()));
     }
 
     #[test]
@@ -207,10 +226,10 @@ mod tests {
             database: "mydb".into(),
         };
         store(100, meta);
-        assert!(get(100).is_some());
+        assert!(get(100, true).is_some());
 
         clear();
-        assert!(get(100).is_none());
+        assert!(get(100, true).is_none());
     }
 
     #[test]

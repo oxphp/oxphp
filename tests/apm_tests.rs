@@ -105,13 +105,13 @@ mod apm {
         let meta = connection_meta::parse_pdo_dsn("mysql:host=db.local;port=3306;dbname=app");
         connection_meta::store(100, meta);
 
-        let retrieved = connection_meta::get(100).unwrap();
+        let retrieved = connection_meta::get(100, true).unwrap();
         assert_eq!(retrieved.db_system, "mysql");
         assert_eq!(retrieved.host, "db.local");
         assert_eq!(retrieved.database, "app");
 
         connection_meta::clear();
-        assert!(connection_meta::get(100).is_none());
+        assert!(connection_meta::get(100, true).is_none());
     }
 
     #[test]
