@@ -65,6 +65,7 @@ When `TRUSTED_PROXIES` is configured and the connecting IP is trusted:
 | `$_SERVER['REQUEST_SCHEME']` | `http` or `https` from TLS | From forwarded protocol |
 | `$_SERVER['SERVER_NAME']` | From `Host` header | From `Forwarded: host=` or `X-Forwarded-Host` |
 | `$_SERVER['SERVER_PORT']` | From `Host` header | From `X-Forwarded-Port`, else port of `X-Forwarded-Host` / `Forwarded: host=`, else 443/80 |
+| OTel root span `url.scheme`, `server.address`, `server.port` | As `REQUEST_SCHEME`, `SERVER_NAME` and `SERVER_PORT`, an IPv6 address without brackets; no address or port for an empty host | The same, from the forwarded values |
 | Rate limiting | Per-proxy IP | Per-client IP |
 | Access log | Proxy IP | Real client IP |
 

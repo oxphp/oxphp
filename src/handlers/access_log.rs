@@ -106,6 +106,9 @@ mod tests {
             php_exec_us: None,
             shed_reason: None,
             user_agent: None,
+            host: None,
+            version: http::Version::HTTP_11,
+            is_tls: false,
         }
     }
 

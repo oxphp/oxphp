@@ -152,6 +152,13 @@ pub struct RequestComplete {
     /// where there was more than one. Read it as text through
     /// [`user_agent_text`].
     pub user_agent: Option<HeaderValue>,
+    /// The request's `Host` as the client sent it, before the authority of an
+    /// HTTP/2 or absolute-form target takes its place; read the host through
+    /// [`crate::request_origin::host`], which applies that rule.
+    pub host: Option<HeaderValue>,
+    pub version: http::Version,
+    /// Whether the connection the request came over is TLS.
+    pub is_tls: bool,
 }
 
 /// Byte cap for the text [`user_agent_text`] returns, the `…(truncated)`

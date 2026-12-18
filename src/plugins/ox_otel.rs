@@ -21,12 +21,13 @@ use crate::plugin::{Plugin, PluginContext, PluginError, PluginHealth};
 use crate::trace_context::{flags_sampled, metadata as keys, HeadSampler, TraceContext};
 
 mod export;
+mod resource;
 mod settings;
 pub(crate) mod spans;
 
 use export::{ExportStats, RetryingExporter};
 use settings::{ExportSettings, Transport};
-use spans::{EndedSpan, SpanPipeline};
+use spans::{EndedSpan, Limits, SpanParent, SpanPipeline};
 
 /// OpenTelemetry plugin — exports HTTP server spans via OTLP.
 ///
@@ -38,10 +39,26 @@ pub struct OtelPlugin {
     enabled: bool,
     /// Resolved in `init`, when the plugin is enabled; the pipeline is built
     /// from it in `on_ready`.
-    export: Option<ExportSettings>,
+    pipeline: Option<PipelineSettings>,
     spans: Arc<OnceLock<SpanPipeline>>,
-    server_address: String,
     export_stats: Arc<ExportStats>,
+}
+
+/// What the span pipeline is built from.
+struct PipelineSettings {
+    export: ExportSettings,
+    resource: Resource,
+    limits: Limits,
+}
+
+impl PipelineSettings {
+    fn from_env() -> Self {
+        Self {
+            export: ExportSettings::from_env(),
+            resource: OtelPlugin::build_resource(),
+            limits: Limits::from_env(),
+        }
+    }
 }
 
 impl Default for OtelPlugin {
@@ -54,9 +71,8 @@ impl OtelPlugin {
     pub fn new() -> Self {
         Self {
             enabled: false,
-            export: None,
+            pipeline: None,
             spans: Arc::new(OnceLock::new()),
-            server_address: String::new(),
             export_stats: Arc::new(ExportStats::default()),
         }
     }
@@ -133,30 +149,13 @@ impl OtelPlugin {
         }
     }
 
-    /// Build the OTel `Resource` from env vars.
+    /// The resource of every exported span, from the `OTEL_*` variables.
     fn build_resource() -> Resource {
-        let service_name = std::env::var("OTEL_SERVICE_NAME").unwrap_or_else(|_| "oxphp".into());
-        let mut kvs = vec![KeyValue::new("service.name", service_name)];
-
-        if let Ok(version) = std::env::var("OTEL_SERVICE_VERSION") {
-            kvs.push(KeyValue::new("service.version", version));
-        }
-
-        // Parse OTEL_RESOURCE_ATTRIBUTES (key=value,key=value)
-        if let Ok(attrs) = std::env::var("OTEL_RESOURCE_ATTRIBUTES") {
-            for pair in attrs.split(',') {
-                let pair = pair.trim();
-                if let Some((k, v)) = pair.split_once('=') {
-                    let k = k.trim().to_string();
-                    let v = v.trim().to_string();
-                    if !k.is_empty() {
-                        kvs.push(KeyValue::new(k, v));
-                    }
-                }
-            }
-        }
-
-        Resource::builder().with_attributes(kvs).build()
+        #[cfg(feature = "php")]
+        let php_version = crate::php::version();
+        #[cfg(not(feature = "php"))]
+        let php_version = None;
+        resource::build(settings::env_var, php_version)
     }
 
     /// Whether an OTLP endpoint URL uses TLS (an `https://` scheme, matched
@@ -207,10 +206,9 @@ impl OtelPlugin {
     }
 
     /// Build the span pipeline with its OTLP exporter.
-    fn init_pipeline(&self, settings: &ExportSettings) -> Result<SpanPipeline, PluginError> {
+    fn init_pipeline(&self, pipeline: &PipelineSettings) -> Result<SpanPipeline, PluginError> {
+        let settings = &pipeline.export;
         let timeout = settings.timeout;
-
-        let resource = Self::build_resource();
 
         let exporter = match settings.transport {
             Transport::Http => Self::http_exporter(&settings.url, timeout, &settings.headers)?,
@@ -269,13 +267,10 @@ impl OtelPlugin {
             export::retry_within(timeout),
         );
 
-        // The SDK's provider takes its span limits, OTEL_SPAN_*_COUNT_LIMIT
-        // included, from this same default config.
-        let limits = opentelemetry_sdk::trace::Config::default().span_limits;
         Ok(SpanPipeline::new(
             BatchSpanProcessor::builder(exporter).build(),
-            &resource,
-            limits,
+            &pipeline.resource,
+            pipeline.limits,
         ))
     }
 }
@@ -303,9 +298,6 @@ impl Plugin for OtelPlugin {
             return Ok(());
         }
 
-        // Read server address from LISTEN_ADDR
-        self.server_address = std::env::var("LISTEN_ADDR").unwrap_or_default();
-
         ctx.enable_trace_context(Arc::new(OtelHeadSampler {
             sampler: Self::build_sampler(),
             spans: self.spans.clone(),
@@ -316,7 +308,12 @@ impl Plugin for OtelPlugin {
         // runtime starts. Until then the handlers find the OnceLock empty and
         // export nothing.
 
-        let export = ExportSettings::from_env();
+        let pipeline = PipelineSettings::from_env();
+        let PipelineSettings {
+            export,
+            resource,
+            limits,
+        } = &pipeline;
         let endpoint = settings::redacted(&export.url);
         tracing::info!(
             plugin = "otel",
@@ -324,15 +321,25 @@ impl Plugin for OtelPlugin {
             protocol = export.transport.name(),
             "OTel plugin initialized (provider deferred to on_ready)"
         );
+        let resource_value = |key: &'static str| {
+            resource
+                .get(&opentelemetry::Key::from_static_str(key))
+                .map(|value| value.to_string())
+        };
 
         ctx.expose_config("enabled", true);
         ctx.expose_config("endpoint", endpoint);
         ctx.expose_config("protocol", export.transport.name());
-        self.export = Some(export);
+        ctx.expose_config("service_name", resource_value("service.name"));
+        ctx.expose_config("service_instance_id", resource_value("service.instance.id"));
+        ctx.expose_config("span_attribute_count_limit", limits.attribute_count);
         ctx.expose_config(
-            "service_name",
-            std::env::var("OTEL_SERVICE_NAME").unwrap_or_else(|_| "oxphp".into()),
+            "span_attribute_value_length_limit",
+            limits.attribute_value_length.map(|n| n as u64),
         );
+        ctx.expose_config("span_event_count_limit", limits.event_count);
+        ctx.expose_config("event_attribute_count_limit", limits.event_attribute_count);
+        self.pipeline = Some(pipeline);
 
         // Shared with the APM plugin, whose spans go through the same batch
         // processor.
@@ -345,14 +352,15 @@ impl Plugin for OtelPlugin {
         // same bare `OTEL_APM_*_MAX_BYTES` knobs as the APM child-span path so a
         // single operator setting drives both, with the same warn-on-typo and
         // blank-is-default behavior. `0` = no truncation.
-        let message_max = read_byte_cap("OTEL_APM_MESSAGE_MAX_BYTES", 4096);
-        let stacktrace_max = read_byte_cap("OTEL_APM_STACKTRACE_MAX_BYTES", 8192);
+        let message_max = read_byte_cap("otel", "OTEL_APM_MESSAGE_MAX_BYTES", 4096);
+        let stacktrace_max = read_byte_cap("otel", "OTEL_APM_STACKTRACE_MAX_BYTES", 8192);
+        ctx.expose_config("message_max_bytes", message_max as u64);
+        ctx.expose_config("stacktrace_max_bytes", stacktrace_max as u64);
 
         // Register handlers
         ctx.on_request(OtelRequestHandler);
         ctx.on_complete(OtelCompleteHandler {
             spans: self.spans.clone(),
-            server_address: self.server_address.clone(),
             message_max,
             stacktrace_max,
         });
@@ -361,10 +369,10 @@ impl Plugin for OtelPlugin {
     }
 
     fn on_ready(&self) {
-        let Some(export) = &self.export else {
+        let Some(pipeline) = &self.pipeline else {
             return;
         };
-        match self.init_pipeline(export) {
+        match self.init_pipeline(pipeline) {
             Ok(pipeline) => {
                 if self.spans.set(pipeline).is_err() {
                     tracing::warn!(plugin = "otel", "SdkTracerProvider already initialized");
@@ -480,24 +488,24 @@ impl PluginRequestHandler for OtelRequestHandler {
 
 // ─── Unhandled-exception event ──────────────────────────────
 
-/// Parse a byte-cap env var, warning — rather than silently defaulting — on a
-/// malformed value so an operator's typo surfaces. Unset or blank uses `default`.
+/// Parse a byte-cap env var, warning under `plugin` — rather than silently
+/// defaulting — on a malformed value so an operator's typo surfaces. Unset or
+/// blank uses `default`.
 ///
 /// Read as a *bare* env var, NOT through `PluginContext::config`: the
 /// `OTEL_APM_*_MAX_BYTES` knobs are a single cap shared by the root-span path
-/// (here) and the APM child-span path, and `config` would prepend the plugin name
-/// to the already-namespaced key (`OTEL_OTEL_APM_…` here, `APM_OTEL_APM_…` there),
-/// so a plugin-prefixed override could silently split the two spans' caps apart.
-/// The APM plugin's `read_cap` reads the same key the same way, so they never
-/// drift.
-fn read_byte_cap(env: &str, default: usize) -> usize {
+/// and the APM child-span path, which both read them here, and `config` would
+/// prepend the plugin name to the already-namespaced key (`OTEL_OTEL_APM_…`,
+/// `APM_OTEL_APM_…`), so a plugin-prefixed override could silently split the
+/// two spans' caps apart.
+pub(crate) fn read_byte_cap(plugin: &'static str, env: &str, default: usize) -> usize {
     match std::env::var(env).ok().as_deref().map(str::trim) {
         None | Some("") => default,
         Some(v) => match v.parse() {
             Ok(n) => n,
             Err(_) => {
                 tracing::warn!(
-                    plugin = "otel",
+                    plugin,
                     env,
                     value = %v,
                     default,
@@ -508,6 +516,13 @@ fn read_byte_cap(env: &str, default: usize) -> usize {
         },
     }
 }
+
+/// Byte cap for a value of the root span the client chooses, such as the host
+/// it names, the `…(truncated)` marker included. Such a value may run to the
+/// size of a request head, and one export carries hundreds of spans: a few
+/// requests could make it too large for the collector to take, and every span
+/// in it would be lost.
+const CLIENT_VALUE_MAX_BYTES: usize = 512;
 
 /// Truncate a string to at most `max_bytes` on a UTF-8 boundary, keeping the head
 /// (so a stacktrace's root frame `#0` survives) and appending a `…(truncated)`
@@ -602,7 +617,6 @@ fn exception_event(
 
 struct OtelCompleteHandler {
     spans: Arc<OnceLock<SpanPipeline>>,
-    server_address: String,
     /// Byte caps for the auto-captured `exception` event's message/stacktrace.
     /// `0` disables truncation. Shared knob names with the APM plugin.
     message_max: usize,
@@ -649,13 +663,14 @@ impl PluginCompleteHandler for OtelCompleteHandler {
         let status_code = view.status;
         let remote_addr = view.remote_addr.ip().to_string();
         let request_id = view.request_id.to_string();
-        let server_address = self.server_address.clone();
         let request_body_size = view.request_body_size;
         let response_size = view.response_size;
         let queue_wait_us = view.queue_wait_us.map(|v| v as i64);
         let php_exec_us = view.php_exec_us.map(|v| v as i64);
         let shed_reason = view.shed_reason;
         let user_agent = view.user_agent().map(std::borrow::Cow::into_owned);
+        let origin = view.origin();
+        let version = view.version();
 
         // Auto-capture the unhandled exception / fatal that failed a 5xx request,
         // so the root SERVER span carries it without any PHP-side integration.
@@ -704,8 +719,29 @@ impl PluginCompleteHandler for OtelCompleteHandler {
                 KeyValue::new(semconv::HTTP_RESPONSE_STATUS_CODE, i64::from(status_code)),
                 KeyValue::new(semconv::CLIENT_ADDRESS, remote_addr),
                 KeyValue::new("oxphp.request_id", request_id),
-                KeyValue::new(semconv::SERVER_ADDRESS, server_address),
             ];
+            if let Some(origin) = origin {
+                attributes.push(KeyValue::new(semconv::URL_SCHEME, origin.scheme()));
+                if let Some(host) = origin.host.filter(|host| !host.is_empty()) {
+                    // `server.address` is a name or an address, never the
+                    // bracketed form `Host` carries an IPv6 address in.
+                    let address = host
+                        .strip_prefix('[')
+                        .and_then(|h| h.strip_suffix(']'))
+                        .unwrap_or(host);
+                    attributes.push(KeyValue::new(
+                        semconv::SERVER_ADDRESS,
+                        truncate_attr(address, CLIENT_VALUE_MAX_BYTES).into_owned(),
+                    ));
+                    attributes.push(KeyValue::new(semconv::SERVER_PORT, i64::from(origin.port)));
+                }
+            }
+            if let Some(version) = version {
+                attributes.push(KeyValue::new(
+                    semconv::NETWORK_PROTOCOL_VERSION,
+                    crate::request_origin::protocol_version(version),
+                ));
+            }
             if let Some(ua) = user_agent {
                 attributes.push(KeyValue::new(semconv::USER_AGENT_ORIGINAL, ua));
             }
@@ -754,7 +790,7 @@ impl PluginCompleteHandler for OtelCompleteHandler {
                     name: format!("{method} {path}").into(),
                     trace_id,
                     span_id,
-                    parent_span_id,
+                    parent: parent_span_id.map(SpanParent::Remote),
                     trace_state,
                     kind: SpanKind::Server,
                     start_time,
@@ -994,7 +1030,7 @@ mod tests {
 
     #[test]
     fn test_enabled_plugin_registers_export_metrics() {
-        let vars = [("OTEL_ENABLED", Some("true")), ("LISTEN_ADDR", None)];
+        let vars = [("OTEL_ENABLED", Some("true"))];
         with_env(&vars, || {
             let mut plugin = OtelPlugin::new();
             let (_, metrics) = init_otel_plugin(&mut plugin);
@@ -1018,7 +1054,6 @@ mod tests {
     fn the_endpoint_shown_is_where_spans_go_without_credentials() {
         let vars = [
             ("OTEL_ENABLED", Some("true")),
-            ("LISTEN_ADDR", None),
             ("OTEL_EXPORTER_OTLP_PROTOCOL", Some("http/protobuf")),
             ("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", None),
             (
@@ -1129,7 +1164,6 @@ mod tests {
     fn test_otel_complete_handler_priority() {
         let handler = OtelCompleteHandler {
             spans: Arc::new(OnceLock::new()),
-            server_address: String::new(),
             message_max: 4096,
             stacktrace_max: 8192,
         };
@@ -1140,7 +1174,6 @@ mod tests {
     fn test_otel_complete_handler_no_metadata() {
         let handler = OtelCompleteHandler {
             spans: Arc::new(OnceLock::new()),
-            server_address: String::new(),
             message_max: 4096,
             stacktrace_max: 8192,
         };
@@ -1168,7 +1201,6 @@ mod tests {
     fn test_otel_complete_handler_no_start_us() {
         let handler = OtelCompleteHandler {
             spans: Arc::new(OnceLock::new()),
-            server_address: String::new(),
             message_max: 4096,
             stacktrace_max: 8192,
         };
@@ -1211,7 +1243,6 @@ mod tests {
         let captured = spans::testing::Captured::default();
         let handler = OtelCompleteHandler {
             spans: Arc::new(OnceLock::from(captured.pipeline())),
-            server_address: String::new(),
             message_max: 4096,
             stacktrace_max: 8192,
         };
@@ -1269,6 +1300,158 @@ mod tests {
         );
         assert_eq!(spans.len(), 1, "one root span per request");
         spans.pop().unwrap().attributes
+    }
+
+    /// The root span of a request with `metadata` added to a sampled trace's,
+    /// addressed as `target` says; its attributes by key.
+    fn root_span_with_target(
+        metadata: &[(&'static str, &str)],
+        target: crate::plugin::handler::RequestTarget<'_>,
+    ) -> std::collections::HashMap<String, opentelemetry::Value> {
+        let captured = spans::testing::Captured::default();
+        let handler = OtelCompleteHandler {
+            spans: Arc::new(OnceLock::from(captured.pipeline())),
+            message_max: 4096,
+            stacktrace_max: 8192,
+        };
+        let mut entries = request_metadata("01", None);
+        entries.extend(metadata.iter().map(|(k, v)| ((*k).into(), (*v).into())));
+        let view = PluginCompleteView::new(
+            "req1",
+            "GET",
+            "/",
+            200,
+            std::time::Duration::from_millis(1),
+            "127.0.0.1:50000".parse().unwrap(),
+            0,
+            0,
+            &entries,
+            &[],
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .with_target(target);
+        handler.handle(&view);
+        let span = captured.spans.lock().unwrap().pop().expect("a root span");
+        span.attributes
+            .into_iter()
+            .map(|kv| (kv.key.to_string(), kv.value))
+            .collect()
+    }
+
+    /// HTTP server span semantic conventions: `url.scheme` is the scheme the
+    /// client used, `server.address` and `server.port` the host and port it
+    /// addressed, a trusted proxy's forwarded values first, then the target's
+    /// authority, then `Host`; an IPv6 address without its brackets; the port
+    /// only next to an address, and no address when the host is empty.
+    #[test]
+    fn the_root_span_says_where_the_request_was_addressed() {
+        use crate::plugin::handler::RequestTarget;
+        use opentelemetry::Value;
+        let origin_form: http::Uri = "/".parse().unwrap();
+        let host = |value: &'static str| http::HeaderValue::from_static(value);
+        let text = |value: &str| Some(Value::from(value.to_string()));
+        let target = |uri, version, host, is_tls| RequestTarget {
+            uri,
+            version,
+            host,
+            is_tls,
+        };
+
+        let host_header = host("shop.example:8080");
+        let attrs = root_span_with_target(
+            &[],
+            target(
+                &origin_form,
+                http::Version::HTTP_11,
+                Some(&host_header),
+                false,
+            ),
+        );
+        assert_eq!(attrs.get("url.scheme").cloned(), text("http"));
+        assert_eq!(attrs.get("server.address").cloned(), text("shop.example"));
+        assert_eq!(attrs.get("server.port").cloned(), Some(Value::I64(8080)));
+        assert_eq!(attrs.get("network.protocol.version").cloned(), text("1.1"));
+
+        let attrs = root_span_with_target(
+            &[
+                ("forwarded_proto", "https"),
+                ("forwarded_host", "[2001:db8::1]"),
+            ],
+            target(
+                &origin_form,
+                http::Version::HTTP_11,
+                Some(&host_header),
+                false,
+            ),
+        );
+        assert_eq!(attrs.get("url.scheme").cloned(), text("https"));
+        assert_eq!(attrs.get("server.address").cloned(), text("2001:db8::1"));
+        assert_eq!(attrs.get("server.port").cloned(), Some(Value::I64(443)));
+
+        let authority: http::Uri = "https://api.example/".parse().unwrap();
+        let attrs = root_span_with_target(
+            &[("forwarded_port", "8443")],
+            target(&authority, http::Version::HTTP_2, None, true),
+        );
+        assert_eq!(attrs.get("url.scheme").cloned(), text("https"));
+        assert_eq!(attrs.get("server.address").cloned(), text("api.example"));
+        assert_eq!(attrs.get("server.port").cloned(), Some(Value::I64(8443)));
+        assert_eq!(attrs.get("network.protocol.version").cloned(), text("2"));
+
+        let attrs = root_span_with_target(
+            &[],
+            target(&origin_form, http::Version::HTTP_10, None, false),
+        );
+        assert_eq!(attrs.get("url.scheme").cloned(), text("http"));
+        assert_eq!(attrs.get("server.address"), None);
+        assert_eq!(attrs.get("server.port"), None);
+        assert_eq!(attrs.get("network.protocol.version").cloned(), text("1.0"));
+
+        // An empty `X-Forwarded-Host` from a trusted proxy, or the empty host
+        // of `http://:80/`, names no host either.
+        let empty_authority: http::Uri = "http://:80/".parse().unwrap();
+        for (metadata, uri) in [
+            (&[("forwarded_host", "")][..], &origin_form),
+            (&[][..], &empty_authority),
+        ] {
+            let attrs = root_span_with_target(
+                metadata,
+                target(uri, http::Version::HTTP_11, Some(&host_header), false),
+            );
+            assert_eq!(attrs.get("server.address"), None, "{uri} {metadata:?}");
+            assert_eq!(attrs.get("server.port"), None, "{uri} {metadata:?}");
+        }
+    }
+
+    /// The client chooses the host it names, up to the size of a request
+    /// head: `server.address` keeps its head, and the cut is marked.
+    #[test]
+    fn a_long_host_is_cut_on_the_span() {
+        use crate::plugin::handler::RequestTarget;
+        use opentelemetry::Value;
+
+        let origin_form: http::Uri = "/".parse().unwrap();
+        let host = http::HeaderValue::from_str(&"h".repeat(300_000)).unwrap();
+        let attrs = root_span_with_target(
+            &[],
+            RequestTarget {
+                uri: &origin_form,
+                version: http::Version::HTTP_11,
+                host: Some(&host),
+                is_tls: false,
+            },
+        );
+        let Some(Value::String(address)) = attrs.get("server.address") else {
+            panic!("no server.address: {attrs:?}");
+        };
+        let address = address.as_str();
+        assert_eq!(address.len(), CLIENT_VALUE_MAX_BYTES, "{address}");
+        assert!(address.starts_with("hhh"), "{address}");
+        assert!(address.ends_with("…(truncated)"), "{address}");
     }
 
     /// The root span is exported when the request's trace flags say it was
@@ -1756,6 +1939,197 @@ mod tests {
         });
     }
 
+    /// The resource built from `vars`, every variable the resource reads
+    /// unset unless `vars` sets it.
+    fn resource_with(vars: &[(&str, &str)]) -> Resource {
+        let mut all: Vec<(&str, Option<&str>)> = [
+            "OTEL_SERVICE_NAME",
+            "OTEL_SERVICE_VERSION",
+            "OTEL_RESOURCE_ATTRIBUTES",
+        ]
+        .iter()
+        .map(|name| (*name, None))
+        .collect();
+        for (name, value) in vars {
+            all.retain(|(n, _)| n != name);
+            all.push((name, Some(value)));
+        }
+        with_env(&all, OtelPlugin::build_resource)
+    }
+
+    fn resource_attr(resource: &Resource, key: &str) -> Option<String> {
+        resource
+            .get(&opentelemetry::Key::new(key.to_owned()))
+            .map(|v| v.to_string())
+    }
+
+    /// OTel SDK environment variables: `OTEL_SERVICE_NAME` takes precedence
+    /// over a `service.name` in `OTEL_RESOURCE_ATTRIBUTES`, and an empty one
+    /// counts as unset.
+    #[test]
+    fn the_service_name_variable_wins_over_the_resource_attribute() {
+        let attrs = ("OTEL_RESOURCE_ATTRIBUTES", "service.name=from-attrs");
+        let name = |vars: &[(&str, &str)]| resource_attr(&resource_with(vars), "service.name");
+        assert_eq!(
+            name(&[("OTEL_SERVICE_NAME", "from-var"), attrs]).as_deref(),
+            Some("from-var")
+        );
+        assert_eq!(name(&[attrs]).as_deref(), Some("from-attrs"));
+        assert_eq!(
+            name(&[("OTEL_SERVICE_NAME", ""), attrs]).as_deref(),
+            Some("from-attrs")
+        );
+        assert_eq!(name(&[]).as_deref(), Some("oxphp"));
+
+        let version =
+            |vars: &[(&str, &str)]| resource_attr(&resource_with(vars), "service.version");
+        assert_eq!(
+            version(&[
+                ("OTEL_SERVICE_VERSION", "2.0"),
+                ("OTEL_RESOURCE_ATTRIBUTES", "service.version=1.0"),
+            ])
+            .as_deref(),
+            Some("2.0")
+        );
+    }
+
+    /// OTel resource SDK: `,` and `=` in keys and values are percent-encoded,
+    /// and any other character may be.
+    #[test]
+    fn resource_attributes_are_percent_decoded() {
+        let resource = resource_with(&[(
+            "OTEL_RESOURCE_ATTRIBUTES",
+            " k%2C1 = a%3Db%2Cc , x=y%20z,,empty=",
+        )]);
+        assert_eq!(resource_attr(&resource, "k,1").as_deref(), Some("a=b,c"));
+        assert_eq!(resource_attr(&resource, "x").as_deref(), Some("y z"));
+        assert_eq!(resource_attr(&resource, "empty").as_deref(), Some(""));
+    }
+
+    /// OTel resource SDK: on any error the whole variable is discarded and
+    /// the error reported — not the pairs before it, and not the SDK's own
+    /// reading of the variable either.
+    #[test]
+    fn a_resource_attribute_list_with_an_error_is_dropped_whole() {
+        for list in [
+            "env=prod,bad=%zz",
+            "env=prod,no-separator",
+            "env=prod,=no-key",
+            "env=prod,k=%C3",
+            "env=prod,k%zz=v",
+        ] {
+            let resource = resource_with(&[("OTEL_RESOURCE_ATTRIBUTES", list)]);
+            assert_eq!(resource_attr(&resource, "env"), None, "{list}");
+            assert_eq!(resource_attr(&resource, "bad"), None, "{list}");
+            assert_eq!(
+                resource_attr(&resource, "service.name").as_deref(),
+                Some("oxphp"),
+                "{list}"
+            );
+        }
+    }
+
+    /// A random UUID version 4, as the semantic conventions recommend for
+    /// `service.instance.id`, unless the operator names the instance.
+    #[test]
+    fn the_resource_carries_an_instance_id_unless_one_is_given() {
+        let id = resource_attr(&resource_with(&[]), "service.instance.id").unwrap();
+        let bytes = id.as_bytes();
+        assert_eq!(id.len(), 36, "{id}");
+        for (at, &byte) in bytes.iter().enumerate() {
+            match at {
+                8 | 13 | 18 | 23 => assert_eq!(byte, b'-', "{id}"),
+                // RFC 9562: version 4, variant `10`.
+                14 => assert_eq!(byte, b'4', "{id}"),
+                19 => assert!(matches!(byte, b'8' | b'9' | b'a' | b'b'), "{id}"),
+                _ => assert!(matches!(byte, b'0'..=b'9' | b'a'..=b'f'), "{id}"),
+            }
+        }
+        assert_eq!(bytes[14], b'4', "version 4: {id}");
+        assert!(
+            matches!(bytes[19], b'8' | b'9' | b'a' | b'b'),
+            "variant: {id}"
+        );
+        assert_ne!(
+            resource_attr(&resource_with(&[]), "service.instance.id"),
+            Some(id),
+            "drawn at random"
+        );
+
+        let named = resource_with(&[("OTEL_RESOURCE_ATTRIBUTES", "service.instance.id=pod-1")]);
+        assert_eq!(
+            resource_attr(&named, "service.instance.id").as_deref(),
+            Some("pod-1")
+        );
+    }
+
+    /// The SDK that exports is named as the semantic conventions define
+    /// `telemetry.sdk.*`, and the runtime the application runs on as
+    /// `process.runtime.*`; an operator can still set either.
+    #[test]
+    fn the_resource_names_the_sdk_and_the_php_runtime() {
+        let resource = resource_with(&[]);
+        assert_eq!(
+            resource_attr(&resource, "telemetry.sdk.language").as_deref(),
+            Some("rust")
+        );
+        assert_eq!(
+            resource_attr(&resource, "telemetry.sdk.name").as_deref(),
+            Some("opentelemetry")
+        );
+        assert_eq!(
+            resource_attr(&resource, "process.runtime.name").as_deref(),
+            Some("php")
+        );
+        // The version is the loaded libphp's, which a build without it lacks.
+        assert_eq!(
+            resource_attr(&resource, "process.runtime.version").is_some(),
+            cfg!(feature = "php")
+        );
+
+        let overridden =
+            resource_with(&[("OTEL_RESOURCE_ATTRIBUTES", "telemetry.sdk.language=php")]);
+        assert_eq!(
+            resource_attr(&overridden, "telemetry.sdk.language").as_deref(),
+            Some("php")
+        );
+    }
+
+    /// `/config` shows the service name the spans carry, the instance they
+    /// come from, the exception caps and the span limits in force.
+    #[test]
+    fn config_shows_the_resource_caps_and_limits_in_force() {
+        let mut vars: Vec<(&str, Option<&str>)> = vec![
+            ("OTEL_ENABLED", Some("true")),
+            ("OTEL_SERVICE_NAME", None),
+            ("OTEL_SERVICE_VERSION", None),
+            ("OTEL_RESOURCE_ATTRIBUTES", Some("service.name=from-attrs")),
+            ("OTEL_APM_MESSAGE_MAX_BYTES", Some("100")),
+            ("OTEL_APM_STACKTRACE_MAX_BYTES", None),
+            ("OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT", Some("4095")),
+            ("OTEL_ATTRIBUTE_COUNT_LIMIT", Some("64")),
+        ];
+        for name in [
+            "OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT",
+            "OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT",
+            "OTEL_SPAN_EVENT_COUNT_LIMIT",
+            "OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT",
+        ] {
+            vars.push((name, None));
+        }
+        let config = with_env(&vars, || init_otel_plugin(&mut OtelPlugin::new()).0);
+
+        assert_eq!(config["service_name"], "from-attrs");
+        let id = config["service_instance_id"].as_str().unwrap();
+        assert_eq!(id.len(), 36, "{id}");
+        assert_eq!(config["message_max_bytes"], 100);
+        assert_eq!(config["stacktrace_max_bytes"], 8192);
+        assert_eq!(config["span_attribute_value_length_limit"], 4095);
+        assert_eq!(config["span_attribute_count_limit"], 64);
+        assert_eq!(config["span_event_count_limit"], 128);
+        assert_eq!(config["event_attribute_count_limit"], 64);
+    }
+
     #[test]
     fn test_request_id_derivation() {
         // Verify the format: first 16 of trace_id + "-" + first 8 of span_id
@@ -1765,32 +2139,6 @@ mod tests {
         let sid_prefix = &span_id[..8];
         let derived = format!("{tid_prefix}-{sid_prefix}");
         assert_eq!(derived, "4bf92f3577b34da6-00f067aa");
-    }
-
-    #[test]
-    fn test_server_address_stored() {
-        let vars = [
-            ("OTEL_ENABLED", None),
-            ("LISTEN_ADDR", Some("0.0.0.0:8080")),
-        ];
-        with_env(&vars, || {
-            let mut plugin = OtelPlugin::new();
-            // Plugin is disabled so init won't try to connect to OTLP
-            init_otel_plugin(&mut plugin);
-            // server_address is only set when enabled, so check new() default
-            assert_eq!(plugin.server_address, "");
-        });
-    }
-
-    #[test]
-    fn test_complete_handler_has_server_address() {
-        let handler = OtelCompleteHandler {
-            spans: Arc::new(OnceLock::new()),
-            server_address: "0.0.0.0:8080".to_string(),
-            message_max: 4096,
-            stacktrace_max: 8192,
-        };
-        assert_eq!(handler.server_address, "0.0.0.0:8080");
     }
 
     #[test]
@@ -1833,7 +2181,9 @@ mod tests {
             ("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", None),
             ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", None),
         ];
-        let http = with_env(&vars, || plugin.init_pipeline(&ExportSettings::from_env()));
+        let http = with_env(&vars, || {
+            plugin.init_pipeline(&PipelineSettings::from_env())
+        });
 
         assert!(
             http.is_ok(),
