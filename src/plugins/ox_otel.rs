@@ -383,10 +383,9 @@ impl Plugin for OtelPlugin {
             return;
         }
         if let Some(spans) = self.spans.get() {
-            // Force flush remaining spans
-            if let Err(e) = spans.force_flush() {
-                tracing::warn!(error = %e, "OTel flush error during shutdown");
-            }
+            // The batch processor's shutdown exports what it still holds, as a
+            // flush would: a flush first would wait for a collector that does
+            // not answer twice over.
             if let Err(e) = spans.shutdown() {
                 tracing::warn!(error = %e, "OTel provider shutdown error");
             }
@@ -633,15 +632,11 @@ impl PluginCompleteHandler for OtelCompleteHandler {
             None
         };
 
-        // Build the span synchronously. The BatchSpanProcessor still exports on
-        // its own thread — only the cheap build (an attribute Vec) and the
-        // non-blocking enqueue run here. Doing it inline rather than in a detached
-        // task guarantees the span is enqueued before `RequestComplete` returns,
-        // which runs before this request's connection is counted as drained. So at
-        // graceful shutdown `plugin_manager.shutdown_all()` — which runs only after
-        // `active_connections()` hits 0 — force-flushes an already-enqueued span,
-        // with no drain guard needed and no detached task racing the pipeline's
-        // shutdown.
+        // Build the span synchronously: the BatchSpanProcessor exports on its own
+        // thread, so only the attribute Vec and a non-blocking enqueue run here.
+        // Inline, the span is enqueued before `RequestComplete` returns, so before
+        // the connection counts as drained, and the plugin shutdown after the
+        // drain exports it. A detached task could still be building it then.
         {
             let trace_id = match TraceId::from_hex(&trace_id_owned) {
                 Ok(id) => id,

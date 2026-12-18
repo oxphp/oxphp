@@ -161,6 +161,7 @@ impl SpanPipeline {
         });
     }
 
+    #[cfg(test)]
     pub(crate) fn force_flush(&self) -> OTelSdkResult {
         self.processor.force_flush()
     }

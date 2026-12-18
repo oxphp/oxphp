@@ -12,6 +12,9 @@ use super::php_thread::{PhpThreadHandlers, PluginPhpThreadHandler};
 use super::{Plugin, PluginError, PluginHealth};
 use crate::types::ResponseBody;
 
+/// The stack a process's main thread usually gets.
+const SHUTDOWN_STACK_SIZE: usize = 8 * 1024 * 1024;
+
 /// Loads, initializes, and manages plugin lifecycle.
 ///
 /// After `init_all` the manager is typically wrapped in `Arc` and shared
@@ -176,6 +179,38 @@ impl PluginManager {
         }
         if failures > 0 {
             tracing::warn!(failures, "Some plugins failed during shutdown");
+        }
+    }
+
+    /// [`shutdown_all`](Self::shutdown_all) on a thread of its own, for a
+    /// caller on the runtime: a plugin's shutdown can wait on tasks of that
+    /// runtime, as the OTel plugin's final export over gRPC does, and on a
+    /// single-threaded runtime they could not run while it waits.
+    ///
+    /// Not the runtime's blocking pool: its threads get the runtime's small
+    /// stack, and a plugin's shutdown can free nested shared values, which
+    /// recurses. If the thread cannot be started, the plugins are shut down on
+    /// the caller's thread instead; the pool would panic there.
+    pub async fn shutdown_all_async(self: std::sync::Arc<Self>) {
+        let (done, finished) = tokio::sync::oneshot::channel();
+        let manager = std::sync::Arc::clone(&self);
+        let spawned = std::thread::Builder::new()
+            .name("plugin-shutdown".into())
+            .stack_size(SHUTDOWN_STACK_SIZE)
+            .spawn(move || {
+                manager.shutdown_all();
+                let _ = done.send(());
+            });
+        match spawned {
+            Ok(_) => {
+                if finished.await.is_err() {
+                    tracing::error!("Plugin shutdown did not complete");
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Cannot start the plugin shutdown thread, shutting plugins down here");
+                self.shutdown_all();
+            }
         }
     }
 

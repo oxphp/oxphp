@@ -1530,8 +1530,8 @@ impl SharedInner for PoolInner {
 
     fn on_shutdown_notify(&self) {
         // `SharedRegistry::drain` calls this on every entry during
-        // graceful shutdown — on the main thread, with no request open;
-        // in server mode the PHP threads still run then — and `on_drop`
+        // graceful shutdown — on the plugin shutdown thread, with no request
+        // open; in server mode the PHP threads still run then — and `on_drop`
         // calls it first. Close the pool first so new acquires fail fast
         // and blocked waiters wake and bail, then destroy the calling
         // thread's own idle slots, if it may free them.
@@ -3291,7 +3291,7 @@ mod tests {
         use crate::bridge::ffi::mock_pool_heap_calls;
         const OTHER: ThreadKey = 0xBEEF_0000_0000_0061;
 
-        // A thread with no request open, as the main thread draining the
+        // A thread with no request open, as the thread draining the
         // registry at shutdown is: a slot of its own, one of another thread.
         thread::spawn(|| {
             let p = inner_with_fccs(2);
