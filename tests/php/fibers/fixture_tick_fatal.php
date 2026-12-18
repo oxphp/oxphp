@@ -11,8 +11,8 @@ declare(ticks=1);
 require_once __DIR__ . '/tick_probe.php';
 
 if (!isset($_GET['again'])) {
-    register_tick_function([OxphpTickProbe::class, 'tick']);
     OxphpTickProbe::$armed = true;
+    register_tick_function([OxphpTickProbe::class, 'tick']);
 }
 
 echo 'went on';

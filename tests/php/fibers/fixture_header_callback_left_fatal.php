@@ -70,8 +70,8 @@ if (!class_exists('OxphpHeaderCallbackLeft', false)) {
             OxphpDestructProbe::mark('left_destructed');
             if ($this->do === 'tick') {
                 $_GET['beside'] = new OxphpDestructProbe('left_beside');
-                register_tick_function([OxphpTickProbe::class, 'tick']);
                 OxphpTickProbe::$armed = true;
+                register_tick_function([OxphpTickProbe::class, 'tick']);
                 oxphp_tick_probe_run();
             }
             if ($this->do === 'fatal') {
