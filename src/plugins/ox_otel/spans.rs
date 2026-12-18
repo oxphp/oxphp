@@ -16,10 +16,10 @@ use std::time::SystemTime;
 use opentelemetry::trace::{
     Event, SpanContext, SpanId, SpanKind, Status, TraceContextExt, TraceFlags, TraceId, TraceState,
 };
-use opentelemetry::{Context, InstrumentationScope, KeyValue};
+use opentelemetry::{Array, Context, InstrumentationScope, KeyValue, StringValue, Value};
 use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
 use opentelemetry_sdk::trace::{
-    SamplingDecision, ShouldSample, SpanData, SpanEvents, SpanLimits, SpanLinks, SpanProcessor,
+    SamplingDecision, ShouldSample, SpanData, SpanEvents, SpanLinks, SpanProcessor,
 };
 use opentelemetry_sdk::Resource;
 
@@ -28,8 +28,7 @@ pub(crate) struct EndedSpan {
     pub name: Cow<'static, str>,
     pub trace_id: TraceId,
     pub span_id: SpanId,
-    /// Recorded as a remote parent, even when it was built in this process.
-    pub parent_span_id: Option<SpanId>,
+    pub parent: Option<SpanParent>,
     /// The request's incoming `tracestate`: what the SDK's samplers return
     /// as a span's trace state, the parent's.
     pub trace_state: TraceState,
@@ -39,6 +38,89 @@ pub(crate) struct EndedSpan {
     pub attributes: Vec<KeyValue>,
     pub events: Vec<Event>,
     pub status: Status,
+}
+
+/// The parent of a span, and where it was made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpanParent {
+    /// A span of another process, which the request named in `traceparent`.
+    Remote(SpanId),
+    /// A span of this process.
+    Local(SpanId),
+}
+
+/// The limits an exported span is cut to, as the OTel SDK environment
+/// variables set them: a limit for spans or span events comes from its own
+/// variable, else from the general `OTEL_ATTRIBUTE_*` one where there is one
+/// (none for the number of events), else its default.
+/// No span is exported with links, so the link variables are not read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Limits {
+    /// Attributes per span.
+    pub attribute_count: u32,
+    /// Characters per string attribute value, of a span or of its events;
+    /// `None` is no limit.
+    pub attribute_value_length: Option<usize>,
+    /// Events per span.
+    pub event_count: u32,
+    /// Attributes per span event.
+    pub event_attribute_count: u32,
+}
+
+/// The default of every count limit.
+const DEFAULT_COUNT_LIMIT: u32 = 128;
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            attribute_count: DEFAULT_COUNT_LIMIT,
+            attribute_value_length: None,
+            event_count: DEFAULT_COUNT_LIMIT,
+            event_attribute_count: DEFAULT_COUNT_LIMIT,
+        }
+    }
+}
+
+impl Limits {
+    pub(crate) fn from_env() -> Self {
+        Self::resolve(super::settings::env_var)
+    }
+
+    /// The limits `env` sets. A value that is empty or only spaces counts as
+    /// unset; one that is not a whole number is logged and counts as unset.
+    fn resolve(env: impl Fn(&str) -> Option<String>) -> Self {
+        let limit = |name: &str| -> Option<u32> {
+            let value = env(name)?;
+            let value = value.trim();
+            if value.is_empty() {
+                return None;
+            }
+            let parsed = value.parse().ok();
+            if parsed.is_none() {
+                tracing::warn!(
+                    plugin = "otel",
+                    env = name,
+                    value = %value,
+                    "invalid OTel limit, expected a whole number from 0 to 4294967295; ignored"
+                );
+            }
+            parsed
+        };
+        let general_count = limit("OTEL_ATTRIBUTE_COUNT_LIMIT");
+        let general_length = limit("OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT");
+        Self {
+            attribute_count: limit("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT")
+                .or(general_count)
+                .unwrap_or(DEFAULT_COUNT_LIMIT),
+            attribute_value_length: limit("OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT")
+                .or(general_length)
+                .map(|n| n as usize),
+            event_count: limit("OTEL_SPAN_EVENT_COUNT_LIMIT").unwrap_or(DEFAULT_COUNT_LIMIT),
+            event_attribute_count: limit("OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT")
+                .or(general_count)
+                .unwrap_or(DEFAULT_COUNT_LIMIT),
+        }
+    }
 }
 
 /// Whether `sampler` keeps a server span of trace `trace_id`, asked as the
@@ -75,7 +157,7 @@ pub(crate) fn trace_state(tracestate: Option<&str>) -> TraceState {
 #[derive(Debug)]
 pub(crate) struct SpanPipeline {
     processor: Box<dyn SpanProcessor>,
-    limits: SpanLimits,
+    limits: Limits,
     shut_down: AtomicBool,
 }
 
@@ -83,7 +165,7 @@ impl SpanPipeline {
     pub(crate) fn new(
         mut processor: impl SpanProcessor + 'static,
         resource: &Resource,
-        limits: SpanLimits,
+        limits: Limits,
     ) -> Self {
         processor.set_resource(resource);
         Self {
@@ -101,17 +183,28 @@ impl SpanPipeline {
         }
 
         let mut attributes = span.attributes;
-        let dropped_attributes_count =
-            truncate(&mut attributes, self.limits.max_attributes_per_span);
+        let dropped_attributes_count = truncate(&mut attributes, self.limits.attribute_count);
 
         let mut events = span.events;
         let mut span_events = SpanEvents::default();
-        span_events.dropped_count = truncate(&mut events, self.limits.max_events_per_span);
+        span_events.dropped_count = truncate(&mut events, self.limits.event_count);
         for event in &mut events {
             event.dropped_attributes_count =
-                truncate(&mut event.attributes, self.limits.max_attributes_per_event);
+                truncate(&mut event.attributes, self.limits.event_attribute_count);
+        }
+        if let Some(max) = self.limits.attribute_value_length {
+            shorten_values(&mut attributes, max);
+            for event in &mut events {
+                shorten_values(&mut event.attributes, max);
+            }
         }
         span_events.events = events;
+
+        let (parent_span_id, parent_span_is_remote) = match span.parent {
+            Some(SpanParent::Remote(id)) => (id, true),
+            Some(SpanParent::Local(id)) => (id, false),
+            None => (SpanId::INVALID, false),
+        };
 
         self.processor.on_end(SpanData {
             span_context: SpanContext::new(
@@ -121,8 +214,8 @@ impl SpanPipeline {
                 false,
                 span.trace_state,
             ),
-            parent_span_id: span.parent_span_id.unwrap_or(SpanId::INVALID),
-            parent_span_is_remote: span.parent_span_id.is_some(),
+            parent_span_id,
+            parent_span_is_remote,
             span_kind: span.kind,
             name: span.name,
             start_time: span.start_time,
@@ -170,6 +263,32 @@ fn truncate<T>(items: &mut Vec<T>, limit: u32) -> u32 {
     dropped as u32
 }
 
+/// Cut every string value of `attributes`, and every string of a string
+/// array, to its first `max` characters (OTel SDK "Attribute Limits": a
+/// character counts as 1). No other value is cut.
+fn shorten_values(attributes: &mut [KeyValue], max: usize) {
+    for attribute in attributes {
+        match &mut attribute.value {
+            Value::String(value) => shorten(value, max),
+            Value::Array(Array::String(values)) => {
+                values.iter_mut().for_each(|value| shorten(value, max));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn shorten(value: &mut StringValue, max: usize) {
+    let text = value.as_str();
+    // A string has no more characters than bytes.
+    if text.len() <= max {
+        return;
+    }
+    if let Some((end, _)) = text.char_indices().nth(max) {
+        *value = text[..end].to_owned().into();
+    }
+}
+
 /// A processor for tests: it keeps the spans it is handed, so a test can
 /// read what a handler put on them.
 #[cfg(test)]
@@ -192,7 +311,7 @@ pub(crate) mod testing {
             SpanPipeline::new(
                 self.clone(),
                 &Resource::builder_empty().build(),
-                SpanLimits::default(),
+                Limits::default(),
             )
         }
     }
@@ -222,17 +341,28 @@ mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
     use opentelemetry::trace::{Span as _, SpanBuilder, Tracer as _, TracerProvider as _};
-    use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider};
+    use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider, SpanLimits};
 
     const TRACE: TraceId = TraceId::from_bytes([7; 16]);
     const PARENT: SpanId = SpanId::from_bytes([3; 8]);
     const SPAN: SpanId = SpanId::from_bytes([5; 8]);
 
-    fn limits() -> SpanLimits {
+    fn limits() -> Limits {
+        Limits {
+            attribute_count: 2,
+            event_count: 1,
+            event_attribute_count: 1,
+            ..Limits::default()
+        }
+    }
+
+    /// The same limits, for the SDK's tracer.
+    fn sdk_limits() -> SpanLimits {
+        let limits = limits();
         SpanLimits {
-            max_attributes_per_span: 2,
-            max_events_per_span: 1,
-            max_attributes_per_event: 1,
+            max_attributes_per_span: limits.attribute_count,
+            max_events_per_span: limits.event_count,
+            max_attributes_per_event: limits.event_attribute_count,
             ..SpanLimits::default()
         }
     }
@@ -249,7 +379,7 @@ mod tests {
             name: "GET /orders".into(),
             trace_id: TRACE,
             span_id: SPAN,
-            parent_span_id: parent,
+            parent: parent.map(SpanParent::Remote),
             trace_state: parent.map_or_else(TraceState::default, |_| state()),
             kind: SpanKind::Server,
             start_time: start,
@@ -301,7 +431,7 @@ mod tests {
         let provider = SdkTracerProvider::builder()
             .with_span_processor(captured.clone())
             .with_sampler(sampler)
-            .with_span_limits(limits())
+            .with_span_limits(sdk_limits())
             .build();
         let tracer = provider.tracer("oxphp");
         let input = input(None);
@@ -370,6 +500,179 @@ mod tests {
                 assert_eq!(span.span_context.span_id(), SPAN, "{what}");
             }
         }
+    }
+
+    /// The SDK's tracer records a parent made in this process as local
+    /// (`opentelemetry_sdk` 0.33, `trace/tracer.rs`), and so does the
+    /// pipeline for a span whose parent is one of OxPHP's own.
+    #[test]
+    fn a_span_whose_parent_was_made_here_has_a_local_parent_as_with_the_sdk_tracer() {
+        let captured = Captured::default();
+        let provider = SdkTracerProvider::builder()
+            .with_span_processor(captured.clone())
+            .build();
+        let tracer = provider.tracer("oxphp");
+        let parent = tracer.start("parent");
+        let cx = Context::new().with_span(parent);
+        tracer.start_with_context("child", &cx).end();
+        let sdk_child = captured.spans.lock().unwrap()[0].clone();
+
+        let ours = Captured::default();
+        let mut span = input(None);
+        span.parent = Some(SpanParent::Local(PARENT));
+        ours.pipeline()
+            .end(&InstrumentationScope::builder("oxphp").build(), span);
+        let ours = ours.spans.lock().unwrap()[0].clone();
+
+        assert!(sdk_child.parent_span_id != SpanId::INVALID);
+        assert!(!sdk_child.parent_span_is_remote);
+        assert_eq!(ours.parent_span_id, PARENT);
+        assert_eq!(ours.parent_span_is_remote, sdk_child.parent_span_is_remote);
+    }
+
+    /// OTel SDK "Attribute Limits": a string longer than the limit, counted
+    /// in characters, is cut to it, as is each string of a string array, on
+    /// the span and on its events; no other value is.
+    #[test]
+    fn the_value_length_limit_cuts_strings_by_characters_on_spans_and_events() {
+        let captured = Captured::default();
+        let pipeline = SpanPipeline::new(
+            captured.clone(),
+            &Resource::builder_empty().build(),
+            Limits {
+                attribute_value_length: Some(3),
+                ..Limits::default()
+            },
+        );
+        let mut span = input(None);
+        let strings = |values: &[&str]| {
+            Value::Array(Array::String(
+                values.iter().map(|v| v.to_string().into()).collect(),
+            ))
+        };
+        span.attributes = vec![
+            KeyValue::new("long", "éééé"),
+            KeyValue::new("fits", "abc"),
+            KeyValue::new("number", 123456),
+            KeyValue::new("strings", strings(&["abcd", "ab"])),
+        ];
+        span.events = vec![Event::new(
+            "exception",
+            span.start_time,
+            vec![KeyValue::new("exception.message", "message")],
+            0,
+        )];
+        pipeline.end(&InstrumentationScope::builder("oxphp").build(), span);
+
+        let span = captured.spans.lock().unwrap()[0].clone();
+        assert_eq!(
+            span.attributes,
+            vec![
+                KeyValue::new("long", "ééé"),
+                KeyValue::new("fits", "abc"),
+                KeyValue::new("number", 123456),
+                KeyValue::new("strings", strings(&["abc", "ab"])),
+            ]
+        );
+        assert_eq!(
+            span.events[0].attributes,
+            vec![KeyValue::new("exception.message", "mes")]
+        );
+        assert_eq!(span.dropped_attributes_count, 0);
+    }
+
+    /// OTel SDK "Attribute Limits": a model-specific limit is used when set,
+    /// else the general one, else the default; links are never exported, so
+    /// their limits are not read.
+    #[test]
+    fn a_limit_comes_from_its_own_variable_then_the_general_one_then_the_default() {
+        let resolve = |vars: &[(&str, &str)]| {
+            Limits::resolve(|name| {
+                vars.iter()
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, v)| v.to_string())
+            })
+        };
+        assert_eq!(resolve(&[]), Limits::default());
+        assert_eq!(
+            resolve(&[
+                ("OTEL_ATTRIBUTE_COUNT_LIMIT", "64"),
+                ("OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT", "4095"),
+            ]),
+            Limits {
+                attribute_count: 64,
+                attribute_value_length: Some(4095),
+                event_count: 128,
+                event_attribute_count: 64,
+            }
+        );
+        assert_eq!(
+            resolve(&[
+                ("OTEL_ATTRIBUTE_COUNT_LIMIT", "64"),
+                ("OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT", "4095"),
+                ("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", "10"),
+                ("OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT", " 0 "),
+                ("OTEL_SPAN_EVENT_COUNT_LIMIT", "5"),
+                ("OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT", "3"),
+            ]),
+            Limits {
+                attribute_count: 10,
+                attribute_value_length: Some(0),
+                event_count: 5,
+                event_attribute_count: 3,
+            }
+        );
+        // An invalid or blank value counts as unset.
+        assert_eq!(
+            resolve(&[
+                ("OTEL_ATTRIBUTE_COUNT_LIMIT", "64"),
+                ("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", "-1"),
+                ("OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT", " "),
+                ("OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT", "4k"),
+            ]),
+            Limits {
+                attribute_count: 64,
+                attribute_value_length: None,
+                event_count: 128,
+                event_attribute_count: 64,
+            }
+        );
+    }
+
+    struct Writer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Writer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A blank limit is as good as unset, as for every other `OTEL_*`
+    /// variable, and says nothing; one that is not a number is logged with
+    /// its variable's name.
+    #[test]
+    fn only_a_limit_that_is_not_a_number_is_logged() {
+        let logged = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = logged.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || Writer(writer.clone()))
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            Limits::resolve(|name| match name {
+                "OTEL_ATTRIBUTE_COUNT_LIMIT" => Some("  ".into()),
+                "OTEL_SPAN_EVENT_COUNT_LIMIT" => Some("ten".into()),
+                _ => None,
+            })
+        });
+
+        let out = String::from_utf8(logged.lock().unwrap().clone()).unwrap();
+        assert!(out.contains("env=\"OTEL_SPAN_EVENT_COUNT_LIMIT\""), "{out}");
+        assert!(!out.contains("OTEL_ATTRIBUTE_COUNT_LIMIT"), "{out}");
     }
 
     #[test]

@@ -204,9 +204,14 @@ A coding is offered when `COMPRESSION_ENCODINGS` lists it **and** its level is n
 | `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT`, `OTEL_EXPORTER_OTLP_TRACES_HEADERS`, `OTEL_EXPORTER_OTLP_TRACES_INSECURE` | *(unset)* | The same, for spans only, read before the general variable. `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` is the full URL, with no path added. See [Distributed Tracing](../features/distributed-tracing.md#opentelemetry-plugin) |
 | `OTEL_EXPORTER_OTLP_COMPRESSION` | *(unset)* | Compression of the export requests: `gzip`, `zstd`, or `none` (the same as unset), in any letter case. Any other value is logged at warn level and ignored. See [Distributed Tracing](../features/distributed-tracing.md#opentelemetry-plugin) |
 | `OTEL_EXPORTER_OTLP_TRACES_COMPRESSION` | *(unset)* | The same, for spans only; read before `OTEL_EXPORTER_OTLP_COMPRESSION` when set and not empty |
-| `OTEL_SERVICE_NAME` | `oxphp` | Service name in exported spans |
-| `OTEL_SERVICE_VERSION` | *(unset)* | Service version attribute |
-| `OTEL_RESOURCE_ATTRIBUTES` | *(unset)* | Additional resource attributes: `env=prod,region=us-east-1` |
+| `OTEL_SERVICE_NAME` | `oxphp` | The `service.name` resource attribute; when set and not empty it wins over a `service.name` in `OTEL_RESOURCE_ATTRIBUTES` |
+| `OTEL_SERVICE_VERSION` | *(unset)* | The `service.version` resource attribute; when set and not empty it wins over a `service.version` in `OTEL_RESOURCE_ATTRIBUTES` |
+| `OTEL_RESOURCE_ATTRIBUTES` | *(unset)* | More resource attributes: `deployment.environment=prod,cloud.region=us-east-1`, percent-decoded. A list with an error in it is logged at error level and ignored whole. See [Resource](../features/distributed-tracing.md#resource) |
+| `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT` | *(unset: no limit)* | Characters a string attribute value of a span or span event may have; a longer one is cut. Resource attributes are never cut |
+| `OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT` | *(unset)* | The same, read before `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT` |
+| `OTEL_ATTRIBUTE_COUNT_LIMIT` | `128` | Attributes a span or span event may carry; the rest are dropped and counted |
+| `OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT`, `OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT` | *(unset)* | The same, for spans and for span events, each read before `OTEL_ATTRIBUTE_COUNT_LIMIT` |
+| `OTEL_SPAN_EVENT_COUNT_LIMIT` | `128` | Events a span may carry; the rest are dropped and counted |
 | `OTEL_TRACES_SAMPLER` | `parentbased_traceidratio` | Sampling strategy: `always_on`, `always_off`, `traceidratio`, `parentbased_always_on`, `parentbased_always_off`, `parentbased_traceidratio` |
 | `OTEL_TRACES_SAMPLER_ARG` | `1.0` | Sampling ratio (0.0–1.0) for ratio-based samplers |
 
@@ -381,13 +386,22 @@ curl -s http://localhost:9090/config | jq .
       "db_capture_params": false,
       "enabled": true,
       "hooks_registered": 33,
-      "slow_query_ms": 100
+      "message_max_bytes": 4096,
+      "slow_query_ms": 100,
+      "stacktrace_max_bytes": 8192
     },
     "otel": {
       "enabled": true,
       "endpoint": "http://localhost:4317",
+      "event_attribute_count_limit": 128,
+      "message_max_bytes": 4096,
       "protocol": "grpc",
-      "service_name": "oxphp"
+      "service_instance_id": "0b6e5c1e-3f0d-4c47-9a51-2f0e7d9c8a14",
+      "service_name": "oxphp",
+      "span_attribute_count_limit": 128,
+      "span_attribute_value_length_limit": null,
+      "span_event_count_limit": 128,
+      "stacktrace_max_bytes": 8192
     }
   },
   "queue_capacity": 1024,

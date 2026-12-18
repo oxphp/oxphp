@@ -8,6 +8,7 @@ use super::cookies::{extract_plugin_cookies, format_set_cookie_header};
 use super::handler::{
     PluginCompleteHandler, PluginCompleteView, PluginRequestActions, PluginRequestHandler,
     PluginRequestView, PluginResponseActions, PluginResponseHandler, PluginResponseView,
+    RequestTarget,
 };
 
 // ─── PluginRequestWrapper ────────────────────────────────────
@@ -150,7 +151,13 @@ impl<H: PluginCompleteHandler + 'static> EventHandler<RequestComplete>
                 event.shed_reason,
                 event.user_agent.as_ref(),
             )
-            .with_late_profile_tree(event.late_profile_tree.as_ref());
+            .with_late_profile_tree(event.late_profile_tree.as_ref())
+            .with_target(RequestTarget {
+                uri: &event.uri,
+                version: event.version,
+                host: event.host.as_ref(),
+                is_tls: event.is_tls,
+            });
             self.handler.handle(&view);
         }));
 
@@ -275,6 +282,9 @@ mod tests {
             php_exec_us: None,
             shed_reason: None,
             user_agent: None,
+            host: None,
+            version: http::Version::HTTP_11,
+            is_tls: false,
         };
         let result = EventHandler::<RequestComplete>::handle(&wrapper, &mut event);
         assert_eq!(result, Propagation::Continue);
@@ -384,6 +394,9 @@ mod tests {
             php_exec_us: None,
             shed_reason: None,
             user_agent: None,
+            host: None,
+            version: http::Version::HTTP_11,
+            is_tls: false,
         };
         EventHandler::<RequestComplete>::handle(&wrapper, &mut event);
         assert!(called.load(Ordering::SeqCst));
@@ -427,6 +440,9 @@ mod tests {
             php_exec_us: None,
             shed_reason: Some(ShedReason::WaitingBytes),
             user_agent: None,
+            host: None,
+            version: http::Version::HTTP_11,
+            is_tls: false,
         };
         EventHandler::<RequestComplete>::handle(&wrapper, &mut event);
         assert_eq!(*seen.lock().unwrap(), Some(ShedReason::WaitingBytes));
@@ -467,6 +483,9 @@ mod tests {
             php_exec_us: None,
             shed_reason: None,
             user_agent,
+            host: None,
+            version: http::Version::HTTP_11,
+            is_tls: false,
         };
         EventHandler::<RequestComplete>::handle(&wrapper, &mut event);
         let seen = seen.lock().unwrap().clone();

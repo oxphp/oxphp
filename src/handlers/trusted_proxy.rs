@@ -4,6 +4,7 @@ use std::sync::Arc;
 use crate::config::TrustedProxyConfig;
 use crate::events::RequestReceived;
 use crate::events::{EventHandler, Priority, Propagation};
+use crate::request_origin::metadata::{FORWARDED_HOST, FORWARDED_PORT, FORWARDED_PROTO};
 
 pub struct TrustedProxyHandler {
     config: Arc<TrustedProxyConfig>,
@@ -52,13 +53,11 @@ impl EventHandler<RequestReceived> for TrustedProxyHandler {
                 .collect();
 
             if let Some(proto) = entries.first().and_then(|e| e.proto) {
-                event
-                    .metadata
-                    .push(("forwarded_proto".into(), proto.into()));
+                event.metadata.push((FORWARDED_PROTO.into(), proto.into()));
             }
 
             if let Some(host) = entries.first().and_then(|e| e.host) {
-                event.metadata.push(("forwarded_host".into(), host.into()));
+                event.metadata.push((FORWARDED_HOST.into(), host.into()));
             }
         } else {
             // All X-Forwarded-For values (may span multiple header lines); an
@@ -82,7 +81,7 @@ impl EventHandler<RequestReceived> for TrustedProxyHandler {
             {
                 event
                     .metadata
-                    .push(("forwarded_proto".into(), proto.trim().into()));
+                    .push((FORWARDED_PROTO.into(), proto.trim().into()));
             }
 
             if let Some(host) = event
@@ -93,7 +92,7 @@ impl EventHandler<RequestReceived> for TrustedProxyHandler {
             {
                 event
                     .metadata
-                    .push(("forwarded_host".into(), host.trim().into()));
+                    .push((FORWARDED_HOST.into(), host.trim().into()));
             }
 
             // X-Forwarded-Port: the public port the proxy listens on. A single
@@ -107,7 +106,7 @@ impl EventHandler<RequestReceived> for TrustedProxyHandler {
                 .map(str::trim)
                 .filter(|s| s.parse::<u16>().is_ok_and(|p| p > 0))
             {
-                event.metadata.push(("forwarded_port".into(), port.into()));
+                event.metadata.push((FORWARDED_PORT.into(), port.into()));
             }
         }
 

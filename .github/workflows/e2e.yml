@@ -3,8 +3,10 @@ name: Docker E2E
 # The Docker-level tests: every non-manual profile under tests/compose.*.yml,
 # the standalone checks run_all.sh drives only on an unfiltered run (queue
 # admission control, fiber-worker lifetime), tests/otel_exception.sh, the one test
-# that goes through the real exception-capture FFI path, and tests/otel_sampling.sh,
-# which checks the sampling decision against what a collector receives. None of them runs in
+# that goes through the real exception-capture FFI path, tests/otel_sampling.sh,
+# which checks the sampling decision against what a collector receives, and
+# tests/otel_resource.sh, which checks the resource and the root span's address
+# attributes the same way. None of them runs in
 # pr.yml, and weekly-rebuild.yml only runs a fixed list of suites against the
 # released tags.
 
@@ -52,7 +54,7 @@ jobs:
           fi
 
   otel-exception:
-    name: OTel exception capture and sampling (PHP ${{ matrix.php }})
+    name: OTel exception capture, sampling and resource (PHP ${{ matrix.php }})
     needs: changes
     if: needs.changes.outputs.run == 'true'
     strategy:
@@ -104,6 +106,10 @@ jobs:
       - name: Run tests/otel_sampling.sh
         if: ${{ !cancelled() }}
         run: ./tests/otel_sampling.sh oxphp-e2e:php${{ matrix.php }}
+
+      - name: Run tests/otel_resource.sh
+        if: ${{ !cancelled() }}
+        run: ./tests/otel_resource.sh oxphp-e2e:php${{ matrix.php }}
 
   sweep:
     name: Profile sweep (PHP ${{ matrix.php }})

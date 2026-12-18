@@ -52,20 +52,26 @@ pub(super) struct ExportSettings {
     pub(super) headers: Vec<(String, String)>,
 }
 
+/// The value of the environment variable `name`; `None` when it is unset, or
+/// is not valid Unicode, which is logged.
+pub(super) fn env_var(name: &str) -> Option<String> {
+    match std::env::var(name) {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            tracing::warn!(
+                plugin = "otel",
+                env = name,
+                "OTel variable is not valid Unicode; ignored"
+            );
+            None
+        }
+    }
+}
+
 impl ExportSettings {
     pub(super) fn from_env() -> Self {
-        Self::resolve(|name| match std::env::var(name) {
-            Ok(value) => Some(value),
-            Err(std::env::VarError::NotPresent) => None,
-            Err(std::env::VarError::NotUnicode(_)) => {
-                tracing::warn!(
-                    plugin = "otel",
-                    env = name,
-                    "OTLP exporter variable is not valid Unicode; ignored"
-                );
-                None
-            }
-        })
+        Self::resolve(env_var)
     }
 
     fn resolve(env: impl Fn(&str) -> Option<String>) -> Self {
@@ -211,7 +217,7 @@ fn parse_headers(raw: &str) -> Vec<(String, String)> {
         .filter_map(|pair| {
             let (name, value) = pair.trim().split_once('=')?;
             let name = name.trim();
-            let value = percent_decoded(value.trim()).unwrap_or_else(|| value.to_string());
+            let value = exporter_decoded(value.trim()).unwrap_or_else(|| value.to_string());
             (!name.is_empty() && !value.is_empty()).then(|| (name.to_string(), value))
         })
         .collect()
@@ -219,14 +225,31 @@ fn parse_headers(raw: &str) -> Vec<(String, String)> {
 
 /// `value` with each `%XX` replaced by the byte it names, or `None` when one is
 /// malformed or the bytes are not UTF-8.
-fn percent_decoded(value: &str) -> Option<String> {
+pub(super) fn percent_decoded(value: &str) -> Option<String> {
+    let hex = |digit: u8| char::from(digit).to_digit(16);
+    decoded(value, |[high, low]| {
+        Some((hex(high)? * 16 + hex(low)?) as u8)
+    })
+}
+
+/// As the exporter of `opentelemetry-otlp` 0.33 decodes a header value: it
+/// reads the two characters after `%` with `u8::from_str_radix`, which takes a
+/// sign, so `%+f` is the byte 0x0f (`exporter/mod.rs`, `url_decode`). A value
+/// decoded differently would be sent where the exporter drops it.
+fn exporter_decoded(value: &str) -> Option<String> {
+    decoded(value, |pair| {
+        u8::from_str_radix(std::str::from_utf8(&pair).ok()?, 16).ok()
+    })
+}
+
+fn decoded(value: &str, byte_of: impl Fn([u8; 2]) -> Option<u8>) -> Option<String> {
     let mut bytes = Vec::with_capacity(value.len());
     let mut rest = value.as_bytes();
     while let Some((&byte, tail)) = rest.split_first() {
         if byte == b'%' {
-            let hex = std::str::from_utf8(tail.get(..2)?).ok()?;
-            bytes.push(u8::from_str_radix(hex, 16).ok()?);
-            rest = &tail[2..];
+            let (&pair, tail) = tail.split_first_chunk()?;
+            bytes.push(byte_of(pair)?);
+            rest = tail;
         } else {
             bytes.push(byte);
             rest = tail;
@@ -610,6 +633,17 @@ mod tests {
             [("t".to_string(), "a b".to_string())]
         );
         assert_eq!(headers(&[]), []);
+    }
+
+    /// RFC 3986 section 2.1: a percent sign is followed by exactly two hex
+    /// digits; a sign before them is not one.
+    #[test]
+    fn a_percent_sign_takes_two_hex_digits_and_nothing_else() {
+        assert_eq!(percent_decoded("a%2Cb%3d").as_deref(), Some("a,b="));
+        assert_eq!(percent_decoded("%C3%A9").as_deref(), Some("é"));
+        for malformed in ["%+f", "%-1", "% f", "%f", "%", "%zz", "%C3"] {
+            assert_eq!(percent_decoded(malformed), None, "{malformed:?}");
+        }
     }
 
     #[test]
