@@ -17,6 +17,9 @@ if (!class_exists('OxphpTickProbe', false)) {
 
         public static int $calls = 0;
 
+        /** @var resource|null the connection of a request an inner one sent */
+        public static $next = null;
+
         public static function tick(): void
         {
             self::$calls++;

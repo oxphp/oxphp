@@ -29,12 +29,19 @@ if (!class_exists('OxphpErrorHandlerFatalProbe', false)) {
          * one off again, and then fatals. On "suspend-$run" it suspends the Fiber
          * it was called in.
          * On "park-$run" it parks until the test lets it go on, and then raises
-         * "inside-$run".
+         * "inside-$run". On "refused-$run" it leaves the error to PHP. The notice
+         * that PHP raises for trigger_error() with E_USER_ERROR goes unheard.
          */
         public static function handler(string $name, string $run): \Closure
         {
             return static function (int $severity, string $message) use ($name, $run): bool {
+                if ($severity === E_DEPRECATED) {
+                    return true;
+                }
                 self::$heard[] = "$name:$message";
+                if ($message === "refused-$run") {
+                    return false;
+                }
                 if ($message === "nested-$run") {
                     set_error_handler(self::handler('inner', $run));
                     trigger_error("fatal-$run", E_USER_WARNING);
@@ -108,6 +115,35 @@ if (!class_exists('OxphpErrorHandlerFatalProbe', false)) {
             restore_error_handler();
 
             return $standing;
+        }
+    }
+
+    /**
+     * A handler as an array that names a static method. No frame of a call of it
+     * holds the array, so what its references count is the calls.
+     */
+    final class OxphpErrorHandlerCounted
+    {
+        public static ?\Closure $handler = null;
+
+        public static function handle(int $severity, string $message): bool
+        {
+            return (self::$handler)($severity, $message);
+        }
+
+        /** @return array{class-string, string} not a literal, which has no count */
+        public static function callable(): array
+        {
+            return [self::class, strtolower('HANDLE')];
+        }
+
+        public static function references(array $callable): int
+        {
+            ob_start();
+            debug_zval_dump($callable);
+            preg_match('/refcount\((\d+)\)/', (string) ob_get_clean(), $m);
+
+            return (int) ($m[1] ?? -1);
         }
     }
 

@@ -30,7 +30,9 @@ declare(strict_types=1);
 //   ?pairmany=1  the same with this request's handler, in a request that did as
 //              much eight times before;
 //   ?suspended=1  this request's handler, whose call waits in a suspended Fiber while
-//              the inner request sets another and takes it off again, and fatals.
+//              the inner request sets another and takes it off again, and fatals;
+//   ?refused=1  this request's handler, which leaves an E_USER_ERROR to PHP: the
+//              fatal comes once its call has returned and before PHP puts it back.
 //
 // With ?dropped=1 no call is cut short: the inner request takes the handler off
 // after one that returned, and fatals then. None stands, and none is put back;
@@ -45,7 +47,7 @@ require_once __DIR__ . '/error_handler_fatal_probe.php';
 $variant = null;
 $queries = ['pairfiber' => 'pair=1&fiber=1', 'pairmagic' => 'pair=1&magic=1', 'pairmany' => 'pair=1&many=1',
     'droppedfiber' => 'dropped=1&fiber=1'];
-foreach (['own', 'nested', 'nestedfiber', 'set', 'none', 'fiber', 'magic', 'suspended', 'dropped', ...array_keys($queries)] as $name) {
+foreach (['own', 'nested', 'nestedfiber', 'set', 'none', 'fiber', 'magic', 'suspended', 'refused', 'dropped', ...array_keys($queries)] as $name) {
     if (isset($_GET[$name])) {
         $variant = $name;
     }
@@ -76,7 +78,7 @@ $heardAfter = OxphpErrorHandlerFatalProbe::$heard;
 
 // Off the thread again, so the tests that follow start from what this one found:
 // one handler more than this request set stands in the variants that set one.
-$pushed = in_array($variant, [null, 'fiber', 'pairfiber', 'pairmany', 'suspended'], true) ? 2 : 3;
+$pushed = in_array($variant, [null, 'fiber', 'pairfiber', 'pairmany', 'suspended', 'refused'], true) ? 2 : 3;
 for ($i = 0; $i < $pushed; $i++) {
     restore_error_handler();
 }
@@ -92,6 +94,7 @@ $expectedInner = match ($variant) {
     'set' => ["outer:set-$run"],
     'none' => ["outer:none-$run"],
     'suspended' => ["outer:suspend-$run"],
+    'refused' => ["outer:refused-$run"],
     'magic' => ["magic:fatal-$run"],
     'dropped', 'droppedfiber' => ["outer:heard-$run"],
     'pairfiber', 'pairmany' => ["outer:pair-$run", "temporary:temporary-$run"],
@@ -112,14 +115,17 @@ if (in_array($variant, ['dropped', 'droppedfiber'], true)) {
     $t->assertSame('and none hears the next error', $heardAfter, []);
 } else {
     $t->assertTrue('a handler stands on the worker', $stood);
-    if (in_array($variant, [null, 'none', 'fiber', 'pairfiber', 'pairmany', 'suspended'], true)) {
+    if (in_array($variant, [null, 'none', 'fiber', 'pairfiber', 'pairmany', 'suspended', 'refused'], true)) {
         $t->assertTrue("it is this request's", $isOuter);
-    }
-    if ($variant === null) {
-        $t->assertTrue('and is freed once it is taken off', $ref->get() === null);
     }
     $t->assertSame('and hears the next error', $heardAfter, ["$stands:after-$run"]);
     $t->assertSame('which PHP reports nowhere else', $shown, '');
+}
+// Where the handler was called in a Fiber that the fatal ended, or that is still
+// suspended, its own frame there holds it too, and those frames are not given
+// back: ..._lets_go_of_the_handler counts the references of one that no frame holds.
+if (!in_array($variant, ['fiber', 'pairfiber', 'suspended'], true)) {
+    $t->assertTrue("this request's handler is freed once it is taken off", $ref->get() === null);
 }
 $t->assertSame("this request's reporting level is what it was", $levelAfter, $level);
 

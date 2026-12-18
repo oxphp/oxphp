@@ -19,6 +19,8 @@ declare(strict_types=1);
 //              that one hears, take it off again and fatal.
 //   ?many=1    first sets, calls and takes off eight handlers, one after another.
 //   ?park=1    has the handler park inside its call, and return.
+//   ?refused=1 raises an E_USER_ERROR that the handler leaves to PHP, which ends
+//              the request for it once the call has returned.
 //   ?fiber=1   raises the warning inside a Fiber of its own.
 //   ?suspended=1  has the handler suspend the Fiber it is called in, sets a handler
 //              and takes it off again outside, and fatals there.
@@ -95,12 +97,12 @@ if (isset($_GET['dropped']) || isset($_GET['waits'])) {
 }
 
 $mode = 'fatal';
-foreach (['nested', 'nestedfiber', 'set', 'none', 'pair', 'park'] as $name) {
+foreach (['nested', 'nestedfiber', 'set', 'none', 'pair', 'park', 'refused'] as $name) {
     if (isset($_GET[$name])) {
         $mode = $name;
     }
 }
-$raise = static fn () => trigger_error("$mode-$run", E_USER_WARNING);
+$raise = static fn () => trigger_error("$mode-$run", $mode === 'refused' ? E_USER_ERROR : E_USER_WARNING);
 isset($_GET['fiber']) ? (new Fiber($raise))->start() : $raise();
 
 echo $mode === 'park' ? 'went on' : 'not reached';
