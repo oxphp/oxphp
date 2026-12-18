@@ -198,7 +198,7 @@ A coding is offered when `COMPRESSION_ENCODINGS` lists it **and** its level is n
 | `OTEL_ENABLED` | `false` | Enable OpenTelemetry span export. Automatically sets `TRACE_CONTEXT=true`. Boolean — see [Boolean values](#boolean-values) |
 | `OTEL_EXPORTER_OTLP_PROTOCOL` | `grpc` | Export protocol: `grpc` or `http/protobuf`, in any letter case. `http/json` is logged at warn level and exported as `http/protobuf` |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://localhost:4317` (gRPC) or `http://localhost:4318` (HTTP) | OTLP collector endpoint. With `http/protobuf`, a base URL: spans are sent to `/v1/traces` under it, before its query. `/config` and OxPHP's log lines show its user name and password, query and fragment as `***` |
-| `OTEL_EXPORTER_OTLP_TIMEOUT` | `10000` | Export timeout in milliseconds. Over gRPC it also bounds connecting to the collector, TLS handshake included, so keep it above the time that takes; an attempt that has to connect first can take up to twice the timeout. Over gRPC on Linux it also sets how soon a connection that stopped taking data is closed — see [Span export errors in the log](../features/distributed-tracing.md#span-export-errors-in-the-log). `0` means no limit (2147483647 ms), and over gRPC on Linux leaves closing a dead connection to the system's TCP settings; a value that is not a whole number from 0 to 2147483647 is logged at warn level and ignored |
+| `OTEL_EXPORTER_OTLP_TIMEOUT` | `10000` | Export timeout in milliseconds. Over gRPC it also bounds connecting to the collector, TLS handshake included, so keep it above the time that takes; an attempt that has to connect first can take up to twice the timeout. Over gRPC an export the collector does not answer within it has the next one go out on a new connection, and on Linux it also sets how soon a connection that stopped taking data is closed — see [Span export errors in the log](../features/distributed-tracing.md#span-export-errors-in-the-log). `0` means no limit (2147483647 ms), and over gRPC on Linux leaves closing a dead connection to the system's TCP settings; a value that is not a whole number from 0 to 2147483647 is logged at warn level and ignored |
 | `OTEL_EXPORTER_OTLP_HEADERS` | *(unset)* | Headers sent with every export: `key=value,key2=value2`, percent-decoded |
 | `OTEL_EXPORTER_OTLP_INSECURE` | `false` | Over gRPC, `true` reaches an endpoint without a scheme, such as `collector:4317`, without TLS; otherwise it is reached over TLS. An endpoint that names its scheme is not affected |
 | `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT`, `OTEL_EXPORTER_OTLP_TRACES_HEADERS`, `OTEL_EXPORTER_OTLP_TRACES_INSECURE` | *(unset)* | The same, for spans only, read before the general variable. `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` is the full URL, with no path added. See [Distributed Tracing](../features/distributed-tracing.md#opentelemetry-plugin) |
@@ -207,6 +207,8 @@ A coding is offered when `COMPRESSION_ENCODINGS` lists it **and** its level is n
 | `OTEL_SERVICE_NAME` | `oxphp` | The `service.name` resource attribute; when set and not empty it wins over a `service.name` in `OTEL_RESOURCE_ATTRIBUTES` |
 | `OTEL_SERVICE_VERSION` | *(unset)* | The `service.version` resource attribute; when set and not empty it wins over a `service.version` in `OTEL_RESOURCE_ATTRIBUTES` |
 | `OTEL_RESOURCE_ATTRIBUTES` | *(unset)* | More resource attributes: `deployment.environment=prod,cloud.region=us-east-1`, percent-decoded. A list with an error in it is logged at error level and ignored whole. See [Resource](../features/distributed-tracing.md#resource) |
+| `OTEL_BSP_MAX_QUEUE_SIZE` | `2048` | Spans the export queue holds while they wait for their batch to go out; a span that finds it full is dropped and counted in `oxphp_otel_export_queue_dropped_spans_total`. A value that is not a whole number is logged at warn level and ignored |
+| `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` | `512` | The most spans one export carries, cut to `OTEL_BSP_MAX_QUEUE_SIZE`; read the same way |
 | `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT` | *(unset: no limit)* | Characters a string attribute value of a span or span event may have; a longer one is cut. Resource attributes are never cut |
 | `OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT` | *(unset)* | The same, read before `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT` |
 | `OTEL_ATTRIBUTE_COUNT_LIMIT` | `128` | Attributes a span or span event may carry; the rest are dropped and counted |
@@ -391,6 +393,7 @@ curl -s http://localhost:9090/config | jq .
       "stacktrace_max_bytes": 8192
     },
     "otel": {
+      "bsp_max_queue_size": 2048,
       "enabled": true,
       "endpoint": "http://localhost:4317",
       "event_attribute_count_limit": 128,

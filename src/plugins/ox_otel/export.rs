@@ -5,16 +5,23 @@
 //! nor counts what it lost. The OTLP exporter can retry on its own, and that
 //! is turned off where it is built. This wrapper sits in front of the OTLP
 //! exporter — the last place that still holds the batch — to count the exports
-//! that fail and to retry, once, an export whose first attempt failed fast.
+//! that fail, to retry, once, an export whose first attempt failed fast, and,
+//! over gRPC, to have the export after one the collector did not answer in time
+//! open a new connection.
 //!
 //! The gRPC channel and the HTTP client that exporter sends over are built
 //! here too; see [`grpc_channel`] and [`LoggingHttpClient`].
 
 use std::fmt::Write as _;
+use std::future::Future;
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use hyper_util::client::legacy::connect::dns::Name;
 use hyper_util::client::legacy::connect::HttpConnector;
 use opentelemetry_http::{Bytes, HttpError, Request, Response};
 use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
@@ -75,6 +82,18 @@ fn collector_did_not_answer(error: &str) -> bool {
             .is_some_and(|(_, source)| source.starts_with("transport error"));
     }
     error == "HTTP export failed: network error"
+}
+
+/// Whether a gRPC export failed because the collector had not answered it by
+/// the export timeout: tonic's request timer, which starts once the channel
+/// is connected (`TimeoutExpired` in tonic 0.14.5), as opentelemetry-otlp
+/// 0.33.1 renders it. A connect that ran out of time reads `deadline has
+/// elapsed` instead. Should an upgrade change the text, exporters stop being
+/// replaced rather than start being replaced on other failures.
+fn got_no_answer_in_time(error: &OTelSdkError) -> bool {
+    matches!(error, OTelSdkError::InternalFailure(message)
+        if message.split_once(" export failed with gRPC code: ")
+            .is_some_and(|(_, after)| after == "Cancelled: transport error: Timeout expired"))
 }
 
 /// The client the OTLP/HTTP exporter sends with: reqwest's blocking client.
@@ -245,12 +264,9 @@ const TCP_KEEPALIVE_PROBES: u32 = 3;
 /// - on Linux, the connection is closed once what was sent on it has gone
 ///   unacknowledged for the export timeout, or could not be sent for that long
 ///   because the peer stopped taking anything (`TCP_USER_TIMEOUT`). The export
-///   over a connection that died still fails at the export timeout, and the
-///   connection is closed shortly after, so later exports connect again
-///   instead of waiting out the same dead connection. One that starts before
-///   then — the batch processor sends the next batch at once when a full one
-///   is waiting — fails as the connection closes, usually soon enough to be
-///   retried;
+///   over a connection that died still fails at the export timeout; the
+///   exporter is then built anew (see [`RetryingExporter::reconnecting`]), and
+///   the old connection closed shortly after;
 /// - the socket carries TCP keepalive; see [`TCP_KEEPALIVE_IDLE`].
 ///
 /// It does not ping the collector (HTTP/2 PING), though pings would find a
@@ -282,11 +298,12 @@ pub(super) fn grpc_channel(
 }
 
 /// The TCP connector tonic would build for this channel, plus TCP keepalive
-/// and, on Linux, `TCP_USER_TIMEOUT`. Its own connect timeout is split between
-/// the addresses a name resolves to, so one address that never answers does
-/// not use up the whole of it.
-fn grpc_connector(timeout: Duration) -> HttpConnector {
-    let mut http = HttpConnector::new();
+/// and, on Linux, `TCP_USER_TIMEOUT`, with names looked up by
+/// [`ThreadResolver`]. Its own connect timeout is split between the addresses
+/// a name resolves to, so one address that never answers does not use up the
+/// whole of it.
+fn grpc_connector(timeout: Duration) -> HttpConnector<ThreadResolver> {
+    let mut http = HttpConnector::new_with_resolver(ThreadResolver);
     // https is handled above this connector, by tonic's TLS layer.
     http.enforce_http(false);
     http.set_nodelay(true);
@@ -302,16 +319,66 @@ fn grpc_connector(timeout: Duration) -> HttpConnector {
     http
 }
 
-/// Counters for `/metrics`, written by the batch processor's export thread and
-/// read by the metrics endpoint.
+/// Looks up the collector's name for the gRPC connector, on a thread of its
+/// own for each lookup.
+///
+/// hyper-util's own resolver runs `getaddrinfo` in the blocking pool of the
+/// runtime the connect runs on (hyper-util 0.1.20), and that runtime, dropped
+/// as the server exits, waits for the pool's threads without a limit: a lookup
+/// that no resolver answers held the exit until the system's resolver gave up,
+/// long after the export had. Nothing waits for a thread of its own, and an
+/// answer it gets after the connect gave up goes nowhere. A name is looked up
+/// only to connect, so one thread a lookup costs little.
+#[derive(Debug, Clone, Copy)]
+struct ThreadResolver;
+
+impl tonic::codegen::Service<Name> for ThreadResolver {
+    type Response = std::vec::IntoIter<SocketAddr>;
+    type Error = std::io::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, name: Name) -> Self::Future {
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        let started = std::thread::Builder::new()
+            .name("otel-name-lookup".into())
+            .spawn(move || {
+                // Port 0: the connector puts the endpoint's port on each address.
+                let addresses = (name.as_str(), 0)
+                    .to_socket_addrs()
+                    .map(Iterator::collect::<Vec<_>>);
+                let _ = answer.send(addresses);
+            });
+        Box::pin(async move {
+            started?;
+            answered
+                .await
+                .map_err(|_| std::io::Error::other("the name lookup thread stopped"))?
+                .map(Vec::into_iter)
+        })
+    }
+}
+
+/// Counters for `/metrics`, written by the batch processor's export thread —
+/// the queue's by whichever thread ends a span — and read by the metrics
+/// endpoint.
 #[derive(Debug, Default)]
 pub(super) struct ExportStats {
     failures: AtomicU64,
     failed_spans: AtomicU64,
     retries: AtomicU64,
+    queue_dropped: AtomicU64,
 }
 
 impl ExportStats {
+    /// A span was dropped because the export queue was full.
+    pub(super) fn queue_full(&self) {
+        self.queue_dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(super) fn collect(&self, out: &mut String) {
         let counters = [
             (
@@ -329,6 +396,11 @@ impl ExportStats {
                 "OTLP span exports retried after a first attempt that failed fast, without an answer from the collector.",
                 &self.retries,
             ),
+            (
+                "oxphp_otel_export_queue_dropped_spans_total",
+                "Spans dropped before export because the export queue (OTEL_BSP_MAX_QUEUE_SIZE) was full.",
+                &self.queue_dropped,
+            ),
         ];
         for (name, help, value) in counters {
             let _ = writeln!(out, "# HELP {name} {help}");
@@ -341,17 +413,85 @@ impl ExportStats {
 /// Wraps the OTLP span exporter; see the module documentation.
 #[derive(Debug)]
 pub(super) struct RetryingExporter<E> {
-    inner: E,
+    /// Taken out for each export, so that a replacement does not wait for
+    /// one in flight.
+    inner: Mutex<Arc<E>>,
+    reconnect: Option<Reconnect<E>>,
+    /// The resource a replacement exporter is given.
+    resource: Option<Resource>,
     stats: Arc<ExportStats>,
     retry_within: Duration,
+}
+
+/// Builds the exporter anew, over a connection of its own.
+pub(super) type Rebuild<E> = Box<dyn Fn() -> Result<E, String> + Send + Sync>;
+
+/// How the exporter is replaced; see [`RetryingExporter::reconnecting`].
+struct Reconnect<E> {
+    rebuild: Rebuild<E>,
+}
+
+impl<E> std::fmt::Debug for Reconnect<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Reconnect").finish_non_exhaustive()
+    }
 }
 
 impl<E> RetryingExporter<E> {
     pub(super) fn new(inner: E, stats: Arc<ExportStats>, retry_within: Duration) -> Self {
         Self {
-            inner,
+            inner: Mutex::new(Arc::new(inner)),
+            reconnect: None,
+            resource: None,
             stats,
             retry_within,
+        }
+    }
+
+    /// After a gRPC export the collector did not answer within the export
+    /// timeout, the next one goes through an exporter `rebuild` makes.
+    ///
+    /// The gRPC exporter's channel keeps one connection for as long as the
+    /// connection stays up. Behind a TCP load balancer, which keeps each
+    /// connection on one collector, a collector that hangs while its system
+    /// still acknowledges the data and the keepalive probes gets every export
+    /// sent on that connection, and each runs out the timeout. A new exporter
+    /// brings a new channel, whose connection is balanced anew. A collector
+    /// that answers within the timeout, even slowly or with an error, keeps
+    /// its connection, and so does a channel whose connect failed: it connects
+    /// again for the next export anyway.
+    pub(super) fn reconnecting(mut self, rebuild: Rebuild<E>) -> Self {
+        self.reconnect = Some(Reconnect { rebuild });
+        self
+    }
+
+    fn current(&self) -> Arc<E> {
+        Arc::clone(&self.inner.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+impl<E: SpanExporter> RetryingExporter<E> {
+    /// Replace the exporter with one `reconnect` builds. Should that fail,
+    /// the current one stays.
+    fn replace(&self, reconnect: &Reconnect<E>) {
+        match (reconnect.rebuild)() {
+            Ok(mut exporter) => {
+                if let Some(resource) = &self.resource {
+                    exporter.set_resource(resource);
+                }
+                *self.inner.lock().unwrap_or_else(PoisonError::into_inner) = Arc::new(exporter);
+                tracing::warn!(
+                    plugin = "otel",
+                    "OTLP span export got no answer within the timeout; \
+                     the next export opens a new connection"
+                );
+            }
+            Err(error) => tracing::error!(
+                plugin = "otel",
+                error = %error,
+                "OTLP span exporter could not be built anew; the next export \
+                 goes over the connection that got no answer"
+            ),
         }
     }
 }
@@ -361,9 +501,10 @@ impl<E: SpanExporter> SpanExporter for RetryingExporter<E> {
         let spans = batch.len();
         // The inner exporter consumes the batch, so the retry needs its own copy.
         let copy = batch.clone();
+        let inner = self.current();
         let started = Instant::now();
         let mut retried = false;
-        let mut result = self.inner.export(batch).await;
+        let mut result = inner.export(batch).await;
 
         // The OTLP exporters report every failed request as `InternalFailure`:
         // a broken connection, the export timeout, or an error status the
@@ -383,7 +524,7 @@ impl<E: SpanExporter> SpanExporter for RetryingExporter<E> {
                 // on its own thread, not on a runtime worker.
                 std::thread::sleep(RETRY_PAUSE);
                 retried = true;
-                result = self.inner.export(copy).await;
+                result = inner.export(copy).await;
             }
         }
 
@@ -399,24 +540,37 @@ impl<E: SpanExporter> SpanExporter for RetryingExporter<E> {
                 error = %error,
                 "OTLP span export failed, the batch is dropped"
             );
+            if let Some(reconnect) = &self.reconnect {
+                if got_no_answer_in_time(error) {
+                    self.replace(reconnect);
+                }
+            }
         }
         result
     }
 
     fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
-        self.inner.shutdown_with_timeout(timeout)
+        self.current().shutdown_with_timeout(timeout)
     }
 
     fn shutdown(&self) -> OTelSdkResult {
-        self.inner.shutdown()
+        self.current().shutdown()
     }
 
     fn force_flush(&self) -> OTelSdkResult {
-        self.inner.force_flush()
+        self.current().force_flush()
     }
 
     fn set_resource(&mut self, resource: &Resource) {
-        self.inner.set_resource(resource);
+        let inner = self.inner.get_mut().unwrap_or_else(PoisonError::into_inner);
+        // Only an export holds a second reference, and the batch processor
+        // sets the resource on the thread that runs its exports.
+        let unshared = Arc::get_mut(inner);
+        debug_assert!(unshared.is_some(), "the resource set during an export");
+        if let Some(inner) = unshared {
+            inner.set_resource(resource);
+        }
+        self.resource = Some(resource.clone());
     }
 }
 
@@ -456,6 +610,8 @@ mod tests {
     enum Outcome {
         Ok,
         InternalFailure,
+        /// The export ran out the timeout waiting for the collector's answer.
+        NoAnswer,
         Timeout,
         AlreadyShutdown,
     }
@@ -510,6 +666,7 @@ mod tests {
                      connection error: connection reset"
                         .into(),
                 )),
+                Outcome::NoAnswer => Err(OTelSdkError::InternalFailure(GRPC_NO_ANSWER.into())),
                 Outcome::Timeout => Err(OTelSdkError::Timeout(took)),
                 Outcome::AlreadyShutdown => Err(OTelSdkError::AlreadyShutdown),
             }
@@ -585,6 +742,12 @@ mod tests {
     }
 
     const FAST: Duration = Duration::ZERO;
+
+    /// A gRPC export the collector did not answer by the export timeout, as
+    /// the stack in `a_connection_whose_peer_never_answers_costs_one_export_and_is_replaced`
+    /// reports it.
+    const GRPC_NO_ANSWER: &str =
+        "TonicTracesClient export failed with gRPC code: Cancelled: transport error: Timeout expired";
     /// Wide enough that a scheduling pause on a loaded host does not push a
     /// zero-length attempt out of it.
     const WINDOW: Duration = Duration::from_millis(250);
@@ -699,12 +862,104 @@ mod tests {
         assert_eq!(inner.plain_shutdowns.load(Ordering::SeqCst), 1);
     }
 
+    /// An exporter that counts the times it is built and hands out `exporter`.
+    fn rebuild_to(exporter: &Arc<Scripted>, built: &Arc<AtomicUsize>) -> Rebuild<Shared> {
+        let (exporter, built) = (exporter.clone(), built.clone());
+        Box::new(move || {
+            built.fetch_add(1, Ordering::SeqCst);
+            Ok(Shared(exporter.clone()))
+        })
+    }
+
+    #[test]
+    fn an_export_the_collector_does_not_answer_replaces_the_exporter() {
+        let first = Arc::new(Scripted::new(&[(FAST, Outcome::NoAnswer)]));
+        let second = Arc::new(Scripted::new(&[(FAST, Outcome::Ok)]));
+        let built = Arc::new(AtomicUsize::new(0));
+        let mut exporter = RetryingExporter::new(
+            Shared(first.clone()),
+            Arc::new(ExportStats::default()),
+            FAST,
+        )
+        .reconnecting(rebuild_to(&second, &built));
+        let resource = Resource::builder()
+            .with_attribute(KeyValue::new("service.name", "checkout"))
+            .build();
+        exporter.set_resource(&resource);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+
+        assert!(rt.block_on(exporter.export(vec![span("lost")])).is_err());
+        assert_eq!(built.load(Ordering::SeqCst), 1);
+        assert!(rt.block_on(exporter.export(vec![span("after")])).is_ok());
+        exporter.force_flush().unwrap();
+
+        assert_eq!(*second.exported.lock().unwrap(), vec![vec!["after"]]);
+        assert_eq!(
+            second.resource.lock().unwrap().as_ref(),
+            Some(&resource),
+            "the new exporter's spans lose service.name"
+        );
+        assert_eq!(second.flushed.load(Ordering::SeqCst), 1);
+        assert_eq!(first.flushed.load(Ordering::SeqCst), 0);
+    }
+
+    /// However long it took: an export that had to connect first spends that
+    /// time before the request's own timeout starts.
+    #[test]
+    fn an_export_that_fails_otherwise_keeps_the_exporter() {
+        let first = Arc::new(Scripted::new(&[
+            (Duration::from_millis(50), Outcome::InternalFailure),
+            (FAST, Outcome::Timeout),
+            (FAST, Outcome::Ok),
+        ]));
+        let built = Arc::new(AtomicUsize::new(0));
+        let exporter = RetryingExporter::new(
+            Shared(first.clone()),
+            Arc::new(ExportStats::default()),
+            FAST,
+        )
+        .reconnecting(rebuild_to(&first, &built));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+
+        assert!(rt.block_on(exporter.export(vec![span("reset")])).is_err());
+        assert!(rt.block_on(exporter.export(vec![span("timeout")])).is_err());
+        assert!(rt.block_on(exporter.export(vec![span("after")])).is_ok());
+        assert_eq!(built.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn only_the_request_timeout_reads_as_no_answer() {
+        let failure = |message: &str| OTelSdkError::InternalFailure(message.into());
+        assert!(got_no_answer_in_time(&failure(GRPC_NO_ANSWER)));
+        for other in [
+            // Connecting ran out of time.
+            "TonicTracesClient export failed with gRPC code: Unknown: transport error: \
+             deadline has elapsed",
+            "TonicTracesClient export failed with gRPC code: Unknown: transport error: \
+             connection error: connection reset",
+            // The collector's own answer carries only its code.
+            "TonicTracesClient export failed with gRPC code: Cancelled",
+            "TonicTracesClient export failed with gRPC code: Unavailable",
+            "HTTP export failed: network error",
+        ] {
+            assert!(!got_no_answer_in_time(&failure(other)), "{other}");
+        }
+        assert!(!got_no_answer_in_time(&OTelSdkError::Timeout(
+            Duration::from_secs(1)
+        )));
+    }
+
     #[test]
     fn the_counters_render_as_prometheus_counters() {
         let stats = ExportStats::default();
         stats.failures.store(2, Ordering::SeqCst);
         stats.failed_spans.store(7, Ordering::SeqCst);
         stats.retries.store(5, Ordering::SeqCst);
+        stats.queue_dropped.store(3, Ordering::SeqCst);
         let mut out = String::new();
         stats.collect(&mut out);
 
@@ -715,12 +970,76 @@ mod tests {
             "oxphp_otel_export_failed_spans_total 7",
             "# TYPE oxphp_otel_export_retries_total counter",
             "oxphp_otel_export_retries_total 5",
+            "# TYPE oxphp_otel_export_queue_dropped_spans_total counter",
+            "oxphp_otel_export_queue_dropped_spans_total 3",
         ] {
             assert!(
                 out.lines().any(|l| l == line),
                 "missing {line:?} in:\n{out}"
             );
         }
+    }
+
+    /// An exporter that says when each export starts and holds it until the
+    /// test lets it go.
+    #[derive(Debug)]
+    struct Held {
+        started: Mutex<std::sync::mpsc::Sender<usize>>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+        exported: Arc<AtomicUsize>,
+    }
+
+    impl SpanExporter for Held {
+        async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
+            let _ = self.started.lock().unwrap().send(batch.len());
+            // Returns at once once the test has dropped its sender.
+            let _ = self.release.lock().unwrap().recv();
+            self.exported.fetch_add(batch.len(), Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// The batch processor holds a span in export and two in its queue; the
+    /// seven ended after them do not fit and are counted, and every span is
+    /// either exported or counted.
+    #[test]
+    fn spans_that_find_the_export_queue_full_are_counted() {
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel::<()>();
+        let exported = Arc::new(AtomicUsize::new(0));
+        let stats = Arc::new(ExportStats::default());
+        let exporter = Held {
+            started: Mutex::new(started_tx),
+            release: Mutex::new(release_rx),
+            exported: exported.clone(),
+        };
+        // One span a batch, and no export on the schedule within the test.
+        let vars = [("OTEL_BSP_SCHEDULE_DELAY", Some("3600000"))];
+        let pipeline = with_env(&vars, || {
+            SpanPipeline::batched(
+                exporter,
+                2,
+                1,
+                stats.clone(),
+                &Resource::builder_empty().build(),
+                Default::default(),
+            )
+        });
+
+        end_span(&pipeline, "in export");
+        assert_eq!(
+            started.recv_timeout(Duration::from_secs(5)),
+            Ok(1),
+            "the first span did not reach the exporter"
+        );
+        for _ in 0..9 {
+            end_span(&pipeline, "after");
+        }
+        assert_eq!(stats.queue_dropped.load(Ordering::SeqCst), 7);
+
+        drop(release);
+        pipeline.shutdown().expect("shutdown");
+        assert_eq!(exported.load(Ordering::SeqCst), 3);
     }
 
     #[test]
@@ -938,8 +1257,10 @@ mod tests {
     /// earlier stays open, and once the proxy has read the next chunk the
     /// client sends on it, it neither reads it nor answers on it any more. The
     /// client is never told: once the proxy's receive buffer is full, the
-    /// client's system can send nothing more on it. Connections accepted
-    /// afterwards are forwarded as usual.
+    /// client's system can send nothing more on it. After [`Proxy::stall`], it
+    /// keeps reading what the client sends on a connection it accepted earlier,
+    /// and neither passes it on nor answers. Connections accepted afterwards
+    /// are forwarded as usual.
     struct Proxy {
         addr: SocketAddr,
         state: Arc<ProxyState>,
@@ -950,6 +1271,7 @@ mod tests {
         accepted: AtomicUsize,
         forget_before: AtomicUsize,
         freeze_before: AtomicUsize,
+        stall_before: AtomicUsize,
         /// What the client sent on each connection, in the order the
         /// connections were accepted.
         sent: Mutex<Vec<Vec<u8>>>,
@@ -1014,6 +1336,9 @@ mod tests {
                             // Keeps both sockets open, unread, for good.
                             std::future::pending::<()>().await;
                         }
+                        if index < state.stall_before.load(Ordering::SeqCst) {
+                            continue;
+                        }
                         if server_tx.write_all(&up[..n]).await.is_err() {
                             return;
                         }
@@ -1040,6 +1365,11 @@ mod tests {
         fn freeze(&self) {
             let accepted = self.accepted();
             self.state.freeze_before.store(accepted, Ordering::SeqCst);
+        }
+
+        fn stall(&self) {
+            let accepted = self.accepted();
+            self.state.stall_before.store(accepted, Ordering::SeqCst);
         }
 
         fn accepted(&self) -> usize {
@@ -1341,6 +1671,87 @@ mod tests {
             assert!(flushed.is_ok(), "{protocol:?}: {flushed:?}");
             let _ = pipeline.shutdown();
         }
+    }
+
+    /// A connection whose peer takes an export in and never answers it — the
+    /// proxy stands in for a TCP load balancer that keeps the connection on a
+    /// collector that hung, and sends new ones elsewhere — costs that one
+    /// export: the next goes out on a new connection.
+    #[test]
+    fn a_connection_whose_peer_never_answers_costs_one_export_and_is_replaced() {
+        for protocol in Protocol::BOTH {
+            let rt = runtime();
+            let (collector, calls) = rt.block_on(protocol.ok_server());
+            let proxy = rt.block_on(Proxy::start(collector));
+            let _guard = rt.enter();
+            let plugin = OtelPlugin::new();
+            let endpoint = format!("http://{}", proxy.addr);
+            let pipeline = pipeline_with(&plugin, protocol, &endpoint, Some("1000"));
+
+            end_span(&pipeline, "before");
+            let flushed = pipeline.force_flush();
+            assert!(flushed.is_ok(), "{protocol:?}: first export: {flushed:?}");
+            assert_eq!(proxy.accepted(), 1, "{protocol:?}");
+
+            proxy.stall();
+            end_span(&pipeline, "lost");
+            let flushed = pipeline.force_flush();
+            assert!(
+                flushed.is_err(),
+                "{protocol:?}: an export nobody answered succeeded: {flushed:?}"
+            );
+
+            end_span(&pipeline, "after");
+            let flushed = pipeline.force_flush();
+            assert!(
+                flushed.is_ok(),
+                "{protocol:?}: the export after the unanswered one did not get through: {flushed:?}"
+            );
+            assert_eq!(
+                proxy.accepted(),
+                2,
+                "{protocol:?}: the export after the unanswered one went out on a new connection"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 2, "{protocol:?}");
+            assert_eq!(
+                counters(&plugin.export_stats),
+                (1, 1, 0),
+                "{protocol:?}: (failures, failed_spans, retries)"
+            );
+            let _ = pipeline.shutdown();
+        }
+    }
+
+    /// A collector that answers within the timeout keeps its connection,
+    /// however late the answer and whatever it says.
+    #[test]
+    fn a_collector_that_answers_late_keeps_its_connection() {
+        let rt = runtime();
+        // Past the retry window, inside the timeout.
+        let (collector, calls) = rt.block_on(grpc_server_with("14", Duration::from_millis(600)));
+        let proxy = rt.block_on(Proxy::start(collector));
+        let _guard = rt.enter();
+        let plugin = OtelPlugin::new();
+        let endpoint = format!("http://{}", proxy.addr);
+        let pipeline = pipeline_with(&plugin, Protocol::Grpc, &endpoint, Some("1000"));
+
+        for name in ["first", "second"] {
+            end_span(&pipeline, name);
+            let flushed = pipeline.force_flush();
+            assert!(flushed.is_err(), "{name}: UNAVAILABLE was taken as success");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            proxy.accepted(),
+            1,
+            "an answer that came within the timeout replaced the connection"
+        );
+        assert_eq!(
+            counters(&plugin.export_stats),
+            (2, 2, 0),
+            "(failures, failed_spans, retries)"
+        );
+        let _ = pipeline.shutdown();
     }
 
     /// Collects what a subscriber writes.
@@ -2245,6 +2656,51 @@ mod tests {
         assert!(
             timed_out(&error),
             "the connect failed for another reason than its timeout: {error:?}"
+        );
+    }
+
+    /// The runtime, dropped at exit, does not wait for a name lookup the gRPC
+    /// channel started and no resolver answers.
+    #[test]
+    #[ignore = "needs a resolver that never answers, such as nameserver 192.0.2.1"]
+    fn dropping_the_runtime_does_not_wait_for_a_name_lookup_of_the_channel() {
+        let rt = runtime();
+        let timeout = Duration::from_millis(500);
+        let endpoint = "http://otel-collector.invalid:4317";
+        let mut channel = {
+            let _guard = rt.enter();
+            grpc_channel(endpoint.into(), timeout, None).unwrap()
+        };
+
+        let answer = rt.block_on(async {
+            use tonic::codegen::Service as _;
+            let request = http::Request::builder()
+                .uri(format!(
+                    "{endpoint}/opentelemetry.proto.collector.trace.v1.TraceService/Export"
+                ))
+                .body(tonic::body::Body::empty())
+                .unwrap();
+            tokio::time::timeout(timeout * 3, async {
+                std::future::poll_fn(|cx| channel.poll_ready(cx)).await?;
+                channel.call(request).await
+            })
+            .await
+        });
+        let error = answer
+            .expect("the connect outlived three times its timeout")
+            .expect_err("the name resolved");
+        assert!(
+            timed_out(&error),
+            "the lookup ended before the timeout: {error:?}"
+        );
+
+        let started = Instant::now();
+        drop(channel);
+        drop(rt);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "dropping the runtime took {:?}",
+            started.elapsed()
         );
     }
 

@@ -1,7 +1,8 @@
 //! Where spans are exported to, over which transport, how long an export may
 //! take and which headers it carries: the `OTEL_EXPORTER_OTLP_*` variables
-//! OxPHP reads itself, resolved as the OTLP exporter specification says. The
-//! exporter reads the compression variables on its own.
+//! OxPHP reads itself, resolved as the OTLP exporter specification says, and
+//! the sizes of the batch processor's queue and batches. The exporter reads the
+//! compression variables on its own.
 //!
 //! A gRPC endpoint without a scheme gets `https://`, or `http://` when
 //! `OTEL_EXPORTER_OTLP_INSECURE` says `true`: OxPHP builds the channel, so the
@@ -13,6 +14,11 @@
 //! invalid insecure flag is read as `false`.
 
 use std::time::Duration;
+
+use opentelemetry_sdk::trace::{
+    OTEL_BSP_MAX_EXPORT_BATCH_SIZE, OTEL_BSP_MAX_EXPORT_BATCH_SIZE_DEFAULT,
+    OTEL_BSP_MAX_QUEUE_SIZE, OTEL_BSP_MAX_QUEUE_SIZE_DEFAULT,
+};
 
 /// The transport spans are exported over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,6 +215,50 @@ fn timeout(value: &impl Fn(&str) -> Option<String>) -> Duration {
     DEFAULT_TIMEOUT
 }
 
+/// The number of spans the batch processor's queue holds,
+/// `OTEL_BSP_MAX_QUEUE_SIZE`, read like the other variables here: trimmed, and
+/// a value that is not a whole number logged and ignored. The processor is
+/// given this number over its own reading, which does not trim, so that the
+/// spans that do not fit are counted against the size it uses.
+pub(super) fn queue_size(env: impl Fn(&str) -> Option<String>) -> usize {
+    span_count(
+        &env,
+        OTEL_BSP_MAX_QUEUE_SIZE,
+        OTEL_BSP_MAX_QUEUE_SIZE_DEFAULT,
+    )
+}
+
+/// The most spans one export carries, `OTEL_BSP_MAX_EXPORT_BATCH_SIZE`, read
+/// as [`queue_size`]. The processor cuts it to its queue size when it reads
+/// the variables, so it is given this one too: cut to its own reading of the
+/// queue size, a batch could end up smaller than the queue it is given allows.
+pub(super) fn batch_size(env: impl Fn(&str) -> Option<String>) -> usize {
+    span_count(
+        &env,
+        OTEL_BSP_MAX_EXPORT_BATCH_SIZE,
+        OTEL_BSP_MAX_EXPORT_BATCH_SIZE_DEFAULT,
+    )
+}
+
+fn span_count(env: &impl Fn(&str) -> Option<String>, name: &str, default: usize) -> usize {
+    let Some(value) = env(name) else {
+        return default;
+    };
+    let value = value.trim();
+    if value.is_empty() {
+        return default;
+    }
+    value.parse().unwrap_or_else(|_| {
+        tracing::warn!(
+            plugin = "otel",
+            env = name,
+            value = %value,
+            "invalid OTel batch processor size, expected a whole number of spans; ignored"
+        );
+        default
+    })
+}
+
 /// `key=value,key2=value2`, read as the exporter reads it: names trimmed,
 /// values trimmed and percent-decoded, or kept as written, untrimmed, when
 /// that fails, and a pair with an empty name or value skipped.
@@ -291,6 +341,26 @@ pub(super) fn redacted(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_batch_sizes_are_read_trimmed_and_an_invalid_one_ignored() {
+        type Read = fn(&dyn Fn(&str) -> Option<String>) -> usize;
+        let sizes: [(&str, usize, Read); 2] = [
+            ("OTEL_BSP_MAX_QUEUE_SIZE", 2048, |env| queue_size(env)),
+            ("OTEL_BSP_MAX_EXPORT_BATCH_SIZE", 512, |env| batch_size(env)),
+        ];
+        for (variable, default_size, read) in sizes {
+            let size = |value: Option<&str>| {
+                read(&|name: &str| (name == variable).then(|| value.map(str::to_string))?)
+            };
+            assert_eq!(size(Some("100")), 100, "{variable}");
+            assert_eq!(size(Some(" 100 ")), 100, "{variable}");
+            assert_eq!(size(Some("0")), 0, "{variable}");
+            for default in [None, Some(""), Some("  "), Some("1k"), Some("-1")] {
+                assert_eq!(size(default), default_size, "{variable} {default:?}");
+            }
+        }
+    }
 
     fn resolve(vars: &[(&str, &str)]) -> ExportSettings {
         ExportSettings::resolve(|name| {

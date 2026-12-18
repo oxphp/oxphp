@@ -7,7 +7,7 @@ use opentelemetry::trace::{
 };
 use opentelemetry::{InstrumentationScope, KeyValue};
 use opentelemetry_otlp::{RetryPolicy, WithExportConfig, WithHttpConfig, WithTonicConfig};
-use opentelemetry_sdk::trace::{BatchSpanProcessor, Sampler, ShouldSample};
+use opentelemetry_sdk::trace::{Sampler, ShouldSample};
 use opentelemetry_sdk::Resource;
 use opentelemetry_semantic_conventions::trace as semconv;
 use tonic::transport::ClientTlsConfig;
@@ -47,6 +47,8 @@ pub struct OtelPlugin {
 /// What the span pipeline is built from.
 struct PipelineSettings {
     export: ExportSettings,
+    queue_size: usize,
+    batch_size: usize,
     resource: Resource,
     limits: Limits,
 }
@@ -55,6 +57,8 @@ impl PipelineSettings {
     fn from_env() -> Self {
         Self {
             export: ExportSettings::from_env(),
+            queue_size: settings::queue_size(settings::env_var),
+            batch_size: settings::batch_size(settings::env_var),
             resource: OtelPlugin::build_resource(),
             limits: Limits::from_env(),
         }
@@ -205,70 +209,89 @@ impl OtelPlugin {
         })
     }
 
+    /// The OTLP gRPC span exporter, over a channel of its own. Builds the
+    /// channel's tasks on the current Tokio runtime.
+    fn grpc_exporter(
+        settings: &ExportSettings,
+    ) -> Result<opentelemetry_otlp::SpanExporter, PluginError> {
+        let timeout = settings.timeout;
+        let endpoint = settings.url.clone();
+        let use_tls = Self::endpoint_uses_tls(&endpoint);
+
+        // Attach TLS only for https endpoints. tonic builds the TLS
+        // connector eagerly when the channel is built, and
+        // with_native_roots() loads the system trust store there — so
+        // attaching it to a plaintext http:// endpoint would make the
+        // build fail with NativeCertsNotFound on a host without a CA
+        // store (e.g. a minimal image lacking ca-certificates), silently
+        // disabling all trace export. Gating on the scheme keeps
+        // plaintext working everywhere. Native roots = the system trust
+        // store (rustls-native-certs).
+        let tls = use_tls.then(|| ClientTlsConfig::new().with_native_roots());
+        let channel = export::grpc_channel(endpoint.clone(), timeout, tls).map_err(|e| {
+            // tonic's error prints only its kind; the cause is its source.
+            let reason = e
+                .source()
+                .map_or_else(|| e.to_string(), |s| format!("{e}: {s}"));
+            let endpoint = settings::redacted(&endpoint);
+            PluginError::Config(format!("OTLP gRPC exporter for {endpoint}: {reason}"))
+        })?;
+
+        // Given a channel, the exporter ignores its own endpoint,
+        // timeout and TLS settings. The timeout is still set, to the one
+        // the channel was built with, as the exporter's documentation
+        // asks.
+        // Built as the exporter builds the headers of the variables:
+        // every value of a repeated name kept, `-bin` names included.
+        let headers: http::HeaderMap = settings
+            .headers
+            .iter()
+            .filter_map(|(name, value)| Some((name.parse().ok()?, value.parse().ok()?)))
+            .collect();
+        opentelemetry_otlp::SpanExporter::builder()
+            .with_tonic()
+            .with_channel(channel)
+            .with_metadata(tonic::metadata::MetadataMap::from_headers(headers))
+            .with_timeout(timeout)
+            .with_retry_policy(RetryPolicy::disabled())
+            .build()
+            .map_err(|e| PluginError::Config(format!("OTLP gRPC exporter: {e}")))
+    }
+
     /// Build the span pipeline with its OTLP exporter.
     fn init_pipeline(&self, pipeline: &PipelineSettings) -> Result<SpanPipeline, PluginError> {
         let settings = &pipeline.export;
         let timeout = settings.timeout;
+        let within = export::retry_within(timeout);
+        let stats = self.export_stats.clone();
 
+        // RetryingExporter retries on its own terms, so the exporters' own
+        // retries are off: with both, one failed export would be retried
+        // twice over.
         let exporter = match settings.transport {
-            Transport::Http => Self::http_exporter(&settings.url, timeout, &settings.headers)?,
+            Transport::Http => RetryingExporter::new(
+                Self::http_exporter(&settings.url, timeout, &settings.headers)?,
+                stats,
+                within,
+            ),
             Transport::Grpc => {
-                let endpoint = settings.url.clone();
-                let use_tls = Self::endpoint_uses_tls(&endpoint);
-
-                // Attach TLS only for https endpoints. tonic builds the TLS
-                // connector eagerly when the channel is built, and
-                // with_native_roots() loads the system trust store there — so
-                // attaching it to a plaintext http:// endpoint would make the
-                // build fail with NativeCertsNotFound on a host without a CA
-                // store (e.g. a minimal image lacking ca-certificates), silently
-                // disabling all trace export. Gating on the scheme keeps
-                // plaintext working everywhere. Native roots = the system trust
-                // store (rustls-native-certs).
-                let tls = use_tls.then(|| ClientTlsConfig::new().with_native_roots());
-                let channel =
-                    export::grpc_channel(endpoint.clone(), timeout, tls).map_err(|e| {
-                        // tonic's error prints only its kind; the cause is its source.
-                        let reason = e
-                            .source()
-                            .map_or_else(|| e.to_string(), |s| format!("{e}: {s}"));
-                        let endpoint = settings::redacted(&endpoint);
-                        PluginError::Config(format!("OTLP gRPC exporter for {endpoint}: {reason}"))
-                    })?;
-
-                // Given a channel, the exporter ignores its own endpoint,
-                // timeout and TLS settings. The timeout is still set, to the one
-                // the channel was built with, as the exporter's documentation
-                // asks.
-                // Built as the exporter builds the headers of the variables:
-                // every value of a repeated name kept, `-bin` names included.
-                let headers: http::HeaderMap = settings
-                    .headers
-                    .iter()
-                    .filter_map(|(name, value)| Some((name.parse().ok()?, value.parse().ok()?)))
-                    .collect();
-                opentelemetry_otlp::SpanExporter::builder()
-                    .with_tonic()
-                    .with_channel(channel)
-                    .with_metadata(tonic::metadata::MetadataMap::from_headers(headers))
-                    .with_timeout(timeout)
-                    .with_retry_policy(RetryPolicy::disabled())
-                    .build()
-                    .map_err(|e| PluginError::Config(format!("OTLP gRPC exporter: {e}")))?
+                let exporter = RetryingExporter::new(Self::grpc_exporter(settings)?, stats, within);
+                let settings = settings.clone();
+                // The batch processor exports on a thread of its own, off the
+                // runtime the channel's tasks run on.
+                let runtime = tokio::runtime::Handle::current();
+                exporter.reconnecting(Box::new(move || {
+                    let _entered = runtime.enter();
+                    Self::grpc_exporter(&settings).map_err(|e| e.to_string())
+                }))
             }
         };
 
-        // RetryingExporter retries on its own terms, so the exporter's own
-        // retries are off above: with both, one failed export would be retried
-        // twice over.
-        let exporter = RetryingExporter::new(
+        Ok(SpanPipeline::batched(
             exporter,
+            pipeline.queue_size,
+            pipeline.batch_size,
             self.export_stats.clone(),
-            export::retry_within(timeout),
-        );
-
-        Ok(SpanPipeline::new(
-            BatchSpanProcessor::builder(exporter).build(),
             &pipeline.resource,
             pipeline.limits,
         ))
@@ -311,6 +334,8 @@ impl Plugin for OtelPlugin {
         let pipeline = PipelineSettings::from_env();
         let PipelineSettings {
             export,
+            queue_size,
+            batch_size: _,
             resource,
             limits,
         } = &pipeline;
@@ -339,6 +364,7 @@ impl Plugin for OtelPlugin {
         );
         ctx.expose_config("span_event_count_limit", limits.event_count);
         ctx.expose_config("event_attribute_count_limit", limits.event_attribute_count);
+        ctx.expose_config("bsp_max_queue_size", *queue_size as u64);
         self.pipeline = Some(pipeline);
 
         // Shared with the APM plugin, whose spans go through the same batch
