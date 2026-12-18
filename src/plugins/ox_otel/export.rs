@@ -113,19 +113,28 @@ impl LoggingHttpClient {
     /// Built on a thread of its own, as opentelemetry-otlp builds its default
     /// client: building reqwest's blocking client panics inside a Tokio
     /// runtime, and this is built inside one.
-    pub(super) fn new(timeout: Duration) -> Result<Self, String> {
+    ///
+    /// For an endpoint without TLS, a host with no CA certificates gets a
+    /// client that trusts none: on Linux reqwest 0.13.3 builds no client there
+    /// at all (rustls-platform-verifier 0.7.0). Only then: a collector behind
+    /// an `https://` proxy or redirect still needs the system's certificates.
+    pub(super) fn new(timeout: Duration, endpoint_uses_tls: bool) -> Result<Self, String> {
         std::thread::Builder::new()
             .name("otel-http-client-build".into())
             .spawn(move || {
-                reqwest::blocking::Client::builder()
-                    .timeout(timeout)
-                    .build()
+                let builder = || reqwest::blocking::Client::builder().timeout(timeout);
+                builder().build().or_else(|error| {
+                    if endpoint_uses_tls {
+                        return Err(error);
+                    }
+                    builder().tls_certs_only([]).build().map_err(|_| error)
+                })
             })
             .map_err(|e| format!("cannot start the thread building the HTTP client: {e}"))?
             .join()
             .map_err(|_| "the thread building the HTTP client panicked".to_string())?
             .map(|client| Self(Some(client)))
-            .map_err(|e| e.to_string())
+            .map_err(|e| error_chain(&e))
     }
 
     fn send(&self, request: Request<Bytes>) -> Result<Response<Bytes>, HttpError> {
@@ -1530,7 +1539,7 @@ mod tests {
     #[test]
     #[ignore = "needs a resolver that never answers, such as nameserver 192.0.2.1"]
     fn dropping_the_client_does_not_wait_for_a_name_lookup() {
-        let client = LoggingHttpClient::new(Duration::from_millis(500)).expect("client");
+        let client = LoggingHttpClient::new(Duration::from_millis(500), false).expect("client");
         let request = Request::post("http://otel-collector.invalid:4318/v1/traces")
             .body(Bytes::new())
             .unwrap();
@@ -1923,6 +1932,61 @@ mod tests {
             .map(drop)
         });
         assert!(built.is_ok(), "{built:?}");
+    }
+
+    /// Set in the copy of the test binary that runs with no CA certificates.
+    #[cfg(target_os = "linux")]
+    const NO_CA_CERTIFICATES_CHILD: &str = "OXPHP_TEST_OTLP_HTTP_NO_CA_CERTIFICATES_CHILD";
+
+    /// With no CA certificates on the host, spans still reach an `http://`
+    /// collector, and an `https://` endpoint fails naming the cause. When
+    /// `SSL_CERT_FILE` or `SSL_CERT_DIR` is set, rustls-native-certs 0.8.3
+    /// loads certificates from there alone, so a copy of the test binary runs
+    /// with both pointing nowhere: the tests next to this one keep theirs.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn otlp_http_exports_without_ca_certificates_to_an_http_endpoint() {
+        if std::env::var_os(NO_CA_CERTIFICATES_CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "plugins::ox_otel::export::tests::otlp_http_exports_without_ca_certificates_to_an_http_endpoint",
+                    "--nocapture",
+                ])
+                .env(NO_CA_CERTIFICATES_CHILD, "1")
+                .env("SSL_CERT_FILE", "/nonexistent")
+                .env("SSL_CERT_DIR", "/nonexistent")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{stdout}\n{stderr}");
+            // A name that matches no test passes as well.
+            assert!(stdout.contains("1 passed"), "{stdout}");
+            return;
+        }
+
+        let rt = runtime();
+        let (collector, calls, _, _) = recording_collector(&rt, Protocol::Http);
+        let _guard = rt.enter();
+        let flushed =
+            export_one(Protocol::Http, &format!("http://{collector}"), &[]).expect("pipeline");
+        assert!(flushed.is_ok(), "{flushed:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the span was not exported");
+
+        let built = OtelPlugin::http_exporter(
+            "https://127.0.0.1:4318/v1/traces",
+            Duration::from_secs(1),
+            &[],
+        )
+        .map(drop);
+        let Err(PluginError::Config(message)) = built else {
+            panic!("an https:// exporter built with no CA certificates: {built:?}");
+        };
+        assert!(
+            message.contains("No CA certificates were loaded from the system"),
+            "{message}"
+        );
     }
 
     #[test]
