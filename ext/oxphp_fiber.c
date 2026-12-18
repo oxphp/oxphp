@@ -35,6 +35,7 @@
 #include "main/php_streams.h" /* php_stream_close: the request body is a stream */
 #include "main/rfc1867.h"     /* destroy_uploaded_files_hash: $_FILES temp files */
 #include "ext/session/php_session.h" /* PS(): session state is per thread, not per request */
+#include "ext/spl/spl_directory.h" /* spl_filesystem_object: a frame a fatal abandons can be opening one */
 #include "ext/standard/basic_functions.h"
 #include "ext/standard/file.h" /* FG(): the stream error state is per thread on 8.6 */
 #include "Zend/zend_smart_str.h" /* smart_str_free: what the URL rewriter appends */
@@ -208,6 +209,13 @@ static void oxphp_destructed_snapshot_take(void) {
     }
     oxphp_destructed_snapshot.alive = alive;
     oxphp_destructed_snapshot.top = top;
+}
+
+/* Whether it is the fatal that flagged the object, and not its own destruction. */
+static bool oxphp_destructed_by_the_fatal(const zend_object *object) {
+    const uint32_t h = object->handle;
+    return oxphp_destructed_snapshot.alive != NULL && h < oxphp_destructed_snapshot.top &&
+           (oxphp_destructed_snapshot.alive[h / 8] & (1u << (h % 8)));
 }
 
 static void oxphp_destructed_snapshot_forget(void) {
@@ -409,21 +417,19 @@ static bool oxphp_late_oom_reported(void) {
  * selects. Both give back the symbol table, the compiled variables, the extra
  * named params and This, which the close does before it looks at the flag. Only
  * the long path goes on to the frame's extra arguments, the walk of the calls it
- * had half pushed, and the frame itself; under the flag the close returns before
- * all three, which is why the walk below does that part for a frame it finds
- * (and says so where it does it).
+ * had half pushed, and the frame itself.
  *
- * So a generator whose last reference goes during that walk needs nothing from
- * here: the flag is still up at that point, and the close stops short of the
- * calls. The one this is about is the kind that outlives the walk — held by a
- * static, a registry, an object the request did not own, or by nothing but the
- * object store at worker exit — and is therefore let go of only once the flag
- * has come down, since a worker has to lower it to serve anything else. That is
- * the long path, and the long path walks the calls the generator had half pushed
- * when the fatal came. Those were pushed on the fiber's VM stack, which the
- * cleanup right after this observer frees — and a generator made long before the
- * fiber ends up there too, because resuming one inside a fiber lays its frozen
- * calls back down on that fiber's stack.
+ * So a generator whose last reference goes during the release below needs nothing
+ * from here: the flag is still up at that point, the close stops short of the
+ * calls, and oxphp_release_waiting_generator() leaves one marked as running alone.
+ * The one this is about is the kind that outlives the walk — held by a static, a
+ * registry, an object the request did not own, or by nothing but the object store at
+ * worker exit — and is therefore let go of only once the flag has come down, since a
+ * worker has to lower it to serve anything else. That is the long path, and the long
+ * path walks the calls the generator had half pushed when the fatal came. Those were
+ * pushed on the fiber's VM stack, which the cleanup right after this observer frees —
+ * and a generator made long before the fiber ends up there too, because resuming one
+ * inside a fiber lays its frozen calls back down on that fiber's stack.
  *
  * The link to them is the only thing the generator holds that points there, and
  * letting go of it is the whole of what has to happen: the engine's walk of
@@ -892,6 +898,9 @@ static void oxphp_exec_timer_minit(void);
 static void oxphp_call_cells_minit(void);
 static void oxphp_error_handler_call_observer(int type, zend_string *file, uint32_t line,
                                               zend_string *message);
+static zend_result oxphp_fiber_post_startup(void);
+static void oxphp_generator_handlers_minit(void);
+static zend_result (*oxphp_fiber_next_post_startup_cb)(void) = NULL;
 
 void oxphp_fiber_minit(void) {
     if (!oxphp_next_error_cb) {
@@ -918,6 +927,8 @@ void oxphp_fiber_minit(void) {
         oxphp_call_cells_minit();
         /* Its own list too, walked only as an error is raised. */
         zend_observer_error_register(oxphp_error_handler_call_observer);
+        oxphp_fiber_next_post_startup_cb = zend_post_startup_cb;
+        zend_post_startup_cb = oxphp_fiber_post_startup;
     }
 
     if (!oxphp_next_compile_file) {
@@ -931,6 +942,7 @@ void oxphp_fiber_minit(void) {
     }
 
     oxphp_exec_timer_minit();
+    oxphp_generator_handlers_minit();
 
     memset(&oxphp_fiber_loop_fn, 0, sizeof(oxphp_fiber_loop_fn));
     oxphp_fiber_loop_fn.type = ZEND_INTERNAL_FUNCTION;
@@ -972,6 +984,8 @@ typedef struct {
     unsigned unserialize_level;
     zend_fcall_info user_compare_fci;
     zend_fcall_info_cache user_compare_fci_cache;
+    const char *user_stream_opening;
+    bool in_user_include;
 } oxphp_call_cells;
 
 /* Where a point the worker can return to found them, with how many class names
@@ -993,6 +1007,8 @@ static inline void oxphp_call_cells_copy_out(oxphp_call_cells *cells) {
     cells->unserialize_level = BG(unserialize).level;
     cells->user_compare_fci = BG(user_compare_fci);
     cells->user_compare_fci_cache = BG(user_compare_fci_cache);
+    cells->user_stream_opening = FG(user_stream_current_filename);
+    cells->in_user_include = PG(in_user_include);
 }
 
 static inline void oxphp_call_cells_copy_in(const oxphp_call_cells *cells) {
@@ -1003,6 +1019,8 @@ static inline void oxphp_call_cells_copy_in(const oxphp_call_cells *cells) {
     BG(unserialize).level = cells->unserialize_level;
     BG(user_compare_fci) = cells->user_compare_fci;
     BG(user_compare_fci_cache) = cells->user_compare_fci_cache;
+    FG(user_stream_current_filename) = cells->user_stream_opening;
+    PG(in_user_include) = cells->in_user_include;
 }
 
 /* The engine's table of the class names whose autoloaders are running. PHP 8.6
@@ -1463,6 +1481,18 @@ static void oxphp_switch_blocks_return_to(uint32_t depth) {
     }
 }
 
+/* Give up what was pushed on the VM stack since it stood at these three, and the
+ * pages opened for it: the engine links them newest first. */
+static void oxphp_vm_stack_return_to(zend_vm_stack stack, zval *top, zval *end) {
+    while (EG(vm_stack) != stack) {
+        zend_vm_stack prev = EG(vm_stack)->prev;
+        efree(EG(vm_stack));
+        EG(vm_stack) = prev;
+    }
+    EG(vm_stack_top) = top;
+    EG(vm_stack_end) = end;
+}
+
 static inline void oxphp_vm_stack_save(oxphp_vm_stack_mark *mark) {
     mark->stack = EG(vm_stack);
     mark->top = EG(vm_stack_top);
@@ -1490,29 +1520,6 @@ static void oxphp_recovery_put_back(const oxphp_vm_stack_mark *mark) {
     oxphp_error_handler_mask_put_back();
 #endif
     oxphp_switch_blocks_return_to(mark->switch_blocks);
-}
-
-/* Give back the one reference a frame holds on whatever it is running: the
- * object a method was called on, or the closure a call went through. Written as
- * the engine writes it, an either/or rather than two tests, because a frame is
- * only ever handed one of the two — `$obj->m()` takes a reference to the object,
- * `$fn()` takes one to the closure, and each is given back by the frame that
- * took it (`zend_vm_def.h`, zend_leave_helper).
- *
- * The closure half is what keeps a closure alive past the request that declared
- * it: the reference exists so that a closure can destroy itself mid-call, and a
- * frame a fatal abandons never reaches the point where it is given back. A
- * closure declared inside a request is a new object every time, so this is the
- * closure and everything it closed over, per fatal, for the life of the worker.
- *
- * Callers must free anything read through `ex->func` first: releasing a closure
- * can free the op_array that pointer refers to. */
-static inline void oxphp_release_frame_owner(zend_execute_data *ex, uint32_t info) {
-    if (info & ZEND_CALL_RELEASE_THIS) {
-        OBJ_RELEASE(Z_OBJ(ex->This));
-    } else if (info & ZEND_CALL_CLOSURE) {
-        OBJ_RELEASE(ZEND_CLOSURE_OBJECT(ex->func));
-    }
 }
 
 /* Raised when a bailout went through an internal function's frame, and read
@@ -1543,306 +1550,677 @@ uint64_t oxphp_fiber_pool_heap_bytes(void) {
          * (ZEND_FIBER_VM_STACK_SIZE + sizeof(oxphp_request_fiber) + sizeof(zend_fiber));
 }
 
-/* Release what the frames the bailout abandoned were holding. Runs before the
- * rewind below, which frees the pages those frames stand on.
+/* ── The frames a bailout abandoned ────────────────────────────────────────────
  *
- * Everything a request leaves behind this way is held for the life of the
- * worker, because a fiber outlives the request that fataled on it and the
- * memory a request runs on is only ever reclaimed when the worker exits:
+ * Nothing but the worker gives back what they held: a fiber outlives the request
+ * that fataled on it, and the memory a request runs on is reclaimed only when the
+ * worker exits. Done before the rewind, which frees the pages they stand on.
  *
- *   - the script runs on a copy of its own op_array, with the run time cache
- *     allocated alongside it. Both are freed when an include returns, so
- *     without this a fatal keeps a copy per request — kilobytes for a script of
- *     a few hundred statements, since the cache carries a slot per call site.
- *   - entering the script hangs a symbol table off the frame that included it
- *     and moves that frame's variables into the script's own slots. Both halves
- *     are undone here, in the order the engine undoes them: the script gives the
- *     variables back to the table, the table gives them back to the frame that
- *     owns it, and that frame is then the one release they get.
- *   - the variables of the functions the fatal was inside, which are the whole
- *     cost when a request fatals holding something large.
- *   - what those frames held in flight rather than in a variable, and the calls
- *     they had begun — see oxphp_release_frame_temporaries().
- *   - the arguments of the internal calls it was inside, and the objects those
- *     were called on, which a PHP-level frame does not account for: the fatal
- *     is usually raised from inside one of them. And the result such a call was
- *     building — see oxphp_release_internal_result().
- *   - the closures any of those frames were running, which are a fresh object
- *     per request whenever a script declares one — see the helper above.
- *
- * A generator that was running is in this chain too, and is the one thing in it
- * that must be handled rather than released — see below. */
+ * Giving a value back can run its destructor, and one that throws, fatals or calls
+ * exit() bails out of the release. The release then goes on where it stopped
+ * (oxphp_frame_walk), so everything below takes a value out of the frame before it
+ * lets go of it. What was inside that one value, an array say, and not reached yet
+ * is lost with the bailout. */
 
-/* Hand a nested code frame's symbol table to the frame below that shares it, the
- * way zend_leave_helper does when it leaves such a frame (php-src/Zend/zend_vm_def.h,
- * generated into zend_vm_execute.h): an include runs on the table of the frame that included
- * it, and entering one points the table's entries at this frame's CV slots while
- * the including frame keeps copies of the values it has stopped owning. Detaching
- * alone gives the values to the table; the release then gives up both the table's
- * copy and the including frame's, one too many for every name they share. Pairing
- * the detach with a reattach to the frame below turns its copies back into the one
- * owner and the table's entries back into references to them.
- *
- * Which frame that is need not be the one just below: a script with no variables
- * of its own is never handed the table (the engine skips the attach), so the
- * reattach carries past it, marked on that frame for its own exit to pass on —
- * honoured here so a chain of such scripts ends where the variables came from.
+/* Where the symbol table of nested code goes once that code has left it: to the
+ * frame that shares it. One with no variables of its own is never handed the table
+ * (the engine skips the attach), so it is marked to pass it on at its own exit.
  * Only to a frame the table is actually shared with: a chain a bailout abandoned
- * is not one this code built, so the share is checked rather than assumed.
- *
- * `already_detached` is set for a frame the engine had already detached before a
- * bailout interrupted its leave: its CV slots are all IS_UNDEF, and detaching a
- * second time would zend_hash_del live entries out of the shared table. The
- * reattach-down is still owed in that case — the engine bails out between the
- * detach and the reattach — so it is the one half done here. */
-static void oxphp_hand_symbol_table_down(zend_execute_data *ex, zend_execute_data *prev,
-                                         bool already_detached) {
-    uint32_t info = ZEND_CALL_INFO(ex);
-    zend_array *symbol_table = ex->symbol_table;
-    bool hand_table_down = (info & ZEND_CALL_NEEDS_REATTACH) != 0;
-    if (ex->func->op_array.last_var > 0) {
-        if (!already_detached) {
-            zend_detach_symbol_table(ex);
-        }
-        hand_table_down = true;
+ * is not one this code built. */
+static void oxphp_reattach_symbol_table(zend_execute_data *owner, const zend_array *symbol_table) {
+    if (owner == NULL || owner->func == NULL || !ZEND_USER_CODE(owner->func->type) ||
+        !(ZEND_CALL_INFO(owner) & ZEND_CALL_HAS_SYMBOL_TABLE) || owner->symbol_table != symbol_table) {
+        return;
     }
-    if (hand_table_down && prev != NULL && prev->func != NULL && ZEND_USER_CODE(prev->func->type) &&
-        (ZEND_CALL_INFO(prev) & ZEND_CALL_HAS_SYMBOL_TABLE) && prev->symbol_table == symbol_table) {
-        if (prev->func->op_array.last_var > 0) {
-            zend_attach_symbol_table(prev);
-        } else {
-            ZEND_ADD_CALL_FLAG(prev, ZEND_CALL_NEEDS_REATTACH);
+    if (owner->func->op_array.last_var > 0) {
+        zend_attach_symbol_table(owner);
+    } else {
+        ZEND_ADD_CALL_FLAG(owner, ZEND_CALL_NEEDS_REATTACH);
+    }
+}
+
+/* Hand an include's symbol table to the frame that included it, the way
+ * zend_leave_helper does: an include runs on that frame's table, and entering it
+ * points the table's entries at its own CV slots while the including frame keeps
+ * copies of the values it has stopped owning. Detaching alone gives the values to
+ * the table; the release then gives up both the table's copy and the including
+ * frame's, one too many for every name they share.
+ *
+ * `already_detached`: the engine had detached the frame before a bailout stopped it
+ * from leaving. Its CV slots are all IS_UNDEF, and detaching it again would delete
+ * live entries from the shared table; only the second half is owed.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_vm_def.h zend_leave_helper */
+static void oxphp_hand_symbol_table_down(zend_execute_data *ex, bool already_detached) {
+    const bool has_vars = ex->func->op_array.last_var > 0;
+    if (has_vars && !already_detached) {
+        zend_detach_symbol_table(ex);
+    }
+    if (has_vars || (ZEND_CALL_INFO(ex) & ZEND_CALL_NEEDS_REATTACH)) {
+        oxphp_reattach_symbol_table(ex->prev_execute_data, ex->symbol_table);
+    }
+}
+
+/* zend_destroy_static_vars(), with the table off its slot before anything in it is
+ * destroyed. Under OPcache the slot is one per thread and file, and a worker keeps
+ * it: a destructor that bails out halfway would leave it naming a table in pieces,
+ * which the next include of the file reads and destroys again. */
+static void oxphp_destroy_static_vars(zend_op_array *op_array) {
+    if (ZEND_MAP_PTR(op_array->static_variables_ptr)) {
+        HashTable *table = ZEND_MAP_PTR_GET(op_array->static_variables_ptr);
+        if (table != NULL) {
+            ZEND_MAP_PTR_SET(op_array->static_variables_ptr, NULL);
+            zend_array_destroy(table);
         }
     }
 }
 
-/* How many calls a frame's opcodes have begun and not made at op_num, paired as
- * cleanup_unfinished_calls() pairs them. A begin the fatal came out of has not
- * linked its call. */
-static uint32_t oxphp_calls_open_at(const zend_op_array *op_array, uint32_t op_num) {
-    uint32_t open = 0;
-    uint32_t level = 0;
-    for (uint32_t n = op_num + 1; n-- > 0;) {
-        switch (op_array->opcodes[n].opcode) {
+/* Whether `opcode`, of the frame below, ran `ex` by calling zend_execute_ex(), as
+ * the engine does once an extension has replaced that function. It then flags the
+ * frame ZEND_CALL_TOP, like code run from C, whose result goes to a C local rather
+ * than to the slot of that opcode.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_vm_def.h ZEND_INCLUDE_OR_EVAL,
+ *       ZEND_DO_FCALL, ZEND_CALL_TRAMPOLINE; Zend/zend_compile.c zend_get_call_op() */
+static bool oxphp_frame_run_by(const zend_execute_data *ex, uint8_t opcode) {
+    const zend_execute_data *prev = ex->prev_execute_data;
+    if (!(ZEND_CALL_INFO(ex) & ZEND_CALL_TOP) ||
+        prev == NULL || prev->func == NULL || !ZEND_USER_CODE(prev->func->type)) {
+        return false;
+    }
+    const zend_op_array *op_array = &prev->func->op_array;
+    const zend_op *opline = prev->opline;
+    if (opline < op_array->opcodes || opline >= op_array->opcodes + op_array->last ||
+        opline->opcode != opcode) {
+        return false;
+    }
+    return ex->return_value ==
+           (opline->result_type == IS_UNUSED ? NULL : ZEND_CALL_VAR(prev, opline->result.var));
+}
+
+static bool oxphp_frame_is_called_include(const zend_execute_data *ex) {
+    return (ZEND_CALL_INFO(ex) & ZEND_CALL_CODE) && oxphp_frame_run_by(ex, ZEND_INCLUDE_OR_EVAL);
+}
+
+static bool oxphp_frame_called_from_c(const zend_execute_data *ex) {
+    return (ZEND_CALL_INFO(ex) & ZEND_CALL_TOP) &&
+           (zend_execute_ex == execute_ex || !oxphp_frame_run_by(ex, ZEND_DO_FCALL));
+}
+
+/* Around the zend_execute_ex() an extension put in the engine's place. The engine
+ * destroys the static variables of an include run that way itself, after the call
+ * has returned and its frame is gone: a fatal in a destructor there leaves the slot
+ * as oxphp_destroy_static_vars() says, and no frame for the recovery to find it by.
+ * Destroyed here, they are off the slot before the engine looks.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_vm_def.h ZEND_INCLUDE_OR_EVAL */
+static void (*oxphp_next_execute_ex)(zend_execute_data *) = NULL;
+
+static void oxphp_execute_ex(zend_execute_data *ex) {
+    zend_op_array *op_array = oxphp_frame_is_called_include(ex) ? &ex->func->op_array : NULL;
+    oxphp_next_execute_ex(ex);
+    if (op_array != NULL) {
+        oxphp_destroy_static_vars(op_array);
+    }
+}
+
+/* PHP calls zend_post_startup_cb once per process, after every extension has started
+ * and before any PHP thread exists. Only around a replacement: with the engine's own
+ * function replaced, PHP calls leave the VM and the JIT turns itself off. */
+static zend_result oxphp_fiber_post_startup(void) {
+    if (oxphp_fiber_next_post_startup_cb != NULL && oxphp_fiber_next_post_startup_cb() != SUCCESS) {
+        return FAILURE;
+    }
+    if (zend_execute_ex != execute_ex) {
+        oxphp_next_execute_ex = zend_execute_ex;
+        zend_execute_ex = oxphp_execute_ex;
+    }
+    return SUCCESS;
+}
+
+typedef enum {
+    OXPHP_FRAME_UNREAD = 0,
+    OXPHP_FRAME_NOTHING,  /* owns nothing, or another frame answers for it */
+    OXPHP_FRAME_CALL,     /* a call not entered yet */
+    OXPHP_FRAME_INTERNAL, /* also a __call() trampoline: arguments and no variables */
+    OXPHP_FRAME_SCRIPT,   /* code run from C */
+    OXPHP_FRAME_INCLUDE,
+    OXPHP_FRAME_FUNCTION,
+} oxphp_frame_kind;
+
+/* Where the release is. Read after a bailout, so always through a volatile. */
+typedef struct {
+    zend_execute_data *ex;
+    oxphp_frame_kind kind;
+    bool opened;     /* what the frame held in flight has been counted */
+    bool left;       /* the engine was giving that up itself, for an exception */
+    bool moved;      /* an include's symbol table handed on, a generator's calls put back */
+    uint32_t range;  /* the next of the function's live ranges to release */
+    uint32_t tries;  /* how many of its try elements are still to be looked at */
+    /* The frame released before this one, and whether C called it as the user's error
+     * handler: the opcode this frame stands on had then raised an error. Or as a
+     * destructor: one that passes a single argument had then thrown, since it runs
+     * none otherwise. */
+    const zend_execute_data *above;
+    bool warned;
+    bool destroyed;
+} oxphp_frame_walk;
+
+static void oxphp_release_values(zval *value, uint32_t count) {
+    for (; count > 0; count--, value++) {
+        zval held;
+        ZVAL_COPY_VALUE(&held, value);
+        ZVAL_UNDEF(value);
+        zval_ptr_dtor(&held);
+    }
+}
+
+static void oxphp_release_args(zend_execute_data *call) {
+    oxphp_release_values(ZEND_CALL_ARG(call, 1), ZEND_CALL_NUM_ARGS(call));
+}
+
+static void oxphp_release_named_args(zend_execute_data *call) {
+    if (ZEND_CALL_INFO(call) & ZEND_CALL_HAS_EXTRA_NAMED_PARAMS) {
+        ZEND_DEL_CALL_FLAG(call, ZEND_CALL_HAS_EXTRA_NAMED_PARAMS);
+        zend_free_extra_named_params(call->extra_named_params);
+    }
+}
+
+/* A trampoline owns the name the method was called by until the call is made.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_vm_def.h ZEND_CALL_TRAMPOLINE;
+ *       Zend/zend_closures.c Closure::__invoke() */
+static void oxphp_free_trampoline(zend_function *func) {
+    zend_string_release_ex(func->common.function_name, 0);
+    zend_free_trampoline(func);
+}
+
+static int oxphp_symbol_out(zval *value) {
+    (void) value;
+    return ZEND_HASH_APPLY_REMOVE;
+}
+
+/* Emptied entry by entry first: zend_symtable_clean() frees the values in place,
+ * and a script the worker's closure includes has all its variables in here. Never
+ * the globals, which outlive every request the worker serves. */
+static void oxphp_release_symbol_table(zend_execute_data *ex) {
+    if ((ZEND_CALL_INFO(ex) & ZEND_CALL_HAS_SYMBOL_TABLE) && ex->symbol_table != &EG(symbol_table)) {
+        zend_hash_apply(ex->symbol_table, oxphp_symbol_out);
+        ZEND_DEL_CALL_FLAG(ex, ZEND_CALL_HAS_SYMBOL_TABLE);
+        zend_clean_and_cache_symbol_table(ex->symbol_table);
+    }
+}
+
+/* ── The calls a frame had begun and not made ── */
+
+/* SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_execute.c cleanup_unfinished_calls() */
+static bool oxphp_op_begins_call(const zend_op *opline) {
+    switch (opline->opcode) {
+        case ZEND_INIT_FCALL:
+        case ZEND_INIT_FCALL_BY_NAME:
+        case ZEND_INIT_NS_FCALL_BY_NAME:
+        case ZEND_INIT_DYNAMIC_CALL:
+        case ZEND_INIT_USER_CALL:
+        case ZEND_INIT_METHOD_CALL:
+        case ZEND_INIT_STATIC_METHOD_CALL:
+        case ZEND_INIT_PARENT_PROPERTY_HOOK_CALL:
+        case ZEND_NEW:
+            return true;
+    }
+    return false;
+}
+
+typedef struct {
+    const zend_op *begin;
+    const zend_op *sent; /* the last opcode to pass it an argument, if any has */
+    bool resized;        /* its frame may be larger than `begin` made it */
+} oxphp_open_call;
+
+/* The innermost call open at `opline`, read backwards from it.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_execute.c cleanup_unfinished_calls() */
+static bool oxphp_open_call_at(const zend_op_array *op_array, const zend_op *opline,
+                               oxphp_open_call *open) {
+    uint32_t made = 0;
+    open->sent = NULL;
+    open->resized = false;
+    for (; opline >= op_array->opcodes; opline--) {
+        if (oxphp_op_begins_call(opline)) {
+            if (made == 0) {
+                open->begin = opline;
+                return true;
+            }
+            made--;
+            continue;
+        }
+        switch (opline->opcode) {
+#if PHP_VERSION_ID >= 80600
+            case ZEND_CALLABLE_CONVERT_PARTIAL:
+#endif
             case ZEND_DO_FCALL:
             case ZEND_DO_ICALL:
             case ZEND_DO_UCALL:
             case ZEND_DO_FCALL_BY_NAME:
             case ZEND_CALLABLE_CONVERT:
-                level++;
+                made++;
                 break;
-            case ZEND_INIT_FCALL:
-            case ZEND_INIT_FCALL_BY_NAME:
-            case ZEND_INIT_NS_FCALL_BY_NAME:
-            case ZEND_INIT_DYNAMIC_CALL:
-            case ZEND_INIT_USER_CALL:
-            case ZEND_INIT_METHOD_CALL:
-            case ZEND_INIT_STATIC_METHOD_CALL:
-            case ZEND_INIT_PARENT_PROPERTY_HOOK_CALL:
-            case ZEND_NEW:
-                if (n == op_num) {
-                    break;
-                }
-                if (level == 0) {
-                    open++;
-                } else {
-                    level--;
+            case ZEND_SEND_VAL:
+            case ZEND_SEND_VAL_EX:
+            case ZEND_SEND_VAR:
+            case ZEND_SEND_VAR_EX:
+            case ZEND_SEND_FUNC_ARG:
+            case ZEND_SEND_REF:
+            case ZEND_SEND_VAR_NO_REF:
+            case ZEND_SEND_VAR_NO_REF_EX:
+            case ZEND_SEND_USER:
+            case ZEND_SEND_ARRAY:
+            case ZEND_SEND_UNPACK:
+            case ZEND_CHECK_UNDEF_ARGS:
+                if (made == 0) {
+                    if (open->sent == NULL) {
+                        open->sent = opline;
+                    }
+                    open->resized |= opline->op2_type == IS_CONST || opline->opcode == ZEND_SEND_ARRAY ||
+                                     opline->opcode == ZEND_SEND_UNPACK;
                 }
                 break;
         }
     }
-    return open;
+    return false;
 }
 
-/* The calls a frame had begun and not made yet: the arguments already passed to
- * each, the object it was to run on, its closure or its trampoline. A copy of
- * what the engine releases when an exception leaves the frame from the same
- * opcode, without the step that frees each call's frame: that one gives back the
- * VM stack page a call opened, asserting it is the top page, which for a frame
- * below the innermost one it is not. The rewind gives the pages back instead.
- * SYNC: php-src 8.4.27 / 8.5.12 Zend/zend_execute.c cleanup_unfinished_calls() */
-static void oxphp_release_unfinished_calls(zend_execute_data *execute_data, uint32_t op_num) {
-    zend_execute_data *call = EX(call);
-    if (call == NULL) {
-        return;
+/* How many arguments of an open call are stored. The engine raises an exception
+ * from the opcode that passes one only after storing it, and a fatal comes from the
+ * middle: an undefined variable is warned about before its null is written, and the
+ * slot holds whatever the stack held there. So the argument of the opcode the fatal
+ * came from is left out, unless something says it is stored:
+ *
+ *   - "Only variables should be passed by reference" is raised after the store, and
+ *     `warned` tells it from a time limit or a cancellation noticed on a jump to that
+ *     opcode, which has not run then;
+ *   - an opcode that passes many counts each as it stores it, and runs a destructor
+ *     only between two or after the last;
+ *   - a named argument that fills a gap, or that a variadic collects, leaves the
+ *     last slot to one stored before it. Which slot is its own is in the opcode's
+ *     cache; a function that is not cached keeps the last one out.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_vm_def.h ZEND_SEND_VAR_NO_REF,
+ *       ZEND_SEND_VAR_NO_REF_EX; Zend/zend_execute.c zend_handle_named_arg() */
+static uint32_t oxphp_args_stored(const zend_execute_data *execute_data, const zend_execute_data *call,
+                                  const zend_op *sent, const zend_op *bailed, bool warned, bool destroyed) {
+    if (sent == NULL) {
+        return 0;
     }
-
-    /* Only a chain that links exactly the calls the opcodes have open, since the
-     * release sets each call's argument count from the opcodes. The tracing JIT
-     * links a call it begins only once an opcode after the begin needs the link,
-     * and it judges that passing an argument never does, nor anything the begin
-     * opcode itself cannot throw from; yet an undefined variable passed is
-     * warned about. A fatal from that warning finds the frame naming the call
-     * outside, and the inner call's count would release the outer call's slots.
-     * Both keep what they hold instead. A call evaluating defaults links back to
-     * this frame, out of sight of the calls outside it, and is released alone.
-     * SYNC: php-src 8.4.27 / 8.5.12 ext/opcache/jit/zend_jit.c
-     *       zend_jit_needs_call_chain(); zend_jit_ir.c zend_jit_send_var() */
-    uint32_t linked = 0;
-    bool borrowed = false;
-    for (const zend_execute_data *c = call; c != NULL; c = c->prev_execute_data) {
-        linked++;
-        if (c->prev_execute_data == execute_data) {
-            borrowed = true;
-            break;
+    uint32_t num_args = ZEND_CALL_NUM_ARGS(call);
+    if (sent->opcode == ZEND_CHECK_UNDEF_ARGS) {
+        return num_args;
+    }
+    const bool one = sent->opcode != ZEND_SEND_ARRAY && sent->opcode != ZEND_SEND_UNPACK;
+    const bool named = one && sent->op2_type == IS_CONST;
+    if (one && !named) {
+        num_args = sent->op2.num;
+    }
+    if (sent != bailed || num_args == 0 || (destroyed && !one) ||
+        (warned && (sent->opcode == ZEND_SEND_VAR_NO_REF || sent->opcode == ZEND_SEND_VAR_NO_REF_EX))) {
+        return num_args;
+    }
+    if (named) {
+        void **cache = CACHE_ADDR(sent->result.num);
+        const uintptr_t slot = (uintptr_t) cache[1];
+        if (cache[0] == (void *) ((uintptr_t) call->func->common.arg_info | 1) &&
+            (slot == call->func->common.num_args || slot + 1 != num_args)) {
+            return num_args;
         }
     }
-    if (!borrowed && linked != oxphp_calls_open_at(&EX(func)->op_array, op_num)) {
-        EX(call) = NULL;
-        return;
-    }
+    return num_args - 1;
+}
 
-    const zend_op *const bailed = EX(func)->op_array.opcodes + op_num;
-    const zend_op *opline = bailed;
-    int level;
-    int do_exit;
-
-    if (opline->opcode == ZEND_INIT_FCALL || opline->opcode == ZEND_INIT_FCALL_BY_NAME ||
-        opline->opcode == ZEND_INIT_NS_FCALL_BY_NAME || opline->opcode == ZEND_INIT_DYNAMIC_CALL ||
-        opline->opcode == ZEND_INIT_USER_CALL || opline->opcode == ZEND_INIT_METHOD_CALL ||
-        opline->opcode == ZEND_INIT_STATIC_METHOD_CALL ||
-        opline->opcode == ZEND_INIT_PARENT_PROPERTY_HOOK_CALL || opline->opcode == ZEND_NEW) {
-        ZEND_ASSERT(op_num);
-        opline--;
-    }
-
-    do {
-        /* How many arguments this call has been passed so far. */
-        level = 0;
-        do_exit = 0;
-        do {
-            switch (opline->opcode) {
-                case ZEND_DO_FCALL:
-                case ZEND_DO_ICALL:
-                case ZEND_DO_UCALL:
-                case ZEND_DO_FCALL_BY_NAME:
-                case ZEND_CALLABLE_CONVERT:
-                    level++;
-                    break;
-                case ZEND_INIT_FCALL:
-                case ZEND_INIT_FCALL_BY_NAME:
-                case ZEND_INIT_NS_FCALL_BY_NAME:
-                case ZEND_INIT_DYNAMIC_CALL:
-                case ZEND_INIT_USER_CALL:
-                case ZEND_INIT_METHOD_CALL:
-                case ZEND_INIT_STATIC_METHOD_CALL:
-                case ZEND_INIT_PARENT_PROPERTY_HOOK_CALL:
-                case ZEND_NEW:
-                    if (level == 0) {
-                        ZEND_CALL_NUM_ARGS(call) = 0;
-                        do_exit = 1;
-                    }
-                    level--;
-                    break;
-                case ZEND_SEND_VAL:
-                case ZEND_SEND_VAL_EX:
-                case ZEND_SEND_VAR:
-                case ZEND_SEND_VAR_EX:
-                case ZEND_SEND_FUNC_ARG:
-                case ZEND_SEND_REF:
-                case ZEND_SEND_VAR_NO_REF:
-                case ZEND_SEND_VAR_NO_REF_EX:
-                case ZEND_SEND_USER:
-                    if (level == 0) {
-                        /* A named argument has kept the count up to date. */
-                        if (opline->op2_type != IS_CONST) {
-                            ZEND_CALL_NUM_ARGS(call) = opline->op2.num;
-                        }
-                        /* The send the fatal came out of may not have stored its
-                         * argument: an undefined variable is warned about before
-                         * its null is written, and the warning can bail. The slot
-                         * then holds whatever the stack held there, so it is left
-                         * out — the last one, also where a named argument puts a
-                         * slot it adds. Unlike an exception, which the handler
-                         * raises only after the store. */
-                        if (opline == bailed && ZEND_CALL_NUM_ARGS(call) > 0) {
-                            ZEND_CALL_NUM_ARGS(call)--;
-                        }
-                        do_exit = 1;
-                    }
-                    break;
-                case ZEND_SEND_ARRAY:
-                case ZEND_SEND_UNPACK:
-                    if (level == 0) {
-                        /* A named argument unpacked here is counted before it
-                         * is stored, and the warning about passing it by
-                         * reference comes between: the same last slot. A fatal
-                         * from anywhere else in the unpacking leaves the last
-                         * argument stored allocated instead. */
-                        if (opline == bailed && ZEND_CALL_NUM_ARGS(call) > 0) {
-                            ZEND_CALL_NUM_ARGS(call)--;
-                        }
-                        do_exit = 1;
-                    }
-                    break;
-                case ZEND_CHECK_UNDEF_ARGS:
-                    if (level == 0) {
-                        do_exit = 1;
-                    }
-                    break;
-            }
-            if (!do_exit) {
-                opline--;
-            }
-        } while (!do_exit);
-        if (call->prev_execute_data) {
-            /* Skip this call's own opcodes on the way to the next one out. */
-            level = 0;
-            do_exit = 0;
-            do {
-                switch (opline->opcode) {
-                    case ZEND_DO_FCALL:
-                    case ZEND_DO_ICALL:
-                    case ZEND_DO_UCALL:
-                    case ZEND_DO_FCALL_BY_NAME:
-                    case ZEND_CALLABLE_CONVERT:
-                        level++;
-                        break;
-                    case ZEND_INIT_FCALL:
-                    case ZEND_INIT_FCALL_BY_NAME:
-                    case ZEND_INIT_NS_FCALL_BY_NAME:
-                    case ZEND_INIT_DYNAMIC_CALL:
-                    case ZEND_INIT_USER_CALL:
-                    case ZEND_INIT_METHOD_CALL:
-                    case ZEND_INIT_STATIC_METHOD_CALL:
-                    case ZEND_INIT_PARENT_PROPERTY_HOOK_CALL:
-                    case ZEND_NEW:
-                        if (level == 0) {
-                            do_exit = 1;
-                        }
-                        level--;
-                        break;
-                }
-                opline--;
-            } while (!do_exit);
+/* The function the opcode that began a call last found, where it keeps one.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_vm_def.h ZEND_INIT_FCALL,
+ *       ZEND_INIT_METHOD_CALL, ZEND_INIT_STATIC_METHOD_CALL, ZEND_NEW */
+static zend_function *oxphp_function_begun(const zend_execute_data *execute_data, const zend_op *begin) {
+    switch (begin->opcode) {
+        case ZEND_INIT_FCALL:
+        case ZEND_INIT_FCALL_BY_NAME:
+        case ZEND_INIT_NS_FCALL_BY_NAME:
+            return CACHED_PTR(begin->result.num);
+        case ZEND_INIT_METHOD_CALL:
+        case ZEND_INIT_STATIC_METHOD_CALL:
+            return begin->op2_type == IS_CONST ? CACHED_PTR(begin->result.num + sizeof(void *)) : NULL;
+        case ZEND_NEW: {
+            zend_class_entry *ce = begin->op1_type == IS_CONST ? CACHED_PTR(begin->op2.num) : NULL;
+            return ce != NULL ? ce->constructor : NULL;
         }
+    }
+    return NULL;
+}
 
-        zend_vm_stack_free_args(call);
+static bool oxphp_on_vm_stack(const char *start, size_t size) {
+    for (zend_vm_stack page = EG(vm_stack); page != NULL; page = page->prev) {
+        if (start >= (const char *) ZEND_VM_STACK_ELEMENTS(page) && start + size <= (const char *) page->end) {
+            return true;
+        }
+    }
+    return false;
+}
 
+/* The frame of the innermost call open at `opline`, by where it has to stand: the
+ * outermost open call right after the frame that makes it, each other right after
+ * the one outside it. For a call that EX(call) does not lead to; `linked` is false
+ * where the call itself may not name the one outside it. `end` is where that frame
+ * ends, or the calling frame's own end with no call open. NULL for both where this
+ * cannot be told for certain: an argument that resized a frame, a function the
+ * opcode does not cache, a frame that opened a page of the VM stack, a generator,
+ * which is not on that stack. */
+static zend_execute_data *oxphp_open_call_frame(zend_execute_data *execute_data, const zend_op *opline,
+                                                bool linked, const char **end) {
+    oxphp_open_call open;
+    if (!oxphp_open_call_at(&EX(func)->op_array, opline, &open)) {
+        *end = (ZEND_CALL_INFO(execute_data) & ZEND_CALL_GENERATOR)
+                   ? NULL
+                   : (const char *) execute_data +
+                         zend_vm_calc_used_stack(ZEND_CALL_NUM_ARGS(execute_data), EX(func));
+        return NULL;
+    }
+    const zend_execute_data *outer = oxphp_open_call_frame(execute_data, open.begin - 1, true, end);
+    zend_execute_data *call = (zend_execute_data *) *end;
+    zend_function *func = open.resized ? NULL : oxphp_function_begun(execute_data, open.begin);
+    *end = NULL;
+    if (call == NULL || func == NULL) {
+        return NULL;
+    }
+    const size_t size = zend_vm_calc_used_stack(open.begin->extended_value, func);
+    if (!oxphp_on_vm_stack((const char *) call, size) || call->func != func ||
+        (linked && call->prev_execute_data != outer)) {
+        return NULL;
+    }
+    *end = (const char *) call + size;
+    return call;
+}
+
+/* Whether what `value` names is being given up: its last reference is gone, and what
+ * the fatal came from is a destructor, its own or of something in it. The fatal then
+ * flags every object as destructed, so that is asked of the snapshot taken ahead of it.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_objects_API.c zend_objects_store_del();
+ *       Zend/zend_variables.c rc_dtor_func() */
+static bool oxphp_given_up(const zval *value) {
+    if (Z_TYPE_P(value) == IS_OBJECT) {
+        return (OBJ_FLAGS(Z_OBJ_P(value)) & IS_OBJ_DESTRUCTOR_CALLED) &&
+               !oxphp_destructed_by_the_fatal(Z_OBJ_P(value));
+    }
+    return Z_REFCOUNTED_P(value) && Z_REFCOUNT_P(value) == 0;
+}
+
+/* Whether the engine was giving up `call` for an exception. It marks none of what it
+ * has given up, so this looks from the end of its order back: up to the one it was at,
+ * everything is whole.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_execute.c cleanup_unfinished_calls() */
+static bool oxphp_call_given_up(zend_execute_data *call) {
+    zval held;
+    if (call->func->common.fn_flags & ZEND_ACC_CLOSURE) {
+        ZVAL_OBJ(&held, ZEND_CLOSURE_OBJECT(call->func));
+        if (oxphp_given_up(&held)) {
+            return true;
+        }
+    }
+    if ((ZEND_CALL_INFO(call) & ZEND_CALL_HAS_EXTRA_NAMED_PARAMS) &&
+        GC_REFCOUNT(call->extra_named_params) == 0) {
+        return true;
+    }
+    if ((ZEND_CALL_INFO(call) & ZEND_CALL_RELEASE_THIS) && oxphp_given_up(&call->This)) {
+        return true;
+    }
+    for (uint32_t i = ZEND_CALL_NUM_ARGS(call); i > 0; i--) {
+        if (oxphp_given_up(ZEND_CALL_ARG(call, i))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Make EX(call) lead to every call the frame had begun and not made, and set each
+ * one's argument count to what may be released. The list is paired with the
+ * opcodes, so it is dropped where the two disagree on how many calls are open.
+ * Three things part them, and the call missing is then looked for by its place:
+ *
+ *   - The engine takes a call off the list before it reports its function
+ *     #[\Deprecated], or #[\NoDiscard].
+ *   - A call whose skipped argument is having its default evaluated links back to
+ *     this frame, and the engine keeps the link to the call outside it in a C local.
+ *   - The tracing JIT links a call it begins only once a later opcode needs the link,
+ *     and it judges that passing an argument never does; yet an undefined variable
+ *     passed is warned about. It links every other call before it begins the next,
+ *     so the one missing is the innermost.
+ *
+ * And dropped where the engine had begun to give the calls up itself. An opcode that
+ * passes one argument runs a destructor as a rule because it has thrown, with nothing
+ * to tell how far the engine has got by then.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_vm_def.h ZEND_DO_FCALL,
+ *       ZEND_DO_FCALL_BY_NAME; Zend/zend_execute.c zend_handle_undef_args(),
+ *       start_fake_frame(); ext/opcache/jit/zend_jit.c zend_jit_needs_call_chain();
+ *       zend_jit_ir.c zend_jit_push_call_frame(), zend_jit_send_var() */
+static void oxphp_settle_open_calls(const volatile oxphp_frame_walk *walk, const zend_op *bailed) {
+    zend_execute_data *execute_data = walk->ex;
+    const zend_execute_data *above = walk->above;
+    const bool warned = walk->warned;
+#if PHP_VERSION_ID >= 80500
+    const uint32_t reported = ZEND_ACC_DEPRECATED | ZEND_ACC_NODISCARD;
+#else
+    const uint32_t reported = ZEND_ACC_DEPRECATED;
+#endif
+    const zend_op_array *op_array = &EX(func)->op_array;
+    const zend_op *from = bailed;
+    const char *end;
+    oxphp_open_call open;
+
+    if (oxphp_op_begins_call(bailed)) {
+        from--; /* not linked, nor pushed, when a fatal comes out of it */
+    } else if (warned && (bailed->opcode == ZEND_DO_FCALL || bailed->opcode == ZEND_DO_FCALL_BY_NAME)) {
+        zend_execute_data *call = oxphp_open_call_frame(execute_data, bailed - 1, true, &end);
+        if (call != NULL && end == (const char *) above && call->prev_execute_data == EX(call) &&
+            (call->func->common.fn_flags & reported)) {
+            EX(call) = call;
+            from--;
+        }
+    }
+
+    uint32_t opened = 0;
+    for (const zend_op *opline = from; oxphp_open_call_at(op_array, opline, &open); opline = open.begin - 1) {
+        opened++;
+    }
+    if (opened > 0 && EX(call) != NULL && EX(call)->prev_execute_data == execute_data) {
+        oxphp_open_call_at(op_array, from, &open);
+        zend_execute_data *outer = oxphp_open_call_frame(execute_data, open.begin - 1, true, &end);
+        EX(call)->prev_execute_data = end == (const char *) EX(call) ? outer : NULL;
+    } else {
+        uint32_t linked = 0;
+        for (const zend_execute_data *call = EX(call); call != NULL; call = call->prev_execute_data) {
+            linked++;
+        }
+        if (warned && linked + 1 == opened) {
+            zend_execute_data *call = oxphp_open_call_frame(execute_data, from, false, &end);
+            if (call != NULL && end == (const char *) above) {
+                call->prev_execute_data = EX(call);
+                EX(call) = call;
+                linked++;
+            }
+        }
+        if (linked != opened) {
+            EX(call) = NULL;
+            return;
+        }
+    }
+
+    const zend_op *opline = from;
+    for (zend_execute_data *call = EX(call);
+         call != NULL && oxphp_open_call_at(op_array, opline, &open);
+         call = call->prev_execute_data, opline = open.begin - 1) {
+        ZEND_CALL_NUM_ARGS(call) =
+            oxphp_args_stored(execute_data, call, open.sent, bailed, warned, walk->destroyed);
+    }
+    if (EX(call) != NULL) {
+        oxphp_open_call_at(op_array, from, &open);
+        const bool threw = walk->destroyed && open.sent == bailed && bailed->opcode != ZEND_SEND_ARRAY &&
+                           bailed->opcode != ZEND_SEND_UNPACK;
+        if (threw || oxphp_call_given_up(EX(call))) {
+            EX(call) = NULL;
+        }
+    }
+}
+
+/* The frames of the calls are not freed, as the engine frees them here: it gives
+ * back the VM stack page a call opened, asserting it is the top one, which for a
+ * frame below the innermost one it is not. The rewind gives the pages back. */
+static void oxphp_release_open_calls(zend_execute_data *execute_data) {
+    zend_execute_data *call;
+    while ((call = EX(call)) != NULL) {
+        oxphp_release_args(call);
         if (ZEND_CALL_INFO(call) & ZEND_CALL_RELEASE_THIS) {
+            ZEND_DEL_CALL_FLAG(call, ZEND_CALL_RELEASE_THIS);
             OBJ_RELEASE(Z_OBJ(call->This));
         }
-        if (ZEND_CALL_INFO(call) & ZEND_CALL_HAS_EXTRA_NAMED_PARAMS) {
-            zend_free_extra_named_params(call->extra_named_params);
-        }
-        if (call->func->common.fn_flags & ZEND_ACC_CLOSURE) {
-            zend_object_release(ZEND_CLOSURE_OBJECT(call->func));
-        } else if (call->func->common.fn_flags & ZEND_ACC_CALL_VIA_TRAMPOLINE) {
-            zend_string_release_ex(call->func->common.function_name, 0);
-            zend_free_trampoline(call->func);
-        }
-
-        /* A call whose defaults were being evaluated links back to this frame
-         * rather than to the call outside it: the engine keeps that link in a
-         * C local until the evaluation ends. The calls outside it keep what
-         * they hold. */
-        if (call->prev_execute_data == execute_data) {
-            EX(call) = NULL;
-            break;
-        }
+        oxphp_release_named_args(call);
         EX(call) = call->prev_execute_data;
-        call = EX(call);
-    } while (call);
+        if (call->func->common.fn_flags & ZEND_ACC_CLOSURE) {
+            OBJ_RELEASE(ZEND_CLOSURE_OBJECT(call->func));
+        } else if (call->func->common.fn_flags & ZEND_ACC_CALL_VIA_TRAMPOLINE) {
+            oxphp_free_trampoline(call->func);
+        }
+    }
+}
+
+/* An interpolated string is built as a row of pieces, and the opcode that adds one
+ * converts the value first and writes the piece after: the opcode the fatal stopped
+ * has written none. */
+static void oxphp_release_rope(zend_string **rope, const zend_op *last, const zend_op *bailed) {
+    uint32_t pieces = last->opcode == ZEND_ROPE_INIT ? 1 : last->extended_value + 1;
+    if (last == bailed) {
+        pieces--;
+    }
+    for (uint32_t i = 0; i < pieces; i++) {
+        zend_string_release_ex(rope[i], 0);
+    }
+}
+
+/* zend_cleanup_unfinished_execution() without the calls, and moved past a range
+ * before what it holds is given up.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_execute.c cleanup_live_vars() */
+static void oxphp_release_temporaries(volatile oxphp_frame_walk *walk, const zend_op *bailed) {
+    zend_execute_data *ex = walk->ex;
+    const zend_op_array *op_array = &ex->func->op_array;
+    const uint32_t op_num = (uint32_t) (bailed - op_array->opcodes);
+    while (walk->range < (uint32_t) op_array->last_live_range) {
+        const zend_live_range *range = &op_array->live_range[walk->range];
+        walk->range++;
+        const uint32_t kind = range->var & ZEND_LIVE_MASK;
+        if (range->start > op_num || op_num >= range->end || (walk->left && kind != ZEND_LIVE_SILENCE)) {
+            continue;
+        }
+        zval *var = ZEND_CALL_VAR(ex, range->var & ~ZEND_LIVE_MASK);
+        switch (kind) {
+            case ZEND_LIVE_LOOP:
+                if (Z_TYPE_P(var) != IS_ARRAY && Z_FE_ITER_P(var) != (uint32_t) -1) {
+                    zend_hash_iterator_del(Z_FE_ITER_P(var));
+                }
+                ZEND_FALLTHROUGH;
+            case ZEND_LIVE_TMPVAR:
+                oxphp_release_values(var, 1);
+                break;
+            case ZEND_LIVE_NEW:
+                zend_object_store_ctor_failed(Z_OBJ_P(var));
+                OBJ_RELEASE(Z_OBJ_P(var));
+                break;
+            case ZEND_LIVE_ROPE: {
+                const zend_op *last = bailed;
+                while ((last->opcode != ZEND_ROPE_ADD && last->opcode != ZEND_ROPE_INIT) ||
+                       last->result.var != (range->var & ~ZEND_LIVE_MASK)) {
+                    last--;
+                }
+                oxphp_release_rope((zend_string **) var, last, bailed);
+                break;
+            }
+            case ZEND_LIVE_SILENCE:
+                if (E_HAS_ONLY_FATAL_ERRORS(EG(error_reporting)) && !E_HAS_ONLY_FATAL_ERRORS(Z_LVAL_P(var))) {
+                    EG(error_reporting) = Z_LVAL_P(var);
+                }
+                break;
+        }
+    }
+}
+
+/* What the `finally` block of `element` has put off, if it is being run: the value a
+ * `return` was leaving with, or the exception on its way out. No live range covers
+ * either. IS_UNDEF for neither; `take` takes it out of the frame.
+ * ZEND_DISCARD_EXCEPTION, a `return` inside the block, gives it up itself.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_vm_def.h ZEND_FAST_CALL,
+ *       ZEND_DISCARD_EXCEPTION */
+static zval oxphp_put_off(zend_execute_data *ex, const zend_try_catch_element *element,
+                          const zend_op *bailed, bool take) {
+    const zend_op *opcodes = ex->func->op_array.opcodes;
+    const uint32_t op_num = (uint32_t) (bailed - opcodes);
+    zval held;
+    ZVAL_UNDEF(&held);
+    if (element->finally_op == 0 || op_num < element->finally_op || op_num > element->finally_end) {
+        return held;
+    }
+    const uint32_t var = opcodes[element->finally_end].op1.var;
+    if (bailed->opcode == ZEND_DISCARD_EXCEPTION && bailed->op1.var == var) {
+        return held;
+    }
+    zval *fast_call = ZEND_CALL_VAR(ex, var);
+    const uint32_t left_from = Z_OPLINE_NUM_P(fast_call);
+    if (Z_OBJ_P(fast_call) != NULL) {
+        ZVAL_OBJ(&held, Z_OBJ_P(fast_call));
+        if (take) {
+            Z_OBJ_P(fast_call) = NULL;
+        }
+    } else if (left_from != (uint32_t) -1 && (opcodes[left_from].op2_type & (IS_TMP_VAR | IS_VAR))) {
+        zval *value = ZEND_CALL_VAR(ex, opcodes[left_from].op2.var);
+        ZVAL_COPY_VALUE(&held, value);
+        if (take) {
+            ZVAL_UNDEF(value);
+        }
+    }
+    return held;
+}
+
+static void oxphp_release_put_off(volatile oxphp_frame_walk *walk, const zend_op *bailed) {
+    while (walk->tries > 0) {
+        walk->tries--;
+        zval held = oxphp_put_off(walk->ex, &walk->ex->func->op_array.try_catch_array[walk->tries], bailed, true);
+        zval_ptr_dtor(&held);
+    }
+}
+
+/* Whether an exception leaving the frame, or going to a `catch` or a `finally` block of
+ * it, had the engine past the calls in what it gives up on the way. A destructor run
+ * there finds the opline back on the opcode that threw, as if that were still running.
+ * The engine empties what a live range covers, but not an object being constructed, nor
+ * what a block has put off, so those are told by the one it was at, looking from the end
+ * of its order back: up to that one, everything is whole.
+ *
+ * An exception a `finally` block had put off leaves from an opcode that does not save
+ * its opline. `bailed` is then some earlier opcode, and what that one had in flight can
+ * have moved on, so nothing of the frame is released by it.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_vm_def.h ZEND_FAST_RET,
+ *       zend_dispatch_try_catch_finally_helper; Zend/zend_execute.c cleanup_live_vars();
+ *       Zend/zend_objects.c zend_objects_destroy_object() */
+static bool oxphp_frame_left_by_exception(zend_execute_data *ex, const zend_op *bailed) {
+    const zend_op_array *op_array = &ex->func->op_array;
+    const uint32_t op_num = (uint32_t) (bailed - op_array->opcodes);
+    for (int i = op_array->last_live_range; i > 0; i--) {
+        const zend_live_range *range = &op_array->live_range[i - 1];
+        if (range->start > op_num || op_num >= range->end) {
+            continue;
+        }
+        const uint32_t kind = range->var & ZEND_LIVE_MASK;
+        const zval *var = ZEND_CALL_VAR(ex, range->var & ~ZEND_LIVE_MASK);
+        if (((kind == ZEND_LIVE_TMPVAR || kind == ZEND_LIVE_LOOP) && Z_ISUNDEF_P(var)) ||
+            (kind == ZEND_LIVE_NEW && oxphp_given_up(var))) {
+            return true;
+        }
+    }
+    for (int i = 0; i < op_array->last_try_catch; i++) {
+        const zval held = oxphp_put_off(ex, &op_array->try_catch_array[i], bailed, false);
+        if (oxphp_given_up(&held)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /* What a PHP frame held in flight at the opcode the bailout left it on: the calls
@@ -1855,49 +2233,77 @@ static void oxphp_release_unfinished_calls(zend_execute_data *execute_data, uint
  * in range of it live, and the engine's exception unwinding depends on the same:
  * a handler saves its opline before anything that can raise an error, and the
  * JIT stores the opline and every temporary that may need releasing before any
- * such point — though not always the calls it had begun, which the release of
- * calls checks for itself. A fatal is raised from those same points.
- * SYNC: php-src 8.4.27 / 8.5.12 Zend/zend_execute.c cleanup_live_vars();
+ * such point — though not always the calls it had begun, see
+ * oxphp_settle_open_calls(). A fatal is raised from those same points, and from a
+ * destructor that this very release runs, see oxphp_frame_left_by_exception().
+ *
+ * `leaving`: the engine was past all of it, on its way out of the frame.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_execute.c cleanup_live_vars();
  *       ext/opcache/jit/zend_jit.c ZREG_STORE for live-range temporaries;
  *       ext/opcache/jit/zend_jit_ir.c zend_jit_set_ip() */
-static void oxphp_release_frame_temporaries(zend_execute_data *ex) {
+static void oxphp_release_in_flight(volatile oxphp_frame_walk *walk, bool leaving) {
+    zend_execute_data *ex = walk->ex;
     const zend_op_array *op_array = &ex->func->op_array;
-    /* A trampoline runs one opcode of the engine's own, with no live ranges. */
-    if ((op_array->fn_flags & ZEND_ACC_CALL_VIA_TRAMPOLINE) || ex->opline < op_array->opcodes ||
-        ex->opline >= op_array->opcodes + op_array->last) {
+    const zend_op *bailed = ex->opline;
+    if (bailed < op_array->opcodes || bailed >= op_array->opcodes + op_array->last) {
         return;
     }
-    const zend_op *opline = ex->opline;
-    const uint32_t op_num = (uint32_t)(opline - op_array->opcodes);
-
-    /* An interpolated string is built as a row of pieces, and the opcode that
-     * adds a piece converts the value first and writes the piece after: one the
-     * fatal stopped holds no piece at its own index yet. The live range releases
-     * every piece up to that index, so the slot is filled with the empty string,
-     * which is interned and never freed. ROPE_END stands past the range's end:
-     * its pieces are released here, as ROPE_END releases them on an exception. */
-    switch (opline->opcode) {
-        case ZEND_ROPE_INIT:
-            ((zend_string **) ZEND_CALL_VAR(ex, opline->result.var))[0] = ZSTR_EMPTY_ALLOC();
-            break;
-        case ZEND_ROPE_ADD:
-            ((zend_string **) ZEND_CALL_VAR(ex, opline->result.var))[opline->extended_value] =
-                ZSTR_EMPTY_ALLOC();
-            break;
-        case ZEND_ROPE_END: {
-            zend_string **rope = (zend_string **) ZEND_CALL_VAR(ex, opline->op1.var);
-            rope[opline->extended_value] = ZSTR_EMPTY_ALLOC();
-            for (uint32_t i = 0; i <= opline->extended_value; i++) {
-                zend_string_release_ex(rope[i], 0);
+    if (!walk->opened) {
+        walk->opened = true;
+        walk->left = leaving || oxphp_frame_left_by_exception(ex, bailed);
+        if (walk->left) {
+            ex->call = NULL;
+        } else {
+            walk->tries = (uint32_t) op_array->last_try_catch;
+            /* Past the end of the rope's live range. The opcode gives the pieces up
+             * itself once a conversion has thrown. */
+            if (bailed->opcode == ZEND_ROPE_END && !walk->destroyed) {
+                oxphp_release_rope((zend_string **) ZEND_CALL_VAR(ex, bailed->op1.var), bailed, bailed);
             }
-            break;
+            oxphp_settle_open_calls(walk, bailed);
         }
     }
-
     /* Calls before temporaries: an object whose constructor had not returned is
      * held by both, and the temporary's release is the last one. */
-    oxphp_release_unfinished_calls(ex, op_num);
-    zend_cleanup_unfinished_execution(ex, op_num, 0);
+    oxphp_release_open_calls(ex);
+    oxphp_release_temporaries(walk, bailed);
+    oxphp_release_put_off(walk, bailed);
+}
+
+/* ── The other things a frame can own ── */
+
+/* SplFileObject names the path it is opening without a reference of its own, and
+ * takes one once the stream is open; until then the path is its caller's. Released
+ * with the object, it would be given up twice. The path of the stream itself is
+ * set right after that reference is taken.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 ext/spl/spl_directory.c
+ *       SplFileObject::__construct(), spl_filesystem_object_create_type(),
+ *       spl_filesystem_file_open() */
+static spl_filesystem_object *oxphp_spl_file(zend_object *object) {
+    return (spl_filesystem_object *) ((char *) object - offsetof(spl_filesystem_object, std));
+}
+
+static void oxphp_forget_borrowed_path(const zval *file) {
+    if (Z_TYPE_P(file) == IS_OBJECT && instanceof_function(Z_OBJCE_P(file), spl_ce_SplFileObject)) {
+        spl_filesystem_object *intern = oxphp_spl_file(Z_OBJ_P(file));
+        if (intern->orig_path == NULL) {
+            intern->file_name = NULL;
+        }
+    }
+}
+
+/* The same for one no frame leads to: openFile() called from C, or with no use for
+ * its result, builds it in a C local. Found by the path it shares with `info`, and
+ * given the reference, since another stack can be opening the same file. */
+static void oxphp_own_borrowed_paths(zend_object *info) {
+    zend_string *path = oxphp_spl_file(info)->file_name;
+    for (uint32_t i = 1; path != NULL && i < EG(objects_store).top; i++) {
+        zend_object *object = EG(objects_store).object_buckets[i];
+        if (IS_OBJ_VALID(object) && instanceof_function(object->ce, spl_ce_SplFileObject) &&
+            oxphp_spl_file(object)->file_name == path && oxphp_spl_file(object)->orig_path == NULL) {
+            zend_string_addref(path);
+        }
+    }
 }
 
 /* The result an internal function was building when the fatal came. The call
@@ -1910,7 +2316,7 @@ static void oxphp_release_frame_temporaries(zend_execute_data *ex) {
  * local of whoever called it. And only a call that no observer's begin handler
  * watches: the VM nulls the slot before it runs those, but the JIT runs them
  * first, so a fatal raised in one leaves the slot as an earlier opcode left it.
- * SYNC: php-src 8.4.27 / 8.5.12 Zend/zend_vm_def.h ZEND_DO_ICALL, ZEND_DO_FCALL,
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_vm_def.h ZEND_DO_ICALL, ZEND_DO_FCALL,
  *       ZEND_DO_FCALL_BY_NAME; ext/opcache/jit/zend_jit_ir.c zend_jit_do_fcall();
  *       Zend/zend_observer.c zend_observer_fcall_install() */
 static void oxphp_release_internal_result(zend_execute_data *call, zend_execute_data *caller) {
@@ -1932,8 +2338,10 @@ static void oxphp_release_internal_result(zend_execute_data *call, zend_execute_
         return;
     }
     zval *result = ZEND_CALL_VAR(caller, opline->result.var);
-    zval_ptr_dtor(result);
-    ZVAL_UNDEF(result);
+    if (call->func->common.scope == spl_ce_SplFileInfo) {
+        oxphp_forget_borrowed_path(result); /* openFile() */
+    }
+    oxphp_release_values(result, 1);
 }
 
 /* Whether `ex` is a call the engine made the current frame without entering it,
@@ -1947,7 +2355,7 @@ static void oxphp_release_internal_result(zend_execute_data *call, zend_execute_
  * default it is evaluating, with that slot still undefined. A call that was
  * entered stands on that opcode only for a parameter it was passed, or one past
  * its argument count.
- * SYNC: php-src 8.4.27 / 8.5.12 Zend/zend_execute.c zend_handle_undef_args(),
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_execute.c zend_handle_undef_args(),
  *       start_fake_frame(); Zend/zend_execute_API.c zend_call_function() */
 static bool oxphp_frame_evaluating_defaults(zend_execute_data *ex, zend_execute_data *prev) {
     if (prev != NULL && prev->func != NULL && ZEND_USER_CODE(prev->func->type) && prev->call == ex) {
@@ -1970,278 +2378,423 @@ static bool oxphp_frame_evaluating_defaults(zend_execute_data *ex, zend_execute_
     return arg < ZEND_CALL_NUM_ARGS(ex) && Z_ISUNDEF_P(ZEND_CALL_VAR_NUM(ex, arg));
 }
 
-static void oxphp_release_abandoned_frames(const oxphp_vm_stack_mark *mark) {
-    /* The frame the bailout left this mark's context from: the one the fatal was
-     * raised in when that was here, and the call that entered the fiber it was
-     * raised in when it was not — handed over as the bailout left that fiber.
-     * What that fiber's own frames were holding stays allocated: the engine
-     * freed their pages without releasing any of it. A record left for another
-     * context means nothing here to give back. */
-    zend_execute_data *ex = (oxphp_bailout_frame.context == mark->context) ? oxphp_bailout_frame.frame : NULL;
+/* Whether `ex` is the constructor of an object a constant expression makes: the
+ * default of a parameter, `$d = new Dep()`, or a `const`. The engine holds the object
+ * in a C local until the constructor returns, and no frame has that reference.
+ * Asked by the class, since the evaluation can call other code from the same opcode:
+ * an autoloader, for that class.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_ast.c ZEND_AST_NEW;
+ *       Zend/zend_compile.c zend_compile_const_expr_new(),
+ *       zend_compile_const_expr_class_reference() (8.5, 8.6) */
+static bool oxphp_frame_constructs_constant(const zend_execute_data *ex) {
+    const zend_execute_data *prev = ex->prev_execute_data;
+    const uint32_t flags = ZEND_CALL_TOP | ZEND_CALL_HAS_THIS | ZEND_CALL_RELEASE_THIS;
+    if ((ZEND_CALL_INFO(ex) & flags) != (ZEND_CALL_TOP | ZEND_CALL_HAS_THIS) ||
+        !(ex->func->common.fn_flags & ZEND_ACC_CTOR) ||
+        prev == NULL || prev->func == NULL || !ZEND_USER_CODE(prev->func->type)) {
+        return false;
+    }
+    const zend_op_array *op_array = &prev->func->op_array;
+    const zend_op *opline = prev->opline;
+    if (opline < op_array->opcodes || opline >= op_array->opcodes + op_array->last ||
+        (opline->opcode != ZEND_RECV_INIT && opline->opcode != ZEND_DECLARE_CONST
+#if PHP_VERSION_ID >= 80500
+         && opline->opcode != ZEND_DECLARE_ATTRIBUTED_CONST
+#endif
+         )) {
+        return false;
+    }
+    const zval *value = RT_CONSTANT(opline, opline->op2);
+    if (Z_TYPE_P(value) != IS_CONSTANT_AST || Z_ASTVAL_P(value)->kind != ZEND_AST_NEW) {
+        return false;
+    }
+    zend_ast *name = Z_ASTVAL_P(value)->child[0];
+    return (name->attr >> ZEND_CONST_EXPR_NEW_FETCH_TYPE_SHIFT) != ZEND_FETCH_CLASS_DEFAULT ||
+           zend_string_equals_ci(zend_ast_get_str(name), Z_OBJCE(ex->This)->name);
+}
+
+#if PHP_VERSION_ID >= 80600
+/* The object zend_call_function() holds a reference to for the length of the call it
+ * made: the call's This, which the frame itself has no reference to. Every call made
+ * from C goes through it.
+ * SYNC: php-src 8.6.1 Zend/zend_execute_API.c zend_call_function() */
+static zend_object *oxphp_frame_pinned_object(const zend_execute_data *ex) {
+    const uint32_t info = ZEND_CALL_INFO(ex) & (ZEND_CALL_HAS_THIS | ZEND_CALL_CODE | ZEND_CALL_GENERATOR);
+    return info == ZEND_CALL_HAS_THIS && oxphp_frame_called_from_c(ex) ? Z_OBJ(ex->This) : NULL;
+}
+#endif
+
+static oxphp_frame_kind oxphp_frame_kind_of(zend_execute_data *ex) {
+    if (ex->func == NULL) {
+        return OXPHP_FRAME_NOTHING;
+    }
+    const uint32_t info = ZEND_CALL_INFO(ex);
+    if (oxphp_frame_evaluating_defaults(ex, ex->prev_execute_data)) {
+        /* Never entered: only its arguments are set up, and its variables,
+         * temporaries and open calls are whatever the stack held there. What else it
+         * owns goes with the frame that was making it; one zend_call_function() was
+         * making owns nothing else, since it takes the closure only once the defaults
+         * are in, and This is never the frame's. */
+        return OXPHP_FRAME_CALL;
+    }
+    if (info & ZEND_CALL_GENERATOR) {
+        const zend_generator *generator = (const zend_generator *) ex->return_value;
+        return generator != NULL && generator->execute_data == ex ? OXPHP_FRAME_FUNCTION
+                                                                  : OXPHP_FRAME_NOTHING;
+    }
+    if (info & ZEND_CALL_CODE) {
+        return !(info & ZEND_CALL_TOP) || oxphp_frame_is_called_include(ex) ? OXPHP_FRAME_INCLUDE
+                                                                           : OXPHP_FRAME_SCRIPT;
+    }
+    if (!ZEND_USER_CODE(ex->func->type) || (ex->func->common.fn_flags & ZEND_ACC_CALL_VIA_TRAMPOLINE)) {
+        return OXPHP_FRAME_INTERNAL;
+    }
+    return OXPHP_FRAME_FUNCTION;
+}
+
+/* A running generator is in the chain, linked to the frame that resumed it, but its
+ * frame belongs to the generator object: allocated on the heap rather than on the
+ * VM stack, and released by zend_generator_close(). So it is taken off the generator
+ * first, as the close does, or every variable it holds is given up twice.
+ *
+ * Leaving it to the close is not the alternative it looks like: the close frees the
+ * variables and stops only while the engine's unclean-shutdown flag is up, and this
+ * worker has to lower that flag to serve anything else. A generator released after
+ * that — one a script left in a registry, say — would be closed as if nothing had
+ * happened, and the rest of that close walks the frames the interrupted call had
+ * half pushed, which the rewind has since given back to the allocator.
+ *
+ * Only generators this context was running reach here. One left running inside a
+ * fiber the bailout came out of is on a stack this walk never enters — see
+ * oxphp_disarm_abandoned_generators(). */
+static void oxphp_detach_generator(volatile oxphp_frame_walk *walk) {
+    zend_execute_data *ex = walk->ex;
+    zend_generator *generator = (zend_generator *) ex->return_value;
+    if (generator->execute_data != ex) {
+        return;
+    }
+    /* The calls it had begun when it last yielded go back on the VM stack as it is
+     * resumed, but only after what it yields from has been asked for a value. Tried
+     * once: that can open a page, and run out of memory doing it. */
+    if (UNEXPECTED(generator->frozen_call_stack != NULL) && !walk->moved) {
+        walk->moved = true;
+        zend_generator_restore_call_stack(generator);
+    }
+    /* An exception thrown into it gives up what it reads from first, and takes that off
+     * it only after. */
+    if (oxphp_given_up(&generator->values)) {
+        ZVAL_UNDEF(&generator->values);
+    }
+    generator->execute_data = NULL;
+    generator->flags &= ~(ZEND_GENERATOR_CURRENTLY_RUNNING | ZEND_GENERATOR_IN_FIBER);
+}
+
+/* Give back what one frame held, and move the walk below it. The move comes before
+ * the last release: a closure can free the function the rest is read through. */
+static void oxphp_release_frame(volatile oxphp_frame_walk *walk) {
+    zend_execute_data *ex = walk->ex;
+    if (walk->kind == OXPHP_FRAME_UNREAD) {
+        walk->kind = oxphp_frame_kind_of(ex);
+    }
+    const oxphp_frame_kind kind = walk->kind;
+    const uint32_t info = ZEND_CALL_INFO(ex);
+    const bool generator = (info & ZEND_CALL_GENERATOR) != 0;
+    zend_object *owner = NULL;
+    zend_function *trampoline = NULL;
+    zend_op_array *code = NULL;
+
+    switch (kind) {
+        case OXPHP_FRAME_UNREAD:
+        case OXPHP_FRAME_NOTHING:
+            break;
+
+        case OXPHP_FRAME_CALL:
+            oxphp_release_args(ex);
+            oxphp_release_named_args(ex);
+            break;
+
+        case OXPHP_FRAME_INTERNAL:
+            if (ex->func->common.scope == spl_ce_SplFileObject && (ex->func->common.fn_flags & ZEND_ACC_CTOR)) {
+                oxphp_forget_borrowed_path(&ex->This);
+            }
+            oxphp_release_args(ex);
+            oxphp_release_named_args(ex);
+            if (ex->func->common.fn_flags & ZEND_ACC_CALL_VIA_TRAMPOLINE) {
+                trampoline = ex->func;
+            }
+            if (!ZEND_USER_CODE(ex->func->type)) {
+                oxphp_release_internal_result(ex, ex->prev_execute_data);
+                if (ex->func->common.scope == spl_ce_SplFileInfo) {
+                    oxphp_own_borrowed_paths(Z_OBJ(ex->This));
+                }
+            }
+            break;
+
+        case OXPHP_FRAME_SCRIPT: {
+            /* zend_eval_stringl() has freed the code by now, on the way out of the
+             * bailout, so the frame is not read through it: attaching the table to
+             * its owner takes the values the owner names out of this frame's slots.
+             * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_execute_API.c */
+            zend_execute_data *user = ex->prev_execute_data;
+            while (user != NULL && (user->func == NULL || !ZEND_USER_CODE(user->func->type))) {
+                user = user->prev_execute_data;
+            }
+            oxphp_reattach_symbol_table(user, ex->symbol_table);
+            break;
+        }
+
+        case OXPHP_FRAME_INCLUDE: {
+            /* A fatal in the destructor of a static variable, as the engine was
+             * leaving this frame, finds the symbol table detached and the static
+             * one still on its slot, half destroyed: zend_array_destroy() makes
+             * it GC_NULL before it runs any destructor. That table is left to
+             * leak, and only taken off the slot.
+             * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_vm_def.h
+             *       zend_leave_helper; Zend/zend_hash.c zend_array_destroy() */
+            code = &ex->func->op_array;
+            const zend_array *static_vars = ZEND_MAP_PTR(code->static_variables_ptr)
+                                                ? ZEND_MAP_PTR_GET(code->static_variables_ptr)
+                                                : NULL;
+            const bool leaving = static_vars != NULL && GC_TYPE(static_vars) != IS_ARRAY;
+            oxphp_release_in_flight(walk, leaving);
+            if (!walk->moved) {
+                walk->moved = true;
+                if (leaving) {
+                    ZEND_MAP_PTR_SET(code->static_variables_ptr, NULL);
+                }
+                oxphp_hand_symbol_table_down(ex, leaving);
+            }
+            oxphp_destroy_static_vars(code);
+            break;
+        }
+
+        case OXPHP_FRAME_FUNCTION: {
+            const zend_op_array *op_array = &ex->func->op_array;
+            if (generator) {
+                oxphp_detach_generator(walk);
+            }
+            oxphp_release_in_flight(walk, false);
+            oxphp_release_symbol_table(ex);
+            oxphp_release_values(ZEND_CALL_VAR_NUM(ex, 0), op_array->last_var);
+            oxphp_release_named_args(ex);
+            /* Arguments past the ones the function declares are not variables;
+             * func_get_args() is what reads them. */
+            if (info & ZEND_CALL_FREE_EXTRA_ARGS) {
+                oxphp_release_values(ZEND_CALL_VAR_NUM(ex, op_array->last_var + op_array->T),
+                                     ZEND_CALL_NUM_ARGS(ex) - op_array->num_args);
+            }
+            break;
+        }
+    }
+
+    /* The one reference a frame holds on what it runs: to the object or to the
+     * closure, never to both (zend_vm_def.h, zend_leave_helper). The closure of a
+     * generator function is not the frame's: zend_generator_free_storage() gives it
+     * back through generator->func. */
+    if (kind == OXPHP_FRAME_FUNCTION || kind == OXPHP_FRAME_INTERNAL) {
+        if (info & ZEND_CALL_RELEASE_THIS) {
+            owner = Z_OBJ(ex->This);
+        } else if ((info & ZEND_CALL_CLOSURE) && !generator) {
+            owner = ZEND_CLOSURE_OBJECT(ex->func);
+        } else if (oxphp_frame_constructs_constant(ex)) {
+            owner = Z_OBJ(ex->This);
+            zend_object_store_ctor_failed(owner);
+        }
+    }
+#if PHP_VERSION_ID >= 80600
+    zend_object *pinned = kind == OXPHP_FRAME_FUNCTION || kind == OXPHP_FRAME_INTERNAL || kind == OXPHP_FRAME_CALL
+                              ? oxphp_frame_pinned_object(ex)
+                              : NULL;
+#endif
+
+    /* The engine calls an error handler, and nothing else from an opcode that has
+     * begun and passes an argument or makes a call, with four arguments. */
+    const bool from_c = ex->func != NULL && oxphp_frame_called_from_c(ex);
+    walk->warned = from_c && ZEND_CALL_NUM_ARGS(ex) == 4;
+    walk->destroyed = from_c && ex->func->common.scope != NULL && ex->func == ex->func->common.scope->destructor;
+    walk->above = ex;
+    walk->ex = ex->prev_execute_data;
+    walk->kind = OXPHP_FRAME_UNREAD;
+    walk->opened = false;
+    walk->left = false;
+    walk->moved = false;
+    walk->range = 0;
+    walk->tries = 0;
+
+    if (kind == OXPHP_FRAME_FUNCTION && generator) {
+        efree(ex);
+    }
+    if (trampoline != NULL) {
+        oxphp_free_trampoline(trampoline);
+    }
+    if (code != NULL) {
+        destroy_op_array(code);
+        efree_size(code, sizeof(zend_op_array));
+    }
+#if PHP_VERSION_ID >= 80600
+    /* Ahead of the owner, a closure that can be what holds the object. */
+    if (pinned != NULL) {
+        OBJ_RELEASE(pinned);
+    }
+#endif
+    if (owner != NULL) {
+        OBJ_RELEASE(owner);
+    }
+}
+
+/* A generator a recovery lets go of while it waits at a yield. Until the recovery
+ * ends the unclean-shutdown flag is up, and under it zend_generator_close() leaves
+ * the generator's frame allocated, with the subjects of its loops and the arguments
+ * of the calls it had begun. After a fatal the engine calls no destructor either,
+ * and only that lets go of what this one yields from. PHP has both go with the
+ * request's heap. One whose chain is marked as running is left alone: the frame
+ * that runs is in the chain the walk follows, or in a fiber's.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_generators.c zend_generator_close(),
+ *       zend_generator_dtor_storage(), zend_generator_free_storage() */
+static const zend_object_handlers *oxphp_next_generator_handlers = NULL;
+static zend_object_handlers oxphp_generator_handlers;
+
+static void oxphp_release_waiting_generator(zend_generator *generator) {
+    zend_execute_data *ex = generator->execute_data;
+    if (ex == NULL || (zend_generator_get_current(generator)->flags & ZEND_GENERATOR_CURRENTLY_RUNNING)) {
+        return;
+    }
+    ex->prev_execute_data = NULL; /* names the frame that last resumed it */
+    oxphp_frame_walk walk = {.ex = ex};
+    /* User code can be what lets go of it, and goes on: the calls put back on the
+     * stack for the release come off again, with a page they opened. */
+    zend_vm_stack stack = EG(vm_stack);
+    zval *top = EG(vm_stack_top);
+    zval *end = EG(vm_stack_end);
+    oxphp_release_frame(&walk);
+    oxphp_vm_stack_return_to(stack, top, end);
+}
+
+/* Not while the collector runs, which user code called from a recovery can start: it
+ * frees what is in a cycle in any order, a generator ahead of those linked to it,
+ * and the engine's own free follows no link. */
+static bool oxphp_generators_need_release(void) {
+    zend_gc_status gc_status;
+    if (!CG(unclean_shutdown)) {
+        return false;
+    }
+    zend_gc_get_status(&gc_status);
+    return !gc_status.active;
+}
+
+static void oxphp_generator_dtor_obj(zend_object *object) {
+    if (UNEXPECTED(oxphp_recovery_depth != 0) && oxphp_generators_need_release()) {
+        oxphp_release_waiting_generator((zend_generator *) object);
+    }
+    oxphp_next_generator_handlers->dtor_obj(object);
+}
+
+static void oxphp_generator_free_obj(zend_object *object) {
+    if (UNEXPECTED(oxphp_recovery_depth != 0) && oxphp_generators_need_release()) {
+        zend_generator *generator = (zend_generator *) object;
+        oxphp_release_waiting_generator(generator);
+        if (generator->node.parent != NULL || !Z_ISUNDEF(generator->values)) {
+            oxphp_next_generator_handlers->dtor_obj(object);
+        }
+    }
+    oxphp_next_generator_handlers->free_obj(object);
+}
+
+static void oxphp_generator_handlers_minit(void) {
+    if (oxphp_next_generator_handlers != NULL) {
+        return;
+    }
+    oxphp_next_generator_handlers = zend_ce_generator->default_object_handlers;
+    oxphp_generator_handlers = *oxphp_next_generator_handlers;
+    oxphp_generator_handlers.dtor_obj = oxphp_generator_dtor_obj;
+    oxphp_generator_handlers.free_obj = oxphp_generator_free_obj;
+    zend_ce_generator->default_object_handlers = &oxphp_generator_handlers;
+}
+
+/* The frame the bailout left this mark's context from: the one the fatal was raised in
+ * when that was here, and the call that entered the fiber it was raised in when it was
+ * not — handed over as the bailout left that fiber. What that fiber's own frames were
+ * holding stays allocated: the engine freed their pages without releasing any of it.
+ *
+ * NULL unless the chain ends exactly on the frame the mark was taken from. A fatal
+ * reported from another request's fiber, or a bailout nothing recorded a frame for,
+ * leaves a record that has nothing to do with these frames, and freeing along it would
+ * be freeing live memory. */
+static zend_execute_data *oxphp_bailout_chain(const oxphp_vm_stack_mark *mark) {
+    if (oxphp_bailout_frame.context != mark->context) {
+        return NULL;
+    }
+    for (const zend_execute_data *probe = oxphp_bailout_frame.frame; probe != mark->execute_data;
+         probe = probe->prev_execute_data) {
+        if (probe == NULL) {
+            return NULL;
+        }
+    }
+    return oxphp_bailout_frame.frame;
+}
+
+/* Keep the chain as the bailout left it while user code runs. Asked for a value, a
+ * generator is linked anew to the frame that asks: through a placeholder of its own for
+ * one it yields from, so those are taken out of the chain, or by its own frame, unless
+ * it is running, so each one in the chain is marked as that.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_generators.c zend_generator_resume(),
+ *       zend_generator_throw_exception(), zend_generator_update_current() */
+static void oxphp_hold_generators(const oxphp_vm_stack_mark *mark) {
+    for (zend_execute_data *ex = oxphp_bailout_chain(mark); ex != NULL && ex != mark->execute_data;
+         ex = ex->prev_execute_data) {
+        zend_execute_data *prev = ex->prev_execute_data;
+        if (prev != NULL && prev->func == NULL && Z_TYPE(prev->This) == IS_OBJECT &&
+            Z_OBJCE(prev->This) == zend_ce_generator) {
+            ex->prev_execute_data = prev->prev_execute_data;
+        }
+        if (ex->func != NULL && (ZEND_CALL_INFO(ex) & ZEND_CALL_GENERATOR)) {
+            zend_generator *generator = (zend_generator *) ex->return_value;
+            if (generator != NULL && generator->execute_data == ex) {
+                generator->flags |= ZEND_GENERATOR_CURRENTLY_RUNNING;
+            }
+        }
+    }
+}
+
+/* The innermost frame to release, or the mark's own for none. */
+static zend_execute_data *oxphp_abandoned_frames(const oxphp_vm_stack_mark *mark) {
+    /* Again, for a record the user code run since has left. */
+    oxphp_hold_generators(mark);
+    zend_execute_data *first = oxphp_bailout_chain(mark);
     oxphp_bailout_frame.context = NULL;
     oxphp_bailout_frame.frame = NULL;
+    if (first == NULL) {
+        return mark->execute_data;
+    }
 
-    /* Walk the chain first and require it to end exactly on the frame the mark
-     * was taken from. A fatal reported from another request's fiber, or a
-     * bailout nothing recorded a frame for, leaves a record that has nothing to
-     * do with these frames, and freeing along it would be freeing live memory. */
     bool through_internal = false;
-    for (zend_execute_data *probe = ex; probe != mark->execute_data; probe = probe->prev_execute_data) {
-        if (probe == NULL) {
-            return;
-        }
-        if (probe->func != NULL && !ZEND_USER_CODE(probe->func->type)) {
+    for (const zend_execute_data *ex = first; ex != mark->execute_data; ex = ex->prev_execute_data) {
+        if (ex->func != NULL && !ZEND_USER_CODE(ex->func->type)) {
             through_internal = true;
         }
     }
 
-    /* Noted here and not where an internal frame is released below: that release
-     * can run a destructor, a fatal in it leaves this walk for good, and the
-     * frames it had not reached yet — the internal one among them — would then
-     * have said nothing. What an internal function held in its own C locals is
-     * not on any frame and cannot be given back from here: usort() sorts a copy
-     * of the array, which keeps every refcounted element alive, and a call that
-     * never returns never swaps it in or frees it. Nothing here can say how much
-     * that was, so the serve loop is told and measures. */
+    /* What an internal function held in its own C locals is not on any frame and
+     * cannot be given back from here: usort() sorts a copy of the array, which
+     * keeps every refcounted element alive, and a call that never returns never
+     * swaps it in or frees it. Nothing here can say how much that was, so the
+     * serve loop is told and measures. */
     if (through_internal) {
         oxphp_internal_bailout_pending = true;
     }
-
-    while (ex != mark->execute_data) {
-        zend_execute_data *prev = ex->prev_execute_data;
-        uint32_t info = ZEND_CALL_INFO(ex);
-
-        if (ex->func == NULL) {
-            ex = prev;
-            continue;
-        }
-
-        if (oxphp_frame_evaluating_defaults(ex, prev)) {
-            /* A call that was never entered: only its arguments are set up, and
-             * its variables, temporaries and pending calls are whatever the
-             * stack held there. A function's or an include's frame below
-             * releases it as the call it was about to make; a generator's
-             * releases no pending call, and its arguments are left. One
-             * zend_call_function() was making owns its arguments alone: it
-             * takes the closure only once the defaults are in, and never This. */
-            if (info & ZEND_CALL_TOP) {
-                zend_vm_stack_free_args(ex);
-                if (info & ZEND_CALL_HAS_EXTRA_NAMED_PARAMS) {
-                    zend_free_extra_named_params(ex->extra_named_params);
-                }
-            }
-            ex = prev;
-            continue;
-        }
-
-        if (info & ZEND_CALL_GENERATOR) {
-            /* A generator that was running when the fatal came is in this chain
-             * — resuming one links its frame to the frame that resumed it — but
-             * the frame is not the request's. It belongs to the generator
-             * object: allocated on the heap rather than on the VM stack, and
-             * released by zend_generator_close, which does what the branch below
-             * does. Treated like the rest, every variable it holds is given up
-             * twice, and the second time is on a value already handed back.
-             *
-             * So the frame is taken off the generator instead, in the order
-             * zend_generator_close takes it off itself, and given back here.
-             * Leaving it to the close is not the alternative it looks like: the
-             * close does the half below and stops only while the engine's
-             * unclean-shutdown flag is up, and this worker has to lower that
-             * flag to serve anything else. A generator released after that —
-             * one a script left in a registry, say — would be closed as if
-             * nothing had happened, and the rest of that close walks the frames
-             * the interrupted call had half pushed, which the rewind below has
-             * since given back to the allocator.
-             *
-             * Only generators this context was running reach here. One left
-             * running inside a fiber the bailout came out of is on a stack this
-             * walk never enters, and the only thing anyone can still do for it
-             * is done while that stack is alive — see
-             * oxphp_disarm_abandoned_generators. */
-            zend_generator *generator = (zend_generator *)ex->return_value;
-            if (generator != NULL && generator->execute_data == ex) {
-                generator->execute_data = NULL; /* first, as the engine does */
-                if (info & ZEND_CALL_HAS_SYMBOL_TABLE) {
-                    zend_clean_and_cache_symbol_table(ex->symbol_table);
-                }
-                zend_free_compiled_variables(ex);
-                if (info & ZEND_CALL_HAS_EXTRA_NAMED_PARAMS) {
-                    zend_free_extra_named_params(ex->extra_named_params);
-                }
-                /* This, but deliberately not the closure a generator function
-                 * may have come from — that one the object still answers for,
-                 * through generator->func in zend_generator_free_storage, which
-                 * runs whether or not the frame is still attached. So not
-                 * oxphp_release_frame_owner here, which would release both. */
-                if (info & ZEND_CALL_RELEASE_THIS) {
-                    OBJ_RELEASE(Z_OBJ(ex->This));
-                }
-                /* Deliberately further than zend_generator_close goes: its early
-                 * return under the unclean-shutdown flag sits above this call,
-                 * so a generator the engine closes after a fatal keeps its extra
-                 * arguments (and its frame). Safe to do here because it reads
-                 * nothing but the frame's own zvals and the op_array behind
-                 * them, unlike the walk of half-pushed calls that the early
-                 * return is actually there to skip — and the frame goes next. */
-                zend_vm_stack_free_extra_args_ex(info, ex);
-                efree(ex);
-            }
-            ex = prev;
-            continue;
-        }
-
-        if ((info & ZEND_CALL_CODE) && !(info & ZEND_CALL_TOP)) {
-            /* An include: code rather than a function, nested rather than the
-             * top-level script. Its variables are not its own — they belong to
-             * the frame that included it, which oxphp_hand_symbol_table_down()
-             * gives the symbol table back to before the release below. */
-            oxphp_release_frame_temporaries(ex);
-
-            /* A frame the engine had already begun leaving when a bailout stopped
-             * it: a static variable's destructor fataled while zend_leave_helper
-             * was in zend_destroy_static_vars for this frame. The engine runs that
-             * after zend_detach_symbol_table and before the reattach-down, so by
-             * here the symbol table is already detached and the static-var table
-             * is mid-destruction. Re-detaching would zend_hash_del still-live
-             * references out of the symbol table, and re-destroying would re-enter
-             * zend_array_destroy on a table in HT_IS_DESTROYING, a double free.
-             * zend_array_destroy sets GC_TYPE_INFO to GC_NULL before it runs any
-             * destructor, and zend_destroy_static_vars NULLs the map-ptr only once
-             * it returns, so a static-var table still mapped but no longer IS_ARRAY
-             * is that interrupted state — or a sibling include frame of the same
-             * file, which shares the one per-process static-var slot and so sees
-             * the same mid-destruction; both want the handling below, not a second
-             * destroy.
-             *
-             * Only the reattach-down the engine had not reached is finished for
-             * such a frame. Its static-var table and op_array are left to the
-             * destroy that owns them — nothing here can re-enter it safely — so
-             * they leak rather than being freed a second time.
-             * SYNC: php-src/Zend/zend_vm_def.h zend_leave_helper (generated into
-             *       zend_vm_execute.h);
-             *       php-src/Zend/zend_opcode.c zend_destroy_static_vars;
-             *       php-src/Zend/zend_hash.c zend_array_destroy */
-            zend_array *static_vars = NULL;
-            if (ZEND_MAP_PTR(ex->func->op_array.static_variables_ptr)) {
-                static_vars = ZEND_MAP_PTR_GET(ex->func->op_array.static_variables_ptr);
-            }
-            if (static_vars != NULL && GC_TYPE(static_vars) != IS_ARRAY) {
-                oxphp_hand_symbol_table_down(ex, prev, /* already_detached */ true);
-                /* The one step of the interrupted destroy that is still safe and
-                 * must still happen: NULL the map-ptr, as zend_destroy_static_vars
-                 * does once zend_array_destroy returns. With OPcache the op_array
-                 * lives in shared memory and the worker keeps its static-var map-ptr
-                 * slot across requests, so leaving it pointing at the half-destroyed
-                 * table would have the next request's ZEND_BIND_STATIC bind against
-                 * freed memory and destroy it a second time. The table itself is the
-                 * leak this variant accepts. */
-                ZEND_MAP_PTR_SET(ex->func->op_array.static_variables_ptr, NULL);
-                ex = prev;
-                continue;
-            }
-
-            oxphp_hand_symbol_table_down(ex, prev, /* already_detached */ false);
-            zend_destroy_static_vars(&ex->func->op_array);
-            destroy_op_array(&ex->func->op_array);
-            efree_size(ex->func, sizeof(zend_op_array));
-        } else if (ZEND_USER_CODE(ex->func->type)) {
-            /* A function the fatal was inside: what it held in flight, then its
-             * variables, the order an exception leaving it releases them in. */
-            oxphp_release_frame_temporaries(ex);
-            if ((info & ZEND_CALL_HAS_SYMBOL_TABLE) && ex->symbol_table != &EG(symbol_table)) {
-                /* Never the globals: those outlive every request the worker
-                 * serves. */
-                if ((info & ZEND_CALL_CODE) && prev != NULL && prev->func != NULL &&
-                    ZEND_USER_CODE(prev->func->type) &&
-                    (ZEND_CALL_INFO(prev) & ZEND_CALL_HAS_SYMBOL_TABLE) &&
-                    prev->symbol_table == ex->symbol_table) {
-                    /* An include frame an execute_ex override (Xdebug) tagged
-                     * ZEND_CALL_TOP: code sharing the including frame's symbol
-                     * table, which misses the include gate above because of the
-                     * flag and lands here. Cleaning and caching the table would
-                     * free it while the including frame still holds it — hand it
-                     * down instead, as the include branch does, then destroy its
-                     * static-var table the same way.
-                     *
-                     * The static-var table must be destroyed: a top-level
-                     * `static $x` in the included file lives in a per-process slot
-                     * that, left populated, has the next request skip the
-                     * initializer (ZEND_BIND_INIT_STATIC_OR_JMP) and inherit this
-                     * crashed request's statics. zend_destroy_static_vars NULLs the
-                     * map-ptr so the next request re-initializes, and it acts on the
-                     * per-process static-var copy whether or not the op_array itself
-                     * is the OPcache SHM copy.
-                     *
-                     * The op_array is left alone — a TOP-code frame's op_array is
-                     * not freed on the engine's leave path either (zend_leave_helper's
-                     * ZEND_CALL_TOP_CODE arm frees none; the creator owns it). For an
-                     * override include the creator is ZEND_INCLUDE_OR_EVAL, which
-                     * frees its copy only after zend_execute_ex returns — the step
-                     * this bailout skipped. destroy_op_array here would also be wrong
-                     * when that copy is the SHM one. So the op_array leaks, one per
-                     * abandoned frame.
-                     * SYNC: php-src/Zend/zend_vm_def.h ZEND_INCLUDE_OR_EVAL,
-                     *       ZEND_BIND_INIT_STATIC_OR_JMP;
-                     *       php-src/Zend/zend_vm_def.h zend_leave_helper (generated
-                     *       into zend_vm_execute.h) */
-                    oxphp_hand_symbol_table_down(ex, prev, /* already_detached */ false);
-                    zend_destroy_static_vars(&ex->func->op_array);
-                } else {
-                    zend_clean_and_cache_symbol_table(ex->symbol_table);
-                }
-            }
-            zend_free_compiled_variables(ex);
-            if (info & ZEND_CALL_HAS_EXTRA_NAMED_PARAMS) {
-                zend_free_extra_named_params(ex->extra_named_params);
-            }
-            /* Arguments past the ones the function declares are not variables
-             * and are not freed with them; func_get_args() is what reads them.
-             * Before the closure below, because releasing a closure can free the
-             * op_array these are read through — the order the engine states. */
-            zend_vm_stack_free_extra_args_ex(info, ex);
-            oxphp_release_frame_owner(ex, info);
-        } else {
-            /* An internal function the fatal was raised inside — trigger_error
-             * itself, or any of the ones that call back into PHP. It has no
-             * variables, but the frame holds every argument it was called with
-             * and, for a method, the object it was called on. The engine gives
-             * those back when the call returns, so a call that never returns
-             * keeps them: a fatal inside array_map() would hold its array, and
-             * one inside a database method its connection, for as long as the
-             * worker lives. */
-            zend_vm_stack_free_args(ex);
-            if (info & ZEND_CALL_HAS_EXTRA_NAMED_PARAMS) {
-                zend_free_extra_named_params(ex->extra_named_params);
-            }
-            /* Before the owner: it reads ex->func, which a closure of an
-             * internal function holds inside itself. */
-            oxphp_release_internal_result(ex, prev);
-            oxphp_release_frame_owner(ex, info);
-        }
-
-        ex = prev;
-    }
+    return first;
 }
 
 /* Undo everything the interrupted call left on the VM stack.
  *
  * Only for the bailout path: a normal return has already unwound, and calling
- * this then would be a no-op at best. Pages pushed since the mark are freed
- * (the engine links them newest-first through ->prev, and zend_vm_stack_destroy
- * walks the same chain), then the three EG cursors go back to where they were.
+ * this then would be a no-op at best.
  *
  * The fiber's own page is never freed — the mark always sits inside it, because
  * zend_fiber_execute allocated it before calling this loop and points
  * zf->stack_bottom into it for the lifetime of the fiber. */
 static inline void oxphp_vm_stack_rewind(const oxphp_vm_stack_mark *mark) {
-    while (EG(vm_stack) != mark->stack) {
-        zend_vm_stack prev = EG(vm_stack)->prev;
-        efree(EG(vm_stack));
-        EG(vm_stack) = prev;
-    }
-    EG(vm_stack_top) = mark->top;
-    EG(vm_stack_end) = mark->end;
+    oxphp_vm_stack_return_to(mark->stack, mark->top, mark->end);
     EG(current_execute_data) = mark->execute_data;
 }
 
@@ -2576,6 +3129,7 @@ static void oxphp_recover(const oxphp_vm_stack_mark *mark, bool discard_pending)
      * here stands, and the
      * request is filed as one — even one whose display got no further, as a
      * fatal after a cancelled write is everywhere else. */
+    oxphp_hold_generators(mark);
     oxphp_park_blocked++;
     oxphp_recovery_depth++;
 
@@ -2692,18 +3246,11 @@ static void oxphp_recover(const oxphp_vm_stack_mark *mark, bool discard_pending)
      * the flag, the display is a write to that request, and the write bails out
      * first. The interrupt's own "Request cancelled" fatal is one of those.
      *
-     * Such a destructor's own writes do not end the walk: they are the request's
-     * end, and a client that has gone has them dropped — see
+     * Such a destructor's own writes do not end it: they are the request's end,
+     * and a client that has gone has them dropped — see
      * oxphp_fiber_recovery_absorbs_writes(). A throw, a fatal or an exit() in
-     * one still does.
-     *
-     * The interrupted walk is not resumed. Its cursor is a local that the
-     * longjmp took with it, and the frame it was in the middle of has had some
-     * of its variables given back and not others — zend_free_compiled_variables
-     * leaves no mark behind it, so a second pass over that frame would give the
-     * same values up twice. What is left unreleased is the remainder of one
-     * request's frames, held for the life of the worker; the worker itself, and
-     * every request multiplexed on it, is what the alternative costs.
+     * one does, and the walk goes on from the value after it. What the frames of
+     * that destructor held is kept: the bailout left them above everything here.
      *
      * What userland throws inside the walk is reported where it is thrown, not
      * left standing: the calls the walk makes run with no current frame beneath
@@ -2714,9 +3261,22 @@ static void oxphp_recover(const oxphp_vm_stack_mark *mark, bool discard_pending)
     /* See the comment on this function. Left up when the bailout interrupted
      * a collection: the end of this function retires the worker for it. */
     bool collects_on_its_own = oxphp_gc_put_guard_back(false) && gc_enable(false);
-    zend_try {
-        oxphp_release_abandoned_frames(mark);
-    } zend_end_try();
+    volatile oxphp_frame_walk walk = { .ex = oxphp_abandoned_frames(mark) };
+    volatile bool walked = false;
+    while (!walked) {
+        zend_try {
+            while (walk.ex != mark->execute_data) {
+                oxphp_release_frame(&walk);
+            }
+            walked = true;
+        } zend_end_try();
+        if (!walked) {
+            /* What the step that bailed out left changed, the guard the bailout
+             * raised again included. */
+            oxphp_recovery_drop_raised(mark, ex_on_entry);
+            oxphp_gc_put_guard_back(false);
+        }
+    }
     zend_try {
         oxphp_decorator_release_orphans();
     } zend_end_try();
@@ -2803,8 +3363,7 @@ static void oxphp_recover(const oxphp_vm_stack_mark *mark, bool discard_pending)
     /* Every fatal above recorded its own frame on the way out, and those frames
      * are on the stack the rewind below is about to give back. Left standing,
      * the next recovery in this same request would follow one into frames this
-     * one has already released. The walk clears this itself on the path where it
-     * returns; these are the paths where it does not. */
+     * one has already released. */
     oxphp_bailout_frame.context = NULL;
     oxphp_bailout_frame.frame = NULL;
 
@@ -3707,30 +4266,38 @@ static void oxphp_output_stack_free(zend_stack *handlers) {
  * of that class by every other request or task on the thread until it resumed;
  * see autoloading in oxphp_fiber_php_state.
  *
- * BG(serialize_lock) with BG(serialize) and BG(unserialize), and
- * BG(user_compare_fci) with its cache, belong to a stack. In them the engine
- * counts the serialize() and unserialize() calls open on the running stack,
- * with the table those calls share, and keeps the comparator of the sort in
- * progress, which it reads for every comparison. There is one set per thread,
- * and every fiber — a request's, a task's, or one the application started — is
- * a stack of its own, so each fiber keeps its set while it is switched out.
+ * BG(serialize_lock) with BG(serialize) and BG(unserialize),
+ * BG(user_compare_fci) with its cache, and FG(user_stream_current_filename) with
+ * PG(in_user_include) belong to a stack. In them the engine counts the
+ * serialize() and unserialize() calls open on the running stack, with the table
+ * those calls share, keeps the comparator of the sort in progress, which it reads
+ * for every comparison, and names the stream a userland wrapper is opening, with
+ * whether it is for an include. There is one set per thread, and every fiber — a
+ * request's, a task's, or one the application started — is a stack of its own, so
+ * each fiber keeps its set while it is switched out.
  * Left to what runs in the meantime, the set of a fiber suspended inside such a
  * call would be read as that code's own: a call that finds a count open and no
  * lock held shares the suspended call's table and resolves back-references
  * against its values, a sort resumed while another is suspended in the middle
  * of its own compares with that one's comparator, and the suspended call,
  * ending on a count that is not its own, can take it below zero, after which
- * the next call gets no table at all.
+ * the next call gets no table at all. An open of the stream already being opened
+ * is refused as a recursion, and under an include through a wrapper registered as
+ * a local one so is every remote stream, as allow_url_include would refuse it.
  *
- * A fatal ends the calls without their returning, and leaves them counted open
- * and their names in the table. Every recovery puts the cells back to what its
- * mark found (oxphp_call_cells_return_to()), and so does the release of a
- * request's session, which still runs the save handler and destructors after a
- * bailout of its own. A bailout swallowed anywhere else leaves them as it found
- * them, for the next recovery.
+ * A fatal ends the calls without their returning, and leaves them counted open,
+ * their names in the table, the mark of an include, and the stream named by memory
+ * that has been freed, which only 8.4 takes back, and only for stream_open() itself.
+ * Every recovery puts the cells back to what its mark found
+ * (oxphp_call_cells_return_to()), and so does the release of a request's session,
+ * which still runs the save handler and destructors after a bailout of its own. A
+ * bailout swallowed anywhere else leaves them as it found them, for the next
+ * recovery.
  * SYNC: php-src/ext/standard/var.c php_var_serialize_init(),
  *       ext/standard/var_unserializer.re php_var_unserialize_init(),
  *       ext/standard/array.c PHP_ARRAY_CMP_FUNC_BACKUP(),
+ *       main/streams/userspace.c user_wrapper_opener(), user_wrapper_opendir(),
+ *       main/streams/streams.c php_stream_locate_url_wrapper(),
  *       Zend/zend_execute_API.c zend_lookup_class_ex(),
  *       Zend/zend_gc.c zend_gc_collect_cycles() */
 
@@ -3874,10 +4441,10 @@ static void oxphp_fiber_drop_autoloading(oxphp_request_fiber *fiber) {
     fiber->php_state.autoloading_count = 0;
 }
 
-/* Leave the running stack counting no serialize() or unserialize() call open
- * and running no sort: a stack switched in with no set kept, or one starting a
- * request or task whose predecessor's calls have all ended. Their tables are
- * not destroyed, because destroying the unserialize() one runs the
+/* Leave the running stack counting no serialize() or unserialize() call open,
+ * running no sort and opening no stream: a stack switched in with no set kept, or
+ * one starting a request or task whose predecessor's calls have all ended. Their
+ * tables are not destroyed, because destroying the unserialize() one runs the
  * __unserialize() and __wakeup() calls it deferred; they are given up, and stay
  * until the thread exits. Without an index every fiber shares the thread's
  * cells, so what stands can be a suspended fiber's call, still open: left as
@@ -3893,14 +4460,18 @@ static void oxphp_call_cells_reset(void) {
     BG(unserialize).level = 0;
     BG(user_compare_fci) = empty_fcall_info;
     BG(user_compare_fci_cache) = empty_fcall_info_cache;
+    FG(user_stream_current_filename) = NULL;
+    PG(in_user_include) = false;
 }
 
-static bool oxphp_call_cells_open(void) {
-    return BG(serialize_lock) != 0
+static bool oxphp_call_cells_open(bool in_include) {
+    return in_include
+        || BG(serialize_lock) != 0
         || BG(serialize).data != NULL || BG(serialize).level != 0
         || BG(unserialize).data != NULL || BG(unserialize).level != 0
         || BG(user_compare_fci).size != 0
-        || BG(user_compare_fci_cache).function_handler != NULL;
+        || BG(user_compare_fci_cache).function_handler != NULL
+        || FG(user_stream_current_filename) != NULL;
 }
 
 /* The engine does not promise to zero the memory a context is made in. */
@@ -3915,23 +4486,36 @@ static void oxphp_call_cells_init(zend_fiber_context *context) {
  * fiber switched in raises at its next function call or VM interrupt.
  * SYNC: php-src/Zend/zend_alloc.c zend_mm_delayed_verror(), zend_handle_delayed_oom() */
 static void oxphp_call_cells_switch(zend_fiber_context *from, zend_fiber_context *to) {
-    oxphp_call_cells *kept;
+    oxphp_call_cells *kept = to->reserved[oxphp_call_cells_slot];
+    bool in_include = PG(in_user_include);
+    /* A Fiber resumed inside an include's open runs as part of it, with the mark lent to
+     * it for as long as its resumer waits. Not the name: the Fiber can keep it in a C
+     * local past the string that is in. */
+    const bool lent = in_include && to->kind == zend_ce_fiber && zend_fiber_from_context(to)->caller == from;
+    if (in_include && !lent && kept != NULL && kept->in_user_include) {
+        in_include = PG(in_user_include) = false;
+    }
+    const bool open = oxphp_call_cells_open(in_include);
 
     ZEND_ASSERT(from->reserved[oxphp_call_cells_slot] == NULL);
-    if (oxphp_call_cells_open()) {
-        kept = pemalloc(sizeof(*kept), 1);
-        oxphp_call_cells_copy_out(kept);
-        from->reserved[oxphp_call_cells_slot] = kept;
+    if (open) {
+        oxphp_call_cells *cells = pemalloc(sizeof(*cells), 1);
+        oxphp_call_cells_copy_out(cells);
+        from->reserved[oxphp_call_cells_slot] = cells;
     }
 
-    kept = to->reserved[oxphp_call_cells_slot];
-    if (kept == NULL) {
+    if (kept != NULL) {
+        to->reserved[oxphp_call_cells_slot] = NULL;
+        oxphp_call_cells_copy_in(kept);
+        pefree(kept, 1);
+    } else if (open) {
+        /* Not when they are empty as it is: each of them is a call to reach the
+         * thread's globals, on every switch. */
         oxphp_call_cells_reset();
-        return;
     }
-    to->reserved[oxphp_call_cells_slot] = NULL;
-    oxphp_call_cells_copy_in(kept);
-    pefree(kept, 1);
+    if (lent) {
+        PG(in_user_include) = true;
+    }
 }
 
 /* A set still kept here is that of a fiber that died inside a call — a fatal
@@ -7175,7 +7759,7 @@ static ZEND_NAMED_FUNCTION(oxphp_fiber_loop_handler) {
         /* So a recovery to this mark leaves the next request or task no call
          * counted open, which is what lets the arms below go without a reset
          * of their own. */
-        ZEND_ASSERT(oxphp_call_cells_slot < 0 || !oxphp_call_cells_open());
+        ZEND_ASSERT(oxphp_call_cells_slot < 0 || !oxphp_call_cells_open(PG(in_user_include)));
         ZEND_ASSERT(oxphp_in_autoload_count() == 0);
         /* Nothing recorded by an earlier iteration may be walked as if it
          * belonged to this one. */

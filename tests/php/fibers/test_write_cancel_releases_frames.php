@@ -98,9 +98,9 @@ if (write_cancel_stage($t, 'stream', '?in=stream')) {
 }
 
 // The same, holding an object whose destructor throws. The destructor runs
-// during the give-back, and its throw ends that give-back where it stands — what
-// is left stays allocated, as the changelog says — but nothing more: this
-// request, on the same worker, is still here to read it, and so is the worker.
+// during the give-back, and its throw ends nothing but itself: this request, on
+// the same worker, is still here to read it, and so is the worker. That the rest
+// is given back is test_frame_release_goes_on_after_a_destructor_that_bails_out.
 if (write_cancel_stage($t, 'stream-throw', '?in=stream-throw')) {
     $ran = write_cancel_wait(static fn (): bool => OxphpWriteCancelProbe::$stageAtDestruct !== null, 6.0);
 

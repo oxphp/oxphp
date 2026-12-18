@@ -19,13 +19,34 @@ declare(strict_types=1);
 // the inner call returned on the previous turn, which the outer call has
 // already given back.
 //
+// ?send=traced-kept is the same loop with $kept passed ahead in both calls.
+//
+// Some arguments are stored by the time of the warning, $kept among them: a value
+// passed where a variable is expected (?send=value, and ?send=value-internal for
+// a function known as the call is compiled); one a named argument left a gap
+// before, which the undefined variable fills (?send=gap); and one followed by a
+// named argument a variadic collects (?send=collected, and ?send=collected-rest for
+// one the variadic has collected too).
+//
+// ?send=reported and ?send=reported-method pass $kept to a deprecated function,
+// which is reported once the call is ready and before it is made.
+//
+// ?send=generator passes $kept from a generator, ?send=generator-loop holds it as
+// the subject of a loop in one, and ?send=generator-delegating has passed it to a
+// call that waits for what the generator yields from.
+//
 // ?send=autoload fatals in the autoloader of a class instantiated as the second
 // argument, from the opcode that begins the constructor call: the call taking
 // $kept is open, the constructor call is not.
+//
+// ?send=jump runs out of its time limit instead, noticed on a jump to the opcode that
+// passes the argument, which has not run yet: the null-safe call it would pass the
+// result of is skipped. Its slot too holds what the previous call was passed.
 // See test_fatal_in_an_argument_warning_leaves_its_slot_alone.php.
 
 require_once __DIR__ . '/../engine_fatal.php';
 require_once __DIR__ . '/argument_probe.php';
+require_once __DIR__ . '/fixture_trampoline_time_limit.php';
 
 OxphpArgumentProbe::$held ??= new stdClass();
 OxphpArgumentProbe::$kept ??= new stdClass();
@@ -34,14 +55,14 @@ $send = (string) ($_GET['send'] ?? 'undefined');
 
 // Warnings let through before the one that fatals: enough turns of the loop
 // for the JIT to compile it and run it compiled.
-$quiet = $send === 'traced' ? 1000 : 0;
+$quiet = str_starts_with($send, 'traced') ? 1000 : 0;
 
 set_error_handler(static function () use (&$quiet): bool {
     if ($quiet-- > 0) {
         return true;
     }
     engine_fatal('OxphpArgumentWarningFatal');
-}, E_WARNING);
+}, E_ALL);
 spl_autoload_register('oxphp_argument_autoload');
 
 (static function (string $send): void {
@@ -60,6 +81,32 @@ spl_autoload_register('oxphp_argument_autoload');
                 oxphp_argument_outer(1, oxphp_argument_inner(2, 3, $undefined));
             }
         })(),
+        'traced-kept' => (static function (object $k): void {
+            for ($i = 0; $i < 2000; $i++) {
+                oxphp_argument_outer($k, oxphp_argument_inner($k, 3, $undefined));
+            }
+        })($k),
+        'value' => OxphpArgumentProbe::takeRef2(1, oxphp_argument_value($k)),
+        'value-internal' => array_pop(oxphp_argument_value([$k])),
+        'gap' => OxphpArgumentProbe::take3(c: $k, a: $undefined),
+        'collected' => OxphpArgumentProbe::takeRest($k, x: $undefined),
+        'collected-rest' => OxphpArgumentProbe::takeRest(1, $k, x: $undefined),
+        'reported' => oxphp_argument_old($k),
+        'reported-method' => OxphpArgumentProbe::takeOld($k),
+        'generator' => iterator_count(oxphp_argument_generator($k)),
+        'generator-loop' => iterator_count(oxphp_argument_generator_loop($k)),
+        'generator-delegating' => iterator_count(oxphp_argument_generator_delegating($k)),
+        'jump' => (static function (object $o): void {
+            $levels = oxphp_trampoline_levels();
+            $a = oxphp_trampoline_tree($levels);
+            $b = oxphp_trampoline_tree($levels);
+            $probe = new OxphpArgumentProbe();
+            $none = null;
+            set_time_limit(1);
+            OxphpArgumentProbe::take($o);
+            $same = $a == $b;
+            $probe->take($none?->getId());
+        })($o),
         'autoload' => OxphpArgumentProbe::take2($k, new OxphpArgumentUnloaded()),
         default => OxphpArgumentProbe::take2($k, $undefined),
     };

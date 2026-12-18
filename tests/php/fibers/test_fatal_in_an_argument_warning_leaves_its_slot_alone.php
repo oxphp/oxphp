@@ -19,12 +19,16 @@ require_once __DIR__ . '/argument_probe.php';
 // it is still released: left alone, it keeps a reference for the life of the
 // worker.
 //
-// Compiled by the tracing JIT, a call nested in the arguments of another may
-// not be linked to the frame yet when the warning fatals. Then neither call's
-// arguments are released: counted for the inner call and taken from the outer
-// one's slots, they would include the object the outer call was passed on the
-// previous turn. A fatal from the opcode that begins a call — an autoloader
-// that fatals for `new` — still has the call outside it released.
+// Other warnings come once the argument is stored, and it is given back too. So is
+// what a call holds that the frame no longer names when the fatal comes: one
+// reported as deprecated, or one compiled by the tracing JIT, which links a call
+// nested in the arguments of another only as it is made — counted for the inner
+// call and taken from the outer one's slots, the arguments would include the
+// object the outer call was passed on the previous turn. And what a generator
+// held, whose frame is not on the stack. A fatal from the opcode that begins a
+// call — an autoloader that fatals for `new` — still has the call outside it
+// released. A time limit can be noticed on the way to the opcode that passes an
+// argument, whose slot is then as the previous call left it.
 
 OxphpArgumentProbe::$held ??= new stdClass();
 OxphpArgumentProbe::$kept ??= new stdClass();
@@ -45,7 +49,12 @@ $get = static function (string $path): ?string {
 
 $t = new TestCase('fatal_in_an_argument_warning_leaves_its_slot_alone', 'fibers');
 
-foreach (['undefined', 'array', 'unpack', 'traced', 'autoload'] as $send) {
+$sends = [
+    'undefined', 'array', 'unpack', 'traced', 'traced-kept', 'autoload', 'value', 'value-internal', 'gap',
+    'collected', 'collected-rest', 'reported', 'reported-method', 'generator', 'generator-loop', 'generator-delegating',
+    'jump',
+];
+foreach ($sends as $send) {
     $before = OxphpArgumentProbe::refcount();
     $keptBefore = OxphpArgumentProbe::keptRefcount();
     $resp = $get("fixture_argument_warning_fatal.php?send={$send}");
@@ -56,7 +65,11 @@ foreach (['undefined', 'array', 'unpack', 'traced', 'autoload'] as $send) {
     $get('fixture_fatal.php');
 
     $t->assertTrue("{$send}: the inner request connected", $resp !== null);
-    $t->assertContains("{$send}: it fataled in the warning handler", (string) $resp, 'OxphpArgumentWarningFatal');
+    $t->assertContains(
+        "{$send}: it fataled in the warning handler, or on its time limit",
+        (string) $resp,
+        $send === 'jump' ? ' 504 ' : 'OxphpArgumentWarningFatal'
+    );
     $t->assertNotContains("{$send}: and nothing past the call ran", (string) $resp, 'NOT-REACHED');
     $t->assertTrue("{$send}: the object was counted before", $before > 0);
     $t->assertSame("{$send}: the object passed before keeps every reference it had", $after, $before);
