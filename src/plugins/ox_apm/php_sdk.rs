@@ -1,11 +1,13 @@
 //! PHP SDK functions for APM tracing (`oxphp_apm_*`).
 //!
-//! All 10 functions are registered regardless of whether APM is enabled.
+//! All 11 functions are registered regardless of whether APM is enabled.
 //! When disabled, the span functions are no-ops returning sentinel values.
 //! `oxphp_apm_trace` is the exception on both counts: it runs its callback
 //! either way — dropping it would drop business logic, not just a span — so
 //! it also propagates whatever that callback throws, and rejects a second
-//! argument that is not callable, with APM on or off.
+//! argument that is not callable, with APM on or off. `oxphp_apm_route` is
+//! not a span function: the route names the OTel plugin's root span, which
+//! does not depend on APM, so it is recorded with APM on or off.
 
 use crate::bridge::call::{CallableOutcome, NativeCall};
 use crate::plugin::types::{PhpType, PhpValue};
@@ -445,13 +447,43 @@ pub fn register_functions(
                     call.ret_str("");
                     return;
                 }
-                let header = format!("00-{trace_id}-{span_id}-01");
-                call.ret_str(&header);
+                call.ret_str(&outgoing_traceparent(trace_id, span_id, stack.sampled()));
             });
             Ok(())
         })?;
 
+    // 11. oxphp_apm_route(route)
+    ctx.function("oxphp_apm_route")
+        .param("route", PhpType::String)
+        .returns(PhpType::Void)
+        .handler(|call: &mut NativeCall| {
+            if let Ok(route) = call.arg_bytes(0) {
+                set_route(route);
+            }
+            Ok(())
+        })?;
+
     Ok(())
+}
+
+/// Record `route` as the route of the request running on this thread; an
+/// empty one takes the route back. Bytes that are not UTF-8 become U+FFFD:
+/// the route still names the span, which a dropped route would not.
+#[cfg(feature = "php")]
+fn set_route(route: &[u8]) {
+    crate::php::sapi::set_route(
+        (!route.is_empty()).then(|| String::from_utf8_lossy(route).into_owned().into_boxed_str()),
+    );
+}
+
+#[cfg(not(feature = "php"))]
+fn set_route(_route: &[u8]) {}
+
+/// The `traceparent` for a call made from span `span_id`, with the sampled
+/// flag of the request's own.
+fn outgoing_traceparent(trace_id: &str, span_id: &str, sampled: bool) -> String {
+    let flags = if sampled { "01" } else { "00" };
+    format!("00-{trace_id}-{span_id}-{flags}")
 }
 
 /// Turn the result of invoking the `oxphp_apm_trace()` callback into the
@@ -585,7 +617,7 @@ mod tests {
         let mut php_enums = Vec::new();
         let mut php_attributes = Vec::new();
         let mut php_functions: Vec<PhpFunctionDef> = Vec::new();
-        let mut core_flags: HashMap<String, String> = HashMap::new();
+        let mut trace_sampler = None;
         let mut php_thread_handlers = Vec::new();
 
         let mut ctx = PluginContext::new(
@@ -604,7 +636,7 @@ mod tests {
             &mut php_enums,
             &mut php_attributes,
             &mut php_functions,
-            &mut core_flags,
+            &mut trace_sampler,
             &mut php_thread_handlers,
         );
         register_functions(&mut ctx, enabled).unwrap();
@@ -613,9 +645,22 @@ mod tests {
     }
 
     #[test]
-    fn test_registers_all_10_functions() {
+    fn the_outgoing_traceparent_carries_the_requests_decision() {
+        let trace = "4bf92f3577b34da6a3ce929d0e0e4736";
+        assert_eq!(
+            outgoing_traceparent(trace, "00f067aa0ba902b7", true),
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+        );
+        assert_eq!(
+            outgoing_traceparent(trace, "00f067aa0ba902b7", false),
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"
+        );
+    }
+
+    #[test]
+    fn test_registers_all_11_functions() {
         let funcs = make_context_and_functions(true);
-        assert_eq!(funcs.len(), 10);
+        assert_eq!(funcs.len(), 11);
     }
 
     #[test]
@@ -632,6 +677,7 @@ mod tests {
         assert!(names.contains(&"oxphp_apm_trace_id"));
         assert!(names.contains(&"oxphp_apm_span_id"));
         assert!(names.contains(&"oxphp_apm_header"));
+        assert!(names.contains(&"oxphp_apm_route"));
     }
 
     #[test]
@@ -645,8 +691,8 @@ mod tests {
     #[test]
     fn test_registers_same_count_when_disabled() {
         let funcs = make_context_and_functions(false);
-        // All 10 are registered even when disabled
-        assert_eq!(funcs.len(), 10);
+        // All 11 are registered even when disabled
+        assert_eq!(funcs.len(), 11);
     }
 
     #[test]

@@ -225,6 +225,18 @@ pub struct PluginCompleteView<'a> {
     pub shed_reason: Option<crate::executor::admission::ShedReason>,
     user_agent: Option<&'a HeaderValue>,
     late_profile_tree: Option<&'a crate::profiling::LateSpanTree>,
+    target: Option<RequestTarget<'a>>,
+    route: Option<&'a str>,
+}
+
+/// What the request said about where it was addressed, as it reached this
+/// server.
+#[derive(Clone, Copy)]
+pub(crate) struct RequestTarget<'a> {
+    pub uri: &'a http::Uri,
+    pub version: http::Version,
+    pub host: Option<&'a HeaderValue>,
+    pub is_tls: bool,
 }
 
 impl<'a> PluginCompleteView<'a> {
@@ -263,7 +275,48 @@ impl<'a> PluginCompleteView<'a> {
             shed_reason,
             user_agent,
             late_profile_tree: None,
+            target: None,
+            route: None,
         }
+    }
+
+    /// The view of a request whose script set `route`.
+    pub(crate) fn with_route(mut self, route: Option<&'a str>) -> Self {
+        self.route = route;
+        self
+    }
+
+    /// The route template the script set with `oxphp_apm_route()` before its
+    /// response left; `None` when it set none, or no answer of a script
+    /// reached this side.
+    pub fn route(&self) -> Option<&'a str> {
+        self.route
+    }
+
+    /// The view of a request addressed as `target` says.
+    pub(crate) fn with_target(mut self, target: RequestTarget<'a>) -> Self {
+        self.target = Some(target);
+        self
+    }
+
+    /// Where the request was addressed, a trusted proxy's word on each part
+    /// first; as [`crate::request_origin::resolve`] reads it for `$_SERVER`.
+    /// `None` in a view built without the request's target.
+    pub fn origin(&self) -> Option<crate::request_origin::Origin<'_>> {
+        let target = self.target?;
+        let forwarded = crate::request_origin::Forwarded::from_metadata(|key| self.metadata(key));
+        let host = crate::request_origin::host(target.uri, target.version, target.host);
+        Some(crate::request_origin::resolve(
+            forwarded,
+            host,
+            target.is_tls,
+        ))
+    }
+
+    /// The HTTP version the request came over; `None` in a view built without
+    /// the request's target.
+    pub fn version(&self) -> Option<http::Version> {
+        self.target.map(|target| target.version)
     }
 
     /// The view of a request whose response left before its script ended, so

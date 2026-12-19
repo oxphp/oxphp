@@ -17,3 +17,13 @@ pub mod supervisor;
 pub mod thread;
 pub mod unhandled_exception;
 pub mod worker_registry;
+
+/// The version of the libphp this process runs, `8.4.29` for instance.
+#[cfg(feature = "php")]
+pub fn version() -> Option<&'static str> {
+    // SAFETY: `php_version()` returns `PHP_VERSION`, a string literal compiled
+    // into libphp (`main/main.c` of the PHP-8.4, PHP-8.5 and PHP-8.6 branches):
+    // static, NUL-terminated and readable before any startup.
+    let version = unsafe { std::ffi::CStr::from_ptr(bindings::php_version()) };
+    version.to_str().ok()
+}

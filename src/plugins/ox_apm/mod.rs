@@ -9,11 +9,8 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::UNIX_EPOCH;
 
-use opentelemetry::trace::{
-    SpanBuilder, SpanId, SpanKind, Status, TraceFlags, TraceId, TracerProvider as _,
-};
-use opentelemetry::KeyValue;
-use opentelemetry_sdk::trace::SdkTracerProvider;
+use opentelemetry::trace::{SpanId, SpanKind, Status, TraceId};
+use opentelemetry::{InstrumentationScope, KeyValue};
 
 use crate::decorator::types::{
     AttributeTargets, DecoratorAction, DecoratorCallContext, DecoratorCallResult,
@@ -29,10 +26,12 @@ use crate::plugin::{
 };
 
 use crate::profiling::{now_ns, CompletedSpanTree, SpanEvent, SpanEventKind, PROFILING_CONTEXT};
+use crate::trace_context::{flags_sampled, metadata as keys};
 
 // The per-attribute truncation helper is owned by the OTel plugin (which this
 // plugin depends on) so both the root-span and child-span exception-event paths
 // share one implementation and cannot drift apart.
+use crate::plugins::ox_otel::spans::{EndedSpan, SpanParent, SpanPipeline};
 use crate::plugins::ox_otel::{strip_nul, truncate_attr};
 
 thread_local! {
@@ -55,6 +54,17 @@ impl PluginPhpThreadHandler for ApmThreadHooks {
         // Before the startup, which can already construct a connection: a
         // session that `session.auto_start` decodes wakes its objects up.
         connection_meta::clear();
+        hooks::forget_connection_objects();
+    }
+
+    fn request_frame_closed(&self) {
+        // The connection objects are freed by now; the set holding them is not.
+        hooks::forget_connection_objects();
+    }
+
+    fn thread_stopping(&self) {
+        // A thread whose request startup failed closes no frame.
+        hooks::forget_connection_objects();
     }
 
     fn fiber_parked(&self, fiber_id: u64) {
@@ -294,14 +304,8 @@ fn push_exception_event(
 
 /// Parse a byte-cap env var (falling back to `default`), publish it to `cell`
 /// (the single source of truth read by the decorator and SDK on the exception
-/// path), and expose it on the internal config endpoint. Shared by the two
-/// exception-attribute caps so their parsing cannot drift apart.
-///
-/// Read as a *bare* env var, NOT through `PluginContext::config`: these
-/// `OTEL_APM_*_MAX_BYTES` knobs are shared with the root-span path in `ox_otel`,
-/// and `config` would prepend the plugin name to the already-namespaced key
-/// (`APM_OTEL_APM_…`), so a plugin-prefixed override could split this cap from the
-/// root-span one. `ox_otel::read_byte_cap` reads the same key the same way.
+/// path), and expose it on the internal config endpoint. The root-span path of
+/// the OTel plugin reads the same variables through the same parser.
 fn read_cap(
     ctx: &mut PluginContext,
     env: &str,
@@ -309,28 +313,7 @@ fn read_cap(
     cell: &AtomicUsize,
     default: usize,
 ) {
-    let value = match std::env::var(env).ok().as_deref().map(str::trim) {
-        // Unset, or set-but-blank (e.g. `OTEL_APM_MESSAGE_MAX_BYTES=` in a
-        // compose file): treat as "use the default", silently — matching the
-        // sibling caps (SLOW_QUERY_MS, TLS_MIN_VERSION).
-        None | Some("") => default,
-        Some(trimmed) => match trimmed.parse() {
-            Ok(v) => v,
-            Err(_) => {
-                // A typo'd cap (e.g. "8k", "0x2000") would otherwise silently
-                // apply the default, leaving the operator to wonder why their
-                // exception.message is truncated. Surface it.
-                tracing::warn!(
-                    plugin = "apm",
-                    env,
-                    value = %trimmed,
-                    default,
-                    "invalid byte cap; expected a non-negative integer, using default"
-                );
-                default
-            }
-        },
-    };
+    let value = crate::plugins::ox_otel::read_byte_cap("apm", env, default);
     cell.store(value, Ordering::Relaxed);
     ctx.expose_config(expose_key, value as u64);
 }
@@ -368,7 +351,7 @@ fn map_span_event(ev: &SpanEvent) -> opentelemetry::trace::Event {
 
 /// Completion handler that logs PHP errors and exports child spans to OTel.
 struct ApmCompleteHandler {
-    provider: Arc<OnceLock<SdkTracerProvider>>,
+    spans: Arc<OnceLock<SpanPipeline>>,
 }
 
 impl PluginCompleteHandler for ApmCompleteHandler {
@@ -388,17 +371,29 @@ impl PluginCompleteHandler for ApmCompleteHandler {
         }
 
         // ── Export child spans off the hot path via tokio::spawn ──
+        // Only for a request the sampler kept when its context was created:
+        // the root of the others is not exported, so their children would
+        // arrive as orphans.
+        if !view
+            .metadata(keys::TRACE_FLAGS)
+            .and_then(flags_sampled)
+            .unwrap_or(false)
+        {
+            return;
+        }
         let tree = match view.span_tree() {
             Some(CompletedSpanTree::Ready(t)) if t.is_empty() => return,
             Some(tree) => tree,
             None => return,
         };
-        if self.provider.get().is_none() {
+        if self.spans.get().is_none() {
             return;
         }
 
-        let provider = self.provider.clone();
+        let spans = self.spans.clone();
         let request_id = view.request_id.to_string();
+        let trace_state =
+            crate::plugins::ox_otel::spans::trace_state(view.metadata(keys::TRACESTATE));
 
         tokio::spawn(async move {
             // A response sent before its script ended: its spans are known
@@ -406,8 +401,8 @@ impl PluginCompleteHandler for ApmCompleteHandler {
             let Some(tree) = tree.get().await else {
                 return;
             };
-            let provider = provider.get().unwrap(); // safe: checked above
-            let tracer = provider.tracer("oxphp-apm");
+            let spans = spans.get().unwrap(); // safe: checked above
+            let scope = InstrumentationScope::builder("oxphp-apm").build();
 
             let mut exported = 0u32;
 
@@ -420,7 +415,11 @@ impl PluginCompleteHandler for ApmCompleteHandler {
                     Ok(id) => id,
                     Err(_) => continue,
                 };
-                let parent_span_id = SpanId::from_hex(&span.parent_span_id).ok();
+                // Every parent an APM span has is a span of this process:
+                // the request's own, or another APM span.
+                let parent = SpanId::from_hex(&span.parent_span_id)
+                    .ok()
+                    .map(SpanParent::Local);
 
                 let start_time = UNIX_EPOCH + std::time::Duration::from_nanos(span.start_ns);
                 let end_time = UNIX_EPOCH + std::time::Duration::from_nanos(span.end_ns);
@@ -453,41 +452,22 @@ impl PluginCompleteHandler for ApmCompleteHandler {
                 let events: Vec<opentelemetry::trace::Event> =
                     span.events.iter().map(map_span_event).collect();
 
-                use opentelemetry::trace::Span as _;
-
-                let mut builder = SpanBuilder::from_name(span.name.to_string())
-                    .with_trace_id(trace_id)
-                    .with_span_id(span_id)
-                    .with_kind(SpanKind::Internal)
-                    .with_start_time(start_time)
-                    .with_attributes(attributes)
-                    .with_status(status);
-                if !events.is_empty() {
-                    builder = builder.with_events(events);
-                }
-
-                if let Some(parent_sid) = parent_span_id {
-                    use opentelemetry::trace::{SpanContext, TraceContextExt};
-                    let parent_ctx = SpanContext::new(
+                spans.end(
+                    &scope,
+                    EndedSpan {
+                        name: span.name.to_string().into(),
                         trace_id,
-                        parent_sid,
-                        TraceFlags::SAMPLED,
-                        true,
-                        Default::default(),
-                    );
-                    let parent_otel_ctx =
-                        opentelemetry::Context::new().with_remote_span_context(parent_ctx);
-                    builder
-                        .start_with_context(&tracer, &parent_otel_ctx)
-                        .end_with_timestamp(end_time);
-                } else {
-                    builder.sampling_result = Some(opentelemetry::trace::SamplingResult {
-                        decision: opentelemetry::trace::SamplingDecision::RecordAndSample,
-                        attributes: Vec::new(),
-                        trace_state: Default::default(),
-                    });
-                    builder.start(&tracer).end_with_timestamp(end_time);
-                }
+                        span_id,
+                        parent,
+                        trace_state: trace_state.clone(),
+                        kind: SpanKind::Internal,
+                        start_time,
+                        end_time,
+                        attributes,
+                        events,
+                        status,
+                    },
+                );
                 exported += 1;
             }
 
@@ -614,13 +594,13 @@ impl Plugin for ApmPlugin {
                 .build()?;
         }
 
-        let provider: Arc<OnceLock<SdkTracerProvider>> = ctx
-            .service::<Arc<OnceLock<SdkTracerProvider>>>("otel.provider")
+        let spans: Arc<OnceLock<SpanPipeline>> = ctx
+            .service::<Arc<OnceLock<SpanPipeline>>>("otel.spans")
             .cloned()
             .unwrap_or_else(|| Arc::new(OnceLock::new()));
 
         ctx.on_request(ApmRequestHandler);
-        ctx.on_complete(ApmCompleteHandler { provider });
+        ctx.on_complete(ApmCompleteHandler { spans });
         ctx.register_decorator(TraceDecorator);
         ctx.on_php_thread(ApmThreadHooks);
 
@@ -699,6 +679,7 @@ mod tests {
                 crate::profiling::ProfilingMode::ApmOnly,
                 "t".into(),
                 "r".into(),
+                true,
             )
         });
         let trace = TraceDecorator;
@@ -737,6 +718,7 @@ mod tests {
                     crate::profiling::ProfilingMode::ApmOnly,
                     "t".into(),
                     "r".into(),
+                    true,
                 )
             })
         };
@@ -838,10 +820,10 @@ mod tests {
             9,
             connection_meta::parse_pdo_dsn("mysql:host=db;dbname=app"),
         );
-        assert!(connection_meta::get(9).is_some());
+        assert!(connection_meta::get(9, true).is_some());
 
         handlers[0].request_frame_opening(RequestScope::EachRequest);
-        assert!(connection_meta::get(9).is_none());
+        assert!(connection_meta::get(9, true).is_none());
     }
 
     /// The startup can open connections of its own (a session's objects wake
@@ -860,7 +842,7 @@ mod tests {
         );
 
         handlers[0].request_frame_opened(RequestScope::EachRequest);
-        assert!(connection_meta::get(10).is_some());
+        assert!(connection_meta::get(10, true).is_some());
     }
 
     /// With APM off nothing pushes onto these stacks or that map, so nothing
@@ -913,7 +895,7 @@ mod tests {
             let mut php_enums = Vec::new();
             let mut php_attributes = Vec::new();
             let mut php_functions = Vec::new();
-            let mut core_flags = HashMap::new();
+            let mut trace_sampler = None;
             let mut php_thread_handlers = Vec::new();
 
             let mut ctx = PluginContext::new(
@@ -932,7 +914,7 @@ mod tests {
                 &mut php_enums,
                 &mut php_attributes,
                 &mut php_functions,
-                &mut core_flags,
+                &mut trace_sampler,
                 &mut php_thread_handlers,
             );
             plugin.init(&mut ctx).unwrap();
@@ -1071,7 +1053,7 @@ mod tests {
     #[test]
     fn test_complete_handler_priority() {
         let handler = ApmCompleteHandler {
-            provider: Arc::new(OnceLock::new()),
+            spans: Arc::new(OnceLock::new()),
         };
         assert_eq!(handler.priority(), -70);
     }
@@ -1108,7 +1090,7 @@ mod tests {
         });
 
         let handler = ApmCompleteHandler {
-            provider: Arc::new(OnceLock::new()),
+            spans: Arc::new(OnceLock::new()),
         };
 
         let addr: std::net::SocketAddr = "127.0.0.1:8080".parse().unwrap();
@@ -1130,7 +1112,189 @@ mod tests {
             None,
         );
 
-        handler.handle(&view); // should not panic even without TracerProvider
+        handler.handle(&view); // should not panic even without a span pipeline
+    }
+
+    /// The child spans of a request its trace flags mark unsampled are not
+    /// exported: their root is not either, so they would arrive as orphans.
+    #[test]
+    fn a_request_that_was_not_sampled_exports_no_child_spans() {
+        use crate::profiling::{FinishedSpan, ProfilingMode, SpanTree};
+
+        let span = |span_id: &str, parent_span_id: &str| FinishedSpan {
+            local_id: 1,
+            trace_id: "aaaaaaaaaaaaaaaabbbbbbbbbbbbbbbb".into(),
+            span_id: span_id.into(),
+            parent_span_id: parent_span_id.into(),
+            name: "test.span".into(),
+            start_ns: 1700000000000000,
+            end_ns: 1700000000000500,
+            cpu_ns: 0,
+            mem_enter: 0,
+            mem_exit: 0,
+            mem_peak: 0,
+            attributes: vec![],
+            events: vec![],
+            status_code: 0,
+            status_message: None,
+            leaked: false,
+        };
+        let tree = Arc::new(SpanTree {
+            finished: vec![
+                span("1111111111111111", "2222222222222222"),
+                span("3333333333333333", ""),
+            ],
+            trace_id: "aaaaaaaaaaaaaaaabbbbbbbbbbbbbbbb".into(),
+            root_span_id: "2222222222222222".into(),
+            mode: ProfilingMode::ApmOnly,
+            truncated: false,
+            depth_dropped: 0,
+        });
+        let captured = crate::plugins::ox_otel::spans::testing::Captured::default();
+        let handler = ApmCompleteHandler {
+            spans: Arc::new(OnceLock::from(captured.pipeline())),
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = rt.enter();
+        // Flags that say not sampled, and none at all: a request nobody
+        // decided on is not exported either.
+        for flags in [Some("00"), None] {
+            let mut metadata: Vec<crate::events::MetadataEntry> = vec![
+                ("trace_id".into(), "aaaaaaaaaaaaaaaabbbbbbbbbbbbbbbb".into()),
+                ("span_id".into(), "2222222222222222".into()),
+            ];
+            if let Some(flags) = flags {
+                metadata.push(("trace_flags".into(), flags.into()));
+            }
+            let view = PluginCompleteView::new(
+                "req-1",
+                "GET",
+                "/test",
+                200,
+                std::time::Duration::from_millis(10),
+                "127.0.0.1:8080".parse().unwrap(),
+                0,
+                0,
+                &metadata,
+                &[],
+                Some(&tree),
+                None,
+                None,
+                None,
+                None,
+            );
+            handler.handle(&view);
+            // On this runtime a task the handler spawned runs while the loop
+            // yields, and exporting takes it no await of its own.
+            rt.block_on(async {
+                for _ in 0..20 {
+                    tokio::task::yield_now().await;
+                }
+            });
+
+            let spans = captured.spans.lock().unwrap().clone();
+            assert!(spans.is_empty(), "flags {flags:?}: {spans:?}");
+        }
+    }
+
+    /// The child spans of a request the sampler kept are exported with their
+    /// parent, as remote, and with the request's incoming tracestate.
+    #[test]
+    fn child_spans_of_a_sampled_request_keep_their_parent_and_tracestate() {
+        use crate::profiling::{FinishedSpan, ProfilingMode, SpanTree};
+
+        let span = |span_id: &str, parent_span_id: &str| FinishedSpan {
+            local_id: 1,
+            trace_id: "aaaaaaaaaaaaaaaabbbbbbbbbbbbbbbb".into(),
+            span_id: span_id.into(),
+            parent_span_id: parent_span_id.into(),
+            name: "test.span".into(),
+            start_ns: 1700000000000000,
+            end_ns: 1700000000000500,
+            cpu_ns: 0,
+            mem_enter: 0,
+            mem_exit: 0,
+            mem_peak: 0,
+            attributes: vec![],
+            events: vec![],
+            status_code: 0,
+            status_message: None,
+            leaked: false,
+        };
+        let tree = Arc::new(SpanTree {
+            finished: vec![
+                span("1111111111111111", "2222222222222222"),
+                span("3333333333333333", ""),
+            ],
+            trace_id: "aaaaaaaaaaaaaaaabbbbbbbbbbbbbbbb".into(),
+            root_span_id: "2222222222222222".into(),
+            mode: ProfilingMode::ApmOnly,
+            truncated: false,
+            depth_dropped: 0,
+        });
+        let captured = crate::plugins::ox_otel::spans::testing::Captured::default();
+        let handler = ApmCompleteHandler {
+            spans: Arc::new(OnceLock::from(captured.pipeline())),
+        };
+        let metadata: Vec<crate::events::MetadataEntry> = vec![
+            ("trace_id".into(), "aaaaaaaaaaaaaaaabbbbbbbbbbbbbbbb".into()),
+            ("span_id".into(), "2222222222222222".into()),
+            ("trace_flags".into(), "01".into()),
+            ("tracestate".into(), "a=1,b=2".into()),
+        ];
+        let view = PluginCompleteView::new(
+            "req-1",
+            "GET",
+            "/test",
+            200,
+            std::time::Duration::from_millis(10),
+            "127.0.0.1:8080".parse().unwrap(),
+            0,
+            0,
+            &metadata,
+            &[],
+            Some(&tree),
+            None,
+            None,
+            None,
+            None,
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = rt.enter();
+        handler.handle(&view);
+        rt.block_on(async {
+            for _ in 0..200 {
+                if captured.spans.lock().unwrap().len() >= 2 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        });
+
+        let mut spans = captured.spans.lock().unwrap().clone();
+        spans.sort_by_key(|span| span.span_context.span_id().to_bytes());
+        assert_eq!(spans.len(), 2, "{spans:?}");
+        for span in &spans {
+            assert!(span.span_context.is_sampled());
+            assert_eq!(span.instrumentation_scope.name(), "oxphp-apm");
+            assert_eq!(span.span_kind, SpanKind::Internal);
+            assert_eq!(span.span_context.trace_state().header(), "a=1,b=2");
+        }
+        assert_eq!(
+            spans[0].parent_span_id,
+            SpanId::from_hex("2222222222222222").unwrap()
+        );
+        // Its parent is the request's span, built in this process.
+        assert!(!spans[0].parent_span_is_remote);
+        assert_eq!(spans[1].parent_span_id, SpanId::INVALID);
+        assert!(!spans[1].parent_span_is_remote);
     }
 
     #[test]
@@ -1244,6 +1408,7 @@ mod tests {
                 crate::profiling::ProfilingMode::ApmOnly,
                 "trace-1".into(),
                 "root-1".into(),
+                true,
             )
         });
 
@@ -1278,6 +1443,7 @@ mod tests {
                 crate::profiling::ProfilingMode::ApmOnly,
                 "trace-2".into(),
                 "root-2".into(),
+                true,
             )
         });
 
@@ -1326,6 +1492,7 @@ mod tests {
                 crate::profiling::ProfilingMode::ApmOnly,
                 "trace-3".into(),
                 "root-3".into(),
+                true,
             )
         });
 
@@ -1379,6 +1546,7 @@ mod tests {
                 crate::profiling::ProfilingMode::ApmOnly,
                 "trace-x".into(),
                 "root-x".into(),
+                true,
             )
         });
         let id = PROFILING_CONTEXT.with(|s| s.borrow_mut().push(Arc::from("f"), vec![]));
@@ -1414,6 +1582,7 @@ mod tests {
                 crate::profiling::ProfilingMode::ApmOnly,
                 "trace-y".into(),
                 "root-y".into(),
+                true,
             )
         });
         let id = PROFILING_CONTEXT.with(|s| s.borrow_mut().push(Arc::from("g"), vec![]));
@@ -1434,6 +1603,7 @@ mod tests {
                 crate::profiling::ProfilingMode::ApmOnly,
                 "trace-w".into(),
                 "root-w".into(),
+                true,
             )
         });
         let id = PROFILING_CONTEXT.with(|s| s.borrow_mut().push(Arc::from("i"), vec![]));
@@ -1457,6 +1627,7 @@ mod tests {
                 crate::profiling::ProfilingMode::ApmOnly,
                 "trace-z".into(),
                 "root-z".into(),
+                true,
             )
         });
         let id = PROFILING_CONTEXT.with(|s| s.borrow_mut().push(Arc::from("h"), vec![]));

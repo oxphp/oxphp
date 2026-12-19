@@ -189,7 +189,7 @@ mod ffi {
                     *mut std::ffi::c_void,
                     u32,
                     *mut std::ffi::c_void,
-                ),
+                ) -> std::os::raw::c_int,
             >,
         );
         pub fn oxphp_apm_set_after(
@@ -207,7 +207,35 @@ mod ffi {
         pub fn oxphp_apm_hook_count_installed() -> i32;
         pub fn oxphp_apm_hook_count_approved() -> i32;
         pub fn oxphp_apm_unhook_all();
+        pub fn oxphp_apm_conn_is_marked(this_zv: *mut std::ffi::c_void) -> i32;
+        pub fn oxphp_apm_conn_forget_all();
     }
+}
+
+/// The metadata stored for the connection object `$this`, if it is the object
+/// the metadata was stored for.
+///
+/// # Safety
+/// `this_zv` is the hooked call's `$this` zval, or null.
+#[cfg(feature = "php")]
+unsafe fn connection_of(
+    this_handle: u32,
+    this_zv: *mut std::ffi::c_void,
+) -> Option<ConnectionMeta> {
+    let same_object = ffi::oxphp_apm_conn_is_marked(this_zv) != 0;
+    super::connection_meta::get(this_handle, same_object)
+}
+
+/// Drop the bridge's set of described connection objects, where the bridge
+/// allows it: with no PHP request open on the thread, or once the thread runs
+/// no more PHP (`oxphp_apm_conn_forget_all`).
+pub(super) fn forget_connection_objects() {
+    // SAFETY: called only as a request frame opens or has closed and as the
+    // thread stops, which are the places the bridge allows.
+    #[cfg(feature = "php")]
+    unsafe {
+        ffi::oxphp_apm_conn_forget_all()
+    };
 }
 
 // ---------------------------------------------------------------------------
@@ -451,7 +479,9 @@ unsafe fn read_object_query_string(this_zv: *mut std::ffi::c_void) -> Option<Str
 
 /// Called before the original PHP internal function handler. Creates a child
 /// span for the call and, for database hooks, decorates it with `db.*`
-/// attributes read from the call arguments and connection metadata.
+/// attributes read from the call arguments and connection metadata. Returns 1
+/// when it stored the metadata of `$this`, a connection object: the bridge
+/// then marks the object as the one the metadata describes.
 #[cfg(feature = "php")]
 unsafe extern "C" fn before_callback(
     class_name: *const std::os::raw::c_char,
@@ -460,7 +490,7 @@ unsafe extern "C" fn before_callback(
     args: *mut std::ffi::c_void,
     this_handle: u32,
     this_zv: *mut std::ffi::c_void,
-) {
+) -> std::os::raw::c_int {
     let cname = if class_name.is_null() {
         ""
     } else {
@@ -489,6 +519,7 @@ unsafe extern "C" fn before_callback(
     let mut attributes: Vec<(Arc<str>, Arc<str>)> =
         vec![(Arc::from("source"), Arc::from("auto-hook"))];
     let mut slow_eligible = false;
+    let mut described = 0;
 
     if let Some(action) = classify_db(cname, fname) {
         // Only a query / statement execution counts for the slow-query flag —
@@ -500,18 +531,20 @@ unsafe extern "C" fn before_callback(
                     let meta = super::connection_meta::parse_pdo_dsn(&dsn);
                     push_conn_attrs(&mut attributes, &meta);
                     super::connection_meta::store(this_handle, meta);
+                    described = 1;
                 }
             }
             DbAction::MysqliConstruct => {
                 let meta = mysqli_meta_from_args(args, argc);
                 push_conn_attrs(&mut attributes, &meta);
                 super::connection_meta::store(this_handle, meta);
+                described = 1;
             }
             DbAction::Query => {
                 // `query` / `exec` / `prepare`: SQL is this call's own args[0],
                 // so `db.statement` is always the caller's own — no store.
                 if let Some(sql) = read_str_arg(args, argc, 0) {
-                    let conn = super::connection_meta::get(this_handle);
+                    let conn = connection_of(this_handle, this_zv);
                     attributes.extend(build_query_attributes(&sql, conn.as_ref()));
                 }
             }
@@ -547,6 +580,7 @@ unsafe extern "C" fn before_callback(
         start,
         slow_eligible,
     });
+    described
 }
 
 /// Called after the original PHP internal function handler. Stamps the

@@ -196,15 +196,32 @@ A coding is offered when `COMPRESSION_ENCODINGS` lists it **and** its level is n
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OTEL_ENABLED` | `false` | Enable OpenTelemetry span export. Automatically sets `TRACE_CONTEXT=true`. Boolean — see [Boolean values](#boolean-values) |
-| `OTEL_EXPORTER_OTLP_PROTOCOL` | `grpc` | Export protocol: `grpc` or `http/protobuf` |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://localhost:4317` (gRPC) or `http://localhost:4318` (HTTP) | OTLP collector endpoint. With `http/protobuf`, a base URL: spans are sent to `/v1/traces` under it |
-| `OTEL_EXPORTER_OTLP_TIMEOUT` | `10000` | Export timeout in milliseconds. Over gRPC it also bounds connecting to the collector, TLS handshake included, so keep it above the time that takes; an attempt that has to connect first can take up to twice the timeout. Over gRPC on Linux it also sets how soon a connection that stopped taking data is closed — see [Span export errors in the log](../features/distributed-tracing.md#span-export-errors-in-the-log) |
-| `OTEL_EXPORTER_OTLP_HEADERS` | *(unset)* | Authentication headers: `key=value,key2=value2` |
-| `OTEL_SERVICE_NAME` | `oxphp` | Service name in exported spans |
-| `OTEL_SERVICE_VERSION` | *(unset)* | Service version attribute |
-| `OTEL_RESOURCE_ATTRIBUTES` | *(unset)* | Additional resource attributes: `env=prod,region=us-east-1` |
+| `OTEL_EXPORTER_OTLP_PROTOCOL` | `grpc` | Export protocol: `grpc` or `http/protobuf`, in any letter case. `http/json` is logged at warn level and exported as `http/protobuf` |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://localhost:4317` (gRPC) or `http://localhost:4318` (HTTP) | OTLP collector endpoint. With `http/protobuf`, a base URL: spans are sent to `/v1/traces` under it, and the request duration metric to `/v1/metrics`, before its query. `/config` and OxPHP's log lines show its user name and password, query and fragment as `***` |
+| `OTEL_EXPORTER_OTLP_TIMEOUT` | `10000` | Export timeout in milliseconds. Over gRPC it also bounds connecting to the collector, TLS handshake included, so keep it above the time that takes; an attempt that has to connect first can take up to twice the timeout. Over gRPC an export the collector does not answer within it has the next one go out on a new connection, and on Linux it also sets how soon a connection that stopped taking data is closed — see [Span export errors in the log](../features/distributed-tracing.md#span-export-errors-in-the-log). `0` means no limit (2147483647 ms), and over gRPC on Linux leaves closing a dead connection to the system's TCP settings; a value that is not a whole number from 0 to 2147483647 is logged at warn level and ignored |
+| `OTEL_EXPORTER_OTLP_HEADERS` | *(unset)* | Headers sent with every export: `key=value,key2=value2`, percent-decoded |
+| `OTEL_EXPORTER_OTLP_INSECURE` | `false` | Over gRPC, `true` reaches an endpoint without a scheme, such as `collector:4317`, without TLS; otherwise it is reached over TLS. An endpoint that names its scheme is not affected |
+| `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT`, `OTEL_EXPORTER_OTLP_TRACES_HEADERS`, `OTEL_EXPORTER_OTLP_TRACES_INSECURE` | *(unset)* | The same, for spans only, read before the general variable. `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` is the full URL, with no path added. See [Distributed Tracing](../features/distributed-tracing.md#opentelemetry-plugin) |
+| `OTEL_EXPORTER_OTLP_COMPRESSION` | *(unset)* | Compression of the export requests: `gzip`, `zstd`, or `none` (the same as unset), in any letter case. Any other value is logged at warn level and ignored. See [Distributed Tracing](../features/distributed-tracing.md#opentelemetry-plugin) |
+| `OTEL_EXPORTER_OTLP_TRACES_COMPRESSION` | *(unset)* | The same, for spans only; read before `OTEL_EXPORTER_OTLP_COMPRESSION` when set and not empty |
+| `OTEL_SERVICE_NAME` | `oxphp` | The `service.name` resource attribute; when set and not empty it wins over a `service.name` in `OTEL_RESOURCE_ATTRIBUTES` |
+| `OTEL_SERVICE_VERSION` | *(unset)* | The `service.version` resource attribute; when set and not empty it wins over a `service.version` in `OTEL_RESOURCE_ATTRIBUTES` |
+| `OTEL_RESOURCE_ATTRIBUTES` | *(unset)* | More resource attributes: `deployment.environment=prod,cloud.region=us-east-1`, percent-decoded. A list with an error in it is logged at error level and ignored whole. See [Resource](../features/distributed-tracing.md#resource) |
+| `OTEL_BSP_MAX_QUEUE_SIZE` | `2048` | Spans the export queue holds while they wait for their batch to go out; a span that finds it full is dropped and counted in `oxphp_otel_export_queue_dropped_spans_total`. A value that is not a whole number is logged at warn level and ignored |
+| `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` | `512` | The most spans one export carries, cut to `OTEL_BSP_MAX_QUEUE_SIZE`; read the same way |
+| `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT` | *(unset: no limit)* | Characters a string attribute value of a span or span event may have; a longer one is cut. Resource attributes are never cut |
+| `OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT` | *(unset)* | The same, read before `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT` |
+| `OTEL_ATTRIBUTE_COUNT_LIMIT` | `128` | Attributes a span or span event may carry; the rest are dropped and counted |
+| `OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT`, `OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT` | *(unset)* | The same, for spans and for span events, each read before `OTEL_ATTRIBUTE_COUNT_LIMIT` |
+| `OTEL_SPAN_EVENT_COUNT_LIMIT` | `128` | Events a span may carry; the rest are dropped and counted |
 | `OTEL_TRACES_SAMPLER` | `parentbased_traceidratio` | Sampling strategy: `always_on`, `always_off`, `traceidratio`, `parentbased_always_on`, `parentbased_always_off`, `parentbased_traceidratio` |
 | `OTEL_TRACES_SAMPLER_ARG` | `1.0` | Sampling ratio (0.0–1.0) for ratio-based samplers |
+| `OTEL_INSTRUMENTATION_HTTP_KNOWN_METHODS` | *(unset)* | The HTTP methods a request's span names as they are, comma-separated and case-sensitive; replaces the default (RFC 9110's methods, `PATCH`, `QUERY`) whole, and any other method is `_OTHER` — see [Span Name](../features/distributed-tracing.md#span-name) |
+| `OTEL_METRICS_EXPORTER` | *(unset)* | `otlp`, in any letter case and alone or in a comma-separated list, exports the `http.server.request.duration` metric; anything else exports no metric. Unlike the OpenTelemetry specification's default, the metric is off until asked for. See [Request Duration Metric](../features/distributed-tracing.md#request-duration-metric) |
+| `OTEL_METRIC_EXPORT_INTERVAL` | `60000` | Milliseconds between the starts of two metric exports; a value that is not a whole number from 1 to 2147483647 is logged at warn level and ignored. `OTEL_METRIC_EXPORT_TIMEOUT` is not read |
+| `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE` | `cumulative` | `cumulative`, or `delta` (`lowmemory` is the same here): whether an export carries the requests counted since the start or since the export before |
+| `OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION` | `explicit_bucket_histogram` | `explicit_bucket_histogram`, with the bounds the HTTP semantic conventions advise, or `base2_exponential_bucket_histogram` |
+| `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL`, `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`, `OTEL_EXPORTER_OTLP_METRICS_TIMEOUT`, `OTEL_EXPORTER_OTLP_METRICS_HEADERS`, `OTEL_EXPORTER_OTLP_METRICS_INSECURE`, `OTEL_EXPORTER_OTLP_METRICS_COMPRESSION` | *(unset)* | The export settings for the metric only, read before the general variable; the `TRACES` ones do not apply to it. `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` is the full URL, with no path added |
 
 > **Note:** Invalid or out-of-range `OTEL_TRACES_SAMPLER_ARG` values are clamped to `[0.0, 1.0]` and logged at warn level. Unknown `OTEL_TRACES_SAMPLER` values fall back to `parentbased_traceidratio` and are logged.
 
@@ -212,13 +229,13 @@ A coding is offered when `COMPRESSION_ENCODINGS` lists it **and** its level is n
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `OTEL_APM_ENABLED` | `false` | Enable APM: automatic instrumentation, error capture, and the PHP tracing SDK. Requires `OTEL_ENABLED=true`. Boolean — see [Boolean values](#boolean-values) |
+| `OTEL_APM_ENABLED` | `false` | Enable APM: automatic instrumentation, error capture, and the PHP tracing SDK's span functions (`oxphp_apm_route()` works without it). Requires `OTEL_ENABLED=true`. Boolean — see [Boolean values](#boolean-values) |
 | `OTEL_APM_SLOW_QUERY_MS` | `100` | Slow query threshold in milliseconds. Database queries exceeding this get an `oxphp.db.slow=true` span attribute |
 | `OTEL_APM_DB_CAPTURE_PARAMS_ENABLED` | `false` | Record bind parameters in the `db.params` span attribute. Disable in production if parameters may contain sensitive data. Boolean — see [Boolean values](#boolean-values) |
 | `OTEL_APM_STACKTRACE_MAX_BYTES` | `8192` | Maximum size in bytes of the `exception.stacktrace` attribute. Over the cap the stacktrace is truncated from the tail with a `…(truncated)` marker. `0` disables truncation |
-| `OTEL_APM_MESSAGE_MAX_BYTES` | `4096` | Maximum size in bytes of the `exception.message` attribute (default matches New Relic's per-attribute value limit). Over the cap the message is truncated from the tail with a `…(truncated)` marker. `0` disables truncation |
+| `OTEL_APM_MESSAGE_MAX_BYTES` | `4096` | Maximum size in bytes of the `exception.message` attribute. Over the cap the message is truncated from the tail with a `…(truncated)` marker. `0` disables truncation |
 
-When APM is enabled, OxPHP automatically hooks 33 internal PHP functions (PDO, mysqli, cURL, Redis, Memcached, file I/O) to create child spans. The `oxphp_apm_*()` PHP functions are registered regardless of whether APM is enabled — when disabled, the span functions are no-ops returning sentinel values. `oxphp_apm_trace()` is the exception: it still runs its callback and returns the callback's value, so disabling APM never changes what your application computes.
+When APM is enabled, OxPHP automatically hooks 33 internal PHP functions (PDO, mysqli, cURL, Redis, Memcached, file I/O) to create child spans. The `oxphp_apm_*()` PHP functions are registered regardless of whether APM is enabled — when disabled, the span functions are no-ops returning sentinel values. `oxphp_apm_trace()` is the exception: it still runs its callback and returns the callback's value, so disabling APM never changes what your application computes. `oxphp_apm_route()` is not a span function either: it names the request's own span, which the OTel plugin exports with APM on or off, so it records the route either way.
 
 ## Async Workers
 
@@ -377,12 +394,25 @@ curl -s http://localhost:9090/config | jq .
       "db_capture_params": false,
       "enabled": true,
       "hooks_registered": 33,
-      "slow_query_ms": 100
+      "message_max_bytes": 4096,
+      "slow_query_ms": 100,
+      "stacktrace_max_bytes": 8192
     },
     "otel": {
+      "bsp_max_queue_size": 2048,
       "enabled": true,
+      "endpoint": "http://localhost:4317",
+      "event_attribute_count_limit": 128,
+      "http_known_methods": ["GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH", "QUERY"],
+      "message_max_bytes": 4096,
+      "metrics_exporter": "none",
       "protocol": "grpc",
-      "service_name": "oxphp"
+      "service_instance_id": "0b6e5c1e-3f0d-4c47-9a51-2f0e7d9c8a14",
+      "service_name": "oxphp",
+      "span_attribute_count_limit": 128,
+      "span_attribute_value_length_limit": null,
+      "span_event_count_limit": 128,
+      "stacktrace_max_bytes": 8192
     }
   },
   "queue_capacity": 1024,

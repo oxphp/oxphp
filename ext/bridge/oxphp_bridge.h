@@ -1262,7 +1262,8 @@ void oxphp_bridge_set_request_accessors(
     oxphp_req_str_fn_t      denied_pattern_fn,
     oxphp_req_str_fn_t      trace_id_fn,
     oxphp_req_str_fn_t      span_id_fn,
-    oxphp_req_str_fn_t      parent_span_id_fn
+    oxphp_req_str_fn_t      parent_span_id_fn,
+    oxphp_req_str_fn_t      traceparent_fn
 );
 
 /** Convenience getters — call through registered function pointers. */
@@ -1299,6 +1300,9 @@ const char* oxphp_req_denied_pattern(size_t *out_len);
 const char* oxphp_req_trace_id(size_t *out_len);
 const char* oxphp_req_span_id(size_t *out_len);
 const char* oxphp_req_parent_span_id(size_t *out_len);
+/** The traceparent this hop hands on, sampled flag included; empty when
+ *  trace context is off. */
+const char* oxphp_req_traceparent(size_t *out_len);
 
 /** The document root the server serves from, as $_SERVER['DOCUMENT_ROOT']
  *  carries it. Set once by the serve frontend before PHP threads start, never
@@ -2208,11 +2212,15 @@ zend_object *oxphp_plugin_clone_object(zend_object *obj);
  * handle (0 for global functions / no object receiver) — the before-callback
  * keys connection metadata (PDO DSN) by it. `this_zv` is the `$this` zval
  * pointer (NULL when there is no object receiver) — the before-callback reads
- * plain object properties (e.g. PDOStatement::queryString) through it.
+ * plain object properties (e.g. PDOStatement::queryString) through it. It
+ * returns non-zero when `$this` is a connection object whose metadata it
+ * stored: the wrapper then puts the object in the set below once the callback
+ * has returned, since that can hit memory_limit, and a bailout must not unwind
+ * through the callback's frames.
  */
-typedef void (*oxphp_apm_before_fn_t)(const char *class_name, const char *func_name,
-                                       uint32_t argc, void *args, uint32_t this_handle,
-                                       void *this_zv);
+typedef int (*oxphp_apm_before_fn_t)(const char *class_name, const char *func_name,
+                                      uint32_t argc, void *args, uint32_t this_handle,
+                                      void *this_zv);
 typedef void (*oxphp_apm_after_fn_t)(const char *class_name, const char *func_name,
                                       uint32_t argc, void *args, void *return_value);
 
@@ -2254,6 +2262,22 @@ void oxphp_apm_unhook_all(void);
 
 /** Get number of hooks currently installed on this thread (diagnostics). */
 int oxphp_apm_hook_count_installed(void);
+
+/**
+ * Whether `$this` (the hook's `this_zv`) is in the set of connection objects
+ * the APM plugin has described on this thread. The engine drops each object
+ * from the set as it frees it; anything but an object is never in it.
+ */
+int oxphp_apm_conn_is_marked(void *this_zv);
+
+/**
+ * Empty the set and free it, without taking back the engine's registrations
+ * of its members. Only where no object of the thread is freed before the
+ * engine has destroyed or rebuilt those registrations: before
+ * `php_request_startup`, after `php_request_shutdown`, or once the thread
+ * runs no more PHP. Otherwise freeing a member would write to freed memory.
+ */
+void oxphp_apm_conn_forget_all(void);
 
 /* ─── Profiler observer ──────────────────────────
  * Per-thread observer state used by the ox_profiler plugin. The C

@@ -148,10 +148,20 @@ pub struct RequestComplete {
     /// Why admission refused the request, when it did. `None` for every
     /// response the request was not refused with.
     pub shed_reason: Option<crate::executor::admission::ShedReason>,
+    /// The route template the script set before its response left; `None`
+    /// when it set none, or no answer of a script reached this side.
+    pub route: Option<Box<str>>,
     /// The request's `User-Agent` as the client sent it — the first field line
     /// where there was more than one. Read it as text through
     /// [`user_agent_text`].
     pub user_agent: Option<HeaderValue>,
+    /// The request's `Host` as the client sent it, before the authority of an
+    /// HTTP/2 or absolute-form target takes its place; read the host through
+    /// [`crate::request_origin::host`], which applies that rule.
+    pub host: Option<HeaderValue>,
+    pub version: http::Version,
+    /// Whether the connection the request came over is TLS.
+    pub is_tls: bool,
 }
 
 /// Byte cap for the text [`user_agent_text`] returns, the `…(truncated)`

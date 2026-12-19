@@ -141,6 +141,9 @@ extern "C" {
     ) -> zend_result;
     pub fn php_module_shutdown();
 
+    /// `PHP_VERSION` of the loaded libphp.
+    pub fn php_version() -> *const c_char;
+
     // Request lifecycle
     pub fn php_request_startup() -> zend_result;
     pub fn php_request_shutdown(dummy: *mut c_void);
@@ -393,6 +396,7 @@ extern "C" {
         trace_id_fn: Option<unsafe extern "C" fn(*mut usize) -> *const c_char>,
         span_id_fn: Option<unsafe extern "C" fn(*mut usize) -> *const c_char>,
         parent_span_id_fn: Option<unsafe extern "C" fn(*mut usize) -> *const c_char>,
+        traceparent_fn: Option<unsafe extern "C" fn(*mut usize) -> *const c_char>,
     );
     /// Copies `len` bytes at `root`; call once, before PHP threads start.
     pub fn oxphp_bridge_set_document_root(root: *const c_char, len: usize);

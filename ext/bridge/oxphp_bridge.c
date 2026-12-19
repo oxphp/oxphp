@@ -2344,6 +2344,7 @@ static oxphp_req_str_fn_t     g_req_denied_pattern_fn = NULL;
 static oxphp_req_str_fn_t     g_req_trace_id_fn = NULL;
 static oxphp_req_str_fn_t     g_req_span_id_fn = NULL;
 static oxphp_req_str_fn_t     g_req_parent_span_id_fn = NULL;
+static oxphp_req_str_fn_t     g_req_traceparent_fn = NULL;
 
 void oxphp_bridge_set_request_accessors(
     oxphp_req_str_fn_t      method_fn,
@@ -2371,7 +2372,8 @@ void oxphp_bridge_set_request_accessors(
     oxphp_req_str_fn_t      denied_pattern_fn,
     oxphp_req_str_fn_t      trace_id_fn,
     oxphp_req_str_fn_t      span_id_fn,
-    oxphp_req_str_fn_t      parent_span_id_fn
+    oxphp_req_str_fn_t      parent_span_id_fn,
+    oxphp_req_str_fn_t      traceparent_fn
 ) {
     g_req_method_fn = method_fn;
     g_req_path_fn = path_fn;
@@ -2399,6 +2401,7 @@ void oxphp_bridge_set_request_accessors(
     g_req_trace_id_fn = trace_id_fn;
     g_req_span_id_fn = span_id_fn;
     g_req_parent_span_id_fn = parent_span_id_fn;
+    g_req_traceparent_fn = traceparent_fn;
 }
 
 /* Convenience wrappers — call through registered function pointers */
@@ -2479,6 +2482,9 @@ const char* oxphp_req_span_id(size_t *out_len) {
 }
 const char* oxphp_req_parent_span_id(size_t *out_len) {
     return g_req_parent_span_id_fn ? g_req_parent_span_id_fn(out_len) : NULL;
+}
+const char* oxphp_req_traceparent(size_t *out_len) {
+    return g_req_traceparent_fn ? g_req_traceparent_fn(out_len) : NULL;
 }
 
 /* ─── Document Root ─── */
@@ -7133,6 +7139,8 @@ static int approved_hook_count = 0;
 static oxphp_apm_before_fn_t apm_before_fn = NULL;
 static oxphp_apm_after_fn_t  apm_after_fn  = NULL;
 
+static void oxphp_apm_conn_mark(void *this_zv);
+
 /* ── Per-thread state ── */
 
 static __thread oxphp_apm_hook_t apm_hooks[OXPHP_APM_MAX_HOOKS];
@@ -7204,8 +7212,8 @@ static void oxphp_apm_hook_wrapper(zend_execute_data *execute_data, zval *return
     uint32_t this_handle = has_this ? Z_OBJ_HANDLE(execute_data->This) : 0;
     void *this_zv = has_this ? (void *)&execute_data->This : NULL;
 
-    if (apm_before_fn) {
-        apm_before_fn(cname, fname, argc, (void *)args, this_handle, this_zv);
+    if (apm_before_fn && apm_before_fn(cname, fname, argc, (void *)args, this_handle, this_zv)) {
+        oxphp_apm_conn_mark(this_zv);
     }
 
     /* Call original handler */
@@ -7331,6 +7339,64 @@ void oxphp_apm_unhook_all(void) {
 
 int oxphp_apm_hook_count_installed(void) {
     return apm_hook_count;
+}
+
+/* ── Connection objects (per-thread) ──
+ *
+ * The objects whose connection metadata the APM plugin has stored. Each is a
+ * weak key: freeing the object deletes it, since zend_object_std_dtor() calls
+ * zend_weakrefs_notify() for a weakly referenced object (Zend/zend_objects.c,
+ * PHP 8.4-8.6), and the free handlers of PDO and mysqli call it. The plugin
+ * keys its metadata by object handle, which the engine hands to the next
+ * object once this one is freed, so it needs this to tell the object it
+ * described from a later one at the same handle. */
+static __thread HashTable *apm_conn_objects = NULL;
+
+static void oxphp_apm_conn_mark(void *this_zv) {
+    zval *zv = (zval *)this_zv;
+    if (!zv || Z_TYPE_P(zv) != IS_OBJECT) return;
+    if (!apm_conn_objects) {
+        apm_conn_objects = pemalloc(sizeof(HashTable), 1);
+        zend_hash_init(apm_conn_objects, 8, NULL, NULL, 1);
+    }
+    zend_object *obj = Z_OBJ_P(zv);
+    zval present;
+    ZVAL_TRUE(&present);
+    zend_try {
+        /* Adds nothing for an object already in the set, so it is registered once. */
+        zend_weakrefs_hash_add(apm_conn_objects, obj, &present);
+    } zend_catch {
+        /* memory_limit as the engine grew EG(weakrefs): the object went into
+         * the set, but its registration did not, so freeing the object would
+         * leave it there for a later object at the same address. The flag
+         * zend_weakref_register() set first goes too, unless the object has a
+         * registration of someone else's. */
+        zend_ulong key = zend_object_to_weakref_key(obj);
+        zend_hash_index_del(apm_conn_objects, key);
+        if (!zend_hash_index_exists(&EG(weakrefs), key)) {
+            GC_DEL_FLAGS(obj, IS_OBJ_WEAKLY_REFERENCED);
+        }
+        zend_bailout();
+    } zend_end_try();
+}
+
+int oxphp_apm_conn_is_marked(void *this_zv) {
+    zval *zv = (zval *)this_zv;
+    if (!zv || Z_TYPE_P(zv) != IS_OBJECT || !apm_conn_objects) return 0;
+    return zend_hash_index_exists(apm_conn_objects,
+                                  zend_object_to_weakref_key(Z_OBJ_P(zv)));
+}
+
+void oxphp_apm_conn_forget_all(void) {
+    if (!apm_conn_objects) return;
+    /* Without unregistering: the engine's registrations live in EG(weakrefs),
+     * which shutdown_executor() destroys once the objects are freed and
+     * init_executor() builds anew without reading the old one
+     * (Zend/zend_execute_API.c). Outside an open request neither the old
+     * registrations nor their objects are reached again. */
+    zend_hash_destroy(apm_conn_objects);
+    pefree(apm_conn_objects, 1);
+    apm_conn_objects = NULL;
 }
 
 /* ============================================================ *

@@ -163,10 +163,10 @@ Process-wide concurrent primitives that let PHP workers coordinate mutable state
 Full guide: [Distributed tracing](docs/features/distributed-tracing.md).
 
 - **W3C Trace Context** — automatic `traceparent`/`tracestate` propagation, `$_SERVER['OXPHP_TRACE_ID']` for PHP log correlation
-- **OpenTelemetry** — OTLP span export (gRPC/HTTP) with semantic conventions, configurable sampling, batch processing
+- **OpenTelemetry** — OTLP span export (gRPC/HTTP) with semantic conventions, configurable sampling, batch processing, and the `http.server.request.duration` metric for every request the server handles, sampled or not (`OTEL_METRICS_EXPORTER=otlp`)
 - **APM auto-instrumentation** — internal PHP functions across PDO, mysqli, cURL, Redis, Memcached, and file I/O hooked at the engine level; every call becomes a span with zero code changes
 - **`#[OxPHP\Apm\Trace]` decorator** — annotate any function or method with a PHP 8 attribute to create spans automatically
-- **PHP tracing SDK** — 10 `oxphp_apm_*()` functions (`start`, `end`, `attribute`, `event`, `error`, `status`, `header`, `trace`, `trace_id`, `span_id`) for manual span creation, attributes, events, error recording, and trace context propagation
+- **PHP tracing SDK** — 11 `oxphp_apm_*()` functions (`start`, `end`, `attribute`, `event`, `error`, `status`, `header`, `trace`, `trace_id`, `span_id`, `route`) for manual span creation, attributes, events, error recording, trace context propagation, and naming the request's span by its route
 - **Prometheus metrics** at `/metrics` — per-worker, zero dependencies — see [Metrics](docs/operations/metrics.md)
 - **Health checks** at `/health/liveness`, `/health/readiness` and `/health/startup`, with `/health` aggregating them for dashboards — see [Health checks](docs/operations/health-checks.md)
 - **Internal server** on a separate port for health, metrics, and runtime config — see [Internal server](docs/features/internal-server.md)
@@ -257,7 +257,7 @@ A port-only `INTERNAL_ADDR` (e.g. `:9090`) binds loopback; bind `0.0.0.0:9090` o
 
 ### Tracing pipeline (`plugin-otel` + `plugin-apm`)
 
-APM depends on OTel and shares its `TracerProvider` via the plugin service registry. Span collection happens on the PHP worker thread; OTLP export runs off the hot path.
+APM depends on OTel and shares its batch span processor via the plugin service registry. Span collection happens on the PHP worker thread; OTLP export runs off the hot path.
 
 ```mermaid
 flowchart LR
@@ -280,7 +280,7 @@ flowchart LR
     end
 
     subgraph Export ["Background export"]
-        BATCH["BatchSpanProcessor<br/>(shared TracerProvider)"]
+        BATCH["BatchSpanProcessor<br/>(shared span pipeline)"]
         OTLP["OTLP exporter<br/>gRPC :4317 / HTTP :4318"]
     end
 
@@ -300,10 +300,10 @@ flowchart LR
 ```
 
 - **Trace context** is generated first (priority `-95`) when `TRACE_CONTEXT=true` (auto-enabled by OTel). OTel's request handler at `-80` records `start_us`; APM's handler runs at `-70`.
-- **One span tree per request** — APM hooks, the `#[Trace]` decorator, and the `oxphp_apm_*()` SDK record into the same per-request span tree, handed to the complete handler as `Arc<SpanTree>`.
-- **Shared `TracerProvider`** — OTel registers `otel.provider` as a plugin service; APM fetches the same `Arc<OnceLock<TracerProvider>>` so both plugins export to the same batch processor.
+- **One span tree per request** — APM hooks, the `#[Trace]` decorator, and the `oxphp_apm_*()` span functions record into the same per-request span tree, handed to the complete handler as `Arc<SpanTree>`. `oxphp_apm_route()` records nothing there: the route travels with the response, to the request's own span.
+- **Shared span pipeline** — OTel registers `otel.spans` as a plugin service; APM fetches the same `Arc<OnceLock<SpanPipeline>>` so both plugins export through the same batch processor. Neither asks the sampler at export: OTel hands it to the trace context handler, which asks it once per request, and both export a request's spans only when its trace flags say sampled.
 - **Off-hot-path export** — OTel enqueues the root span into the `BatchSpanProcessor`, which exports on its own thread, and APM exports child spans from a `tokio::spawn` task; the HTTP response is returned to the client before spans are sent.
-- **Provider lifecycle** — OTel initializes the `BatchSpanProcessor` in `on_ready()` (after the Tokio runtime starts). On shutdown, `force_flush()` + `shutdown()` drain pending spans.
+- **Provider lifecycle** — OTel initializes the `BatchSpanProcessor`, and the periodic reader of the request duration metric when it is enabled, in `on_ready()` (after the Tokio runtime starts). On shutdown, the processor's `shutdown()` exports the pending spans while the reader exports the metric a last time. Plugins shut down on a thread of their own, so a gRPC export can still use the Tokio runtime.
 
 ---
 
@@ -364,7 +364,7 @@ LISTEN_ADDR=127.0.0.1:8080 DOCUMENT_ROOT=./www/public ./target/release/oxphp
 |---|---|
 | ~~**Trace Context (W3C)**~~ | ✅ Implemented — automatic propagation of `traceparent` / `tracestate` headers (W3C spec), enabled via `TRACE_CONTEXT=true` |
 | ~~**OpenTelemetry**~~  | ✅ Implemented — OTLP trace export via `plugin-otel` feature, W3C context propagation, per-request spans with standard semantic conventions |
-| ~~**APM & Auto-Instrumentation**~~ | ✅ Implemented — `plugin-apm` feature: automatic tracing of internal PHP functions across PDO, mysqli, cURL, Redis, Memcached, and file I/O, `#[OxPHP\Apm\Trace]` decorator, 10 `oxphp_apm_*()` SDK functions, PHP error capture |
+| ~~**APM & Auto-Instrumentation**~~ | ✅ Implemented — `plugin-apm` feature: automatic tracing of internal PHP functions across PDO, mysqli, cURL, Redis, Memcached, and file I/O, `#[OxPHP\Apm\Trace]` decorator, 11 `oxphp_apm_*()` SDK functions, PHP error capture |
 | **Custom Metrics** | PHP API for registering application-defined Prometheus metrics from userland code |
 | ~~**Built-in PHP Profiler**~~ | ✅ Implemented — `plugin-profiler` feature: per-request profiling with xhprof and collapsed formats, PHP SDK, in-memory LRU + disk retention, HTTP push, `/__profiler/` internal routes, Prometheus metrics — see [Profiling](docs/features/profiling.md) |
 | ~~**Debian image in releases**~~ | ✅ Implemented — every release from 0.13.0 on is also published on Debian trixie (glibc) as `:trixie`, `:php8.5-trixie` and the release's other tags with a `-trixie` suffix, an alternative to the default Alpine image — see [Debian (glibc) Image](docs/getting-started/installation.md#debian-glibc-image) |

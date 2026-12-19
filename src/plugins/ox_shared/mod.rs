@@ -369,7 +369,7 @@ mod tests {
         let mut php_enums: Vec<PhpEnumDef> = Vec::new();
         let mut php_attributes: Vec<PhpAttributeDef> = Vec::new();
         let mut php_functions: Vec<PhpFunctionDef> = Vec::new();
-        let mut core_flags = HashMap::new();
+        let mut trace_sampler = None;
         let mut php_thread_handlers = Vec::new();
 
         let mut ctx = PluginContext::new(
@@ -388,7 +388,7 @@ mod tests {
             &mut php_enums,
             &mut php_attributes,
             &mut php_functions,
-            &mut core_flags,
+            &mut trace_sampler,
             &mut php_thread_handlers,
         );
         plugin.init(&mut ctx).expect("init must succeed");
@@ -408,7 +408,7 @@ mod tests {
                 + decorators.len()
                 + internal_route_prefixes.len()
                 + services.len()
-                + core_flags.len(),
+                + usize::from(trace_sampler.is_some()),
         }
     }
 

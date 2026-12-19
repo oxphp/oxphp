@@ -54,7 +54,7 @@ fn result_after_ms(ms: u64) -> DecoratorCallResult {
 fn mark_decorator_attaches_to_current_open_span() {
     PROFILING_CONTEXT.with(|cell| {
         let mut ctx = cell.borrow_mut();
-        ctx.reset(ProfilingMode::ProfileAll, "t".into(), "r".into());
+        ctx.reset(ProfilingMode::ProfileAll, "t".into(), "r".into(), true);
         let id = ctx.push("App\\Repo::find".into(), vec![]);
         drop(ctx);
 
@@ -73,7 +73,7 @@ fn mark_decorator_attaches_to_current_open_span() {
 fn slow_decorator_emits_slow_event_with_elapsed_attribute() {
     PROFILING_CONTEXT.with(|cell| {
         let mut ctx = cell.borrow_mut();
-        ctx.reset(ProfilingMode::ProfileAll, "t".into(), "r".into());
+        ctx.reset(ProfilingMode::ProfileAll, "t".into(), "r".into(), true);
         let id = ctx.push("expensive".into(), vec![]);
         drop(ctx);
 
@@ -101,7 +101,7 @@ fn slow_decorator_emits_slow_event_with_elapsed_attribute() {
 fn slow_decorator_emits_nothing_under_threshold() {
     PROFILING_CONTEXT.with(|cell| {
         let mut ctx = cell.borrow_mut();
-        ctx.reset(ProfilingMode::ProfileAll, "t".into(), "r".into());
+        ctx.reset(ProfilingMode::ProfileAll, "t".into(), "r".into(), true);
         let id = ctx.push("fast".into(), vec![]);
         drop(ctx);
 
@@ -126,7 +126,7 @@ fn memory_decorator_does_not_false_positive_in_host_build() {
     // "memory_spike emitted spuriously when no PHP runtime".
     PROFILING_CONTEXT.with(|cell| {
         let mut ctx = cell.borrow_mut();
-        ctx.reset(ProfilingMode::ProfileAll, "t".into(), "r".into());
+        ctx.reset(ProfilingMode::ProfileAll, "t".into(), "r".into(), true);
         let id = ctx.push("alloc".into(), vec![]);
         drop(ctx);
 
@@ -182,7 +182,7 @@ fn slow_threshold_honours_per_attribute_ms() {
         .expect("configure yields an instance");
     PROFILING_CONTEXT.with(|cell| {
         cell.borrow_mut()
-            .reset(ProfilingMode::ProfileAll, "t".into(), "r".into());
+            .reset(ProfilingMode::ProfileAll, "t".into(), "r".into(), true);
         let id = cell.borrow_mut().push("op".into(), vec![]);
         strict.on_begin(&dummy_ctx("op"), &mut 0);
         strict.on_end(&dummy_ctx("op"), &result_after_ms(2), 0);
@@ -213,7 +213,7 @@ fn slow_threshold_honours_per_attribute_ms() {
         .expect("configure yields an instance");
     PROFILING_CONTEXT.with(|cell| {
         cell.borrow_mut()
-            .reset(ProfilingMode::ProfileAll, "t".into(), "r".into());
+            .reset(ProfilingMode::ProfileAll, "t".into(), "r".into(), true);
         let id = cell.borrow_mut().push("op".into(), vec![]);
         lenient.on_begin(&dummy_ctx("op"), &mut 0);
         lenient.on_end(&dummy_ctx("op"), &result_after_ms(2), 0);
@@ -239,7 +239,7 @@ fn mark_honours_per_attribute_label() {
         .expect("configure yields an instance");
     PROFILING_CONTEXT.with(|cell| {
         cell.borrow_mut()
-            .reset(ProfilingMode::ProfileAll, "t".into(), "r".into());
+            .reset(ProfilingMode::ProfileAll, "t".into(), "r".into(), true);
         let id = cell.borrow_mut().push("App\\Order::pay".into(), vec![]);
         labelled.on_begin(&dummy_ctx("App\\Order::pay"), &mut 0);
         let mut ctx = cell.borrow_mut();

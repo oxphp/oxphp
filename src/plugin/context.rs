@@ -1,8 +1,10 @@
 use std::any::Any;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::decorator::Decorator;
 use crate::events::EventDispatcher;
+use crate::trace_context::HeadSampler;
 
 use super::builders::attribute::AttributeBuilder;
 use super::builders::class::ClassBuilder;
@@ -41,7 +43,7 @@ pub struct PluginContext<'a> {
     php_enums: &'a mut Vec<PhpEnumDef>,
     php_attributes: &'a mut Vec<PhpAttributeDef>,
     php_functions: &'a mut Vec<PhpFunctionDef>,
-    core_flags: &'a mut HashMap<String, String>,
+    trace_sampler: &'a mut Option<Arc<dyn HeadSampler>>,
     php_thread_handlers: &'a mut Vec<Box<dyn PluginPhpThreadHandler>>,
 }
 
@@ -63,7 +65,7 @@ impl<'a> PluginContext<'a> {
         php_enums: &'a mut Vec<PhpEnumDef>,
         php_attributes: &'a mut Vec<PhpAttributeDef>,
         php_functions: &'a mut Vec<PhpFunctionDef>,
-        core_flags: &'a mut HashMap<String, String>,
+        trace_sampler: &'a mut Option<Arc<dyn HeadSampler>>,
         php_thread_handlers: &'a mut Vec<Box<dyn PluginPhpThreadHandler>>,
     ) -> Self {
         Self {
@@ -82,7 +84,7 @@ impl<'a> PluginContext<'a> {
             php_enums,
             php_attributes,
             php_functions,
-            core_flags,
+            trace_sampler,
             php_thread_handlers,
         }
     }
@@ -123,14 +125,11 @@ impl<'a> PluginContext<'a> {
         self.php_thread_handlers.push(Box::new(handler));
     }
 
-    /// Signal a core configuration flag to `main()`.
-    ///
-    /// Plugins call this instead of `std::env::set_var` when they need to
-    /// influence server-level behaviour (e.g. enabling trace context
-    /// propagation). Flags are read by `main()` after `init_all()` via
-    /// `PluginManager::core_flag()`.
-    pub fn set_core_flag(&mut self, key: impl Into<String>, value: impl Into<String>) {
-        self.core_flags.insert(key.into(), value.into());
+    /// Turn W3C trace context on for every request, with `sampler` deciding
+    /// whether each request is sampled when its context is created. Read by
+    /// the server after `init()` returns; a later call replaces the sampler.
+    pub fn enable_trace_context(&mut self, sampler: Arc<dyn HeadSampler>) {
+        *self.trace_sampler = Some(sampler);
     }
 
     /// Read config: checks `{PLUGIN_NAME}_{KEY}` env var first, then `{KEY}`.
@@ -310,7 +309,7 @@ mod tests {
         php_enums: &'a mut Vec<PhpEnumDef>,
         php_attributes: &'a mut Vec<PhpAttributeDef>,
         php_functions: &'a mut Vec<PhpFunctionDef>,
-        core_flags: &'a mut HashMap<String, String>,
+        trace_sampler: &'a mut Option<Arc<dyn HeadSampler>>,
         php_thread_handlers: &'a mut Vec<
             Box<dyn crate::plugin::php_thread::PluginPhpThreadHandler>,
         >,
@@ -331,7 +330,7 @@ mod tests {
             php_enums,
             php_attributes,
             php_functions,
-            core_flags,
+            trace_sampler,
             php_thread_handlers,
         )
     }
@@ -351,7 +350,7 @@ mod tests {
         let mut php_enums = Vec::new();
         let mut php_attributes = Vec::new();
         let mut php_functions = Vec::new();
-        let mut core_flags = HashMap::new();
+        let mut trace_sampler = None;
         let mut php_thread_handlers = Vec::new();
 
         let ctx = make_context(
@@ -368,7 +367,7 @@ mod tests {
             &mut php_enums,
             &mut php_attributes,
             &mut php_functions,
-            &mut core_flags,
+            &mut trace_sampler,
             &mut php_thread_handlers,
         );
 
@@ -401,7 +400,7 @@ mod tests {
         let mut php_enums = Vec::new();
         let mut php_attributes = Vec::new();
         let mut php_functions = Vec::new();
-        let mut core_flags = HashMap::new();
+        let mut trace_sampler = None;
         let mut php_thread_handlers = Vec::new();
 
         let ctx = make_context(
@@ -418,7 +417,7 @@ mod tests {
             &mut php_enums,
             &mut php_attributes,
             &mut php_functions,
-            &mut core_flags,
+            &mut trace_sampler,
             &mut php_thread_handlers,
         );
 
@@ -467,7 +466,7 @@ mod tests {
         let mut php_enums = Vec::new();
         let mut php_attributes = Vec::new();
         let mut php_functions = Vec::new();
-        let mut core_flags = HashMap::new();
+        let mut trace_sampler = None;
         let mut php_thread_handlers = Vec::new();
 
         let ctx = make_context(
@@ -484,7 +483,7 @@ mod tests {
             &mut php_enums,
             &mut php_attributes,
             &mut php_functions,
-            &mut core_flags,
+            &mut trace_sampler,
             &mut php_thread_handlers,
         );
 
@@ -506,7 +505,7 @@ mod tests {
         let mut php_enums = Vec::new();
         let mut php_attributes = Vec::new();
         let mut php_functions = Vec::new();
-        let mut core_flags = HashMap::new();
+        let mut trace_sampler = None;
         let mut php_thread_handlers = Vec::new();
 
         {
@@ -524,7 +523,7 @@ mod tests {
                 &mut php_enums,
                 &mut php_attributes,
                 &mut php_functions,
-                &mut core_flags,
+                &mut trace_sampler,
                 &mut php_thread_handlers,
             );
 
@@ -564,7 +563,7 @@ mod tests {
         let mut php_enums = Vec::new();
         let mut php_attributes = Vec::new();
         let mut php_functions = Vec::new();
-        let mut core_flags = HashMap::new();
+        let mut trace_sampler = None;
         let mut php_thread_handlers = Vec::new();
 
         let mut ctx = make_context(
@@ -581,7 +580,7 @@ mod tests {
             &mut php_enums,
             &mut php_attributes,
             &mut php_functions,
-            &mut core_flags,
+            &mut trace_sampler,
             &mut php_thread_handlers,
         );
 
@@ -606,7 +605,7 @@ mod tests {
         let mut php_enums = Vec::new();
         let mut php_attributes = Vec::new();
         let mut php_functions = Vec::new();
-        let mut core_flags = HashMap::new();
+        let mut trace_sampler = None;
         let mut php_thread_handlers = Vec::new();
 
         let mut ctx = make_context(
@@ -623,7 +622,7 @@ mod tests {
             &mut php_enums,
             &mut php_attributes,
             &mut php_functions,
-            &mut core_flags,
+            &mut trace_sampler,
             &mut php_thread_handlers,
         );
 
@@ -646,7 +645,7 @@ mod tests {
         let mut php_enums = Vec::new();
         let mut php_attributes = Vec::new();
         let mut php_functions = Vec::new();
-        let mut core_flags = HashMap::new();
+        let mut trace_sampler = None;
         let mut php_thread_handlers = Vec::new();
 
         let mut ctx = make_context(
@@ -663,7 +662,7 @@ mod tests {
             &mut php_enums,
             &mut php_attributes,
             &mut php_functions,
-            &mut core_flags,
+            &mut trace_sampler,
             &mut php_thread_handlers,
         );
 
@@ -709,7 +708,7 @@ mod tests {
         let mut php_enums = Vec::new();
         let mut php_attributes = Vec::new();
         let mut php_functions = Vec::new();
-        let mut core_flags = HashMap::new();
+        let mut trace_sampler = None;
         let mut php_thread_handlers = Vec::new();
 
         let mut ctx = make_context(
@@ -726,7 +725,7 @@ mod tests {
             &mut php_enums,
             &mut php_attributes,
             &mut php_functions,
-            &mut core_flags,
+            &mut trace_sampler,
             &mut php_thread_handlers,
         );
 
@@ -752,7 +751,7 @@ mod tests {
         let mut php_enums = Vec::new();
         let mut php_attributes = Vec::new();
         let mut php_functions = Vec::new();
-        let mut core_flags = HashMap::new();
+        let mut trace_sampler = None;
         let mut php_thread_handlers = Vec::new();
 
         let mut ctx = make_context(
@@ -769,7 +768,7 @@ mod tests {
             &mut php_enums,
             &mut php_attributes,
             &mut php_functions,
-            &mut core_flags,
+            &mut trace_sampler,
             &mut php_thread_handlers,
         );
 
@@ -803,7 +802,7 @@ mod tests {
         let mut php_enums = Vec::new();
         let mut php_attributes = Vec::new();
         let mut php_functions = Vec::new();
-        let mut core_flags = HashMap::new();
+        let mut trace_sampler = None;
         let mut php_thread_handlers = Vec::new();
 
         let mut ctx = make_context(
@@ -820,7 +819,7 @@ mod tests {
             &mut php_enums,
             &mut php_attributes,
             &mut php_functions,
-            &mut core_flags,
+            &mut trace_sampler,
             &mut php_thread_handlers,
         );
 
@@ -847,7 +846,7 @@ mod tests {
         let mut php_enums = Vec::new();
         let mut php_attributes = Vec::new();
         let mut php_functions = Vec::new();
-        let mut core_flags = HashMap::new();
+        let mut trace_sampler = None;
         let mut php_thread_handlers = Vec::new();
 
         let mut ctx = make_context(
@@ -864,7 +863,7 @@ mod tests {
             &mut php_enums,
             &mut php_attributes,
             &mut php_functions,
-            &mut core_flags,
+            &mut trace_sampler,
             &mut php_thread_handlers,
         );
 
@@ -891,7 +890,7 @@ mod tests {
         let mut php_enums = Vec::new();
         let mut php_attributes = Vec::new();
         let mut php_functions = Vec::new();
-        let mut core_flags = HashMap::new();
+        let mut trace_sampler = None;
         let mut php_thread_handlers = Vec::new();
 
         let mut ctx = make_context(
@@ -908,7 +907,7 @@ mod tests {
             &mut php_enums,
             &mut php_attributes,
             &mut php_functions,
-            &mut core_flags,
+            &mut trace_sampler,
             &mut php_thread_handlers,
         );
 
@@ -935,7 +934,7 @@ mod tests {
         let mut php_enums = Vec::new();
         let mut php_attributes = Vec::new();
         let mut php_functions = Vec::new();
-        let mut core_flags = HashMap::new();
+        let mut trace_sampler = None;
         let mut php_thread_handlers = Vec::new();
 
         let mut ctx = make_context(
@@ -952,7 +951,7 @@ mod tests {
             &mut php_enums,
             &mut php_attributes,
             &mut php_functions,
-            &mut core_flags,
+            &mut trace_sampler,
             &mut php_thread_handlers,
         );
 
@@ -979,7 +978,7 @@ mod tests {
         let mut php_enums = Vec::new();
         let mut php_attributes = Vec::new();
         let mut php_functions = Vec::new();
-        let mut core_flags = HashMap::new();
+        let mut trace_sampler = None;
         let mut php_thread_handlers = Vec::new();
 
         let mut ctx = make_context(
@@ -996,7 +995,7 @@ mod tests {
             &mut php_enums,
             &mut php_attributes,
             &mut php_functions,
-            &mut core_flags,
+            &mut trace_sampler,
             &mut php_thread_handlers,
         );
 

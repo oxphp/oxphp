@@ -8,7 +8,12 @@ mod apm {
     fn test_full_request_lifecycle() {
         // Simulate a request: reset → push spans → pop → take
         let mut stack = ProfilingContext::new();
-        stack.reset(ProfilingMode::ApmOnly, "trace123".into(), "root456".into());
+        stack.reset(
+            ProfilingMode::ApmOnly,
+            "trace123".into(),
+            "root456".into(),
+            true,
+        );
 
         // PHP SDK: oxphp_trace_start equivalent
         let s1 = stack.push("user.fetch".into(), vec![("user.id".into(), "42".into())]);
@@ -71,7 +76,7 @@ mod apm {
     #[test]
     fn test_leaked_span_cleanup() {
         let mut stack = ProfilingContext::new();
-        stack.reset(ProfilingMode::ApmOnly, "t1".into(), "r1".into());
+        stack.reset(ProfilingMode::ApmOnly, "t1".into(), "r1".into(), true);
 
         stack.push("never_closed".into(), vec![]);
         let leaked = stack.force_close_all();
@@ -100,13 +105,13 @@ mod apm {
         let meta = connection_meta::parse_pdo_dsn("mysql:host=db.local;port=3306;dbname=app");
         connection_meta::store(100, meta);
 
-        let retrieved = connection_meta::get(100).unwrap();
+        let retrieved = connection_meta::get(100, true).unwrap();
         assert_eq!(retrieved.db_system, "mysql");
         assert_eq!(retrieved.host, "db.local");
         assert_eq!(retrieved.database, "app");
 
         connection_meta::clear();
-        assert!(connection_meta::get(100).is_none());
+        assert!(connection_meta::get(100, true).is_none());
     }
 
     #[test]
@@ -117,6 +122,7 @@ mod apm {
             ProfilingMode::ApmOnly,
             "trace_abc".into(),
             "server_span".into(),
+            true,
         );
 
         let handler = stack.push("OrderController::show".into(), vec![]);
@@ -154,7 +160,7 @@ mod apm {
     #[test]
     fn test_error_on_span() {
         let mut stack = ProfilingContext::new();
-        stack.reset(ProfilingMode::ApmOnly, "t1".into(), "r1".into());
+        stack.reset(ProfilingMode::ApmOnly, "t1".into(), "r1".into(), true);
 
         let s = stack.push("risky_op".into(), vec![]);
 
@@ -190,14 +196,24 @@ mod apm {
         let mut stack = ProfilingContext::new();
 
         // Request 1
-        stack.reset(ProfilingMode::ApmOnly, "trace_1".into(), "root_1".into());
+        stack.reset(
+            ProfilingMode::ApmOnly,
+            "trace_1".into(),
+            "root_1".into(),
+            true,
+        );
         stack.push("req1_span".into(), vec![]);
         stack.force_close_all();
         let r1 = stack.take_finished();
         assert_eq!(r1.len(), 1);
 
         // Request 2
-        stack.reset(ProfilingMode::ApmOnly, "trace_2".into(), "root_2".into());
+        stack.reset(
+            ProfilingMode::ApmOnly,
+            "trace_2".into(),
+            "root_2".into(),
+            true,
+        );
         assert_eq!(stack.open_count(), 0);
         assert_eq!(stack.finished_count(), 0);
 

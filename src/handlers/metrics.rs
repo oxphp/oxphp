@@ -110,7 +110,11 @@ mod tests {
             queue_wait_us: None,
             php_exec_us: None,
             shed_reason: None,
+            route: None,
             user_agent: None,
+            host: None,
+            version: http::Version::HTTP_11,
+            is_tls: false,
         };
 
         let result = handler.handle(&mut event);

@@ -112,23 +112,32 @@ rustls = { version = "0.23", default-features = false, features = ["std", "tls12
 rustls-pemfile = "2"
 
 # OpenTelemetry (optional — used by otel plugin)
-opentelemetry = { version = "0.31", optional = true }
-opentelemetry_sdk = { version = "0.31", features = ["rt-tokio"], optional = true }
-opentelemetry-otlp = { version = "0.31", default-features = false, features = [
+opentelemetry = { version = "0.33", optional = true }
+opentelemetry_sdk = { version = "0.33", features = ["rt-tokio"], optional = true }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = [
     "grpc-tonic",       # gRPC transport
     "http-proto",       # HTTP/protobuf transport
-    "trace",            # SpanExporter — the only signal this plugin emits
+    "trace",            # SpanExporter: the request and APM spans
+    "metrics",          # MetricExporter: http.server.request.duration
     "internal-logs",    # otel self-diagnostics (channel/handshake debug lines)
-    # The blocking reqwest client: the batch span processor exports from its
-    # own thread, outside any Tokio runtime, and the async client panics there.
-    # Never add reqwest-client next to it: with both, opentelemetry-otlp builds
-    # no HTTP client at all and every http/protobuf exporter fails to build.
-    "reqwest-blocking-client",
-    "reqwest-rustls",   # → reqwest/rustls-tls-native-roots
-    "tls-roots",        # → tls (tonic/tls-ring) + tonic/tls-native-roots
+    "reqwest-rustls",   # → reqwest/rustls
+    "tls-roots",        # → tonic/tls-native-roots
+    "tls-ring",         # → tonic/tls-ring, the TLS crypto provider of the gRPC channel
+    # OTEL_EXPORTER_OTLP_COMPRESSION / _TRACES_ / _METRICS_COMPRESSION: without the feature
+    # for a transport, the exporter ignores the value with a warning and sends
+    # uncompressed. gzip and zstd reuse the flate2 and zstd crates above.
+    "gzip-tonic",
+    "gzip-http",
+    "zstd-tonic",
+    "zstd-http",
 ], optional = true }
-opentelemetry-semantic-conventions = { version = "0.31", optional = true }
+opentelemetry-semantic-conventions = { version = "0.33", optional = true }
 tonic = { version = "0.14", optional = true }
+# The HTTP client trait the OTLP/HTTP exporter sends through. OxPHP implements
+# it on reqwest's blocking client: the batch span processor exports from its
+# own thread, outside any Tokio runtime, and the async client panics there.
+opentelemetry-http = { version = "0.33", optional = true }
+async-trait = { version = "0.1", optional = true }
 
 # Profiler plugin deps (optional — used by ox_profiler plugin)
 rand = { version = "0.10", features = ["std_rng", "thread_rng"], optional = true }
@@ -144,7 +153,7 @@ indexmap = "2"
 [features]
 default = ["php"]
 php = ["plugin-apm", "plugin-async", "plugin-profiler", "plugin-shared"]
-plugin-otel = ["opentelemetry", "opentelemetry_sdk", "opentelemetry-otlp", "opentelemetry-semantic-conventions", "tonic"]
+plugin-otel = ["opentelemetry", "opentelemetry_sdk", "opentelemetry-otlp", "opentelemetry-semantic-conventions", "tonic", "opentelemetry-http", "async-trait", "reqwest/blocking"]
 plugin-apm = ["plugin-otel"]
 plugin-async = []
 plugin-profiler = ["dep:rand", "dep:subtle", "dep:reqwest"]

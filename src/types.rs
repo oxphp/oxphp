@@ -313,6 +313,9 @@ pub struct ScriptRequest {
     pub span_id: Arc<str>,
     /// W3C Trace Context: parent span ID (16 hex chars or empty).
     pub parent_span_id: Arc<str>,
+    /// W3C Trace Context: the `traceparent` this hop hands on, sampled flag
+    /// included (55 chars, empty if tracing disabled).
+    pub traceparent: Arc<str>,
     /// Whether this request arrived over TLS.
     pub is_tls: bool,
     /// HTTP version of the request (e.g., HTTP/1.0, HTTP/1.1, HTTP/2).
@@ -463,6 +466,10 @@ pub struct ScriptResponse {
     /// dispatch side: overload is refused on the dispatch side and on worker
     /// threads alike, and every one of those refusals answers the same `529`.
     pub shed_reason: Option<crate::executor::admission::ShedReason>,
+    /// The route template the script set with `oxphp_apm_route()` before this
+    /// response left; `None` when it set none, and on every answer no script
+    /// gave.
+    pub route: Option<Box<str>>,
 }
 
 impl std::fmt::Debug for ScriptResponse {
@@ -477,6 +484,7 @@ impl std::fmt::Debug for ScriptResponse {
             .field("errors_count", &self.errors.len())
             .field("has_profile_tree", &self.profile_tree.is_some())
             .field("has_late_profile_tree", &self.late_profile_tree.is_some())
+            .field("route", &self.route)
             .finish()
     }
 }
@@ -496,6 +504,7 @@ impl Default for ScriptResponse {
             cancel_reason: 0,
             refused: false,
             shed_reason: None,
+            route: None,
         }
     }
 }

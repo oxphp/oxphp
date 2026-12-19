@@ -336,6 +336,7 @@ mod tests {
                 crate::profiling::ProfilingMode::ProfileAll,
                 "t".into(),
                 "r".into(),
+                true,
             );
             let id = ctx.push("App\\Svc::run".into(), vec![]);
             drop(ctx);
@@ -358,6 +359,7 @@ mod tests {
                 crate::profiling::ProfilingMode::ProfileAll,
                 "t".into(),
                 "r".into(),
+                true,
             );
             let id = ctx.push("slow_op".into(), vec![]);
             drop(ctx);
@@ -386,6 +388,7 @@ mod tests {
                 crate::profiling::ProfilingMode::ProfileAll,
                 "t".into(),
                 "r".into(),
+                true,
             );
             let id = ctx.push("fast_op".into(), vec![]);
             drop(ctx);
@@ -416,6 +419,7 @@ mod tests {
                 crate::profiling::ProfilingMode::ProfileAll,
                 "t".into(),
                 "r".into(),
+                true,
             );
             let id = ctx.push("alloc_heavy".into(), vec![]);
             drop(ctx);
@@ -441,6 +445,7 @@ mod tests {
                 crate::profiling::ProfilingMode::ProfileAll,
                 "t".into(),
                 "r".into(),
+                true,
             );
             let id = ctx.push("op".into(), vec![]);
             drop(ctx);
@@ -480,6 +485,7 @@ mod tests {
                 crate::profiling::ProfilingMode::ProfileAll,
                 "t".into(),
                 "r".into(),
+                true,
             );
             let id = cell.borrow_mut().push("op".into(), vec![]);
 
@@ -502,6 +508,7 @@ mod tests {
                 crate::profiling::ProfilingMode::ProfileAll,
                 "t".into(),
                 "r".into(),
+                true,
             );
             let id = cell.borrow_mut().push("op".into(), vec![]);
             let fast = template
@@ -536,6 +543,7 @@ mod tests {
                 crate::profiling::ProfilingMode::ProfileAll,
                 "t".into(),
                 "r".into(),
+                true,
             );
             let id = cell.borrow_mut().push("op".into(), vec![]);
             configured.on_begin(&dummy_ctx("op"), &mut 0);
@@ -575,6 +583,7 @@ mod tests {
                 crate::profiling::ProfilingMode::ProfileAll,
                 "t".into(),
                 "r".into(),
+                true,
             );
             let id = cell.borrow_mut().push("App\\Order::pay".into(), vec![]);
             labelled.on_begin(&dummy_ctx("App\\Order::pay"), &mut 0);
@@ -593,6 +602,7 @@ mod tests {
                 crate::profiling::ProfilingMode::ProfileAll,
                 "t".into(),
                 "r".into(),
+                true,
             );
             let id = cell.borrow_mut().push("App\\Order::pay".into(), vec![]);
             bare.on_begin(&dummy_ctx("App\\Order::pay"), &mut 0);
@@ -620,6 +630,7 @@ mod tests {
                 crate::profiling::ProfilingMode::ProfileAll,
                 "t".into(),
                 "r".into(),
+                true,
             );
             let id = cell.borrow_mut().push("App\\Order::pay".into(), vec![]);
             labelled.on_begin(&dummy_ctx("App\\Order::pay"), &mut 0);
@@ -639,6 +650,7 @@ mod tests {
                 crate::profiling::ProfilingMode::ProfileAll,
                 "t".into(),
                 "r".into(),
+                true,
             );
             let id = cell.borrow_mut().push("op".into(), vec![]);
             fast.on_begin(&dummy_ctx("op"), &mut 0);

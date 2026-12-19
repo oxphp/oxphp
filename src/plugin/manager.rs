@@ -1,8 +1,9 @@
 use std::any::Any;
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::events::EventDispatcher;
+use crate::trace_context::HeadSampler;
 
 use super::builders::definitions::*;
 use super::context::{PluginContext, PluginDecoratorDef};
@@ -11,6 +12,9 @@ use super::php::PluginNativeFunctionDef;
 use super::php_thread::{PhpThreadHandlers, PluginPhpThreadHandler};
 use super::{Plugin, PluginError, PluginHealth};
 use crate::types::ResponseBody;
+
+/// The stack a process's main thread usually gets.
+const SHUTDOWN_STACK_SIZE: usize = 8 * 1024 * 1024;
 
 /// Loads, initializes, and manages plugin lifecycle.
 ///
@@ -33,10 +37,9 @@ pub struct PluginManager {
     php_enums: Vec<PhpEnumDef>,
     php_attributes: Vec<PhpAttributeDef>,
     php_functions: Vec<PhpFunctionDef>,
-    /// Flags set by plugins during `init()` to signal core config changes.
-    /// Read by `main()` after `init_all()` to patch `Config` before the
-    /// runtime starts. Replaces the old pattern of `env::set_var` side-effects.
-    core_flags: HashMap<String, String>,
+    /// Set by a plugin's `init()` that turns trace context on; read by the
+    /// server after `init_all()`.
+    trace_sampler: Option<Arc<dyn HeadSampler>>,
     php_thread_handlers: Vec<Box<dyn PluginPhpThreadHandler>>,
 }
 
@@ -56,14 +59,15 @@ impl PluginManager {
             php_enums: Vec::new(),
             php_attributes: Vec::new(),
             php_functions: Vec::new(),
-            core_flags: HashMap::new(),
+            trace_sampler: None,
             php_thread_handlers: Vec::new(),
         }
     }
 
-    /// Read a core flag set by a plugin during `init()`.
-    pub fn core_flag(&self, key: &str) -> Option<&str> {
-        self.core_flags.get(key).map(|s| s.as_str())
+    /// The sampler of the plugin that turned trace context on during
+    /// `init()`, if one did.
+    pub fn trace_sampler(&self) -> Option<Arc<dyn HeadSampler>> {
+        self.trace_sampler.clone()
     }
 
     /// Register a plugin.
@@ -104,7 +108,7 @@ impl PluginManager {
                 &mut self.php_enums,
                 &mut self.php_attributes,
                 &mut self.php_functions,
-                &mut self.core_flags,
+                &mut self.trace_sampler,
                 &mut self.php_thread_handlers,
             );
 
@@ -176,6 +180,38 @@ impl PluginManager {
         }
         if failures > 0 {
             tracing::warn!(failures, "Some plugins failed during shutdown");
+        }
+    }
+
+    /// [`shutdown_all`](Self::shutdown_all) on a thread of its own, for a
+    /// caller on the runtime: a plugin's shutdown can wait on tasks of that
+    /// runtime, as the OTel plugin's final export over gRPC does, and on a
+    /// single-threaded runtime they could not run while it waits.
+    ///
+    /// Not the runtime's blocking pool: its threads get the runtime's small
+    /// stack, and a plugin's shutdown can free nested shared values, which
+    /// recurses. If the thread cannot be started, the plugins are shut down on
+    /// the caller's thread instead; the pool would panic there.
+    pub async fn shutdown_all_async(self: std::sync::Arc<Self>) {
+        let (done, finished) = tokio::sync::oneshot::channel();
+        let manager = std::sync::Arc::clone(&self);
+        let spawned = std::thread::Builder::new()
+            .name("plugin-shutdown".into())
+            .stack_size(SHUTDOWN_STACK_SIZE)
+            .spawn(move || {
+                manager.shutdown_all();
+                let _ = done.send(());
+            });
+        match spawned {
+            Ok(_) => {
+                if finished.await.is_err() {
+                    tracing::error!("Plugin shutdown did not complete");
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Cannot start the plugin shutdown thread, shutting plugins down here");
+                self.shutdown_all();
+            }
         }
     }
 
