@@ -1647,6 +1647,36 @@ static void oxphp_hand_symbol_table_down(zend_execute_data *ex, bool already_det
     }
 }
 
+/* zend_detach_symbol_table() for a script run from C, which cannot be read through its
+ * code, see oxphp_frame_is_script(): told from the table, by what leads to the frame's
+ * slots. Those stand on one page of the VM stack, and nothing else in use is above them.
+ * Other entries can lead to a script that another request is paused in.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_execute_API.c
+ *       zend_detach_symbol_table() */
+typedef struct {
+    const zval *start;
+    const zval *end;
+} oxphp_script_slots;
+
+static int oxphp_detach_script_var(zval *value, void *arg) {
+    const oxphp_script_slots *slots = arg;
+    if (Z_TYPE_P(value) != IS_INDIRECT || Z_INDIRECT_P(value) < slots->start || Z_INDIRECT_P(value) >= slots->end) {
+        return ZEND_HASH_APPLY_KEEP;
+    }
+    ZVAL_COPY_VALUE(value, Z_INDIRECT_P(value));
+    return Z_TYPE_P(value) == IS_UNDEF ? ZEND_HASH_APPLY_REMOVE : ZEND_HASH_APPLY_KEEP;
+}
+
+static void oxphp_detach_script(zend_execute_data *ex) {
+    for (zend_vm_stack page = EG(vm_stack); page != NULL; page = page->prev) {
+        if ((zval *) ex >= ZEND_VM_STACK_ELEMENTS(page) && (zval *) ex < page->end) {
+            oxphp_script_slots slots = {(zval *) ex, page->end};
+            zend_hash_apply_with_argument(ex->symbol_table, oxphp_detach_script_var, &slots);
+            return;
+        }
+    }
+}
+
 /* zend_destroy_static_vars(), with the table off its slot before anything in it is
  * destroyed. Under OPcache the slot is one per thread and file, and a worker keeps
  * it: a destructor that bails out halfway would leave it naming a table in pieces,
@@ -1718,9 +1748,10 @@ typedef struct {
     uint32_t range;  /* the next of the function's live ranges to release */
     uint32_t tries;  /* how many of its try elements are still to be looked at */
     /* The frame released before this one, and whether C called it as the user's error
-     * handler: the opcode this frame stands on had then raised an error. Or as a
-     * destructor: one that passes a single argument had then thrown, since it runs
-     * none otherwise. */
+     * handler: the opcode this frame stands on had then raised an error. Or to destroy
+     * something, an object or a generator: the engine can then have been unwinding this
+     * frame for an exception, or an error handler that returned was letting go of its
+     * variables. */
     const zend_execute_data *above;
     bool warned;
     bool destroyed;
@@ -1847,49 +1878,57 @@ static bool oxphp_open_call_at(const zend_op_array *op_array, const zend_op *opl
     return false;
 }
 
-/* How many arguments of an open call are stored. The engine raises an exception
- * from the opcode that passes one only after storing it, and a fatal comes from the
- * middle: an undefined variable is warned about before its null is written, and the
- * slot holds whatever the stack held there. So the argument of the opcode the fatal
- * came from is left out, unless something says it is stored:
- *
- *   - "Only variables should be passed by reference" is raised after the store, and
- *     `warned` tells it from a time limit or a cancellation noticed on a jump to that
- *     opcode, which has not run then;
- *   - an opcode that passes many counts each as it stores it, and runs a destructor
- *     only between two or after the last;
- *   - a named argument that fills a gap, or that a variadic collects, leaves the
- *     last slot to one stored before it. Which slot is its own is in the opcode's
- *     cache; a function that is not cached keeps the last one out.
- * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_vm_def.h ZEND_SEND_VAR_NO_REF,
- *       ZEND_SEND_VAR_NO_REF_EX; Zend/zend_execute.c zend_handle_named_arg() */
-static uint32_t oxphp_args_stored(const zend_execute_data *execute_data, const zend_execute_data *call,
-                                  const zend_op *sent, const zend_op *bailed, bool warned, bool destroyed) {
+/* How many arguments have been passed to an open call, the last one perhaps counted
+ * ahead of being stored. */
+static uint32_t oxphp_args_passed(const zend_execute_data *call, const zend_op *sent) {
     if (sent == NULL) {
         return 0;
     }
-    uint32_t num_args = ZEND_CALL_NUM_ARGS(call);
-    if (sent->opcode == ZEND_CHECK_UNDEF_ARGS) {
-        return num_args;
+    const bool counts = sent->op2_type == IS_CONST || sent->opcode == ZEND_SEND_ARRAY ||
+                        sent->opcode == ZEND_SEND_UNPACK || sent->opcode == ZEND_CHECK_UNDEF_ARGS;
+    return counts ? ZEND_CALL_NUM_ARGS(call) : sent->op2.num;
+}
+
+/* Whether the last argument passed to an open call may not be stored, by `sent`, the
+ * opcode a fatal came from the middle of. The slot then holds whatever the stack held
+ * there. An undefined variable is warned about before its null is written, and a value
+ * that has to be passed by reference before it is, by which time an array's named key
+ * has been counted. Told to be stored are:
+ *
+ *   - the argument that "Only variables should be passed by reference" is about, where
+ *     `warned` tells that from a time limit or a cancellation noticed on a jump to the
+ *     opcode, which has not run then;
+ *   - the last one counted where a named argument fills a gap, or is collected by a
+ *     variadic. Which slot is its own is in the opcode's cache; for a function that is
+ *     not cached this cannot be told.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_vm_def.h ZEND_SEND_VAR,
+ *       ZEND_SEND_USER, ZEND_SEND_VAR_NO_REF, ZEND_SEND_VAR_NO_REF_EX, ZEND_SEND_ARRAY,
+ *       ZEND_SEND_UNPACK; Zend/zend_execute.c zend_handle_named_arg() */
+static bool oxphp_last_arg_in_doubt(const zend_execute_data *execute_data, const zend_execute_data *call,
+                                    const zend_op *sent, bool warned) {
+    const uint32_t num_args = ZEND_CALL_NUM_ARGS(call);
+    switch (sent->opcode) {
+        case ZEND_SEND_UNPACK:
+        case ZEND_CHECK_UNDEF_ARGS:
+            return false;
+        case ZEND_SEND_ARRAY:
+            return ARG_MUST_BE_SENT_BY_REF(call->func, num_args);
+        case ZEND_SEND_VAR_NO_REF:
+        case ZEND_SEND_VAR_NO_REF_EX:
+            if (warned) {
+                return false;
+            }
+            break;
     }
-    const bool one = sent->opcode != ZEND_SEND_ARRAY && sent->opcode != ZEND_SEND_UNPACK;
-    const bool named = one && sent->op2_type == IS_CONST;
-    if (one && !named) {
-        num_args = sent->op2.num;
-    }
-    if (sent != bailed || num_args == 0 || (destroyed && !one) ||
-        (warned && (sent->opcode == ZEND_SEND_VAR_NO_REF || sent->opcode == ZEND_SEND_VAR_NO_REF_EX))) {
-        return num_args;
-    }
-    if (named) {
+    if (sent->op2_type == IS_CONST) {
         void **cache = CACHE_ADDR(sent->result.num);
         const uintptr_t slot = (uintptr_t) cache[1];
         if (cache[0] == (void *) ((uintptr_t) call->func->common.arg_info | 1) &&
             (slot == call->func->common.num_args || slot + 1 != num_args)) {
-            return num_args;
+            return false;
         }
     }
-    return num_args - 1;
+    return true;
 }
 
 /* The function the opcode that began a call last found, where it keeps one.
@@ -2009,9 +2048,9 @@ static bool oxphp_call_given_up(zend_execute_data *call) {
  *     passed is warned about. It links every other call before it begins the next,
  *     so the one missing is the innermost.
  *
- * And dropped where the engine had begun to give the calls up itself. An opcode that
- * passes one argument runs a destructor as a rule because it has thrown, with nothing
- * to tell how far the engine has got by then.
+ * And dropped where the engine had begun to give the calls up itself, or can have: with
+ * something being destroyed and the last argument in doubt, that one may be what is, and
+ * those ahead of it are gone then.
  * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_vm_def.h ZEND_DO_FCALL,
  *       ZEND_DO_FCALL_BY_NAME; Zend/zend_execute.c zend_handle_undef_args(),
  *       start_fake_frame(); ext/opcache/jit/zend_jit.c zend_jit_needs_call_chain();
@@ -2068,20 +2107,20 @@ static void oxphp_settle_open_calls(const volatile oxphp_frame_walk *walk, const
         }
     }
 
+    bool in_doubt = false;
     const zend_op *opline = from;
     for (zend_execute_data *call = EX(call);
          call != NULL && oxphp_open_call_at(op_array, opline, &open);
          call = call->prev_execute_data, opline = open.begin - 1) {
-        ZEND_CALL_NUM_ARGS(call) =
-            oxphp_args_stored(execute_data, call, open.sent, bailed, warned, walk->destroyed);
-    }
-    if (EX(call) != NULL) {
-        oxphp_open_call_at(op_array, from, &open);
-        const bool threw = walk->destroyed && open.sent == bailed && bailed->opcode != ZEND_SEND_ARRAY &&
-                           bailed->opcode != ZEND_SEND_UNPACK;
-        if (threw || oxphp_call_given_up(EX(call))) {
-            EX(call) = NULL;
+        ZEND_CALL_NUM_ARGS(call) = oxphp_args_passed(call, open.sent);
+        if (open.sent == bailed && ZEND_CALL_NUM_ARGS(call) > 0 &&
+            oxphp_last_arg_in_doubt(execute_data, call, bailed, warned)) {
+            ZEND_CALL_NUM_ARGS(call)--;
+            in_doubt = true;
         }
+    }
+    if (EX(call) != NULL && ((in_doubt && walk->destroyed) || oxphp_call_given_up(EX(call)))) {
+        EX(call) = NULL;
     }
 }
 
@@ -2554,9 +2593,7 @@ static void oxphp_release_frame(volatile oxphp_frame_walk *walk) {
             break;
 
         case OXPHP_FRAME_SCRIPT: {
-            /* The frame cannot be read through its code, see oxphp_frame_is_script():
-             * attaching the table to its owner takes the values the owner names out
-             * of this frame's slots. */
+            oxphp_detach_script(ex);
             zend_execute_data *user = ex->prev_execute_data;
             while (user != NULL && oxphp_frame_code(user) == NULL) {
                 user = user->prev_execute_data;
@@ -2629,11 +2666,14 @@ static void oxphp_release_frame(volatile oxphp_frame_walk *walk) {
                               : NULL;
 #endif
 
-    /* The engine calls an error handler, and nothing else from an opcode that has
-     * begun and passes an argument or makes a call, with four arguments. */
+    /* An error handler is called with four arguments. So is a stream filter, as what the
+     * opcode called returns with the stream in a variable: a handler, once the error is
+     * raised, or a function, whose call is no longer open. A generator is resumed to be
+     * destroyed from every opcode that can leave an argument in doubt or ends a string. */
     const bool from_c = kind != OXPHP_FRAME_SCRIPT && ex->func != NULL && oxphp_frame_called_from_c(ex);
-    walk->warned = from_c && ZEND_CALL_NUM_ARGS(ex) == 4;
-    walk->destroyed = from_c && ex->func->common.scope != NULL && ex->func == ex->func->common.scope->destructor;
+    walk->warned = from_c && !generator && ZEND_CALL_NUM_ARGS(ex) == 4;
+    walk->destroyed = generator || (from_c && ex->func->common.scope != NULL &&
+                                    ex->func == ex->func->common.scope->destructor);
     walk->above = ex;
     walk->ex = ex->prev_execute_data;
     walk->kind = OXPHP_FRAME_UNREAD;

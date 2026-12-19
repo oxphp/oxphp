@@ -36,6 +36,9 @@ if (!class_exists('OxphpFinallyProbe', false)) {
         /** The errors reported in the request's shutdown functions. */
         public static int $reporting = 0;
 
+        /** What fatals as PHP lets go of it: an object, a generator or a Fiber. */
+        public static string $last = '';
+
         public static function share(): void
         {
             self::$subject = [random_int(1, 9)];
@@ -88,6 +91,38 @@ if (!class_exists('OxphpFinallyProbe', false)) {
         {
             engine_fatal('OxphpFinallyFatal');
         }
+    }
+
+    // PHP runs the `finally` block of a generator, or of a Fiber, that waits inside
+    // `try` as it lets go of it, with no __destruct() called.
+    function oxphp_finally_started(): \Generator
+    {
+        try {
+            yield 1;
+        } finally {
+            engine_fatal('OxphpFinallyFatal');
+        }
+    }
+
+    function oxphp_finally_last(): object
+    {
+        switch (OxphpFinallyProbe::$last) {
+            case 'generator':
+                $generator = oxphp_finally_started();
+                $generator->current();
+                return $generator;
+            case 'fiber':
+                $fiber = new Fiber(static function (): void {
+                    try {
+                        Fiber::suspend();
+                    } finally {
+                        engine_fatal('OxphpFinallyFatal');
+                    }
+                });
+                $fiber->start();
+                return $fiber;
+        }
+        return new OxphpFinallyFatalDestructor();
     }
 
     function oxphp_finally_return(): object
@@ -164,7 +199,7 @@ if (!class_exists('OxphpFinallyProbe', false)) {
         function oxphp_finally_discarded(): array
         {
             try {
-                return [new OxphpFinallyFatalDestructor(), str_repeat('x', 100)];
+                return [oxphp_finally_last(), str_repeat('x', 100)];
             } finally {
                 return [];
             }
@@ -175,7 +210,7 @@ if (!class_exists('OxphpFinallyProbe', false)) {
         function oxphp_finally_left(): mixed
         {
             try {
-                return new OxphpFinallyFatalDestructor();
+                return oxphp_finally_last();
             } finally {
                 try {
                     return OxphpFinallyProbe::$subject;
@@ -193,7 +228,7 @@ if (!class_exists('OxphpFinallyProbe', false)) {
         function oxphp_finally_left_by_a_throw(): mixed
         {
             try {
-                return new OxphpFinallyFatalDestructor();
+                return oxphp_finally_last();
             } finally {
                 try {
                     return OxphpFinallyProbe::$subject;
@@ -210,7 +245,7 @@ if (!class_exists('OxphpFinallyProbe', false)) {
                 return [OxphpFinallyProbe::made('returned', new stdClass())];
             } finally {
                 try {
-                    return [new OxphpFinallyFatalDestructor()];
+                    return [oxphp_finally_last()];
                 } finally {
                     return [];
                 }
@@ -220,7 +255,7 @@ if (!class_exists('OxphpFinallyProbe', false)) {
         // It has given that up, and fatals as it ends the loop it leaves.
         function oxphp_finally_discarded_in_a_loop(): array
         {
-            foreach ([new OxphpFinallyFatalDestructor()] as $value) {
+            foreach ([oxphp_finally_last()] as $value) {
                 $value = null;
                 try {
                     throw new RuntimeException('discarded');
@@ -234,7 +269,7 @@ if (!class_exists('OxphpFinallyProbe', false)) {
         function oxphp_finally_destroyed_left(): \Generator
         {
             try {
-                return new OxphpFinallyFatalDestructor();
+                return oxphp_finally_last();
             } finally {
                 try {
                     return OxphpFinallyProbe::$subject;
@@ -268,15 +303,24 @@ if (!class_exists('OxphpFinallyProbe', false)) {
     {
     }
 
+    function oxphp_finally_three(mixed $shared, mixed $missing, mixed $last): void
+    {
+    }
+
     function oxphp_finally_closure(object $held): \Closure
     {
         return static fn (mixed ...$args): object => $held;
     }
 
+    function oxphp_finally_closure_of_none(object $held): \Closure
+    {
+        return static fn (): object => $held;
+    }
+
     function oxphp_finally_unpacked(): \Generator
     {
         yield OxphpFinallyProbe::$subject;
-        yield new OxphpFinallyFatalDestructor();
+        yield oxphp_finally_last();
         throw new RuntimeException('stops the unpacking');
     }
 
@@ -288,18 +332,24 @@ if (!class_exists('OxphpFinallyProbe', false)) {
         $args = 'oxphp_finally_args';
         $two = 'oxphp_finally_two';
         $byRef = 'oxphp_finally_by_ref';
+        $three = 'oxphp_finally_three';
         $piece = static fn (): string => OxphpFinallyProbe::$piece;
         $throws = new OxphpFinallyThrowsAsString();
         match ($by) {
-            'throw' => $args(OxphpFinallyProbe::$subject, new OxphpFinallyFatalDestructor(), throw new RuntimeException('not called')),
-            'array' => $args(OxphpFinallyProbe::$subject, [new OxphpFinallyFatalDestructor()], throw new RuntimeException('not called')),
-            'collected' => $args(OxphpFinallyProbe::$subject, last: new OxphpFinallyFatalDestructor(), none: throw new RuntimeException('not called')),
+            'throw' => $args(OxphpFinallyProbe::$subject, oxphp_finally_last(), throw new RuntimeException('not called')),
+            'array' => $args(OxphpFinallyProbe::$subject, [oxphp_finally_last()], throw new RuntimeException('not called')),
+            'collected' => $args(OxphpFinallyProbe::$subject, last: oxphp_finally_last(), none: throw new RuntimeException('not called')),
             'object' => (new OxphpFinallyFatalDestructor())->take(OxphpFinallyProbe::$subject, throw new RuntimeException('not called')),
-            'closure' => oxphp_finally_closure(new OxphpFinallyFatalDestructor())(OxphpFinallyProbe::$subject, throw new RuntimeException('not called')),
+            'closure' => oxphp_finally_closure(oxphp_finally_last())(OxphpFinallyProbe::$subject, throw new RuntimeException('not called')),
             'unpack' => $args(...oxphp_finally_unpacked()),
-            'named' => $two(OxphpFinallyProbe::$subject, new OxphpFinallyFatalDestructor(), nope: 1),
-            'reference' => $byRef(OxphpFinallyProbe::$subject, (static fn () => new OxphpFinallyFatalDestructor())()),
-            'rope' => $args(OxphpFinallyProbe::$subject, new OxphpFinallyFatalDestructor(), "{$piece()} {$throws}"),
+            'named' => $two(OxphpFinallyProbe::$subject, oxphp_finally_last(), nope: 1),
+            'reference' => $byRef(OxphpFinallyProbe::$subject, (static fn () => oxphp_finally_last())()),
+            'named_alone' => oxphp_finally_closure_of_none(oxphp_finally_last())(nope: 1),
+            'missing' => $three(OxphpFinallyProbe::$subject, last: oxphp_finally_last()),
+            'user' => call_user_func($byRef, OxphpFinallyProbe::$subject, oxphp_finally_last()),
+            'user_array' => call_user_func_array($two, [OxphpFinallyProbe::$subject, oxphp_finally_last(), 'nope' => 1]),
+            'user_array_reference' => call_user_func_array($byRef, [OxphpFinallyProbe::$subject, 'last' => oxphp_finally_last()]),
+            'rope' => $args(OxphpFinallyProbe::$subject, oxphp_finally_last(), "{$piece()} {$throws}"),
         };
     }
 
@@ -329,7 +379,7 @@ if (!class_exists('OxphpFinallyProbe', false)) {
         public function __construct()
         {
             $this->shared = OxphpFinallyProbe::$subject;
-            $this->last = new OxphpFinallyFatalDestructor();
+            $this->last = oxphp_finally_last();
             throw new RuntimeException('not constructed');
         }
     }
@@ -346,13 +396,13 @@ if (!class_exists('OxphpFinallyProbe', false)) {
     // It gets to the operand before it gets to put back what `@` had changed.
     function oxphp_thrown_under_a_silence(): mixed
     {
-        return [OxphpFinallyProbe::$subject, new OxphpFinallyFatalDestructor()] + @oxphp_finally_args(throw new RuntimeException('silent'));
+        return [OxphpFinallyProbe::$subject, oxphp_finally_last()] + @oxphp_finally_args(throw new RuntimeException('silent'));
     }
 
     function oxphp_thrown_in_a_loop(): void
     {
         foreach (OxphpFinallyProbe::$subject as $outer) {
-            foreach ([new OxphpFinallyFatalDestructor()] as $inner) {
+            foreach ([oxphp_finally_last()] as $inner) {
                 $inner = null;
                 throw new RuntimeException('leaves both');
             }
@@ -378,7 +428,7 @@ if (!class_exists('OxphpFinallyProbe', false)) {
     function oxphp_finally_loops(): void
     {
         foreach (OxphpFinallyProbe::$subject as $outer) {
-            foreach ([new OxphpFinallyFatalDestructor()] as $inner) {
+            foreach ([oxphp_finally_last()] as $inner) {
                 $inner = null;
                 try {
                     throw new RuntimeException('leaves both');
@@ -391,6 +441,7 @@ if (!class_exists('OxphpFinallyProbe', false)) {
 }
 
 OxphpFinallyProbe::$made = [];
+OxphpFinallyProbe::$last = (string) ($_GET['last'] ?? '');
 register_shutdown_function(static function (): void {
     OxphpFinallyProbe::$reporting = error_reporting();
 });
@@ -447,7 +498,8 @@ switch ($_GET['how'] ?? '') {
         break;
     case 'thrown_in_a_call':
         OxphpFinallyProbe::share();
-        // "Only variables should be passed by reference" is raised with the argument stored.
+        // Where the warning about a value passed by reference comes, with the argument
+        // stored or not, PHP stores it and throws after.
         set_error_handler(static fn () => throw new RuntimeException('by reference'));
         try {
             oxphp_thrown_in_a_call((string) $_GET['by']);

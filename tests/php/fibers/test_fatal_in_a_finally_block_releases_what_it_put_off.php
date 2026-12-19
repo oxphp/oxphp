@@ -66,8 +66,19 @@ $t->assertContains('discarded: the worker goes on', $after, ' 200 OK');
 // So it is where the exception is thrown in the block or in no block at all: PHP then
 // takes the function back to the opcode that threw as it runs the destructor.
 $lefts = ['left', 'left_by_a_throw', 'destroyed_left', 'loops', 'thrown_in_a_loop', 'thrown_in_a_constructor', 'thrown_under_a_silence'];
-foreach (['throw', 'array', 'collected', 'object', 'closure', 'unpack', 'named', 'reference', 'rope'] as $by) {
+$calls = [
+    'throw', 'array', 'collected', 'object', 'closure', 'unpack', 'named', 'reference', 'rope', 'named_alone', 'missing',
+    'user', 'user_array', 'user_array_reference',
+];
+foreach ($calls as $by) {
     $lefts[] = "thrown_in_a_call&by={$by}";
+}
+// PHP runs the `finally` block of a generator or of a Fiber there too. A Fiber leaves
+// nothing that tells what the function was at, so an `@` it was under stays in force.
+foreach ($lefts as $how) {
+    foreach (['generator', 'fiber'] as $last) {
+        $lefts[] = "{$how}&last={$last}";
+    }
 }
 foreach ($lefts as $how) {
     $resp = (string) $get("fixture_finally_fatal.php?how={$how}");
@@ -76,11 +87,14 @@ foreach ($lefts as $how) {
     $places = OxphpFinallyProbe::places();
     $reporting = OxphpFinallyProbe::$reporting;
     $after = (string) $get('fixture_finally_fatal.php');
-    $t->assertContains("{$how}: the request fataled", $resp, 'OxphpFinallyFatal');
+    // PHP 8.6 shows no message for a fatal inside a Fiber.
+    $t->assertContains("{$how}: the request fataled", $resp, str_ends_with($how, 'fiber') ? ' 500 ' : 'OxphpFinallyFatal');
     $t->assertSame("{$how}: the array belongs to both properties, and to the call that counts", $refcount, 3);
     $t->assertSame("{$how}: and so does the piece of a string", $pieceRefcount, 3);
     $t->assertSame("{$how}: iterators that had nothing to do with it keep their place", $places, [2, 2, 2, 2]);
-    $t->assertSame("{$how}: a shutdown function reports what it did before an `@`", $reporting, error_reporting());
+    if (!str_ends_with($how, 'silence&last=fiber')) {
+        $t->assertSame("{$how}: a shutdown function reports what it did before an `@`", $reporting, error_reporting());
+    }
     $t->assertContains("{$how}: the worker goes on", $after, ' 200 OK');
 }
 

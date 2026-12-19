@@ -29,6 +29,14 @@ if (!class_exists('OxphpArgumentProbe', false)) {
         {
         }
 
+        public static function takeRefFirst(mixed &$a, mixed $b): void
+        {
+        }
+
+        public static function takeRestRef(mixed &...$rest): void
+        {
+        }
+
         public static function take3(mixed $a = null, mixed $b = null, mixed $c = null): void
         {
         }
@@ -54,6 +62,52 @@ if (!class_exists('OxphpArgumentProbe', false)) {
             ob_start();
             debug_zval_dump(self::$kept);
             return (int) preg_replace('/^.*?refcount\((\d+)\).*$/s', '$1', (string) ob_get_clean());
+        }
+    }
+
+    final class OxphpArgumentFatalDestructor
+    {
+        public function __destruct()
+        {
+            engine_fatal('OxphpArgumentWarningFatal');
+        }
+    }
+
+    function oxphp_argument_fatal_generator(): \Generator
+    {
+        try {
+            yield 1;
+        } finally {
+            engine_fatal('OxphpArgumentWarningFatal');
+        }
+    }
+
+    // Holds nothing: PHP keeps a reference of its own to what it unpacks, which a
+    // fatal leaves behind.
+    final class OxphpArgumentFatalIterator implements Iterator
+    {
+        public function current(): object
+        {
+            return OxphpArgumentProbe::$kept;
+        }
+
+        public function key(): int
+        {
+            return 0;
+        }
+
+        public function next(): void
+        {
+            engine_fatal('OxphpArgumentWarningFatal');
+        }
+
+        public function rewind(): void
+        {
+        }
+
+        public function valid(): bool
+        {
+            return true;
         }
     }
 
