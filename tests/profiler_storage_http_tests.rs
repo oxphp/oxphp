@@ -274,10 +274,6 @@ async fn http_push_retries_a_transient_status() {
     }
 }
 
-/// Set in the copy of the test binary that runs with no CA certificates.
-#[cfg(target_os = "linux")]
-const NO_CA_CERTIFICATES_CHILD: &str = "OXPHP_TEST_PROFILER_PUSH_NO_CA_CERTIFICATES_CHILD";
-
 /// Collects what the log formatter writes.
 #[derive(Clone, Default)]
 struct Logged(Arc<std::sync::Mutex<Vec<u8>>>);
@@ -301,22 +297,11 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Logged {
     }
 }
 
-/// A push that fails before any answer logs why: reqwest's own message only
-/// says the request could not be sent, and the cause is under it.
-#[tokio::test]
-async fn http_push_failure_logs_its_cause() {
-    let port = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap().port()
-    };
+/// Pushes a run to `url`, which gives no answer, and returns the log line of the
+/// first attempt.
+async fn failed_attempt_logged(url: String) -> String {
     let pusher = Arc::new(
-        HttpPusher::new(
-            format!("http://127.0.0.1:{port}/"),
-            OutputFormat::Collapsed,
-            None,
-            StorageMetrics::new(),
-        )
-        .unwrap(),
+        HttpPusher::new(url, OutputFormat::Collapsed, None, StorageMetrics::new()).unwrap(),
     );
     let logged = Logged::default();
     let subscriber = tracing_subscriber::fmt()
@@ -326,10 +311,21 @@ async fn http_push_failure_logs_its_cause() {
     let _guard = tracing::subscriber::set_default(subscriber);
     pusher.push(&empty_meta(), &empty_tree()).await;
     let log = String::from_utf8(logged.0.lock().unwrap().clone()).unwrap();
-    let attempt = log
-        .lines()
+    log.lines()
         .find(|line| line.contains("http push attempt failed"))
-        .unwrap_or_else(|| panic!("no failed attempt in: {log}"));
+        .unwrap_or_else(|| panic!("no failed attempt in: {log}"))
+        .to_string()
+}
+
+/// A push that fails before any answer logs why: reqwest's own message only
+/// says the request could not be sent, and the cause is under it.
+#[tokio::test]
+async fn http_push_failure_logs_its_cause() {
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let attempt = failed_attempt_logged(format!("http://127.0.0.1:{port}/")).await;
     assert!(attempt.contains("Connection refused"), "{attempt}");
 }
 
@@ -341,27 +337,10 @@ async fn http_push_failure_log_hides_credentials_in_the_url() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.local_addr().unwrap().port()
     };
-    let pusher = Arc::new(
-        HttpPusher::new(
-            format!("http://user:hunter2@127.0.0.1:{port}/ingest?token=s3cret"),
-            OutputFormat::Collapsed,
-            None,
-            StorageMetrics::new(),
-        )
-        .unwrap(),
-    );
-    let logged = Logged::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(logged.clone())
-        .with_ansi(false)
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
-    pusher.push(&empty_meta(), &empty_tree()).await;
-    let log = String::from_utf8(logged.0.lock().unwrap().clone()).unwrap();
-    let attempt = log
-        .lines()
-        .find(|line| line.contains("http push attempt failed"))
-        .unwrap_or_else(|| panic!("no failed attempt in: {log}"));
+    let attempt = failed_attempt_logged(format!(
+        "http://user:hunter2@127.0.0.1:{port}/ingest?token=s3cret"
+    ))
+    .await;
     assert!(!attempt.contains("hunter2"), "{attempt}");
     assert!(!attempt.contains("s3cret"), "{attempt}");
     assert!(attempt.contains("/ingest?***"), "{attempt}");
@@ -386,29 +365,13 @@ async fn http_push_tls_failure_logs_its_cause() {
             let _ = acceptor.accept(stream).await;
         }
     });
-    let pusher = Arc::new(
-        HttpPusher::new(
-            format!("https://localhost:{port}/"),
-            OutputFormat::Collapsed,
-            None,
-            StorageMetrics::new(),
-        )
-        .unwrap(),
-    );
-    let logged = Logged::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(logged.clone())
-        .with_ansi(false)
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
-    pusher.push(&empty_meta(), &empty_tree()).await;
-    let log = String::from_utf8(logged.0.lock().unwrap().clone()).unwrap();
-    let attempt = log
-        .lines()
-        .find(|line| line.contains("http push attempt failed"))
-        .unwrap_or_else(|| panic!("no failed attempt in: {log}"));
+    let attempt = failed_attempt_logged(format!("https://localhost:{port}/")).await;
     assert!(attempt.contains("invalid peer certificate"), "{attempt}");
 }
+
+/// Set in the copy of the test binary that runs with no CA certificates.
+#[cfg(target_os = "linux")]
+const NO_CA_CERTIFICATES_CHILD: &str = "OXPHP_TEST_PROFILER_PUSH_NO_CA_CERTIFICATES_CHILD";
 
 /// With no CA certificates on the host, a run still reaches an `http://`
 /// receiver, and an `https://` URL fails naming the cause. When
