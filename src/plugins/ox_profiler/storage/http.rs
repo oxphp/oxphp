@@ -4,6 +4,7 @@
 //! and then 200 ms apart (±20% jitter), 5-second wallclock cap, for a
 //! network error or a status that may pass on its own.
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -31,14 +32,29 @@ pub struct HttpPusher {
 }
 
 impl HttpPusher {
-    /// Build a pusher with a long-lived shared `reqwest::Client`.
+    /// Build a pusher with a long-lived shared `reqwest::Client`. The error
+    /// is the build error with every cause under it.
+    ///
+    /// For a URL that is not `https://`, a host with no CA certificates gets a
+    /// client that trusts none: on Linux reqwest 0.13.3 builds no client there
+    /// at all (rustls-platform-verifier 0.7.0). Only then: a receiver behind an
+    /// `https://` proxy or redirect still needs the system's certificates.
     pub fn new(
         url: String,
         format: OutputFormat,
         auth_token: Option<String>,
         metrics: Arc<super::StorageMetrics>,
-    ) -> Result<Self, reqwest::Error> {
-        let client = reqwest::Client::builder().timeout(TOTAL_TIMEOUT).build()?;
+    ) -> Result<Self, String> {
+        let builder = || reqwest::Client::builder().timeout(TOTAL_TIMEOUT);
+        let client = builder()
+            .build()
+            .or_else(|error| {
+                if reqwest::Url::parse(&url).is_ok_and(|url| url.scheme() == "https") {
+                    return Err(error);
+                }
+                builder().tls_certs_only([]).build().map_err(|_| error)
+            })
+            .map_err(|error| error_chain(&error))?;
         Ok(Self {
             url,
             format,
@@ -133,6 +149,17 @@ impl HttpPusher {
             tokio::time::sleep(delay).await;
         }
     }
+}
+
+/// `error` and every error under it, joined with `: `.
+fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut out = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let _ = write!(out, ": {cause}");
+        source = cause.source();
+    }
+    out
 }
 
 /// A status another attempt may not get: the collector failed or asked to
