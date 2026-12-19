@@ -39,7 +39,7 @@ $get = static function (string $query): string {
     return $resp;
 };
 
-foreach (['include', 'thrown'] as $end) {
+foreach (['include', 'thrown', 'loaded'] as $end) {
     // A request that ends normally, so that three fatals in a row do not have the
     // worker — and this request with it — replaced.
     $get('');

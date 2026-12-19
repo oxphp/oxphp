@@ -1562,17 +1562,64 @@ uint64_t oxphp_fiber_pool_heap_bytes(void) {
  * lets go of it. What was inside that one value, an array say, and not reached yet
  * is lost with the bailout. */
 
+/* Whether `opcode`, of the frame below, which runs `caller`, ran `ex` by calling
+ * zend_execute_ex(), as the engine does once an extension has replaced that function.
+ * It then flags the frame ZEND_CALL_TOP, like code run from C, whose result goes to a C
+ * local rather than to the slot of that opcode.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_vm_def.h ZEND_INCLUDE_OR_EVAL,
+ *       ZEND_DO_FCALL, ZEND_CALL_TRAMPOLINE; Zend/zend_compile.c zend_get_call_op() */
+static bool oxphp_frame_run_by(const zend_execute_data *ex, const zend_op_array *caller, uint8_t opcode) {
+    if (zend_execute_ex == execute_ex || caller == NULL || !(ZEND_CALL_INFO(ex) & ZEND_CALL_TOP)) {
+        return false;
+    }
+    const zend_execute_data *prev = ex->prev_execute_data;
+    const zend_op *opline = prev->opline;
+    if (opline < caller->opcodes || opline >= caller->opcodes + caller->last || opline->opcode != opcode) {
+        return false;
+    }
+    return ex->return_value ==
+           (opline->result_type == IS_UNUSED ? NULL : ZEND_CALL_VAR(prev, opline->result.var));
+}
+
+static const zend_op_array *oxphp_frame_code(const zend_execute_data *ex);
+
+/* Whether the frame is of a script run from C. After a bailout its code may be gone:
+ * zend_eval_stringl() frees what it ran on the way out. An include that such a script
+ * ran through a replaced zend_execute_ex() cannot be told from one, and is taken for it.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_execute_API.c zend_eval_stringl() */
+static bool oxphp_frame_is_script(const zend_execute_data *ex) {
+    const uint32_t script = ZEND_CALL_CODE | ZEND_CALL_TOP;
+    return ex != NULL && ex->func != NULL && (ZEND_CALL_INFO(ex) & script) == script &&
+           !oxphp_frame_run_by(ex, oxphp_frame_code(ex->prev_execute_data), ZEND_INCLUDE_OR_EVAL);
+}
+
+/* The PHP code a frame runs, or NULL for one that has none or whose code may be gone. */
+static const zend_op_array *oxphp_frame_code(const zend_execute_data *ex) {
+    return ex != NULL && ex->func != NULL && !oxphp_frame_is_script(ex) && ZEND_USER_CODE(ex->func->type)
+               ? &ex->func->op_array
+               : NULL;
+}
+
+/* Not told for what a script ran through a replaced zend_execute_ex(). */
+static bool oxphp_frame_called_from_c(const zend_execute_data *ex) {
+    const zend_execute_data *prev = ex->prev_execute_data;
+    return (ZEND_CALL_INFO(ex) & ZEND_CALL_TOP) &&
+           (zend_execute_ex == execute_ex ||
+            !(oxphp_frame_is_script(prev) || oxphp_frame_run_by(ex, oxphp_frame_code(prev), ZEND_DO_FCALL)));
+}
+
 /* Where the symbol table of nested code goes once that code has left it: to the
  * frame that shares it. One with no variables of its own is never handed the table
  * (the engine skips the attach), so it is marked to pass it on at its own exit.
  * Only to a frame the table is actually shared with: a chain a bailout abandoned
  * is not one this code built. */
 static void oxphp_reattach_symbol_table(zend_execute_data *owner, const zend_array *symbol_table) {
-    if (owner == NULL || owner->func == NULL || !ZEND_USER_CODE(owner->func->type) ||
-        !(ZEND_CALL_INFO(owner) & ZEND_CALL_HAS_SYMBOL_TABLE) || owner->symbol_table != symbol_table) {
+    const zend_op_array *code = oxphp_frame_code(owner);
+    if (code == NULL || !(ZEND_CALL_INFO(owner) & ZEND_CALL_HAS_SYMBOL_TABLE) ||
+        owner->symbol_table != symbol_table) {
         return;
     }
-    if (owner->func->op_array.last_var > 0) {
+    if (code->last_var > 0) {
         zend_attach_symbol_table(owner);
     } else {
         ZEND_ADD_CALL_FLAG(owner, ZEND_CALL_NEEDS_REATTACH);
@@ -1614,37 +1661,6 @@ static void oxphp_destroy_static_vars(zend_op_array *op_array) {
     }
 }
 
-/* Whether `opcode`, of the frame below, ran `ex` by calling zend_execute_ex(), as
- * the engine does once an extension has replaced that function. It then flags the
- * frame ZEND_CALL_TOP, like code run from C, whose result goes to a C local rather
- * than to the slot of that opcode.
- * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_vm_def.h ZEND_INCLUDE_OR_EVAL,
- *       ZEND_DO_FCALL, ZEND_CALL_TRAMPOLINE; Zend/zend_compile.c zend_get_call_op() */
-static bool oxphp_frame_run_by(const zend_execute_data *ex, uint8_t opcode) {
-    const zend_execute_data *prev = ex->prev_execute_data;
-    if (!(ZEND_CALL_INFO(ex) & ZEND_CALL_TOP) ||
-        prev == NULL || prev->func == NULL || !ZEND_USER_CODE(prev->func->type)) {
-        return false;
-    }
-    const zend_op_array *op_array = &prev->func->op_array;
-    const zend_op *opline = prev->opline;
-    if (opline < op_array->opcodes || opline >= op_array->opcodes + op_array->last ||
-        opline->opcode != opcode) {
-        return false;
-    }
-    return ex->return_value ==
-           (opline->result_type == IS_UNUSED ? NULL : ZEND_CALL_VAR(prev, opline->result.var));
-}
-
-static bool oxphp_frame_is_called_include(const zend_execute_data *ex) {
-    return (ZEND_CALL_INFO(ex) & ZEND_CALL_CODE) && oxphp_frame_run_by(ex, ZEND_INCLUDE_OR_EVAL);
-}
-
-static bool oxphp_frame_called_from_c(const zend_execute_data *ex) {
-    return (ZEND_CALL_INFO(ex) & ZEND_CALL_TOP) &&
-           (zend_execute_ex == execute_ex || !oxphp_frame_run_by(ex, ZEND_DO_FCALL));
-}
-
 /* Around the zend_execute_ex() an extension put in the engine's place. The engine
  * destroys the static variables of an include run that way itself, after the call
  * has returned and its frame is gone: a fatal in a destructor there leaves the slot
@@ -1654,7 +1670,14 @@ static bool oxphp_frame_called_from_c(const zend_execute_data *ex) {
 static void (*oxphp_next_execute_ex)(zend_execute_data *) = NULL;
 
 static void oxphp_execute_ex(zend_execute_data *ex) {
-    zend_op_array *op_array = oxphp_frame_is_called_include(ex) ? &ex->func->op_array : NULL;
+    /* No code is gone yet, a script's included. */
+    const zend_execute_data *prev = ex->prev_execute_data;
+    const zend_op_array *caller =
+        prev != NULL && prev->func != NULL && ZEND_USER_CODE(prev->func->type) ? &prev->func->op_array : NULL;
+    zend_op_array *op_array =
+        (ZEND_CALL_INFO(ex) & ZEND_CALL_CODE) && oxphp_frame_run_by(ex, caller, ZEND_INCLUDE_OR_EVAL)
+            ? &ex->func->op_array
+            : NULL;
     oxphp_next_execute_ex(ex);
     if (op_array != NULL) {
         oxphp_destroy_static_vars(op_array);
@@ -2320,11 +2343,10 @@ static void oxphp_own_borrowed_paths(zend_object *info) {
  *       ZEND_DO_FCALL_BY_NAME; ext/opcache/jit/zend_jit_ir.c zend_jit_do_fcall();
  *       Zend/zend_observer.c zend_observer_fcall_install() */
 static void oxphp_release_internal_result(zend_execute_data *call, zend_execute_data *caller) {
-    if ((ZEND_CALL_INFO(call) & ZEND_CALL_TOP) || caller == NULL || caller->func == NULL ||
-        !ZEND_USER_CODE(caller->func->type)) {
+    const zend_op_array *op_array = (ZEND_CALL_INFO(call) & ZEND_CALL_TOP) ? NULL : oxphp_frame_code(caller);
+    if (op_array == NULL) {
         return;
     }
-    const zend_op_array *op_array = &caller->func->op_array;
     const zend_op *opline = caller->opline;
     if ((op_array->fn_flags & ZEND_ACC_CALL_VIA_TRAMPOLINE) || opline < op_array->opcodes ||
         opline >= op_array->opcodes + op_array->last || opline->result_type == IS_UNUSED ||
@@ -2351,19 +2373,22 @@ static void oxphp_release_internal_result(zend_execute_data *call, zend_execute_
  * that was current as if it had been entered, until the evaluation ends.
  *
  * Either the frame below was making the call, from the opcode that fills in its
- * defaults, or zend_call_function() was, and left it on the parameter whose
+ * defaults (where that cannot be read, see oxphp_frame_is_script(), it still lists the
+ * call, which a frame does until it enters one), or zend_call_function() was, and left it on the parameter whose
  * default it is evaluating, with that slot still undefined. A call that was
  * entered stands on that opcode only for a parameter it was passed, or one past
  * its argument count.
  * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_execute.c zend_handle_undef_args(),
  *       start_fake_frame(); Zend/zend_execute_API.c zend_call_function() */
 static bool oxphp_frame_evaluating_defaults(zend_execute_data *ex, zend_execute_data *prev) {
-    if (prev != NULL && prev->func != NULL && ZEND_USER_CODE(prev->func->type) && prev->call == ex) {
-        const zend_op_array *caller = &prev->func->op_array;
-        if (prev->opline >= caller->opcodes && prev->opline < caller->opcodes + caller->last &&
-            prev->opline->opcode == ZEND_CHECK_UNDEF_ARGS) {
+    const zend_op_array *caller = oxphp_frame_code(prev);
+    if (caller == NULL) {
+        if (oxphp_frame_is_script(prev) && prev->call == ex) {
             return true;
         }
+    } else if (prev->call == ex && prev->opline >= caller->opcodes && prev->opline < caller->opcodes + caller->last &&
+               prev->opline->opcode == ZEND_CHECK_UNDEF_ARGS) {
+        return true;
     }
     if (!(ZEND_CALL_INFO(ex) & ZEND_CALL_TOP) || !ZEND_USER_CODE(ex->func->type)) {
         return false;
@@ -2389,12 +2414,11 @@ static bool oxphp_frame_evaluating_defaults(zend_execute_data *ex, zend_execute_
 static bool oxphp_frame_constructs_constant(const zend_execute_data *ex) {
     const zend_execute_data *prev = ex->prev_execute_data;
     const uint32_t flags = ZEND_CALL_TOP | ZEND_CALL_HAS_THIS | ZEND_CALL_RELEASE_THIS;
+    const zend_op_array *op_array = oxphp_frame_code(prev);
     if ((ZEND_CALL_INFO(ex) & flags) != (ZEND_CALL_TOP | ZEND_CALL_HAS_THIS) ||
-        !(ex->func->common.fn_flags & ZEND_ACC_CTOR) ||
-        prev == NULL || prev->func == NULL || !ZEND_USER_CODE(prev->func->type)) {
+        !(ex->func->common.fn_flags & ZEND_ACC_CTOR) || op_array == NULL) {
         return false;
     }
-    const zend_op_array *op_array = &prev->func->op_array;
     const zend_op *opline = prev->opline;
     if (opline < op_array->opcodes || opline >= op_array->opcodes + op_array->last ||
         (opline->opcode != ZEND_RECV_INIT && opline->opcode != ZEND_DECLARE_CONST
@@ -2429,6 +2453,9 @@ static oxphp_frame_kind oxphp_frame_kind_of(zend_execute_data *ex) {
         return OXPHP_FRAME_NOTHING;
     }
     const uint32_t info = ZEND_CALL_INFO(ex);
+    if (info & ZEND_CALL_CODE) {
+        return oxphp_frame_is_script(ex) ? OXPHP_FRAME_SCRIPT : OXPHP_FRAME_INCLUDE;
+    }
     if (oxphp_frame_evaluating_defaults(ex, ex->prev_execute_data)) {
         /* Never entered: only its arguments are set up, and its variables,
          * temporaries and open calls are whatever the stack held there. What else it
@@ -2441,10 +2468,6 @@ static oxphp_frame_kind oxphp_frame_kind_of(zend_execute_data *ex) {
         const zend_generator *generator = (const zend_generator *) ex->return_value;
         return generator != NULL && generator->execute_data == ex ? OXPHP_FRAME_FUNCTION
                                                                   : OXPHP_FRAME_NOTHING;
-    }
-    if (info & ZEND_CALL_CODE) {
-        return !(info & ZEND_CALL_TOP) || oxphp_frame_is_called_include(ex) ? OXPHP_FRAME_INCLUDE
-                                                                           : OXPHP_FRAME_SCRIPT;
     }
     if (!ZEND_USER_CODE(ex->func->type) || (ex->func->common.fn_flags & ZEND_ACC_CALL_VIA_TRAMPOLINE)) {
         return OXPHP_FRAME_INTERNAL;
@@ -2531,12 +2554,11 @@ static void oxphp_release_frame(volatile oxphp_frame_walk *walk) {
             break;
 
         case OXPHP_FRAME_SCRIPT: {
-            /* zend_eval_stringl() has freed the code by now, on the way out of the
-             * bailout, so the frame is not read through it: attaching the table to
-             * its owner takes the values the owner names out of this frame's slots.
-             * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_execute_API.c */
+            /* The frame cannot be read through its code, see oxphp_frame_is_script():
+             * attaching the table to its owner takes the values the owner names out
+             * of this frame's slots. */
             zend_execute_data *user = ex->prev_execute_data;
-            while (user != NULL && (user->func == NULL || !ZEND_USER_CODE(user->func->type))) {
+            while (user != NULL && oxphp_frame_code(user) == NULL) {
                 user = user->prev_execute_data;
             }
             oxphp_reattach_symbol_table(user, ex->symbol_table);
@@ -2609,7 +2631,7 @@ static void oxphp_release_frame(volatile oxphp_frame_walk *walk) {
 
     /* The engine calls an error handler, and nothing else from an opcode that has
      * begun and passes an argument or makes a call, with four arguments. */
-    const bool from_c = ex->func != NULL && oxphp_frame_called_from_c(ex);
+    const bool from_c = kind != OXPHP_FRAME_SCRIPT && ex->func != NULL && oxphp_frame_called_from_c(ex);
     walk->warned = from_c && ZEND_CALL_NUM_ARGS(ex) == 4;
     walk->destroyed = from_c && ex->func->common.scope != NULL && ex->func == ex->func->common.scope->destructor;
     walk->above = ex;
@@ -2769,7 +2791,7 @@ static zend_execute_data *oxphp_abandoned_frames(const oxphp_vm_stack_mark *mark
 
     bool through_internal = false;
     for (const zend_execute_data *ex = first; ex != mark->execute_data; ex = ex->prev_execute_data) {
-        if (ex->func != NULL && !ZEND_USER_CODE(ex->func->type)) {
+        if (ex->func != NULL && oxphp_frame_code(ex) == NULL) {
             through_internal = true;
         }
     }

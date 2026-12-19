@@ -42,7 +42,7 @@ $get = static function (string $path): ?string {
 
 $t = new TestCase('fatal_in_a_default_argument_leaves_the_call_alone', 'fibers');
 
-$vias = ['call', 'nested', 'reflection', 'const'];
+$vias = ['call', 'nested', 'reflection', 'loaded', 'const'];
 if (PHP_VERSION_ID >= 80500) {
     $vias[] = 'attributed';
 }

@@ -4,7 +4,8 @@ declare(strict_types=1);
 
 // An included file whose static variable holds an object with a destructor that
 // fatals: with ?end=include as PHP ends the include, with ?end=thrown as an exception
-// does, with ?end=stream as the worker releases its frame, the stream having ended
+// does, with ?end=loaded as PHP ends one made by a file spl_autoload() runs, with
+// ?end=stream as the worker releases its frame, the stream having ended
 // inside it at a write its client was no longer there for.
 // See test_fatal_in_a_static_destructor_leaves_the_include_usable.php.
 
@@ -57,6 +58,11 @@ if (isset($_GET['end'])) {
     }
     OxphpStaticDestructs::$shared = [random_int(1, 9)];
     OxphpStaticDestructs::$sharedToo = OxphpStaticDestructs::$shared;
-    oxphp_static_include(true, $streams, $_GET['end'] === 'thrown');
+    if ($_GET['end'] === 'loaded') {
+        set_include_path(__DIR__);
+        spl_autoload('OxphpStaticDestructorLoaded');
+    } else {
+        oxphp_static_include(true, $streams, $_GET['end'] === 'thrown');
+    }
     echo "NOT-REACHED\n";
 }
