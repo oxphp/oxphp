@@ -3,21 +3,20 @@
 declare(strict_types=1);
 
 // A new worker's first request, which builds up more than the threshold of what
-// it keeps on purpose and is ended by a fatal inside an internal function, does
-// not retire the worker.
+// it keeps on purpose and is ended inside an internal function, does not retire
+// the worker.
 //
 // What a worker holds after its first requests is mostly what the application
 // built on demand — a container, the metadata of an ORM — and the heap alone
-// cannot say that apart from what a call left behind when a fatal ended the
-// request inside an internal function. Judging that first stretch would retire
+// cannot say that apart from what a call left behind when the request was ended
+// inside an internal function. Judging that first stretch would retire
 // a worker for its own warm-up, and its replacement would meet the same thing
 // again for as long as the trouble lasted.
 //
 // Here the growth is the application's own: more than the threshold, kept on
-// purpose before the fatal.
-//
-// The fatal is the engine's memory limit, which no error handler an earlier
-// request left installed can swallow, and which is raised inside str_repeat().
+// purpose before its time limit ends it in a sort of a few rows. Not the memory
+// limit, which the engine ends a request for only once the function that ran into
+// it has returned.
 
 require_once __DIR__ . '/bailout_leak_probe.php';
 
@@ -31,7 +30,6 @@ OxphpBailoutLeak::arm('first_stretch', [
 
 OxphpBailoutLeak::$retained[] = str_repeat('w', OxphpBailoutLeak::RETIRE_BYTES + 1024 * 1024);
 
-ini_set('memory_limit', '64M');
-str_repeat('x', 128 * 1024 * 1024);
+OxphpBailoutLeak::sortUntilTimeout(OxphpBailoutLeak::rows(OxphpBailoutLeak::SMALL_ROWS));
 
 echo 'finished';

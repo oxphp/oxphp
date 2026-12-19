@@ -11,13 +11,11 @@ require_once __DIR__ . '/../test_helper.php';
 // server.
 //
 // The engine destroys the fiber's VM stack before it hands the bailout to the
-// request, so the frames the fatal was raised in are gone by the time the worker
-// gives back what the request was holding. Following them read freed memory,
-// and when the fiber had grown its stack, as a recursion that runs out of memory
-// does, that memory was no longer mapped: the whole process went down with
-// every connection it held. What the worker can still give back is the
-// request's own frames below the point that started the fiber, and the inner
-// request holds an object there to show it does.
+// request. Following the fiber's frames after that reads freed memory, and when the
+// fiber had grown its stack, as a recursion that runs out of memory does, memory that
+// is no longer mapped: the whole process goes down with every connection it held.
+// The inner request holds an object in its own frames, below the point that started
+// the fiber, to show that those are still given back.
 //
 // Two inner requests run on this worker while this one waits; both fatal, and
 // the worker still serving this request afterwards is what says it survived

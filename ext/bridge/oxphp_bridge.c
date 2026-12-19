@@ -3095,7 +3095,7 @@ static inline void check_cancelled_c(void) {
      * of those. The SAPI's marker is what keeps a request the server ended
      * from being read as a handler that failed. */
     /* And ask whether this write should end the request. A client that has
-     * gone is the one cancellation that often must not: ending a request here
+     * gone is a cancellation that often must not: ending a request here
      * is a longjmp, and a longjmp never re-enters the VM, so no `finally` on
      * the way out is ever reached. In worker mode the thread outlives the
      * request, so anything the script had marked on it would stay marked for

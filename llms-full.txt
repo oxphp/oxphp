@@ -8442,7 +8442,7 @@ The header timeout protects against slowloris-style attacks, where a client send
 PHP execution timing is delegated entirely to PHP. When `max_execution_time` is exceeded, PHP ends the script with the fatal error `Maximum execution time of N seconds exceeded`, and:
 
 - `connection_status() & PHP_CONNECTION_TIMEOUT` is set, so userland code can detect the cause.
-- All `register_shutdown_function()` callbacks run, exactly as under PHP-FPM.
+- All `register_shutdown_function()` callbacks run, exactly as under PHP-FPM, and without a time limit of their own. What they write goes to the client after what the script had written, and the error message where `display_errors` is on. A `504.html` in `ERROR_PAGES_DIR` replaces all of it.
 - OxPHP returns HTTP `504 Gateway Timeout` in place of any status the script had set, unless the response's headers had already gone out — a streamed response is then cut short instead (see [When a stream fails](sse.md#when-a-stream-fails)) — and the fatal error is written to the error log.
 
 ### Wall-clock, not CPU time
@@ -9066,7 +9066,7 @@ $kernel->shutdown();
 
 ## Best Practices
 
-- **Set `WORKER_MAX_MEMORY_MIB`** (e.g. `128`) so a leaking worker recycles automatically instead of consuming the host. Combine with `Worker::scheduleExit()` for application-driven recycling on top. A worker can grow even when the application leaks nothing: when a fatal error or a cancellation abandons a request inside an internal function, what that function had allocated for itself is not given back. A request cancelled in the middle of `usort()` keeps the whole array being sorted alive, and a worker that grew by more than 4 MiB that way is recycled, as described under [Recycling](worker-recycling.md#recycling); smaller leaks stay until `WORKER_MAX_MEMORY_MIB` is passed or, without it, until requests start failing against `memory_limit`. A fatal error or a cancellation that ends a request inside a `Fiber` it runs — one it started, or the one PHP runs garbage-collection destructors in — leaves what the fiber's own frames were holding allocated for the life of the worker in the same way.
+- **Set `WORKER_MAX_MEMORY_MIB`** (e.g. `128`) so a leaking worker recycles automatically instead of consuming the host. Combine with `Worker::scheduleExit()` for application-driven recycling on top. A worker can grow even when the application leaks nothing: when a fatal error or a cancellation ends a request, part of what it was using cannot be given back — most of all inside an internal function, where a request cancelled in the middle of `usort()` keeps the whole array being sorted alive. A worker that requests ended like this have made more than 4 MiB larger is recycled, see [Memory left behind by ended requests](worker-recycling.md#memory-left-behind-by-ended-requests).
 - **Avoid storing per-request state in static properties or globals.** Since these persist across requests, leftover state from one request can leak into another.
 - **Validate the soft reset early.** Add `Worker::current()->scheduleExit()` to your handler under a development flag and exercise the application end-to-end — this catches state-leak bugs before you commit to long-lived workers.
 - **Handle database idle timeouts.** If your database driver disconnects after an idle period, catch the exception and reconnect, or use a connection pool that handles reconnection automatically.
@@ -9096,7 +9096,7 @@ Workers are automatically recycled — the worker's loop ends and its PHP state 
 - **Application requested exit** — the handler called [`Worker::scheduleExit()`](../php/worker-class.md#scheduleexit). Useful for app-controlled hot reload, file-mtime-based reload, or per-request bootstrap re-execution
 - **An OPcache restart** — a worker that holds a restart OPcache has scheduled (one that booted with the cache, for instance) is recycled at its next moment with no request in flight. A worker that booted while the restart waited runs without the cache, and is recycled at such a moment once the restart has run or nothing else holds it. Both are counted under `oxphp_worker_recycles_by_reason_total{reason="scheduled"}`, and not while the server is shutting down. A worker that a steady load leaves no such moment stops taking new requests for at most 5 seconds to reach one, in turn with the other workers. See [OPcache Restarts](../php/opcache.md#opcache-restarts)
 - **Consecutive errors** — the worker took 3 consecutive requests that came apart: a fatal error, an out-of-memory, or one of two failures around the fiber the request runs in. Three in a row say the worker rather than any one request is at fault, and a worker that keeps coming apart is replaced rather than patched up again — see below for what does and does not count
-- **A request ended inside an internal function left a lot behind** — a fatal error or a cancellation (`max_execution_time` elapsing, say) that ends a request inside an internal function leaves behind what that function had allocated for itself, and the worker cannot give that back: `usort()` sorts a copy of the array, and the copy keeps every element alive. How the worker measures that, and what it misses: [Memory left behind by an internal function](#memory-left-behind-by-an-internal-function).
+- **Requests that were ended mid-way left a lot behind** — a fatal error or a cancellation (`max_execution_time` elapsing, say) stops the code where it stands, and the worker cannot give back everything it was using. One request can leave a lot when it is ended inside an internal function: `usort()` sorts a copy of the array, and the copy keeps every element alive. How the worker measures that, and what it misses: [Memory left behind by ended requests](#memory-left-behind-by-ended-requests).
 - **An out-of-memory error left more than `memory_limit` in use** — PHP builds the `Allowed memory size … exhausted` report with the limit set aside, since the report needs memory of its own, and on PHP 8.5.0 to 8.5.11 that report includes a backtrace of every frame on the stack (`fatal_error_backtraces`, on by default; from 8.5.12 the backtrace of this error stops at its first frame). After a runaway recursion that backtrace can be larger than the limit itself: a recursion 400,000 calls deep under `memory_limit=128M` left about 290 MiB counted as in use. How the worker gets that memory back, and when it is recycled for it: [Memory left in use after an out-of-memory error](#memory-left-in-use-after-an-out-of-memory-error).
 - **A request ended inside a cURL transfer** — anything that ends a request from inside one of a transfer's callbacks (`CURLOPT_WRITEFUNCTION`, `CURLOPT_HEADERFUNCTION`, `CURLOPT_READFUNCTION`, `CURLOPT_XFERINFOFUNCTION` and the rest) while `curl_exec()`, `curl_multi_exec()`, `curl_pause()`, `curl_multi_remove_handle()` or `curl_multi_close()` is running (the last two call the progress callback once more when they end a transfer that has connected but not finished) — a fatal error, the request's time limit, or output written to a client that has already left in a streaming response — leaves the transfer's handle unusable: `curl_reset()` and `curl_close()` throw `Attempt to reset cURL handle from a callback` (or `close`), and libcurl fails every later transfer on it, and every later `curl_multi_exec()` on its multi handle, with `API function called from within callback`. That matters to a handle that outlives the request — an HTTP client built once at boot and kept in the worker's state — and the worker cannot tell whether one did, so it is recycled whenever this happens, at its next moment with no request in flight, with a warning in the log that names the reason, under `oxphp_worker_recycles_by_reason_total{reason="scheduled"}`. This applies from a worker's first request, but not while the server is shutting down. A time limit noticed only after `curl_exec()` has returned does not count, nor does a callback libcurl runs outside those calls — as a handle is destroyed, or a `CURLOPT_DEBUGFUNCTION` that `curl_setopt()` calls with `CURLOPT_VERBOSE` on — and the request itself is answered and counted as its ending says, as with any other fatal error or time limit. A thread of the [async pool](async-promises.md) is not recycled for this.
 
@@ -9131,22 +9131,25 @@ The last two rows are about the fiber a request runs in rather than the code ins
 
 What none of this does is diagnose a worker that has wedged rather than failed: a request stuck in a syscall is reported through `oxphp_worker_stuck_total` for an operator to act on, not cancelled and not counted. Nothing in the server ends such a request automatically — no recycle, no cancellation — so a wedged worker stays wedged until the call returns or the process is restarted. `max_execution_time` is not a backstop for it either: a time limit ends a request only where PHP code runs, which a request stuck in a syscall does not reach until the call returns — see [Request Deadlines](worker-mode.md#request-deadlines).
 
-### Memory left behind by an internal function
+### Memory left behind by ended requests
 
-The worker compares its memory usage between two moments when no request is in flight; if a request was ended with an internal function's call on its stack in between and the usage grew by more than 4 MiB, the worker is recycled, with a warning in the log that names the reason. A request ended just as an internal function such as `curl_exec()` returned counts as well, because a time limit is noticed while that call is still on the stack.
+A fatal error, a time limit or a cancellation ends a request without letting its code return. The worker gives back what that code was holding: its variables, the arguments of its calls, the generators and fibers it was running. Some memory it cannot reach: what an internal function had allocated for itself, the text of a file that failed to compile, the message of the error itself, 100 to 200 bytes each time.
+
+So the worker compares its memory usage between two moments when no request is in flight, and where a request was ended that way in between, adds the difference to a sum it keeps. Once the sum passes 4 MiB, the worker is recycled, with a warning in the log that names the reason. A request ended inside an internal function can pass it alone. One that was ended in PHP code, with no internal function in the calls that led there, adds 2 MiB at most, so that a worker that had just filled a cache is not recycled for a single timeout. A request ended just as an internal function such as `curl_exec()` returned counts as ended inside it, because a time limit is noticed while that call is still on the stack.
 
 The stacks of fibers the worker created in that time are not counted, since it keeps them for as long as it lives. Garbage that only the cycle collector can free is collected first and is not counted, the cycles let go of when the ended request's variables were given back included — except with `zend.enable_gc=0` in php.ini, where there is no collector to run and such garbage counts.
 
 No request is in flight at that moment, so none is ended by it, and the recycle is counted under `oxphp_worker_recycles_by_reason_total{reason="scheduled"}`. It does not depend on `WORKER_MAX_MEMORY_MIB`.
 
-What decides is the growth, not the call, so anything else that grew the worker's memory in the same stretch counts too — a cache filled for the first time, a large request body not yet released.
+What decides is the growth, so anything else that grew the worker's memory in the same stretch counts too, such as a cache filled for the first time.
 
 What it does not catch:
 
-- a leak under about 4 MiB, which adds up until `WORKER_MAX_MEMORY_MIB` is passed or, without it, until requests start failing against PHP's `memory_limit`;
+- a leak in a request that ran to its end, which adds up until `WORKER_MAX_MEMORY_MIB` is passed or, without it, until requests start failing against PHP's `memory_limit`;
 - a leak in the first stretch in which a worker is busy, which is not judged because what a fresh worker builds for itself in its first requests would otherwise recycle every replacement in turn while timeouts keep coming;
 - anything while the server is shutting down;
-- a worker that is never without a request in flight, where the check waits for the first such moment.
+- a worker that is never without a request in flight, where the check waits for the first such moment;
+- what a failed task leaves on a thread of the [async pool](async-promises.md), which is not checked.
 
 ### Memory left in use after an out-of-memory error
 
@@ -9158,7 +9161,7 @@ From PHP 8.4.27 / 8.5.12 the allocation that takes a request past `memory_limit`
 
 Those releases also have a hard limit, `memory_hard_limit_percent` of `memory_limit` (by default twice the limit, or the limit plus 1 GiB for a limit above 1 GiB). An allocation that would take the worker's memory past it ends the whole server process with exit code 137 (see [Memory limits](../getting-started/docker.md#memory-limits) for the setting that moves it), and a worker that already holds more than `memory_limit` is that much closer to it.
 
-Unlike the [internal-function check](#memory-left-behind-by-an-internal-function), this recycle applies from a worker's first request, but not while the server is shutting down. A thread of the [async pool](async-promises.md) hands the memory back as the failing task ends and, where that is not enough, tries again as each later task ends; it is not recycled.
+Unlike the [check for what ended requests left](#memory-left-behind-by-ended-requests), this recycle applies from a worker's first request, but not while the server is shutting down. A thread of the [async pool](async-promises.md) hands the memory back as the failing task ends and, where that is not enough, tries again as each later task ends; it is not recycled.
 
 `fatal_error_backtraces=0` leaves the backtrace out, and with it most of what the report takes.
 
@@ -14807,7 +14810,7 @@ The worker loop exits when any of the following conditions are met:
 - The server shuts down gracefully
 - 3 consecutive requests come apart — a fatal error in the handler is the usual one, with two failures around the request's fiber counting alongside it (an uncaught exception is answered and does not count, and neither does a request the server cancelled unless a fatal was reported on it as well — see [Worker Recycling](../features/worker-recycling.md#recycling))
 - The worker exceeds `WORKER_MAX_MEMORY_MIB`
-- A request was ended with an internal function's call on its stack and the worker's memory usage then grew past a threshold, not counting the fibers it created, measured between two moments with no request in flight — see [Recycling](../features/worker-recycling.md#recycling)
+- Requests ended by a fatal error, a time limit or a cancellation have left the worker holding more than 4 MiB — see [Memory left behind by ended requests](../features/worker-recycling.md#memory-left-behind-by-ended-requests)
 - The application calls [`Worker::scheduleExit()`](worker-class.md#scheduleexit)
 - A dynamic pool (`PHP_WORKERS=MIN:MAX`) retires this worker for being idle longer than `PHP_WORKERS_IDLE_SECONDS` (default 30) while holding nothing. The server keeps serving; the pool is scaling down — see [Dynamic Pool](../architecture/overview.md#dynamic-pool)
 
@@ -16210,7 +16213,7 @@ if (!oxphp_superglobals_enabled()) {
 | `maxMemoryBytes(): int` | Configured memory cap in bytes. `0` means unlimited. |
 | `scheduleExit(): void` | Marks the worker for graceful exit after the current request completes. No-op in traditional mode. |
 | `isExitScheduled(): bool` | Returns `true` if `scheduleExit()` has been called for the current worker. Always `false` in traditional mode. |
-| `exitReason(): ?string` | Pending exit reason: `'scheduled'` (`scheduleExit()` was called, or the worker retired itself after a request ended with an internal function's call on its stack left it holding much more memory), `'max_memory'`, `'error'`, or `null` when no exit is pending. Always `null` in traditional mode. |
+| `exitReason(): ?string` | Pending exit reason: `'scheduled'` (`scheduleExit()` was called, or the worker retired itself because requests ended by a fatal error, a time limit or a cancellation had left it holding too much memory), `'max_memory'`, `'error'`, or `null` when no exit is pending. Always `null` in traditional mode. |
 | `serve(callable $h): void` | Enters the request loop. Throws `InvalidServeContextException` outside worker mode. |
 
 ## Mode matrix

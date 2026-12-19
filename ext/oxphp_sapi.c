@@ -2078,10 +2078,8 @@ static void oxphp_cancel_mark_delivered(void)
  * max_execution_time is the unwind none of those paths is sure to mark: the
  * engine checks EG(timed_out) before it would call the handler and ends the
  * request in zend_timeout() itself, and the server's error callback records it
- * by writing TIMEOUT into the reason cell. Only a displayed fatal gets it
- * marked — its message is a write, and a write on a request with a reason in
- * its cell marks it — so with display_errors off, as in production, nothing
- * does. Nothing else writes TIMEOUT there — the handler
+ * by writing TIMEOUT into the reason cell, ahead of the error's display and
+ * log. Nothing else writes TIMEOUT there — the handler
  * does too, only on its way to unwinding — so a cell that holds it is a request
  * that has been unwound for its timeout, and its shutdown functions, which a
  * request ending at the timeout still runs, are left alone like any other's. */
@@ -11463,22 +11461,21 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
 
     #define WORKER_GC_INTERVAL 100
     #define WORKER_MAX_CONSECUTIVE_ERRORS 3
-    /* How much the heap may grow between two moments with no request in flight
-     * before a request ended with an internal function on its call stack is
-     * taken to have left that function's allocations behind. Above what an
-     * ordinary request moves it by — about the size of its body, which the next
-     * soft reset frees — and below what a sort of a large array that was ended
-     * part-way leaves. A leak under it is not retired for, and waits for
-     * WORKER_MAX_MEMORY_MIB or, without one, for the memory_limit to start
-     * failing requests.
+    /* How much the heap may grow, over the windows between two moments with no
+     * request in flight in which a request was ended by a bailout, before the
+     * worker is taken to hold what those requests left behind. Below what a sort
+     * of a large array that was ended part-way leaves.
      *
-     * What is measured is the heap, not what the function held, so whatever else
-     * grew it in the same window counts. The first window a worker is busy for
+     * What is measured is the heap, not what was left, so whatever else grew it
+     * in the same window counts. A cache the application filled looks the same,
+     * so a window whose requests were all ended in plain PHP code, where the
+     * recovery gives back nearly everything, counts for no more than half: one
+     * never retires a worker. The first window a worker is busy for
      * is therefore not judged: the application builds its state on demand in the
      * first requests, a few MiB of it is ordinary, and a replacement worker that
      * met the same trouble as the one before it would be retired for that every
      * time. What is left behind in that window stays, once per worker. */
-    #define OXPHP_BAILOUT_LEAK_RETIRE_BYTES (4u * 1024 * 1024)
+    #define OXPHP_BAILOUT_LEAK_RETIRE_BYTES ((int64_t)4 * 1024 * 1024)
 
     /* The heap, and the heap the fibers this thread created hold, the last time
      * no request was in flight. A flag an earlier loop on this thread left —
@@ -11489,12 +11486,21 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
      * taken. The count is the thread's, and is reset only when worker mode is
      * set up for it, so what it was when this loop began is what to compare
      * with. */
-    (void)oxphp_fiber_take_internal_bailout();
+    (void)oxphp_fiber_take_recovery();
     (void)oxphp_curl_take_bailout();
     uint64_t quiet_heap = zend_memory_usage(0);
     uint64_t quiet_pool = oxphp_fiber_pool_heap_bytes();
     uint64_t served_at_start = ctx->requests_done;
     bool warmed_up = false;
+    /* What the heap has grown by over the judged windows together, and what it was
+     * after the last one. The collection at the end of a judged window takes the
+     * garbage of every window since the last, so the heap after it compares with the
+     * heap after that one, and not with the start of its own window: there the garbage
+     * of ordinary requests would hide what was left behind. But the windows between
+     * have growth of their own, such as a cache. So the smaller of the two is
+     * counted: the growth since the last collection, or the window's before it. */
+    int64_t left_behind = 0;
+    int64_t collected_heap = 0;
 
     zend_try {
         while (1) {
@@ -11690,13 +11696,16 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
              * one that had already returned: the engine looks for a time limit before
              * it takes a finished internal call off the stack, so a limit reached the
              * moment after a database call returned finds that call's frame there,
-             * and the call's result stays too: in a temporary of the caller, which
-             * the walk does not free, when the result is used, and in the engine's
-             * own local, which nothing frees, when it is not. So the frame is a
-             * reason to look, and what decides is the heap: when a request went
-             * through one, it is compared with the last moment nothing was in flight,
-             * and a worker that grew past the threshold is retired. A large result
-             * is such growth, and retiring for it is right.
+             * and a result the caller does not use stays in the engine's own local,
+             * which nothing frees. Nor is such a function the only thing that keeps
+             * some: the engine itself does, an exception it replaces with the error for
+             * having run out of memory, the text in the syntax tree of a file that
+             * failed to compile. A few hundred bytes at a time they would take a worker
+             * that meets them for days to its memory_limit. So a bailout
+             * is a reason to look, and what decides is the heap: after one, it is
+             * compared with the last moment nothing was in flight, the growth is added
+             * up over such comparisons, and a worker past the threshold is retired. A
+             * large result is such growth, and retiring for it is right.
              *
              * Compared at such moments, not around the one request, because a worker
              * runs requests alongside each other and the heap moves for all of them
@@ -11716,19 +11725,16 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
              * as it lives, which for a worker that runs a couple of hundred requests
              * at once is more than the threshold by itself. And objects that refer to
              * themselves, which are garbage until the collector finds them: it runs
-             * here, for such a request only, before the heap is read. It finds the
+             * here, for such a request only, and what it frees is not counted. It finds the
              * cycles the release of the abandoned frames let go of as well as those
              * the request dropped before it, because the recovery lowers the guard
              * the engine raised for the bailout for the length of that release (see
              * oxphp_recover()) — not with zend.enable_gc=0 at startup,
              * where there is no collector to run, and not after a bailout that
-             * interrupted a collection, which retires the worker. The baseline can
-             * hold garbage that an earlier stretch left and this collection frees,
-             * which takes that much off the growth shown, so a leak that small can
-             * go unseen. */
+             * interrupted a collection, which retires the worker. */
             if (sched.fiber_count == 0) {
-                bool bailed_in_internal = oxphp_fiber_take_internal_bailout();
-                bool judged = bailed_in_internal && warmed_up && !oxphp_bridge_is_draining();
+                oxphp_recovery_kind recovered = oxphp_fiber_take_recovery();
+                bool judged = recovered != OXPHP_RECOVERY_NONE && warmed_up && !oxphp_bridge_is_draining();
                 /* Stack buffer and the SAPI's logger, not php_log_err(): that one
                  * builds its line from the heap when error_log names a file, the
                  * heap has just grown and may be at its limit, and a bailout from
@@ -11777,12 +11783,15 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
                     oxphp_bridge_schedule_exit();
                     break;
                 }
+                int64_t grew = !judged ? 0
+                    : (int64_t)(zend_memory_usage(0) - quiet_heap
+                                - (oxphp_fiber_pool_heap_bytes() - quiet_pool));
                 if (judged && !oxphp_serve_loop_collect_cycles()) {
                     snprintf(msg, sizeof(msg),
                              "oxphp: worker %d retiring: a destructor ended in a fatal "
                              "error while the cycle collector ran, or while an "
                              "exception one of them threw was dropped, after a request "
-                             "that ended with an internal function's call on its stack",
+                             "that was ended before its code returned",
                              oxphp_bridge_get_worker_id());
                     if (sapi_module.log_message != NULL) {
                         sapi_module.log_message(msg, LOG_NOTICE);
@@ -11792,17 +11801,24 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
                 }
                 uint64_t heap = zend_memory_usage(0);
                 uint64_t pool = oxphp_fiber_pool_heap_bytes();
-                uint64_t pool_grown = pool - quiet_pool;
-                if (judged
-                    && heap > quiet_heap + pool_grown + OXPHP_BAILOUT_LEAK_RETIRE_BYTES) {
+                if (judged) {
+                    grew = MIN(grew, (int64_t)(heap - pool) - collected_heap);
+                    if (recovered == OXPHP_RECOVERY_PLAIN && grew > OXPHP_BAILOUT_LEAK_RETIRE_BYTES / 2) {
+                        grew = OXPHP_BAILOUT_LEAK_RETIRE_BYTES / 2;
+                    }
+                    left_behind = MAX(left_behind + grew, 0);
+                }
+                if (judged || !warmed_up) {
+                    collected_heap = (int64_t)(heap - pool);
+                }
+                if (left_behind > OXPHP_BAILOUT_LEAK_RETIRE_BYTES && judged) {
                     snprintf(msg, sizeof(msg),
-                             "oxphp: worker %d retiring: the heap grew %" PRIu64
-                             " bytes, not counting the fibers it created, since the "
-                             "worker last had no request in flight, and a request in "
-                             "that time was ended with an internal function's call on "
-                             "its stack, which may have kept what it held",
-                             oxphp_bridge_get_worker_id(),
-                             heap - quiet_heap - pool_grown);
+                             "oxphp: worker %d retiring: the heap grew %" PRId64
+                             " bytes, not counting the fibers it created, around "
+                             "requests that were ended before their code returned, by "
+                             "a fatal error, a time limit or a cancellation, and may "
+                             "have kept what they held",
+                             oxphp_bridge_get_worker_id(), left_behind);
                     if (sapi_module.log_message != NULL) {
                         sapi_module.log_message(msg, LOG_NOTICE);
                     }
@@ -14264,7 +14280,8 @@ static int oxphp_mark_cancelled_bailout(oxphp_cancel_reason_t reason) {
      * held in memory until the request ends.
      *
      * Only for a client that left. A timeout, a drain or a supervisor giving
-     * up all mean the script must stop being run, and a hard drain kick has
+     * up all mean the script must stop being run (what a timeout leaves to run is
+     * let through below), and a hard drain kick has
      * to be able to unwind a request whose cell already holds CLIENT_ABORT.
      *
      * And not for a request that is streaming. Letting a request finish is
@@ -14315,6 +14332,15 @@ static int oxphp_mark_cancelled_bailout(oxphp_cancel_reason_t reason) {
             || (oxphp_bridge_is_worker_mode()
                 && (!oxphp_bridge_is_streaming()
                     || oxphp_fiber_recovery_absorbs_writes())))) {
+        return 0;
+    }
+
+    /* A request its time limit has ended is unwound already, and what writes is the
+     * rest of that: the error's own display, a buffer sent at the end, its shutdown
+     * functions. Ended here as well, it would lose all of them, and the memory the
+     * engine frees once the error has been shown. Still bounded, by the hard phase of
+     * a drain, as code that writes nothing is. */
+    if (reason == OXPHP_CANCEL_TIMEOUT && oxphp_cancel_already_delivered()) {
         return 0;
     }
 

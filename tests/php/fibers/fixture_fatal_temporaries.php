@@ -85,10 +85,8 @@ if (!function_exists('oxphp_tmp_fatal')) {
         $magic->{'m' . oxphp_tmp_blob()}(oxphp_tmp_blob(), oxphp_tmp_fatal_string());
     }
 
-    // One object for every request: the engine takes a reference to an object
-    // for the call to its __toString() and drops it when the call returns, so a
-    // fatal in there keeps the object for the life of the worker. No frame holds
-    // that reference, and the release of frames is what the rope forms measure.
+    // One object for every request, so that the rope forms measure the pieces of
+    // the string and not the object whose conversion ends in the fatal.
     function oxphp_tmp_fatal_object(): OxphpTmpFatalString
     {
         static $object = null;
@@ -170,6 +168,26 @@ if (!function_exists('oxphp_tmp_fatal')) {
         oxphp_tmp_fatal_string();
     }
 
+    // The object being converted to a string, an operand nothing else holds.
+    function oxphp_tmp_converted(): string
+    {
+        return 'x' . new OxphpTmpFatalString(oxphp_tmp_blob());
+    }
+
+    // The frames of a Fiber, and a Fiber that waits while the fatal comes outside.
+    function oxphp_tmp_in_fiber(\Closure $then): void
+    {
+        $text = oxphp_tmp_blob();
+        $then();
+    }
+
+    function oxphp_tmp_fiber(\Closure $then): void
+    {
+        $fiber = new \Fiber('oxphp_tmp_in_fiber');
+        $fiber->start($then);
+        oxphp_tmp_fatal_string();
+    }
+
     final class OxphpTmpTaker
     {
         public function take(string ...$args): void
@@ -187,6 +205,10 @@ if (!function_exists('oxphp_tmp_fatal')) {
 
     final class OxphpTmpFatalString
     {
+        public function __construct(private string $text = '')
+        {
+        }
+
         public function __toString(): string
         {
             return oxphp_tmp_fatal_string();
@@ -234,6 +256,14 @@ if ($form === 'bare') {
     oxphp_tmp_rope_init();
 } elseif ($form === 'rope_end') {
     oxphp_tmp_rope_end();
+} elseif ($form === 'converted') {
+    oxphp_tmp_converted();
+} elseif ($form === 'fiber') {
+    oxphp_tmp_fiber(oxphp_tmp_fatal_string(...));
+} elseif ($form === 'fiber_delegated') {
+    oxphp_tmp_fiber(static fn () => oxphp_tmp_walk(oxphp_tmp_delegated(2)));
+} elseif ($form === 'fiber_waiting') {
+    oxphp_tmp_fiber(\Fiber::suspend(...));
 }
 
 echo "NOT-REACHED\n";

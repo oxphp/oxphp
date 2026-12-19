@@ -24,6 +24,9 @@ if (!class_exists('OxphpBailoutLeak', false)) {
         /** Rows that leave more than the threshold but less than the threshold and a full pool of fibers together. */
         public const MEDIUM_ROWS = 20000;
 
+        /** Rows that leave so much of the threshold that a third sort of them passes it. */
+        public const PART_ROWS = 5000;
+
         /** Bytes in each row's string, which is most of what a row weighs. */
         public const ROW_BYTES = 250;
 

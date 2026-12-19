@@ -1,8 +1,9 @@
 # manual: true
 #
-# Worker mode with an extension that evaluates PHP code from C. PHP frees such code
-# before the worker gets to see a fatal that stopped it, and nothing that ships with
-# PHP does this while a request runs.
+# Worker mode with an extension that evaluates PHP code from C and observes the calls of
+# an internal function. PHP frees such code before the worker gets to see a fatal that
+# stopped it, and an observed function's result is only known to be whole where the JIT is
+# off. Nothing that ships with PHP does either while a request runs.
 #
 # Marked manual because it compiles an extension at image build time, so it is
 # not worth a slot in every full run. The sweep skips it; run it on demand:

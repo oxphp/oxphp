@@ -781,8 +781,7 @@ typedef struct _oxphp_request_fiber {
      * stuck threshold — would read it as a new cancellation and end the
      * shutdown functions the first unwind let run. Unlike `cancelled`, raised
      * for every reason a request is unwound on, _STUCK included. Not raised
-     * for max_execution_time unless its fatal is displayed (a write): the
-     * engine delivers it without the handler, so
+     * for max_execution_time: the engine delivers it without the handler, so
      * oxphp_cancel_already_delivered() reads that one from the reason cell. */
     uint8_t cancel_delivered;
     bool completed;         /* set by coroutine before final switch — low-level API never sets DEAD */
@@ -1060,12 +1059,17 @@ void oxphp_fiber_forget_destructed_snapshot(void);
  * stream. */
 bool oxphp_fiber_recovery_absorbs_writes(void);
 
-/* Whether a bailout has gone through an internal function's frame since this
- * was last called on the thread, and lowers the answer. An internal function's
- * own allocations are on no frame the release after a bailout can reach, so
- * this is all the release has to say about whether a worker may be holding
- * some. */
-bool oxphp_fiber_take_internal_bailout(void);
+/* What the thread has recovered from since this was last called, which lowers the
+ * answer. No release after a bailout reaches what C code held in its own locals, so a
+ * worker may be holding some after any; after one that left an internal function, as
+ * much as that function was working on. */
+typedef enum {
+    OXPHP_RECOVERY_NONE = 0,
+    OXPHP_RECOVERY_PLAIN,
+    OXPHP_RECOVERY_THROUGH_INTERNAL,
+} oxphp_recovery_kind;
+
+oxphp_recovery_kind oxphp_fiber_take_recovery(void);
 
 /* Put memory_limit back in force on this thread after an error was reported
  * past it, which can leave the allocator enforcing no limit at all. True when

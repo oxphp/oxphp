@@ -8,9 +8,8 @@ declare(strict_types=1);
 // What a worker keeps on purpose — a cache, a connection pool, a compiled
 // container — is state the application asked for, not a leak, and growing it by
 // more than a recycle's threshold in the same request that is then ended must not
-// be mistaken for one. Only a request ended with an internal function's call on
-// its stack can have had something left behind that nothing frees, so only that
-// one is looked at.
+// be mistaken for one. What such a request leaves behind for real is little, so
+// whatever the growth, it counts for no more than half the threshold.
 
 require_once __DIR__ . '/bailout_leak_probe.php';
 
