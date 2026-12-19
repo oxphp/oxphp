@@ -435,8 +435,10 @@ or pass via env.
    docker compose exec app curl -v $PROFILER_EXPORT_URL
    ```
 2. Look at `oxphp_profiler_http_push_failures_total`.
-3. Check the logs: `tracing::warn!` with `run_id` and HTTP status is
-   emitted on each failure.
+3. Check the logs: a failed attempt is logged with its `run_id` and either
+   the HTTP status the collector answered or, when no answer came, the error
+   with every cause under it, such as a refused connection or a certificate
+   the host does not trust.
 
 ### No files on disk
 

@@ -10,6 +10,9 @@ pub mod ox_profiler;
 #[cfg(feature = "plugin-shared")]
 pub mod ox_shared;
 
+#[cfg(any(feature = "plugin-otel", feature = "plugin-profiler"))]
+pub(crate) mod client_errors;
+
 /// Adds the plugins the HTTP server runs, in the order it adds them. The
 /// stub check's definitions dump builds the same set from here, so a plugin
 /// added to the server cannot be missing from what the stub is checked
