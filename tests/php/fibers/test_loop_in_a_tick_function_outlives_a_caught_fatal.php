@@ -10,14 +10,18 @@ declare(strict_types=1);
 //
 //   ?step=arm    has the worker that replaces this one enter its loop so;
 //                fixture_header_callback_left_fatal.php?do=caught then leaves it
-//                the fatal;
+//                the fatal, and fixture_tick_fatal.php?registered=1 one inside
+//                another tick function, registered ahead of the loop;
+//   ?step=ticks  is a request after those that runs the tick functions, and not the
+//                one the loop is in, which would enter the loop again;
 //   ?step=leave  is the request after that, and ends that worker;
 //   ?step=read   reads what the entry script found after the loop.
 
 // require_once, not require: PHP_WORKERS=1 in this profile, so every test in it
 // hits the same persistent worker and a bare require re-declares TestCase.
 require_once __DIR__ . '/../test_helper.php';
-require_once __DIR__ . '/destruct_probe.php';
+require_once __DIR__ . '/tick_probe.php';
+require_once __DIR__ . '/tick_probe_run.inc.php';
 
 $step = (string) ($_GET['step'] ?? '');
 $entry = sys_get_temp_dir() . '/oxphp-entry-loop-in-a-tick';
@@ -33,6 +37,17 @@ if ($step === 'arm') {
     }
     $t->assertTrue('the next worker is told', touch("$entry.armed"));
     OxPHP\Server\Worker::current()->scheduleExit();
+} elseif ($step === 'ticks') {
+    OxphpTickProbe::$calls = 0;
+    $thrown = null;
+    try {
+        oxphp_tick_probe_run();
+    } catch (Error $e) {
+        $thrown = $e->getMessage();
+    }
+    $t->assertNull('the function the loop is in is not entered again', $thrown);
+    $t->assertGreaterThan('the one the fatal was in is', OxphpTickProbe::$calls, 0);
+    unregister_tick_function([OxphpTickProbe::class, 'tick']);
 } elseif ($step === 'leave') {
     $error = null;
     try {

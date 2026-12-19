@@ -13,6 +13,8 @@ declare(strict_types=1);
 //   ?do=caught  has PHP catch a fatal itself, in a file opcache_compile_file()
 //               is given, and marks "compile-failed" past it. With ?run=<run> it
 //               raises the error "between-<run>" first.
+//   ?do=thrown  throws, which leaves the worker an exception to drop, and has PHP
+//               catch that fatal as the exception goes.
 //   ?do=get, ?do=shutdown, ?do=buffer  leaves another object behind, in $_GET, in
 //               a shutdown function or in the handler of an output buffer, whose
 //               destructor marks "beside_destructed", writes and ends in a fatal.
@@ -59,6 +61,14 @@ if (!class_exists('OxphpHeaderCallbackLeft', false)) {
         }
     }
 
+    final class OxphpThrownBetweenRequests extends RuntimeException
+    {
+        public function __construct(private readonly object $held)
+        {
+            parent::__construct('thrown between two requests');
+        }
+    }
+
     final class OxphpHeaderCallbackLeft
     {
         public function __construct(private readonly string $do, private readonly string $run, private readonly bool $late)
@@ -91,6 +101,9 @@ if (!class_exists('OxphpHeaderCallbackLeft', false)) {
                 trigger_error("between-{$this->run}", E_USER_WARNING);
             }
             $caught = new OxphpCompileFatalOnRelease(sys_get_temp_dir() . "/oxphp-left-{$this->run}");
+            if ($this->do === 'thrown') {
+                throw new OxphpThrownBetweenRequests($caught);
+            }
             unset($caught);
         }
     }
