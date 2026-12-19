@@ -163,7 +163,7 @@ Process-wide concurrent primitives that let PHP workers coordinate mutable state
 Full guide: [Distributed tracing](docs/features/distributed-tracing.md).
 
 - **W3C Trace Context** — automatic `traceparent`/`tracestate` propagation, `$_SERVER['OXPHP_TRACE_ID']` for PHP log correlation
-- **OpenTelemetry** — OTLP span export (gRPC/HTTP) with semantic conventions, configurable sampling, batch processing
+- **OpenTelemetry** — OTLP span export (gRPC/HTTP) with semantic conventions, configurable sampling, batch processing, and the `http.server.request.duration` metric for every request the server handles, sampled or not (`OTEL_METRICS_EXPORTER=otlp`)
 - **APM auto-instrumentation** — internal PHP functions across PDO, mysqli, cURL, Redis, Memcached, and file I/O hooked at the engine level; every call becomes a span with zero code changes
 - **`#[OxPHP\Apm\Trace]` decorator** — annotate any function or method with a PHP 8 attribute to create spans automatically
 - **PHP tracing SDK** — 11 `oxphp_apm_*()` functions (`start`, `end`, `attribute`, `event`, `error`, `status`, `header`, `trace`, `trace_id`, `span_id`, `route`) for manual span creation, attributes, events, error recording, trace context propagation, and naming the request's span by its route
@@ -303,7 +303,7 @@ flowchart LR
 - **One span tree per request** — APM hooks, the `#[Trace]` decorator, and the `oxphp_apm_*()` span functions record into the same per-request span tree, handed to the complete handler as `Arc<SpanTree>`. `oxphp_apm_route()` records nothing there: the route travels with the response, to the request's own span.
 - **Shared span pipeline** — OTel registers `otel.spans` as a plugin service; APM fetches the same `Arc<OnceLock<SpanPipeline>>` so both plugins export through the same batch processor. Neither asks the sampler at export: OTel hands it to the trace context handler, which asks it once per request, and both export a request's spans only when its trace flags say sampled.
 - **Off-hot-path export** — OTel enqueues the root span into the `BatchSpanProcessor`, which exports on its own thread, and APM exports child spans from a `tokio::spawn` task; the HTTP response is returned to the client before spans are sent.
-- **Provider lifecycle** — OTel initializes the `BatchSpanProcessor` in `on_ready()` (after the Tokio runtime starts). On shutdown, the processor's `shutdown()` exports the pending spans. Plugins shut down on a thread of their own, so a gRPC export can still use the Tokio runtime.
+- **Provider lifecycle** — OTel initializes the `BatchSpanProcessor`, and the periodic reader of the request duration metric when it is enabled, in `on_ready()` (after the Tokio runtime starts). On shutdown, the processor's `shutdown()` exports the pending spans while the reader exports the metric a last time. Plugins shut down on a thread of their own, so a gRPC export can still use the Tokio runtime.
 
 ---
 

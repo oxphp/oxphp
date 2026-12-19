@@ -1,26 +1,65 @@
-//! Where spans are exported to, over which transport, how long an export may
-//! take and which headers it carries: the `OTEL_EXPORTER_OTLP_*` variables
-//! OxPHP reads itself, resolved as the OTLP exporter specification says, and
-//! the sizes of the batch processor's queue and batches. The exporter reads the
-//! compression variables on its own.
+//! Where spans and metrics are exported to, over which transport, how long an
+//! export may take and which headers it carries: the `OTEL_EXPORTER_OTLP_*`
+//! variables OxPHP reads itself, resolved as the OTLP exporter specification
+//! says; the sizes of the batch processor's queue and batches; and whether,
+//! how often and how the request duration metric is exported. The exporter
+//! reads the compression variables on its own.
 //!
 //! A gRPC endpoint without a scheme gets `https://`, or `http://` when
 //! `OTEL_EXPORTER_OTLP_INSECURE` says `true`: OxPHP builds the channel, so the
 //! exporter's own rule for it does not apply.
 //!
-//! For each setting the variable for traces is read first, then the general
-//! one. A value that is empty or only spaces counts as unset, and an invalid
-//! one is logged at warn level and skipped like an unset one, except that an
-//! invalid insecure flag is read as `false`.
+//! For each setting the variable of the signal is read first, such as
+//! `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, then the general one. A value that is
+//! empty or only spaces counts as unset, and an invalid one is logged at warn
+//! level and skipped like an unset one, except that an invalid insecure flag is
+//! read as `false`.
 
 use std::time::Duration;
 
+use opentelemetry_sdk::metrics::Temporality;
 use opentelemetry_sdk::trace::{
     OTEL_BSP_MAX_EXPORT_BATCH_SIZE, OTEL_BSP_MAX_EXPORT_BATCH_SIZE_DEFAULT,
     OTEL_BSP_MAX_QUEUE_SIZE, OTEL_BSP_MAX_QUEUE_SIZE_DEFAULT,
 };
 
-/// The transport spans are exported over.
+/// What an exporter sends, which picks its own variables and its path under
+/// an OTLP/HTTP base URL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Signal {
+    Traces,
+    Metrics,
+}
+
+impl Signal {
+    /// The signal's own variable for `setting`, such as
+    /// `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` for `ENDPOINT`.
+    fn variable(self, setting: &str) -> String {
+        let signal = match self {
+            Signal::Traces => "TRACES",
+            Signal::Metrics => "METRICS",
+        };
+        format!("OTEL_EXPORTER_OTLP_{signal}_{setting}")
+    }
+
+    /// Where the signal goes under an OTLP/HTTP base URL.
+    fn path(self) -> &'static str {
+        match self {
+            Signal::Traces => "v1/traces",
+            Signal::Metrics => "v1/metrics",
+        }
+    }
+
+    /// The signal's own variable for `setting`, then the general one.
+    fn variables(self, setting: &str) -> [String; 2] {
+        [
+            self.variable(setting),
+            format!("OTEL_EXPORTER_OTLP_{setting}"),
+        ]
+    }
+}
+
+/// The transport spans or metrics are exported over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Transport {
     Grpc,
@@ -47,14 +86,15 @@ pub(super) const NO_LIMIT: Duration = Duration::from_millis(i32::MAX as u64);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ExportSettings {
     pub(super) transport: Transport,
-    /// The URL spans are sent to: the gRPC endpoint, or the full OTLP/HTTP URL.
+    /// The URL the signal is sent to: the gRPC endpoint, or the full OTLP/HTTP
+    /// URL.
     pub(super) url: String,
     pub(super) timeout: Duration,
     /// The headers sent with every export, names and values as the exporter
     /// reads them from the variable. The exporter reads the header variables
     /// again and puts what it finds over these, which is the same headers,
-    /// except where it takes a variable for traces that is set but blank as no
-    /// headers at all.
+    /// except where it takes a variable of the signal that is set but blank as
+    /// no headers at all.
     pub(super) headers: Vec<(String, String)>,
 }
 
@@ -75,34 +115,36 @@ pub(super) fn env_var(name: &str) -> Option<String> {
     }
 }
 
+/// The value of `name`, trimmed; `None` when it is unset or blank.
+fn trimmed(env: &impl Fn(&str) -> Option<String>, name: &str) -> Option<String> {
+    env(name)
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
 impl ExportSettings {
-    pub(super) fn from_env() -> Self {
-        Self::resolve(env_var)
+    pub(super) fn from_env(signal: Signal) -> Self {
+        Self::resolve(signal, env_var)
     }
 
-    fn resolve(env: impl Fn(&str) -> Option<String>) -> Self {
-        let value = |name: &str| {
-            env(name)
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-        };
-        let transport = transport(&value);
+    fn resolve(signal: Signal, env: impl Fn(&str) -> Option<String>) -> Self {
+        let value = |name: &str| trimmed(&env, name);
+        let transport = transport(&value, signal);
+        let [own, general] = signal.variables("HEADERS");
         Self {
             transport,
-            url: url(&value, transport),
-            timeout: timeout(&value),
-            headers: value("OTEL_EXPORTER_OTLP_TRACES_HEADERS")
-                .or_else(|| value("OTEL_EXPORTER_OTLP_HEADERS"))
+            url: url(&value, signal, transport),
+            timeout: timeout(&value, signal),
+            headers: value(&own)
+                .or_else(|| value(&general))
                 .map_or_else(Vec::new, |raw| parse_headers(&raw)),
         }
     }
 }
 
-fn transport(value: &impl Fn(&str) -> Option<String>) -> Transport {
-    for name in [
-        "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL",
-        "OTEL_EXPORTER_OTLP_PROTOCOL",
-    ] {
+fn transport(value: &impl Fn(&str) -> Option<String>, signal: Signal) -> Transport {
+    for name in signal.variables("PROTOCOL") {
+        let name = name.as_str();
         let Some(v) = value(name) else { continue };
         if v.eq_ignore_ascii_case("grpc") {
             return Transport::Grpc;
@@ -131,25 +173,27 @@ fn transport(value: &impl Fn(&str) -> Option<String>) -> Transport {
     Transport::Grpc
 }
 
-fn url(value: &impl Fn(&str) -> Option<String>, transport: Transport) -> String {
-    let traces = value("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT");
-    let base = value("OTEL_EXPORTER_OTLP_ENDPOINT");
+fn url(value: &impl Fn(&str) -> Option<String>, signal: Signal, transport: Transport) -> String {
+    let [own, general] = signal.variables("ENDPOINT");
+    let own = value(&own);
+    let base = value(&general);
     match transport {
         Transport::Grpc => {
-            let url = traces
+            let url = own
                 .or(base)
                 .unwrap_or_else(|| "http://localhost:4317".into());
             // The channel refuses a unix socket path, which has no `://`.
             if has_scheme(&url) || url.starts_with("unix:") {
                 url
-            } else if insecure(value) {
+            } else if insecure(value, signal) {
                 format!("http://{url}")
             } else {
                 format!("https://{url}")
             }
         }
-        Transport::Http => traces
-            .unwrap_or_else(|| http_traces_url(base.as_deref().unwrap_or("http://localhost:4318"))),
+        Transport::Http => own.unwrap_or_else(|| {
+            http_signal_url(base.as_deref().unwrap_or("http://localhost:4318"), signal)
+        }),
     }
 }
 
@@ -163,11 +207,9 @@ fn has_scheme(url: &str) -> bool {
 /// Whether a gRPC endpoint without a scheme is reached without TLS. The
 /// specification reads a boolean variable as `true` only when it says so; any
 /// other value but `false` is logged.
-fn insecure(value: &impl Fn(&str) -> Option<String>) -> bool {
-    for name in [
-        "OTEL_EXPORTER_OTLP_TRACES_INSECURE",
-        "OTEL_EXPORTER_OTLP_INSECURE",
-    ] {
+fn insecure(value: &impl Fn(&str) -> Option<String>, signal: Signal) -> bool {
+    for name in signal.variables("INSECURE") {
+        let name = name.as_str();
         let Some(v) = value(name) else { continue };
         if v.eq_ignore_ascii_case("true") {
             return true;
@@ -185,21 +227,20 @@ fn insecure(value: &impl Fn(&str) -> Option<String>) -> bool {
     false
 }
 
-/// The URL the HTTP exporter posts traces to, given the base URL of
+/// The URL the HTTP exporter posts `signal` to, given the base URL of
 /// `OTEL_EXPORTER_OTLP_ENDPOINT`: the specification sends traces to
-/// `v1/traces` under it. The path goes after a slash the base's path already
-/// ends in, or after one added when it does not, and before its query.
-fn http_traces_url(base: &str) -> String {
+/// `v1/traces` under it and metrics to `v1/metrics`. The path goes after a
+/// slash the base's path already ends in, or after one added when it does
+/// not, and before its query.
+fn http_signal_url(base: &str, signal: Signal) -> String {
     let (path, query) = base.split_at(base.find(['?', '#']).unwrap_or(base.len()));
     let slash = if path.ends_with('/') { "" } else { "/" };
-    format!("{path}{slash}v1/traces{query}")
+    format!("{path}{slash}{}{query}", signal.path())
 }
 
-fn timeout(value: &impl Fn(&str) -> Option<String>) -> Duration {
-    for name in [
-        "OTEL_EXPORTER_OTLP_TRACES_TIMEOUT",
-        "OTEL_EXPORTER_OTLP_TIMEOUT",
-    ] {
+fn timeout(value: &impl Fn(&str) -> Option<String>, signal: Signal) -> Duration {
+    for name in signal.variables("TIMEOUT") {
+        let name = name.as_str();
         let Some(v) = value(name) else { continue };
         match v.parse::<u64>() {
             Ok(0) => return NO_LIMIT,
@@ -213,6 +254,176 @@ fn timeout(value: &impl Fn(&str) -> Option<String>) -> Duration {
         }
     }
     DEFAULT_TIMEOUT
+}
+
+/// The metric export interval when `OTEL_METRIC_EXPORT_INTERVAL` does not set
+/// one, as the specification has it.
+const DEFAULT_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How the request duration metric is exported.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct MetricSettings {
+    pub(super) export: ExportSettings,
+    /// Between the start of one export and the next.
+    pub(super) interval: Duration,
+    pub(super) temporality: TemporalityPreference,
+    pub(super) aggregation: HistogramAggregation,
+}
+
+/// `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TemporalityPreference {
+    Cumulative,
+    Delta,
+    LowMemory,
+}
+
+impl TemporalityPreference {
+    /// The value of the variable that picks it.
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Cumulative => "cumulative",
+            Self::Delta => "delta",
+            Self::LowMemory => "lowmemory",
+        }
+    }
+
+    pub(super) fn temporality(self) -> Temporality {
+        match self {
+            Self::Cumulative => Temporality::Cumulative,
+            Self::Delta => Temporality::Delta,
+            Self::LowMemory => Temporality::LowMemory,
+        }
+    }
+}
+
+/// `OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HistogramAggregation {
+    /// Buckets with fixed bounds, those the HTTP conventions advise.
+    ExplicitBuckets,
+    /// Buckets whose bounds follow the values recorded, base-2 exponential.
+    Base2Exponential,
+}
+
+impl HistogramAggregation {
+    /// The value of the variable that picks it.
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::ExplicitBuckets => "explicit_bucket_histogram",
+            Self::Base2Exponential => "base2_exponential_bucket_histogram",
+        }
+    }
+}
+
+impl MetricSettings {
+    /// `None` when the metric is not exported.
+    pub(super) fn from_env() -> Option<Self> {
+        Self::resolve(env_var)
+    }
+
+    fn resolve(env: impl Fn(&str) -> Option<String>) -> Option<Self> {
+        if !otlp_metrics(&env) {
+            return None;
+        }
+        let value = |name: &str| trimmed(&env, name);
+        Some(Self {
+            export: ExportSettings::resolve(Signal::Metrics, &env),
+            interval: interval(&value),
+            temporality: temporality(&value),
+            aggregation: aggregation(&value),
+        })
+    }
+}
+
+/// Whether `OTEL_METRICS_EXPORTER` names `otlp`, in any letter case, alone or
+/// in a comma-separated list. Unset, it does not: where the specification's
+/// default is `otlp`, OxPHP exports metrics only when asked to. Any other
+/// exporter but `none` is logged and ignored.
+fn otlp_metrics(env: &impl Fn(&str) -> Option<String>) -> bool {
+    const NAME: &str = "OTEL_METRICS_EXPORTER";
+    let Some(list) = env(NAME) else {
+        return false;
+    };
+    let mut otlp = false;
+    for name in list.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+        if name.eq_ignore_ascii_case("otlp") {
+            otlp = true;
+        } else if !name.eq_ignore_ascii_case("none") {
+            tracing::warn!(
+                plugin = "otel",
+                env = NAME,
+                value = %name,
+                "unsupported metrics exporter, expected otlp or none; ignored"
+            );
+        }
+    }
+    otlp
+}
+
+fn interval(value: &impl Fn(&str) -> Option<String>) -> Duration {
+    const NAME: &str = "OTEL_METRIC_EXPORT_INTERVAL";
+    let Some(v) = value(NAME) else {
+        return DEFAULT_INTERVAL;
+    };
+    match v.parse::<u64>() {
+        Ok(ms) if (1..=NO_LIMIT.as_millis() as u64).contains(&ms) => Duration::from_millis(ms),
+        _ => {
+            tracing::warn!(
+                plugin = "otel",
+                env = NAME,
+                value = %v,
+                "invalid metric export interval, expected milliseconds from 1 to 2147483647; ignored"
+            );
+            DEFAULT_INTERVAL
+        }
+    }
+}
+
+fn temporality(value: &impl Fn(&str) -> Option<String>) -> TemporalityPreference {
+    const NAME: &str = "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE";
+    let Some(v) = value(NAME) else {
+        return TemporalityPreference::Cumulative;
+    };
+    [
+        TemporalityPreference::Cumulative,
+        TemporalityPreference::Delta,
+        TemporalityPreference::LowMemory,
+    ]
+    .into_iter()
+    .find(|t| v.eq_ignore_ascii_case(t.name()))
+    .unwrap_or_else(|| {
+        tracing::warn!(
+            plugin = "otel",
+            env = NAME,
+            value = %v,
+            "unknown metrics temporality preference, expected cumulative, delta or lowmemory; ignored"
+        );
+        TemporalityPreference::Cumulative
+    })
+}
+
+fn aggregation(value: &impl Fn(&str) -> Option<String>) -> HistogramAggregation {
+    const NAME: &str = "OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION";
+    let Some(v) = value(NAME) else {
+        return HistogramAggregation::ExplicitBuckets;
+    };
+    [
+        HistogramAggregation::ExplicitBuckets,
+        HistogramAggregation::Base2Exponential,
+    ]
+    .into_iter()
+    .find(|a| v.eq_ignore_ascii_case(a.name()))
+    .unwrap_or_else(|| {
+        tracing::warn!(
+            plugin = "otel",
+            env = NAME,
+            value = %v,
+            "unknown histogram aggregation, expected explicit_bucket_histogram or \
+             base2_exponential_bucket_histogram; ignored"
+        );
+        HistogramAggregation::ExplicitBuckets
+    })
 }
 
 /// The number of spans the batch processor's queue holds,
@@ -362,12 +573,196 @@ mod tests {
         }
     }
 
-    fn resolve(vars: &[(&str, &str)]) -> ExportSettings {
-        ExportSettings::resolve(|name| {
+    /// The value `vars` gives `name`.
+    fn var<'a>(vars: &'a [(&str, &str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        |name| {
             vars.iter()
                 .find(|(n, _)| *n == name)
                 .map(|(_, v)| v.to_string())
-        })
+        }
+    }
+
+    fn resolve(vars: &[(&str, &str)]) -> ExportSettings {
+        ExportSettings::resolve(Signal::Traces, var(vars))
+    }
+
+    fn metrics(vars: &[(&str, &str)]) -> Option<MetricSettings> {
+        MetricSettings::resolve(var(vars))
+    }
+
+    /// The settings of the metric exporter, which `vars` turns on.
+    fn metric_export(vars: &[(&str, &str)]) -> ExportSettings {
+        let mut vars = vars.to_vec();
+        vars.push(("OTEL_METRICS_EXPORTER", "otlp"));
+        metrics(&vars).expect("on").export
+    }
+
+    #[test]
+    fn metrics_are_exported_only_when_the_exporter_variable_names_otlp() {
+        for off in [
+            "",
+            "  ",
+            "none",
+            "None",
+            "prometheus",
+            "console,none",
+            "otlp/stdout",
+        ] {
+            assert_eq!(metrics(&[("OTEL_METRICS_EXPORTER", off)]), None, "{off:?}");
+        }
+        assert_eq!(metrics(&[]), None);
+        for on in ["otlp", " OTLP ", "prometheus, otlp", "otlp,,none"] {
+            let settings = metrics(&[("OTEL_METRICS_EXPORTER", on)]);
+            assert_eq!(
+                settings,
+                Some(MetricSettings {
+                    export: ExportSettings {
+                        transport: Transport::Grpc,
+                        url: "http://localhost:4317".into(),
+                        timeout: Duration::from_secs(10),
+                        headers: Vec::new(),
+                    },
+                    interval: Duration::from_secs(60),
+                    temporality: TemporalityPreference::Cumulative,
+                    aggregation: HistogramAggregation::ExplicitBuckets,
+                }),
+                "{on:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_metrics_variables_are_read_before_the_general_ones_and_not_those_of_traces() {
+        let http = metric_export(&[
+            ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"),
+            (
+                "OTEL_EXPORTER_OTLP_ENDPOINT",
+                "https://otlp.example.com/otlp?k=v",
+            ),
+            (
+                "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+                "https://traces.example.com/t",
+            ),
+            ("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "grpc"),
+            ("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", "1"),
+            ("OTEL_EXPORTER_OTLP_TRACES_HEADERS", "t=1"),
+            ("OTEL_EXPORTER_OTLP_HEADERS", "g=1"),
+        ]);
+        assert_eq!(http.transport, Transport::Http);
+        assert_eq!(http.url, "https://otlp.example.com/otlp/v1/metrics?k=v");
+        assert_eq!(http.timeout, Duration::from_secs(10));
+        assert_eq!(http.headers, [("g".to_string(), "1".to_string())]);
+
+        let own = metric_export(&[
+            ("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", "grpc"),
+            ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"),
+            ("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "collector:4317"),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://other:4318"),
+            ("OTEL_EXPORTER_OTLP_METRICS_INSECURE", "true"),
+            ("OTEL_EXPORTER_OTLP_INSECURE", "false"),
+            ("OTEL_EXPORTER_OTLP_METRICS_TIMEOUT", "2500"),
+            ("OTEL_EXPORTER_OTLP_TIMEOUT", "7000"),
+            ("OTEL_EXPORTER_OTLP_METRICS_HEADERS", "m=a%20b"),
+            ("OTEL_EXPORTER_OTLP_HEADERS", "g=1"),
+        ]);
+        assert_eq!(own.transport, Transport::Grpc);
+        assert_eq!(own.url, "http://collector:4317");
+        assert_eq!(own.timeout, Duration::from_millis(2500));
+        assert_eq!(own.headers, [("m".to_string(), "a b".to_string())]);
+
+        let full = metric_export(&[
+            ("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", "http/protobuf"),
+            (
+                "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+                "https://otlp.example.com/m",
+            ),
+        ]);
+        assert_eq!(full.url, "https://otlp.example.com/m", "no path is added");
+        let default = metric_export(&[("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf")]);
+        assert_eq!(default.url, "http://localhost:4318/v1/metrics");
+    }
+
+    #[test]
+    fn the_metric_interval_temporality_and_aggregation_are_read_trimmed_in_any_case() {
+        let on = |vars: &[(&str, &str)]| {
+            let mut vars = vars.to_vec();
+            vars.push(("OTEL_METRICS_EXPORTER", "otlp"));
+            metrics(&vars).expect("on")
+        };
+        let interval = |v| on(&[("OTEL_METRIC_EXPORT_INTERVAL", v)]).interval;
+        assert_eq!(interval(" 1000 "), Duration::from_secs(1));
+        assert_eq!(interval("2147483647"), NO_LIMIT);
+        for invalid in ["", "0", "-1", "1s", "1.5", "2147483648"] {
+            assert_eq!(interval(invalid), Duration::from_secs(60), "{invalid:?}");
+        }
+
+        let temporality =
+            |v| on(&[("OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE", v)]).temporality;
+        assert_eq!(temporality(" Delta "), TemporalityPreference::Delta);
+        assert_eq!(temporality("LOWMEMORY"), TemporalityPreference::LowMemory);
+        assert_eq!(temporality("cumulative"), TemporalityPreference::Cumulative);
+        for invalid in ["", "deltas", "delta,cumulative"] {
+            assert_eq!(
+                temporality(invalid),
+                TemporalityPreference::Cumulative,
+                "{invalid:?}"
+            );
+        }
+
+        let aggregation = |v| {
+            on(&[(
+                "OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION",
+                v,
+            )])
+            .aggregation
+        };
+        assert_eq!(
+            aggregation(" Base2_Exponential_Bucket_Histogram "),
+            HistogramAggregation::Base2Exponential
+        );
+        for explicit in ["", "explicit_bucket_histogram", "exponential", "base2"] {
+            assert_eq!(
+                aggregation(explicit),
+                HistogramAggregation::ExplicitBuckets,
+                "{explicit:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_invalid_metric_setting_is_logged_with_its_variable() {
+        let logged = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = logged.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || Writer(writer.clone()))
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            metrics(&[
+                ("OTEL_METRICS_EXPORTER", "otlp,prometheus,none"),
+                ("OTEL_METRIC_EXPORT_INTERVAL", "0"),
+                (
+                    "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE",
+                    "deltas",
+                ),
+                (
+                    "OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION",
+                    "exponential",
+                ),
+                ("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", "thrift"),
+            ]);
+        });
+        let out = String::from_utf8(logged.lock().unwrap().clone()).unwrap();
+        for line in [
+            "env=\"OTEL_METRICS_EXPORTER\" value=prometheus",
+            "env=\"OTEL_METRIC_EXPORT_INTERVAL\" value=0",
+            "env=\"OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE\" value=deltas",
+            "env=\"OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION\" value=exponential",
+            "env=\"OTEL_EXPORTER_OTLP_METRICS_PROTOCOL\" value=thrift",
+        ] {
+            assert!(out.contains(line), "{line} not in: {out}");
+        }
+        assert_eq!(out.matches(" WARN ").count(), 5, "{out}");
     }
 
     #[test]
@@ -459,7 +854,7 @@ mod tests {
     }
 
     #[test]
-    fn the_traces_path_goes_into_the_path_of_the_base_url() {
+    fn the_signal_path_goes_into_the_path_of_the_base_url() {
         for (base, url) in [
             ("http://localhost:4318", "http://localhost:4318/v1/traces"),
             ("http://localhost:4318/", "http://localhost:4318/v1/traces"),
@@ -480,7 +875,12 @@ mod tests {
                 "https://otlp.example.com/v1/traces?token=a",
             ),
         ] {
-            assert_eq!(http_traces_url(base), url, "base {base}");
+            assert_eq!(http_signal_url(base, Signal::Traces), url, "base {base}");
+            assert_eq!(
+                http_signal_url(base, Signal::Metrics),
+                url.replace("v1/traces", "v1/metrics"),
+                "base {base}"
+            );
         }
     }
 
@@ -561,7 +961,9 @@ mod tests {
             ),
         ];
         let settings = crate::config::test_env::with_env_os(&vars, || {
-            tracing::subscriber::with_default(subscriber, ExportSettings::from_env)
+            tracing::subscriber::with_default(subscriber, || {
+                ExportSettings::from_env(Signal::Traces)
+            })
         });
 
         assert_eq!(settings.transport, Transport::Http);

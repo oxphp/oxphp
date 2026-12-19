@@ -1,9 +1,11 @@
-//! The span exporter the OTel plugin hands to the batch span processor.
+//! The exporters the OTel plugin hands to the batch span processor and to the
+//! periodic metric reader.
 //!
 //! The SDK's batch processor gives the exporter each batch by value and, when
 //! the export returns an error, logs it and drops the batch: it neither retries
-//! nor counts what it lost. The OTLP exporter can retry on its own, and that
-//! is turned off where it is built. This wrapper sits in front of the OTLP
+//! nor counts what it lost. The periodic reader does the same with each
+//! collection of metrics. The OTLP exporter can retry on its own, and that is
+//! turned off where it is built. This wrapper sits in front of the OTLP
 //! exporter — the last place that still holds the batch — to count the exports
 //! that fail, to retry, once, an export whose first attempt failed fast, and,
 //! over gRPC, to have the export after one the collector did not answer in time
@@ -25,6 +27,9 @@ use hyper_util::client::legacy::connect::dns::Name;
 use hyper_util::client::legacy::connect::HttpConnector;
 use opentelemetry_http::{Bytes, HttpError, Request, Response};
 use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
+use opentelemetry_sdk::metrics::data::ResourceMetrics;
+use opentelemetry_sdk::metrics::exporter::PushMetricExporter;
+use opentelemetry_sdk::metrics::Temporality;
 use opentelemetry_sdk::trace::{SpanData, SpanExporter};
 use opentelemetry_sdk::Resource;
 use tonic::transport::{Channel, ClientTlsConfig};
@@ -56,8 +61,8 @@ pub(super) fn retry_within(timeout: Duration) -> Duration {
 ///
 /// Both exporters hand the error back only as text (opentelemetry-otlp
 /// 0.33). Over gRPC it is `TonicTracesClient export failed with gRPC code:
-/// <code>`, followed by `: ` and the chain of the status's source when it has
-/// one. tonic gives a status a source when the request failed below gRPC: the
+/// <code>`, `TonicMetricsClient` for metrics, followed by `: ` and the chain
+/// of the status's source when it has one. tonic gives a status a source when the request failed below gRPC: the
 /// chain starts with its `transport error` when no response came, and with
 /// hyper's error when a response broke off after its headers — one the
 /// collector may have acted on, so it is not sent again. A status the
@@ -362,21 +367,50 @@ impl tonic::codegen::Service<Name> for ThreadResolver {
     }
 }
 
-/// Counters for `/metrics`, written by the batch processor's export thread —
-/// the queue's by whichever thread ends a span — and read by the metrics
-/// endpoint.
+/// Counters for `/metrics`, written by the export threads of the batch
+/// processor and the metric reader — the queue's by whichever thread ends a
+/// span — and read by the metrics endpoint.
 #[derive(Debug, Default)]
 pub(super) struct ExportStats {
     failures: AtomicU64,
     failed_spans: AtomicU64,
     retries: AtomicU64,
     queue_dropped: AtomicU64,
+    metric_failures: AtomicU64,
+    metric_retries: AtomicU64,
+}
+
+/// What one export carries, as its log lines and counters tell it.
+#[derive(Debug, Clone, Copy)]
+enum Batch {
+    Spans(usize),
+    Metrics,
 }
 
 impl ExportStats {
     /// A span was dropped because the export queue was full.
     pub(super) fn queue_full(&self) {
         self.queue_dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn retried(&self, batch: Batch) {
+        let counter = match batch {
+            Batch::Spans(_) => &self.retries,
+            Batch::Metrics => &self.metric_retries,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn failed(&self, batch: Batch) {
+        match batch {
+            Batch::Spans(spans) => {
+                self.failures.fetch_add(1, Ordering::Relaxed);
+                self.failed_spans.fetch_add(spans as u64, Ordering::Relaxed);
+            }
+            Batch::Metrics => {
+                self.metric_failures.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 
     pub(super) fn collect(&self, out: &mut String) {
@@ -401,6 +435,16 @@ impl ExportStats {
                 "Spans dropped before export because the export queue (OTEL_BSP_MAX_QUEUE_SIZE) was full.",
                 &self.queue_dropped,
             ),
+            (
+                "oxphp_otel_metric_export_failures_total",
+                "OTLP metric exports that failed, after the retry where one was made. They are not sent again.",
+                &self.metric_failures,
+            ),
+            (
+                "oxphp_otel_metric_export_retries_total",
+                "OTLP metric exports retried after a first attempt that failed fast, without an answer from the collector.",
+                &self.metric_retries,
+            ),
         ];
         for (name, help, value) in counters {
             let _ = writeln!(out, "# HELP {name} {help}");
@@ -410,7 +454,7 @@ impl ExportStats {
     }
 }
 
-/// Wraps the OTLP span exporter; see the module documentation.
+/// Wraps the OTLP span or metric exporter; see the module documentation.
 #[derive(Debug)]
 pub(super) struct RetryingExporter<E> {
     /// Taken out for each export, so that a replacement does not wait for
@@ -470,41 +514,61 @@ impl<E> RetryingExporter<E> {
     }
 }
 
-impl<E: SpanExporter> RetryingExporter<E> {
-    /// Replace the exporter with one `reconnect` builds. Should that fail,
-    /// the current one stays.
-    fn replace(&self, reconnect: &Reconnect<E>) {
+impl<E> RetryingExporter<E> {
+    /// Replace the exporter with one `reconnect` builds and `adopt` readies.
+    /// Should the build fail, the current one stays.
+    fn replace(&self, batch: Batch, reconnect: &Reconnect<E>, adopt: impl FnOnce(&mut E)) {
         match (reconnect.rebuild)() {
             Ok(mut exporter) => {
-                if let Some(resource) = &self.resource {
-                    exporter.set_resource(resource);
-                }
+                adopt(&mut exporter);
                 *self.inner.lock().unwrap_or_else(PoisonError::into_inner) = Arc::new(exporter);
-                tracing::warn!(
-                    plugin = "otel",
-                    "OTLP span export got no answer within the timeout; \
-                     the next export opens a new connection"
-                );
+                match batch {
+                    Batch::Spans(_) => tracing::warn!(
+                        plugin = "otel",
+                        "OTLP span export got no answer within the timeout; \
+                         the next export opens a new connection"
+                    ),
+                    Batch::Metrics => tracing::warn!(
+                        plugin = "otel",
+                        "OTLP metric export got no answer within the timeout; \
+                         the next export opens a new connection"
+                    ),
+                }
             }
-            Err(error) => tracing::error!(
-                plugin = "otel",
-                error = %error,
-                "OTLP span exporter could not be built anew; the next export \
-                 goes over the connection that got no answer"
-            ),
+            Err(error) => match batch {
+                Batch::Spans(_) => tracing::error!(
+                    plugin = "otel",
+                    error = %error,
+                    "OTLP span exporter could not be built anew; the next export \
+                     goes over the connection that got no answer"
+                ),
+                Batch::Metrics => tracing::error!(
+                    plugin = "otel",
+                    error = %error,
+                    "OTLP metric exporter could not be built anew; the next export \
+                     goes over the connection that got no answer"
+                ),
+            },
         }
     }
-}
 
-impl<E: SpanExporter> SpanExporter for RetryingExporter<E> {
-    async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
-        let spans = batch.len();
-        // The inner exporter consumes the batch, so the retry needs its own copy.
-        let copy = batch.clone();
+    /// One export through the current exporter, which `attempt` makes: retried
+    /// once when it failed fast without an answer, counted when it failed for
+    /// good, and the exporter replaced when the collector did not answer it in
+    /// time. `adopt` readies a replacement.
+    async fn export_with<F>(
+        &self,
+        batch: Batch,
+        mut attempt: impl FnMut(Arc<E>) -> F,
+        adopt: impl FnOnce(&mut E),
+    ) -> OTelSdkResult
+    where
+        F: Future<Output = OTelSdkResult>,
+    {
         let inner = self.current();
         let started = Instant::now();
         let mut retried = false;
-        let mut result = inner.export(batch).await;
+        let mut result = attempt(Arc::clone(&inner)).await;
 
         // The OTLP exporters report every failed request as `InternalFailure`:
         // a broken connection, the export timeout, or an error status the
@@ -513,40 +577,75 @@ impl<E: SpanExporter> SpanExporter for RetryingExporter<E> {
         // attempt.
         if let Err(error @ OTelSdkError::InternalFailure(message)) = &result {
             if started.elapsed() < self.retry_within && collector_did_not_answer(message) {
-                tracing::warn!(
-                    plugin = "otel",
-                    spans,
-                    error = %error,
-                    "OTLP span export failed, retrying once"
-                );
-                self.stats.retries.fetch_add(1, Ordering::Relaxed);
-                // Blocking is fine here: the batch processor runs every export
-                // on its own thread, not on a runtime worker.
+                match batch {
+                    Batch::Spans(spans) => tracing::warn!(
+                        plugin = "otel",
+                        spans,
+                        error = %error,
+                        "OTLP span export failed, retrying once"
+                    ),
+                    Batch::Metrics => tracing::warn!(
+                        plugin = "otel",
+                        error = %error,
+                        "OTLP metric export failed, retrying once"
+                    ),
+                }
+                self.stats.retried(batch);
+                // Blocking is fine here: the batch processor and the metric
+                // reader run every export on a thread of their own, not on a
+                // runtime worker.
                 std::thread::sleep(RETRY_PAUSE);
                 retried = true;
-                result = inner.export(copy).await;
+                result = attempt(inner).await;
             }
         }
 
         if let Err(error) = &result {
-            self.stats.failures.fetch_add(1, Ordering::Relaxed);
-            self.stats
-                .failed_spans
-                .fetch_add(spans as u64, Ordering::Relaxed);
-            tracing::error!(
-                plugin = "otel",
-                spans,
-                retried,
-                error = %error,
-                "OTLP span export failed, the batch is dropped"
-            );
+            self.stats.failed(batch);
+            match batch {
+                Batch::Spans(spans) => tracing::error!(
+                    plugin = "otel",
+                    spans,
+                    retried,
+                    error = %error,
+                    "OTLP span export failed, the batch is dropped"
+                ),
+                Batch::Metrics => tracing::error!(
+                    plugin = "otel",
+                    retried,
+                    error = %error,
+                    "OTLP metric export failed and is not sent again"
+                ),
+            }
             if let Some(reconnect) = &self.reconnect {
                 if got_no_answer_in_time(error) {
-                    self.replace(reconnect);
+                    self.replace(batch, reconnect, adopt);
                 }
             }
         }
         result
+    }
+}
+
+impl<E: SpanExporter> SpanExporter for RetryingExporter<E> {
+    async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
+        let spans = batch.len();
+        // The inner exporter consumes the batch, so the retry needs its own copy.
+        let copy = batch.clone();
+        let mut batches = [batch, copy].into_iter();
+        self.export_with(
+            Batch::Spans(spans),
+            |inner| {
+                let batch = batches.next().unwrap_or_default();
+                async move { inner.export(batch).await }
+            },
+            |exporter| {
+                if let Some(resource) = &self.resource {
+                    exporter.set_resource(resource);
+                }
+            },
+        )
+        .await
     }
 
     fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
@@ -571,6 +670,31 @@ impl<E: SpanExporter> SpanExporter for RetryingExporter<E> {
             inner.set_resource(resource);
         }
         self.resource = Some(resource.clone());
+    }
+}
+
+/// The metric reader collects into one value it keeps and hands it to every
+/// export by reference, so a retry sends the same data without a copy.
+impl<E: PushMetricExporter> PushMetricExporter for RetryingExporter<E> {
+    async fn export(&self, metrics: &ResourceMetrics) -> OTelSdkResult {
+        self.export_with(
+            Batch::Metrics,
+            |inner| async move { inner.export(metrics).await },
+            |_| {},
+        )
+        .await
+    }
+
+    fn force_flush(&self) -> OTelSdkResult {
+        self.current().force_flush()
+    }
+
+    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
+        self.current().shutdown_with_timeout(timeout)
+    }
+
+    fn temporality(&self) -> Temporality {
+        self.current().temporality()
     }
 }
 
@@ -644,15 +768,11 @@ mod tests {
     #[derive(Debug)]
     struct Shared(Arc<Scripted>);
 
-    impl SpanExporter for Shared {
-        async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
-            self.0
-                .exported
-                .lock()
-                .unwrap()
-                .push(batch.iter().map(|s| s.name.to_string()).collect());
+    impl Scripted {
+        /// Record what an export carried, `names`, and play the next outcome.
+        fn play(&self, names: Vec<String>) -> OTelSdkResult {
+            self.exported.lock().unwrap().push(names);
             let (took, outcome) = self
-                .0
                 .script
                 .lock()
                 .unwrap()
@@ -670,6 +790,13 @@ mod tests {
                 Outcome::Timeout => Err(OTelSdkError::Timeout(took)),
                 Outcome::AlreadyShutdown => Err(OTelSdkError::AlreadyShutdown),
             }
+        }
+    }
+
+    impl SpanExporter for Shared {
+        async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
+            self.0
+                .play(batch.iter().map(|s| s.name.to_string()).collect())
         }
 
         fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
@@ -689,6 +816,32 @@ mod tests {
 
         fn set_resource(&mut self, resource: &Resource) {
             *self.0.resource.lock().unwrap() = Some(resource.clone());
+        }
+    }
+
+    /// [`Shared`] for the metric reader: an export records how many scopes
+    /// it carried.
+    #[derive(Debug)]
+    struct SharedMetrics(Arc<Scripted>);
+
+    impl PushMetricExporter for SharedMetrics {
+        async fn export(&self, metrics: &ResourceMetrics) -> OTelSdkResult {
+            self.0
+                .play(vec![format!("{} scopes", metrics.scope_metrics().count())])
+        }
+
+        fn force_flush(&self) -> OTelSdkResult {
+            self.0.flushed.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
+            self.0.shut_down.lock().unwrap().push(timeout);
+            Ok(())
+        }
+
+        fn temporality(&self) -> Temporality {
+            Temporality::Delta
         }
     }
 
@@ -931,10 +1084,64 @@ mod tests {
         assert_eq!(built.load(Ordering::SeqCst), 0);
     }
 
+    /// A metric export goes through the same retry and replacement as a span
+    /// export, counted on counters of its own.
+    #[test]
+    fn a_metric_export_is_retried_replaced_and_counted_as_metrics() {
+        let first = Arc::new(Scripted::new(&[
+            (FAST, Outcome::InternalFailure),
+            (FAST, Outcome::Ok),
+            (FAST, Outcome::InternalFailure),
+            (FAST, Outcome::NoAnswer),
+        ]));
+        let second = Arc::new(Scripted::new(&[(FAST, Outcome::Ok)]));
+        let built = Arc::new(AtomicUsize::new(0));
+        let stats = Arc::new(ExportStats::default());
+        let rebuild: Rebuild<SharedMetrics> = {
+            let (second, built) = (second.clone(), built.clone());
+            Box::new(move || {
+                built.fetch_add(1, Ordering::SeqCst);
+                Ok(SharedMetrics(second.clone()))
+            })
+        };
+        let exporter = RetryingExporter::new(SharedMetrics(first.clone()), stats.clone(), WINDOW)
+            .reconnecting(rebuild);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let metrics = ResourceMetrics::default();
+
+        assert!(
+            rt.block_on(exporter.export(&metrics)).is_ok(),
+            "the retry delivered"
+        );
+        assert_eq!(first.exported.lock().unwrap().len(), 2);
+        assert!(rt.block_on(exporter.export(&metrics)).is_err());
+        assert_eq!(built.load(Ordering::SeqCst), 1, "replaced after no answer");
+        assert!(rt.block_on(exporter.export(&metrics)).is_ok());
+        assert_eq!(*second.exported.lock().unwrap(), vec![vec!["0 scopes"]]);
+
+        assert_eq!(stats.metric_retries.load(Ordering::SeqCst), 2);
+        assert_eq!(stats.metric_failures.load(Ordering::SeqCst), 1);
+        assert_eq!(counters(&stats), (0, 0, 0), "the span counters stay");
+
+        assert_eq!(exporter.temporality(), Temporality::Delta);
+        exporter.force_flush().unwrap();
+        exporter
+            .shutdown_with_timeout(Duration::from_secs(3))
+            .unwrap();
+        assert_eq!(second.flushed.load(Ordering::SeqCst), 1);
+        assert_eq!(*second.shut_down.lock().unwrap(), [Duration::from_secs(3)]);
+    }
+
     #[test]
     fn only_the_request_timeout_reads_as_no_answer() {
         let failure = |message: &str| OTelSdkError::InternalFailure(message.into());
         assert!(got_no_answer_in_time(&failure(GRPC_NO_ANSWER)));
+        assert!(got_no_answer_in_time(&failure(
+            "TonicMetricsClient export failed with gRPC code: Cancelled: transport error: \
+             Timeout expired"
+        )));
         for other in [
             // Connecting ran out of time.
             "TonicTracesClient export failed with gRPC code: Unknown: transport error: \
@@ -960,6 +1167,8 @@ mod tests {
         stats.failed_spans.store(7, Ordering::SeqCst);
         stats.retries.store(5, Ordering::SeqCst);
         stats.queue_dropped.store(3, Ordering::SeqCst);
+        stats.metric_failures.store(4, Ordering::SeqCst);
+        stats.metric_retries.store(6, Ordering::SeqCst);
         let mut out = String::new();
         stats.collect(&mut out);
 
@@ -972,6 +1181,10 @@ mod tests {
             "oxphp_otel_export_retries_total 5",
             "# TYPE oxphp_otel_export_queue_dropped_spans_total counter",
             "oxphp_otel_export_queue_dropped_spans_total 3",
+            "# TYPE oxphp_otel_metric_export_failures_total counter",
+            "oxphp_otel_metric_export_failures_total 4",
+            "# TYPE oxphp_otel_metric_export_retries_total counter",
+            "oxphp_otel_metric_export_retries_total 6",
         ] {
             assert!(
                 out.lines().any(|l| l == line),
@@ -2889,7 +3102,8 @@ mod tests {
             ("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", None),
         ];
         let timeout = with_env(&vars, || {
-            super::super::settings::ExportSettings::from_env().timeout
+            super::super::settings::ExportSettings::from_env(super::super::settings::Signal::Traces)
+                .timeout
         });
         runtime().block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

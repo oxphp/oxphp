@@ -1,4 +1,4 @@
-//! The resource every span this process exports carries.
+//! The resource every span and metric this process exports carries.
 
 use std::fmt::Write as _;
 
@@ -8,7 +8,7 @@ use opentelemetry_sdk::Resource;
 
 use super::settings::percent_decoded;
 
-/// The resource of the spans this process exports, read from `env`. Each
+/// The resource of the spans and metric this process exports, read from `env`. Each
 /// layer goes over the one before: the SDK's `telemetry.sdk.*`; then
 /// `service.name` `oxphp`, a `service.instance.id` drawn for this process and
 /// the PHP runtime, `php_version` when known; then `OTEL_RESOURCE_ATTRIBUTES`;
