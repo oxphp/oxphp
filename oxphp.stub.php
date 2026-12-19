@@ -2671,6 +2671,9 @@ namespace {
  *         string, an error handler that throws on the deprecation notice for
  *         'self::method') propagates as itself instead, and $callback does
  *         not run.
+ * @throws \TypeError If another argument is not of its parameter's type,
+ *         whether or not strict_types is declared: nothing is converted
+ * @throws \ArgumentCountError If called with too few or too many arguments
  *
  * @example
  * $user = oxphp_apm_trace('user.fetch', function(int $span) use ($id) {
@@ -2691,6 +2694,10 @@ function oxphp_apm_trace(string $name, callable $callback, ?array $attributes = 
  * @param array|null $attributes Initial span attributes
  * @return int   Span ID (local to this request, not the OTel span ID)
  *
+ * @throws \TypeError If an argument is not of its parameter's type, whether
+ *         or not strict_types is declared: nothing is converted
+ * @throws \ArgumentCountError If called with too few or too many arguments
+ *
  * @example
  * $span = oxphp_apm_start('payment.charge', ['provider' => 'stripe']);
  * try {
@@ -2709,6 +2716,9 @@ function oxphp_apm_start(string $name, ?array $attributes = null): int {}
  * attribute.
  *
  * @param int $span_id Span ID from oxphp_apm_start()
+ * @throws \TypeError If an argument is not of its parameter's type, whether
+ *         or not strict_types is declared: nothing is converted
+ * @throws \ArgumentCountError If called with too few or too many arguments
  */
 function oxphp_apm_end(int $span_id): void {}
 
@@ -2725,6 +2735,10 @@ function oxphp_apm_end(int $span_id): void {}
  * @param mixed    $value    Attribute value
  * @param int|null $span_id  Target span, or null for current span
  *
+ * @throws \TypeError If an argument is not of its parameter's type, whether
+ *         or not strict_types is declared: nothing is converted
+ * @throws \ArgumentCountError If called with too few or too many arguments
+ *
  * @example
  * oxphp_apm_attribute('order.total', 99.99);
  * oxphp_apm_attribute('cache.hit', true, $outer_span);
@@ -2740,6 +2754,10 @@ function oxphp_apm_attribute(string $key, mixed $value, ?int $span_id = null): v
  * @param string     $name       Event name ("cache.miss", "retry.attempt")
  * @param array|null $attributes Event attributes ['attempt' => 3]
  * @param int|null   $span_id    Target span, or null for current span
+ *
+ * @throws \TypeError If an argument is not of its parameter's type, whether
+ *         or not strict_types is declared: nothing is converted
+ * @throws \ArgumentCountError If called with too few or too many arguments
  *
  * @example
  * oxphp_apm_event('cache.miss', ['key' => 'user:session:abc']);
@@ -2760,6 +2778,10 @@ function oxphp_apm_event(string $name, ?array $attributes = null, ?int $span_id 
  *                            an "Error"; the span is marked errored either way
  * @param int|null $span_id   Target span, or null for current span
  *
+ * @throws \TypeError If an argument is not of its parameter's type, whether
+ *         or not strict_types is declared: nothing is converted
+ * @throws \ArgumentCountError If called with too few or too many arguments
+ *
  * @example
  * try {
  *     riskyOperation();
@@ -2779,6 +2801,9 @@ function oxphp_apm_error(mixed $exception, ?int $span_id = null): void {}
  * @param int         $code        0 = Unset, 1 = Ok, 2 = Error
  * @param string|null $description Optional status description
  * @param int|null    $span_id     Target span, or null for current span
+ * @throws \TypeError If an argument is not of its parameter's type, whether
+ *         or not strict_types is declared: nothing is converted
+ * @throws \ArgumentCountError If called with too few or too many arguments
  */
 function oxphp_apm_status(int $code, ?string $description = null, ?int $span_id = null): void {}
 
@@ -2789,6 +2814,7 @@ function oxphp_apm_status(int $code, ?string $description = null, ?int $span_id 
  * tracing context without accessing superglobals.
  *
  * @return string Trace ID, or "" if tracing is disabled
+ * @throws \ArgumentCountError If called with any argument
  */
 function oxphp_apm_trace_id(): string {}
 
@@ -2800,6 +2826,7 @@ function oxphp_apm_trace_id(): string {}
  * cannot know.
  *
  * @return string Span ID, or "" if no active span
+ * @throws \ArgumentCountError If called with any argument
  */
 function oxphp_apm_span_id(): string {}
 
@@ -2812,6 +2839,8 @@ function oxphp_apm_span_id(): string {}
  * sampled the request and `00` when it did not.
  *
  * @return string Formatted traceparent, or "" if tracing is disabled
+ *
+ * @throws \ArgumentCountError If called with any argument
  *
  * @example
  * $response = file_get_contents('https://api.example.com', false,

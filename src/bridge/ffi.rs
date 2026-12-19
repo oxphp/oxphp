@@ -868,7 +868,7 @@ extern "C" {
     pub fn oxphp_throw_exception(class_fqn: *const c_char, message: *const c_char, code: i64);
     pub fn oxphp_exception_pending() -> c_int;
     pub fn oxphp_throw_arg_count_error(min_args: u32, max_args: u32);
-    pub fn oxphp_throw_arg_not_string(args: *mut c_void, idx: u32);
+    pub fn oxphp_throw_arg_type_error(args: *mut c_void, idx: u32, expected: u32);
     pub fn oxphp_exception_get(
         class_out: *mut *const c_char,
         message_out: *mut *const c_char,

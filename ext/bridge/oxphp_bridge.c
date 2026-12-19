@@ -2849,8 +2849,19 @@ void oxphp_throw_arg_count_error(uint32_t min_args, uint32_t max_args) {
     zend_wrong_parameters_count_error(min_args, max_args);
 }
 
-void oxphp_throw_arg_not_string(void *args, uint32_t idx) {
-    zend_wrong_parameter_type_error(idx + 1, Z_EXPECTED_STRING, ((zval *)args) + idx);
+/* `expected` is the bridge's own code for the type, not the engine's
+ * zend_expected_type: the engine's list is ordered by its macro and may grow
+ * between PHP versions, so the Rust side cannot pin its values. */
+void oxphp_throw_arg_type_error(void *args, uint32_t idx, uint32_t expected) {
+    static const zend_expected_type engine[] = {
+        Z_EXPECTED_STRING, Z_EXPECTED_STRING_OR_NULL,
+        Z_EXPECTED_LONG, Z_EXPECTED_LONG_OR_NULL,
+        Z_EXPECTED_ARRAY, Z_EXPECTED_ARRAY_OR_NULL,
+    };
+    if (expected >= sizeof(engine) / sizeof(engine[0])) {
+        return;
+    }
+    zend_wrong_parameter_type_error(idx + 1, engine[expected], ((zval *)args) + idx);
 }
 
 /* Sub-design A: capture &EG(vm_interrupt) for this worker thread.

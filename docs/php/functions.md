@@ -709,6 +709,8 @@ A `$callback` that is not callable raises a `TypeError`. If resolving it raises 
 
 **Returns:** `mixed` — whatever `$callback` returned
 
+**Throws:** `ArgumentCountError` for a wrong number of arguments, `TypeError` for an argument of another type, with or without `declare(strict_types=1)`. See [Argument errors](../features/distributed-tracing.md#argument-errors).
+
 ```php
 $user = oxphp_apm_trace('user.fetch', function (int $span) use ($id) {
     oxphp_apm_attribute('user.id', (string) $id, $span);
@@ -731,6 +733,8 @@ Opens a new span and returns a local ID for later reference. The span becomes a 
 - `$attributes` — Optional associative array of string key-value attributes to set on the span at creation
 
 **Returns:** An integer local span ID. Pass this to `oxphp_apm_end()`, `oxphp_apm_attribute()`, or other functions that accept a `$span_id`. Returns `0` when APM is disabled.
+
+**Throws:** `ArgumentCountError` for a wrong number of arguments, `TypeError` for an argument of another type, with or without `declare(strict_types=1)`. See [Argument errors](../features/distributed-tracing.md#argument-errors).
 
 **Example:**
 
@@ -760,6 +764,8 @@ Closes the span opened by `oxphp_apm_start()`. The span's end time is recorded a
 
 **Returns:** `void`
 
+**Throws:** `ArgumentCountError` for a wrong number of arguments, `TypeError` for an argument of another type, with or without `declare(strict_types=1)`. See [Argument errors](../features/distributed-tracing.md#argument-errors).
+
 > **Note:** Always close spans in reverse order. If you open span A then span B, close B before A. Unclosed spans are automatically closed at request end and marked with `oxphp.span.leaked=true`.
 
 ---
@@ -778,6 +784,8 @@ Sets a key-value attribute on a span. Values are converted to strings. If no `$s
 - `$span_id` — Optional local span ID. When omitted, targets the current span
 
 **Returns:** `void`
+
+**Throws:** `ArgumentCountError` for a wrong number of arguments, `TypeError` for an argument of another type, with or without `declare(strict_types=1)`. See [Argument errors](../features/distributed-tracing.md#argument-errors).
 
 **Example:**
 
@@ -808,6 +816,8 @@ Records a timestamped event on a span. Events are useful for logging discrete oc
 - `$span_id` — Optional local span ID. When omitted, targets the current span
 
 **Returns:** `void`
+
+**Throws:** `ArgumentCountError` for a wrong number of arguments, `TypeError` for an argument of another type, with or without `declare(strict_types=1)`. See [Argument errors](../features/distributed-tracing.md#argument-errors).
 
 **Example:**
 
@@ -840,6 +850,8 @@ A `Throwable` contributes `exception.type`, `exception.message` and `exception.s
 - `$span_id` — Optional local span ID. When omitted, targets the current span
 
 **Returns:** `void`
+
+**Throws:** `ArgumentCountError` for a wrong number of arguments, `TypeError` for an argument of another type, with or without `declare(strict_types=1)`. See [Argument errors](../features/distributed-tracing.md#argument-errors).
 
 **Example:**
 
@@ -874,6 +886,8 @@ Sets the status code and optional description on a span.
 
 **Returns:** `void`
 
+**Throws:** `ArgumentCountError` for a wrong number of arguments, `TypeError` for an argument of another type, with or without `declare(strict_types=1)`. See [Argument errors](../features/distributed-tracing.md#argument-errors).
+
 **Example:**
 
 ```php
@@ -901,6 +915,8 @@ Returns the W3C trace ID (32 hex characters) for the current request's trace con
 
 **Returns:** A 32-character hexadecimal trace ID string. Returns an empty string when APM is disabled or no trace context is active.
 
+**Throws:** `ArgumentCountError` when called with any argument. See [Argument errors](../features/distributed-tracing.md#argument-errors).
+
 **Example:**
 
 ```php
@@ -921,6 +937,8 @@ Returns the span ID (16 hex characters) of the currently active span. If there a
 
 **Returns:** A 16-character hexadecimal span ID string. Returns an empty string when no span is active.
 
+**Throws:** `ArgumentCountError` when called with any argument. See [Argument errors](../features/distributed-tracing.md#argument-errors).
+
 ---
 
 ## oxphp_apm_header()
@@ -932,6 +950,8 @@ oxphp_apm_header(): string
 Returns a W3C `traceparent` header value for the current span context. Use this to propagate trace context to downstream HTTP calls.
 
 **Returns:** A string in the format `00-{trace_id}-{span_id}-{flags}`, the span being the innermost open one or, with none open, the request's own span. `{flags}` are the request's trace flags: with `OTEL_ENABLED=true`, `01` when the sampler sampled the request and `00` when it did not. Returns an empty string when no trace context is active.
+
+**Throws:** `ArgumentCountError` when called with any argument. See [Argument errors](../features/distributed-tracing.md#argument-errors).
 
 **Example:**
 
