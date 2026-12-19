@@ -92,7 +92,7 @@ if ($umaskBoot !== false && $umaskBoot !== '') {
     umask(octdec($umaskBoot));
 }
 
-oxphp_worker(function () use (&$requestCount, &$previousHeaders, &$sharedState, $bootInfo, $iniBoot, $pharReadonlyPhpIni) {
+$serve = function () use (&$requestCount, &$previousHeaders, &$sharedState, $bootInfo, $iniBoot, $pharReadonlyPhpIni) {
     $requestCount++;
 
     // If the request targets a test PHP file, include it directly inside
@@ -126,7 +126,18 @@ oxphp_worker(function () use (&$requestCount, &$previousHeaders, &$sharedState, 
     $previousHeaders = headers_list();
 
     echo json_encode($response, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
-});
+};
+
+// For fibers/test_loop_in_a_tick_function_outlives_a_caught_fatal: the loop
+// entered from inside a declare(ticks) function. Armed by that test ahead of this
+// worker's start.
+$loopInATickArmed = sys_get_temp_dir() . '/oxphp-entry-loop-in-a-tick.armed';
+if (is_file($loopInATickArmed)) {
+    unlink($loopInATickArmed);
+    include __DIR__ . '/loop_in_a_tick.php';
+} else {
+    oxphp_worker($serve);
+}
 
 // For the tests that read what the code after the loop finds when the worker
 // leaves it (fibers/after_loop_probe.php): whether that code ran at all, and

@@ -346,3 +346,14 @@ breaker/test_breaker_abort_stream_shutdown_throw | GET | --max-time 1.5 | 0 |
 breaker/test_breaker_abort_stream_shutdown_throw | GET | --max-time 1.5 | 0 |
 breaker/test_breaker_abort_stream_shutdown_throw | GET | --max-time 1.5 | 0 |
 breaker/test_breaker_abort_stream_shutdown_throw_neutral
+
+# A request that goes on after a fatal PHP caught itself, here in the close()
+# that session_destroy() calls, is filed as failed at its end, though it parked in
+# between and the mark of the fatal left the thread with it.
+breaker/test_breaker_fatal_php_caught_itself_before_a_park >> /tests/fibers/fixture_session_close_fatal.php?polls=1 | GET | | 500 |
+log ~oxphp: worker 0 request failed (bailout in a shutdown function)
+
+# Running out of memory as a request ends is filed under its own name, not as a
+# fatal PHP caught itself, though it leaves the same mark on the thread.
+breaker/test_breaker_oom_as_a_request_ends_keeps_its_reason >> /tests/fibers/fixture_oom_in_a_superglobal_destructor.php?step=oom&run=ab12 | GET | | 500 |
+log ~oxphp: worker 0 request failed (out-of-memory error after the handler)

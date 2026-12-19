@@ -450,6 +450,10 @@ typedef struct {
     bool umask_parked;
     int umask_parked_mask;
 
+    /* CG(unclean_shutdown) as a fatal that PHP caught itself left it: see
+     * oxphp_swallowed_fatal_park(). */
+    bool unclean_shutdown;
+
     /* This request's session, taken off the thread while it is parked: the id,
      * which the next session_start() on the thread would take before it looks
      * at any cookie, the array behind $_SESSION and the $_SESSION entry itself
@@ -492,25 +496,35 @@ typedef struct {
 /* One call of the application's error handler, as the engine is about to make it.
  * The engine takes the handler off the thread for the length of the call and
  * keeps it where nothing else can reach it; this is the copy a park inside the
- * call lends the worker. `call` is where the handler's frame goes on the fiber's
- * VM stack, `page` the stack page that address is on — a frame that does not fit
- * there goes first on the page linked after it — and `caller` the frame the error
- * was raised in. A call the array has no room for goes unrecorded: deeper nesting
- * than it holds, or one made once it is full of the copies that only the end of
- * the request or task lets go of (see oxphp_error_handler_call_observer()). No
- * park lends after that, until the request or task ends: the unrecorded call can
- * stand where a recorded one did and be taken for it. */
+ * call lends the worker, and the one it gets back after a fatal inside the call.
+ * `context` is the stack the error was raised on, `call` where the handler's
+ * frame goes on that stack, `page` the stack page that address is on — a frame
+ * that does not fit there goes first on the page linked after it — and `caller`
+ * the frame the error was raised in. A call nested deeper than the array has room
+ * for goes unrecorded. No park lends after that, until the request or task ends:
+ * the unrecorded call can stand where a recorded one did and be taken for it. */
 #define OXPHP_ERROR_HANDLER_CALLS 8
 
 /* Database calls one fiber can be inside at once and have recorded: see `db_calls`. */
 #define OXPHP_DB_CALLS 4
 typedef struct {
     zval handler;                   /* owned */
+    const zend_fiber_context *context;
     const zend_execute_data *call;
     const struct _zend_vm_stack *page;
     const zend_execute_data *caller;
     int depth;                      /* zend_stack_count(&EG(user_error_handlers)) */
+    bool returned;                  /* found to have, while a handler stood */
+    bool cut_short;                 /* by a bailout, and the engine's reference given back */
 } oxphp_error_handler_call;
+
+/* The calls begun, outermost first: the ones still running, and returned ones not
+ * let go of yet. */
+typedef struct {
+    oxphp_error_handler_call items[OXPHP_ERROR_HANDLER_CALLS];
+    uint8_t count;
+    bool missed;                    /* one went unrecorded */
+} oxphp_error_handler_calls;
 
 /* Resource handles of streams. A handle is never reused within a request
  * (EG(regular_list) hands them out in increasing order), so it identifies its
@@ -870,15 +884,12 @@ typedef struct _oxphp_request_fiber {
      * the buffer kept for the next one and freed with the fiber. */
     oxphp_stream_handles input_handles;
 
-    /* The calls of the application's error handler this fiber has made, outermost
-     * first — the ones it is inside, and returned ones not let go of yet — and
-     * which of them lent the worker its handler at the last park (0 for none,
-     * else index + 1), and whether a call has gone unrecorded since the request
-     * or task began. See oxphp_error_handler_lend(). */
-    oxphp_error_handler_call error_handler_calls[OXPHP_ERROR_HANDLER_CALLS];
-    uint8_t error_handler_call_count;
+    /* The calls of the application's error handler made in this request or task,
+     * and which of them lent the worker its handler at the last park (0 for none,
+     * else index + 1). See oxphp_error_handler_lend(). */
+    oxphp_error_handler_calls error_handler_calls;
     uint8_t error_handler_lent;
-    bool error_handler_call_missed;
+    int error_handler_deaf_at;  /* see it in ext/oxphp_fiber.c; from PHP 8.5 */
 
     /* Linked list pointers for the scheduler's fiber list */
     struct _oxphp_request_fiber *next;
@@ -1150,6 +1161,17 @@ void oxphp_scheduler_release_putenv(oxphp_fiber_scheduler *sched);
 /* putenv() has just answered `set` for `setting`: record the request the name
  * now belongs to, whose end puts it back. */
 void oxphp_fiber_note_putenv(const char *setting, size_t setting_len, bool set);
+/* pcntl_signal() is about to allocate the entries it queues signals in, having
+ * none to spare. */
+bool oxphp_fiber_pcntl_is_out_of_entries(void);
+/* It has: note them, for a recovery from a fatal in a signal handler. */
+void oxphp_fiber_pcntl_note_entries(void);
+/* They go with the request's memory. */
+void oxphp_fiber_pcntl_forget_entries(void);
+/* set_error_handler() or restore_error_handler() is about to act. */
+void oxphp_fiber_error_handler_changing(void);
+/* It has. */
+void oxphp_fiber_error_handler_changed(void);
 /* Take the directory the thread stands in as the one every request or task the
  * thread runs from now on starts in; called once, before the first. */
 void oxphp_cwd_own(void);
@@ -1408,13 +1430,6 @@ void oxphp_forget_closed_body(void);
  * releases add to the hash instead. */
 void oxphp_keep_request_body_parse_files(void);
 
-/* Let go of the body, the claim on it, the upload hash and the php://input
- * streams that PHP run with no request's state on the thread left there, before
- * they are taken for the next request's. Called wherever the scheduler lets go
- * of what belongs to no request. Closing runs filters, so each close is guarded
- * against a bailout and the release goes round a bounded number of times. */
-void oxphp_release_foreign_input(void);
-
 /* Forget, without releasing, the request-body state the extension keeps per
  * thread, once the engine's request shutdown has destroyed the resource list
  * and the heap it names. */
@@ -1467,10 +1482,13 @@ void oxphp_release_classic_parse_files(void);
  * only the per-request cells standing on the thread. */
 void oxphp_fiber_init_request_state(void);
 
-/* Let go of a header callback that a request which has ended left registered,
- * before the next request starts or a parked one resumes. Letting go of it can
- * run a destructor. */
-void oxphp_fiber_release_header_callback(void);
+/* Let go of what stands on the thread ahead of a request, before the response of a
+ * new one is set up or a parked one's is put back. Runs PHP; a fatal in there is
+ * recovered from. */
+void oxphp_fiber_release_between_requests(const oxphp_fiber_scheduler *sched);
+/* The same for one release of the caller's, which takes each thing off the thread
+ * before letting go of it: after a fatal it is run again for the rest. */
+void oxphp_fiber_release_unowned(void (*release)(void));
 
 /* Give back the request cells a worker would otherwise carry from one request
  * into the next — the headers of the last http:// fetch, strtok()'s string,
@@ -1500,10 +1518,13 @@ void oxphp_url_rewriter_reset(void);
  * the worker until another registration replaces it.
  *
  * Unconditional, so the caller owns the question of whether it is safe — the
- * blocking path between requests always is, because nothing else is on the
- * worker. The event loop asks first, through a guarded counterpart private to
- * ext/oxphp_fiber.c; the rule both share is described there. Runs PHP. */
+ * end of a request always is, because what stands is its own. Runs PHP, and
+ * leaves the caller to recover from a fatal in it: one that cleared the current
+ * frame, and one PHP caught itself, which left only CG(unclean_shutdown). */
 void oxphp_session_release_request_state(void);
+/* The same where no request owns what stands and none files a fatal in it: a
+ * no-op with no session state on the thread, and recovers from the fatal. */
+void oxphp_session_release_orphan(void);
 
 /* The line session_start() waits in, for the hook in ext/oxphp_sapi.c; the
  * rule is described with the rest of the session state in ext/oxphp_fiber.c.
@@ -1579,10 +1600,6 @@ bool    oxphp_serve_loop_collect_cycles(void);
 /* Raise the plugins' thread_idle event from the serve loop, with the same
  * recovery for a fatal in the PHP it calls. False: retire the worker. */
 bool    oxphp_serve_loop_thread_idle(void);
-
-/* Drop the exception standing on the thread from the worker's own stack between
- * requests, with the same recovery for a fatal in its destructor. */
-void    oxphp_serve_loop_discard_exception(void);
 
 /* While the thread's exception handler is hidden after a bailout, point at the
  * slot and stack set_exception_handler() and the functions beside it act on, and
