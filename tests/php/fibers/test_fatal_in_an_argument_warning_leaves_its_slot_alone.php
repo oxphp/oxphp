@@ -9,8 +9,8 @@ require_once __DIR__ . '/argument_probe.php';
 
 // A fatal leaves a call that was being passed its arguments pending, and the
 // worker releases the arguments passed so far. The engine warns about some
-// arguments before it stores them — an undefined variable, a value unpacked by
-// name into a by-reference parameter — and counts the one unpacked by name
+// arguments before it stores them — an undefined variable, a value an array names
+// for a by-reference parameter — and counts the one an array names
 // before the warning, so a fatal raised from that warning leaves the slot
 // holding whatever the stack held there: in each inner request, the object the
 // previous call at the same place was passed and has already given back.
@@ -29,6 +29,10 @@ require_once __DIR__ . '/argument_probe.php';
 // call — an autoloader that fatals for `new` — still has the call outside it
 // released. A time limit can be noticed on the way to the opcode that passes an
 // argument, whose slot is then as the previous call left it.
+//
+// The fatal can also come from a destructor or a `finally` block that runs as the
+// handler of the warning returns. The same runs as an exception takes the call's
+// arguments away, so unless the arguments themselves tell, none is given back.
 
 OxphpArgumentProbe::$held ??= new stdClass();
 OxphpArgumentProbe::$kept ??= new stdClass();
@@ -50,10 +54,21 @@ $get = static function (string $path): ?string {
 $t = new TestCase('fatal_in_an_argument_warning_leaves_its_slot_alone', 'fibers');
 
 $sends = [
-    'undefined', 'array', 'unpack', 'traced', 'traced-kept', 'autoload', 'value', 'value-internal', 'gap',
+    'undefined', 'array', 'array-list', 'array-gap', 'array-collected', 'named', 'unpack',
+    'iterated', 'traced', 'traced-kept', 'autoload', 'value', 'value-internal', 'gap',
     'collected', 'collected-rest', 'reported', 'reported-method', 'generator', 'generator-loop', 'generator-delegating',
     'jump',
 ];
+// What the call was passed is told to be whole.
+foreach (['array-list', 'array-gap', 'unpack', 'gap'] as $send) {
+    array_push($sends, "{$send}&from=local", "{$send}&from=generator");
+}
+// It is not told, and can stay on the worker.
+$doubtful = [];
+foreach (['undefined', 'array', 'value', 'reported'] as $send) {
+    array_push($doubtful, "{$send}&from=local", "{$send}&from=generator");
+}
+array_push($sends, ...$doubtful);
 foreach ($sends as $send) {
     $before = OxphpArgumentProbe::refcount();
     $keptBefore = OxphpArgumentProbe::keptRefcount();
@@ -74,7 +89,11 @@ foreach ($sends as $send) {
     $t->assertTrue("{$send}: the object was counted before", $before > 0);
     $t->assertSame("{$send}: the object passed before keeps every reference it had", $after, $before);
     $t->assertTrue("{$send}: the argument stored ahead was counted before", $keptBefore > 0);
-    $t->assertSame("{$send}: and the call gave back the reference it took", $keptAfter, $keptBefore);
+    if (in_array($send, $doubtful, true)) {
+        $t->assertTrue("{$send}: and the call gave back no more than it took", $keptAfter >= $keptBefore);
+    } else {
+        $t->assertSame("{$send}: and the call gave back the reference it took", $keptAfter, $keptBefore);
+    }
 }
 
 $t->done();

@@ -53,6 +53,8 @@ fibers/test_stream_being_opened_is_named_for_its_own_request
 fibers/test_fatal_in_a_delegated_generator_releases_the_chain
 fibers/test_fatal_in_a_finally_block_releases_what_it_put_off
 fibers/test_fatal_in_a_static_destructor_leaves_the_include_usable
+# In a file PHP runs from C, whose variables nothing but the file names.
+fibers/test_fatal_in_a_script_run_from_c_keeps_its_variables_whole
 # A compile interrupted by its error handler, which has another compile on the
 # same thread fail: through opcache_compile_file(), and in another request.
 fibers/test_compile_error_during_a_compile_leaves_its_syntax_tree
