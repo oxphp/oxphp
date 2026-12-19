@@ -34,6 +34,8 @@ use opentelemetry_sdk::trace::{SpanData, SpanExporter};
 use opentelemetry_sdk::Resource;
 use tonic::transport::{Channel, ClientTlsConfig};
 
+use crate::plugins::client_errors::{error_chain, without_credentials};
+
 /// Upper bound on how long a failed first attempt may have taken and still be
 /// retried; see [`retry_within`].
 const RETRY_WITHIN_MAX: Duration = Duration::from_secs(1);
@@ -193,20 +195,6 @@ impl LoggingHttpClient {
     }
 }
 
-/// `error` with its URL shown as `/config` shows the endpoint: reqwest names
-/// the URL in its error, and that is logged. A shown URL that no longer parses,
-/// such as one left with no host, becomes the scheme alone.
-fn without_credentials(mut error: reqwest::Error) -> reqwest::Error {
-    if let Some(url) = error.url_mut() {
-        let shown = reqwest::Url::parse(&super::settings::redacted(url.as_str()))
-            .or_else(|_| reqwest::Url::parse(&format!("{}://***", url.scheme())));
-        if let Ok(shown) = shown {
-            *url = shown;
-        }
-    }
-    error
-}
-
 #[async_trait::async_trait]
 impl opentelemetry_http::HttpClient for LoggingHttpClient {
     async fn send_bytes(&self, request: Request<Bytes>) -> Result<Response<Bytes>, HttpError> {
@@ -226,17 +214,6 @@ impl opentelemetry_http::HttpClient for LoggingHttpClient {
         }
         result
     }
-}
-
-/// `error` and every error under it, joined with `: `.
-fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
-    let mut out = error.to_string();
-    let mut source = error.source();
-    while let Some(cause) = source {
-        let _ = write!(out, ": {cause}");
-        source = cause.source();
-    }
-    out
 }
 
 /// TCP keepalive on the export connection: the first probe goes out after

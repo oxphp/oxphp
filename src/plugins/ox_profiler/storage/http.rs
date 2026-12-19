@@ -4,13 +4,13 @@
 //! and then 200 ms apart (±20% jitter), 5-second wallclock cap, for a
 //! network error or a status that may pass on its own.
 
-use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use rand::RngExt;
 
+use crate::plugins::client_errors::{error_chain, without_credentials};
 use crate::profiling::SpanTree;
 
 use super::disk::OutputFormat;
@@ -126,7 +126,7 @@ impl HttpPusher {
                         plugin = "profiler",
                         run_id = %meta.run_id,
                         attempt,
-                        error = %e,
+                        error = %error_chain(&without_credentials(e)),
                         "http push attempt failed"
                     );
                 }
@@ -149,17 +149,6 @@ impl HttpPusher {
             tokio::time::sleep(delay).await;
         }
     }
-}
-
-/// `error` and every error under it, joined with `: `.
-fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
-    let mut out = error.to_string();
-    let mut source = error.source();
-    while let Some(cause) = source {
-        let _ = write!(out, ": {cause}");
-        source = cause.source();
-    }
-    out
 }
 
 /// A status another attempt may not get: the collector failed or asked to

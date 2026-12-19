@@ -278,6 +278,138 @@ async fn http_push_retries_a_transient_status() {
 #[cfg(target_os = "linux")]
 const NO_CA_CERTIFICATES_CHILD: &str = "OXPHP_TEST_PROFILER_PUSH_NO_CA_CERTIFICATES_CHILD";
 
+/// Collects what the log formatter writes.
+#[derive(Clone, Default)]
+struct Logged(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logged {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Logged {
+    type Writer = Logged;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// A push that fails before any answer logs why: reqwest's own message only
+/// says the request could not be sent, and the cause is under it.
+#[tokio::test]
+async fn http_push_failure_logs_its_cause() {
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let pusher = Arc::new(
+        HttpPusher::new(
+            format!("http://127.0.0.1:{port}/"),
+            OutputFormat::Collapsed,
+            None,
+            StorageMetrics::new(),
+        )
+        .unwrap(),
+    );
+    let logged = Logged::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(logged.clone())
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    pusher.push(&empty_meta(), &empty_tree()).await;
+    let log = String::from_utf8(logged.0.lock().unwrap().clone()).unwrap();
+    let attempt = log
+        .lines()
+        .find(|line| line.contains("http push attempt failed"))
+        .unwrap_or_else(|| panic!("no failed attempt in: {log}"));
+    assert!(attempt.contains("Connection refused"), "{attempt}");
+}
+
+/// The URL in a failed attempt's log line hides the credentials it may carry,
+/// as `/config` hides those of an OTLP endpoint.
+#[tokio::test]
+async fn http_push_failure_log_hides_credentials_in_the_url() {
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let pusher = Arc::new(
+        HttpPusher::new(
+            format!("http://user:hunter2@127.0.0.1:{port}/ingest?token=s3cret"),
+            OutputFormat::Collapsed,
+            None,
+            StorageMetrics::new(),
+        )
+        .unwrap(),
+    );
+    let logged = Logged::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(logged.clone())
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    pusher.push(&empty_meta(), &empty_tree()).await;
+    let log = String::from_utf8(logged.0.lock().unwrap().clone()).unwrap();
+    let attempt = log
+        .lines()
+        .find(|line| line.contains("http push attempt failed"))
+        .unwrap_or_else(|| panic!("no failed attempt in: {log}"));
+    assert!(!attempt.contains("hunter2"), "{attempt}");
+    assert!(!attempt.contains("s3cret"), "{attempt}");
+    assert!(attempt.contains("/ingest?***"), "{attempt}");
+}
+
+/// A push to a receiver whose certificate the host does not trust logs the
+/// failed TLS handshake as its cause.
+#[tokio::test]
+async fn http_push_tls_failure_logs_its_cause() {
+    let dir = tempfile::tempdir().unwrap();
+    let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let (cert, key) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
+    std::fs::write(&cert, certified.cert.pem()).unwrap();
+    std::fs::write(&key, certified.key_pair.serialize_pem()).unwrap();
+    let acceptor =
+        oxphp::server::tls::load_tls_config(&cert, &key, oxphp::config::TlsMinVersion::V12)
+            .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let _ = acceptor.accept(stream).await;
+        }
+    });
+    let pusher = Arc::new(
+        HttpPusher::new(
+            format!("https://localhost:{port}/"),
+            OutputFormat::Collapsed,
+            None,
+            StorageMetrics::new(),
+        )
+        .unwrap(),
+    );
+    let logged = Logged::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(logged.clone())
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    pusher.push(&empty_meta(), &empty_tree()).await;
+    let log = String::from_utf8(logged.0.lock().unwrap().clone()).unwrap();
+    let attempt = log
+        .lines()
+        .find(|line| line.contains("http push attempt failed"))
+        .unwrap_or_else(|| panic!("no failed attempt in: {log}"));
+    assert!(attempt.contains("invalid peer certificate"), "{attempt}");
+}
+
 /// With no CA certificates on the host, a run still reaches an `http://`
 /// receiver, and an `https://` URL fails naming the cause. When
 /// `SSL_CERT_FILE` or `SSL_CERT_DIR` is set, rustls-native-certs 0.8.3 loads

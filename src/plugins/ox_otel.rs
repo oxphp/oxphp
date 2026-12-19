@@ -18,6 +18,7 @@ use crate::plugin::handler::{
     PluginRequestView,
 };
 use crate::plugin::{Plugin, PluginContext, PluginError, PluginHealth};
+use crate::plugins::client_errors::redacted;
 use crate::trace_context::{flags_sampled, metadata as keys, HeadSampler, TraceContext};
 
 mod export;
@@ -221,7 +222,7 @@ impl OtelPlugin {
     /// An OTLP/HTTP exporter that would not build, with the URL in its
     /// error redacted: the exporter names it as it was given.
     fn http_build_error(url: &str, error: impl std::fmt::Display) -> PluginError {
-        let error = error.to_string().replace(url, &settings::redacted(url));
+        let error = error.to_string().replace(url, &redacted(url));
         PluginError::Config(format!("OTLP HTTP exporter: {error}"))
     }
 
@@ -294,7 +295,7 @@ impl OtelPlugin {
             let reason = e
                 .source()
                 .map_or_else(|| e.to_string(), |s| format!("{e}: {s}"));
-            let endpoint = settings::redacted(&endpoint);
+            let endpoint = redacted(&endpoint);
             PluginError::Config(format!("OTLP gRPC exporter for {endpoint}: {reason}"))
         })?;
 
@@ -432,7 +433,7 @@ impl Plugin for OtelPlugin {
             limits,
             metrics,
         } = &pipeline;
-        let endpoint = settings::redacted(&export.url);
+        let endpoint = redacted(&export.url);
         tracing::info!(
             plugin = "otel",
             endpoint = %endpoint,
@@ -463,7 +464,7 @@ impl Plugin for OtelPlugin {
             if metrics.is_some() { "otlp" } else { "none" },
         );
         if let Some(metrics) = metrics {
-            let endpoint = settings::redacted(&metrics.export.url);
+            let endpoint = redacted(&metrics.export.url);
             tracing::info!(
                 plugin = "otel",
                 endpoint = %endpoint,
