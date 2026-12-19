@@ -10,7 +10,12 @@ declare(strict_types=1);
 // frames held unless the loop does.
 //
 // ?compile=1 fatals in a compile error instead, which abandons a compile partway:
-// of eval'd code, or with ?compile=include of an included file.
+// of eval'd code, with ?compile=include of an included file, or with ?compile=filter of
+// one included through a stream filter, which OPcache leaves to the engine. The included
+// one with an error handler in place, as frameworks have, which is not told of the error.
+// With ?compile=once another file is, by a path of 4 KB, under which it is found too.
+// With ?compile=heard the fatal is the error handler's own, which the compiler told of
+// something in code that would compile.
 //
 // Otherwise the request ends normally, which makes it the control the fatals are
 // measured against — and, sent between two fatals, it is what keeps the worker
@@ -27,9 +32,9 @@ if (!function_exists('oxphp_probe_frame_c')) {
     }
 
     // The fatal, raised with nothing being compiled. Not engine_fatal(): a
-    // compile error strands what the compiler was building, which a worker then
-    // keeps, and what a fatal leaves behind on a worker is what this fixture is
-    // measured by (tests/scripts/verify_worker_does_not_grow.sh). A class
+    // compile error leaves a worker part of what the compiler was building, and
+    // what a fatal leaves behind on a worker is what this fixture is measured by
+    // (tests/scripts/verify_worker_does_not_grow.sh). A class
     // declared at run time fatals with E_COMPILE_ERROR all the same once its
     // name is taken, and no error handler is handed that either. Called twice
     // so that it fatals on a worker no earlier request has declared it on.
@@ -58,7 +63,21 @@ if (isset($_GET['fatal'])) {
 
 if (isset($_GET['compile'])) {
     if ($_GET['compile'] === 'include') {
+        set_error_handler(static fn (): bool => false);
         include __DIR__ . '/fixture_compile_error.inc';
+    } elseif ($_GET['compile'] === 'filter') {
+        include 'php://filter/read=string.rot13|string.rot13/resource=' . __DIR__ . '/fixture_compile_error.inc';
+    } elseif ($_GET['compile'] === 'once') {
+        $dir = '/tmp/oxphp-once' . str_repeat('/' . str_repeat('d', 200), 19);
+        if (!is_dir($dir)) {
+            mkdir($dir, 0777, true);
+            file_put_contents("{$dir}/once.inc", '<?php function oxphp_once(): void { break; }');
+        }
+        include_once $dir . '/./once.inc';
+    } elseif ($_GET['compile'] === 'heard') {
+        set_error_handler(static fn () => oxphp_probe_frame_a());
+        // What the script itself does comes first: no code can have seen that.
+        eval('$b = [' . str_repeat('$a + 1, ', 400) . ']; function oxphp_heard($a = 1, $b) {}');
     }
     require_once __DIR__ . '/../engine_fatal.php';
     engine_fatal('OxphpProbeCompileFatal');

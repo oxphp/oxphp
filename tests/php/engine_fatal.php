@@ -19,12 +19,10 @@ declare(strict_types=1);
 // so nothing is declared and the same $tag can fatal again on the next request.
 // The message names it: "Abstract function <tag>::f() cannot contain body".
 //
-// What that costs: the compile is abandoned partway, and what the compiler had
-// already built for it is given back only with the rest of the request's heap,
-// which on a worker is when the worker goes. Each call leaves about 6.5 KB
-// behind until then. Nothing for a fixture about what a fatal does; wrong for
-// one measured by what a fatal leaves behind, which is why
-// fibers/fixture_fatal.php fatals another way.
+// What that costs: the compile is abandoned partway, and part of what the compiler
+// had built for it stays with a worker, about 3 KB for each call. Nothing for a
+// fixture about what a fatal does; wrong for one measured by what a fatal leaves
+// behind, which is why fibers/fixture_fatal.php fatals another way.
 //
 // Pulled in with require_once and declared conditionally for the reason
 // fibers/fixture_closure_fatal.php gives.

@@ -143,6 +143,11 @@
 # (U). With one worker and a request queued behind it (U2), the replacement is
 # booted, since nothing else is left to serve the request.
 #
+# Scenario V (a timed out request that never stops writing): what a request
+# writes once its time limit has ended it goes out, so a shutdown function that
+# writes for ever from inside an internal function is held back by nothing but
+# the deadline. There its next write ends it, and the client gets its answer.
+#
 # NOT wired into run_all.sh or CI (like tests/cli_run.sh) — run manually after
 # touching the drain machinery (fiber sweep, cancel plumbing, drain latches).
 #
@@ -187,6 +192,7 @@ DRAIN_S2="drain_s2_$$"
 DRAIN_T="drain_t_$$"
 DRAIN_U="drain_u_$$"
 DRAIN_U2="drain_u2_$$"
+DRAIN_V="drain_v_$$"
 # Ephemeral free port unless the caller pins one via PORT=.
 PORT="${PORT:-$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')}"
 PASS=0
@@ -198,7 +204,7 @@ bad()  { printf '  \033[31mFAIL\033[0m %s\n' "$1"; FAIL=$((FAIL + 1)); }
 
 cleanup() {
 	docker rm -f "$DRAIN_A" "$DRAIN_B" "$DRAIN_C" "$DRAIN_D" "$DRAIN_E" "$DRAIN_F" "$DRAIN_G" "$DRAIN_H" "$DRAIN_I" "$DRAIN_J" "$DRAIN_J2" "$DRAIN_J3" "$DRAIN_K" "$DRAIN_K2" "$DRAIN_L" "$DRAIN_L2" "$DRAIN_L3" "$DRAIN_L4" "$DRAIN_L5" "$DRAIN_L6" "$DRAIN_L7" "$DRAIN_S3" "$DRAIN_M" "$DRAIN_N" "$DRAIN_O" "$DRAIN_P" \
-		"$DRAIN_Q" "$DRAIN_R" "$DRAIN_S" "$DRAIN_S2" "$DRAIN_T" "$DRAIN_U" "$DRAIN_U2" >/dev/null 2>&1
+		"$DRAIN_Q" "$DRAIN_R" "$DRAIN_S" "$DRAIN_S2" "$DRAIN_T" "$DRAIN_U" "$DRAIN_U2" "$DRAIN_V" >/dev/null 2>&1
 	rm -rf "$TMP"
 }
 trap cleanup EXIT
@@ -1444,6 +1450,29 @@ else
 	bad "U2: container failed to start"; docker logs "$DRAIN_U2" 2>&1 | tail -5
 fi
 docker rm -f "$DRAIN_U2" >/dev/null 2>&1
+
+# ── Scenario V: a timed out request that never stops writing ─
+if start_container "$DRAIN_V" 2; then
+	ok "V: container up"
+	curl -s --max-time 30 "http://localhost:${PORT}/writeforever" > "$TMP/v" 2>&1 &
+	V_PID=$!
+	for _ in $(seq 1 100); do
+		docker logs "$DRAIN_V" 2>&1 | grep -q "writeforever-started" && break
+		sleep 0.1
+	done
+	docker logs "$DRAIN_V" 2>&1 | grep -q "writeforever-started" \
+		&& ok "V: the shutdown function was writing at the signal" \
+		|| bad "V: the shutdown function did not start: the premise did not hold"
+	docker kill -s TERM "$DRAIN_V" >/dev/null
+	ELAPSED=$(wait_exit_seconds "$DRAIN_V" 20)
+	wait "$V_PID"
+	[ "$(grep -c '^x$' "$TMP/v")" -ge 50 ] \
+		&& ok "V: the deadline ended it and the client got its answer (exit ${ELAPSED}s after SIGTERM)" \
+		|| bad "V: no answer (got $(wc -c < "$TMP/v") bytes, exit ${ELAPSED}s after SIGTERM)"
+else
+	bad "V: container failed to start"; docker logs "$DRAIN_V" 2>&1 | tail -5
+fi
+docker rm -f "$DRAIN_V" >/dev/null 2>&1
 
 echo
 echo "== result: $PASS passed, $FAIL failed =="

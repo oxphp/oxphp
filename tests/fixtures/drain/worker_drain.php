@@ -270,6 +270,18 @@ oxphp_worker(function () {
             echo 'pool-parked';
             return;
 
+        case '/writeforever': // ended by its time limit, with a shutdown function
+                              // whose C loop never returns to the engine: only a
+                              // write of its own can end it
+            register_shutdown_function(static function (): void {
+                error_log('writeforever-started');
+                passthru('while :; do echo x; sleep 0.01; done');
+            });
+            set_time_limit(1);
+            for (;;) {
+            }
+            // unreachable
+
         case '/spin': // CPU-bound loop: only a vm_interrupt kick can reach it
             for (;;) {
                 // burn until cancelled

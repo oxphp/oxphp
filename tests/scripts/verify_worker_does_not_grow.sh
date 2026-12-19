@@ -33,6 +33,10 @@
 # server's count of worker replacements: with a single worker, a count that moved
 # during a phase means its two readings came from different workers.
 #
+# The server also adds up what requests ended by a fatal leave, and replaces the worker at
+# 4 MiB. Only one of the phases therefore runs all the rounds, so that all of them
+# together, at what they are allowed, stay under that.
+#
 # ── The ordinary request ─────────────────────────────────────────────────────
 #
 # A request that ends normally must cost its worker nothing at all. The shape
@@ -44,7 +48,7 @@
 # worker's allocator across many requests, which no single request can observe.
 #
 # Usage: verify_worker_does_not_grow.sh [count] [--jsonl]
-#   count    how many requests per phase (default 1500)
+#   count    how many requests in the longest phases (default 1500)
 #   --jsonl  emit one result object per check on stdout instead of a human
 #            report, for run_all.sh to fold into its report
 set -euo pipefail
@@ -66,19 +70,20 @@ done
 # The fixtures' messages name the fixture's path and cost 160 and 192 bytes. A
 # single leaked op_array copy is an order of magnitude more than this for even a
 # small script.
-# SYNC: php-src 8.4.27 / 8.5.12 Zend/zend.c zend_error_va_list().
+# SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend.c zend_error_va_list().
 ALLOWED_PER_FATAL=192
 
-# What a fatal raised by a compile error is allowed to cost. The compile is
-# abandoned partway, and what it had already built stays allocated until the
-# request ends, which on a worker is when the worker goes: the op_array under
-# construction, the class and method entries in the compiler's arena and, for
-# an included file, its open handle. About 6.5 KB for eval'd code and 7 KB for
-# an included file here. The syntax tree is the one part that can be given back,
-# and the largest — its arena alone is 32 KiB.
-# SYNC: php-src 8.4.27 / 8.5.12 main/main.c php_request_shutdown(),
-# Zend/zend_execute_API.c shutdown_executor().
-COMPILE_FATAL_ALLOWANCE=16384
+# What a fatal raised by a compile error is allowed to cost. The worker gives back
+# the functions and classes the compile had built and the syntax tree's arena, but
+# not what stands in the compiler's own arena, the strings the tree refers to, or a
+# function whose declaration was the error.
+COMPILE_FATAL_ALLOWANCE=6144
+
+# The same for a file of one line under a path of 4 KB: less than that path.
+PATH_ALLOWANCE=2048
+
+# What a request its time limit ends is allowed to cost: its message.
+TIMEOUT_ALLOWANCE=160
 
 # What an ordinary request is allowed to cost. Not a difference between two
 # paths this time but the whole cost, and the whole cost of a request that
@@ -124,12 +129,13 @@ read_recycles() {
 		| sed -n 's/^oxphp_worker_recycles_total \([0-9]*\)$/\1/p' || true
 }
 
-# One connection, N rounds of the given requests in order: each is its own
+# One connection, `rounds` rounds of the given requests in order: each is its own
 # request, and the fiber they land on is the same one every time with a single
 # worker.
+rounds="$N"
 fire() {
 	local urls=() _
-	for _ in $(seq 1 "$N"); do urls+=("$@"); done
+	for _ in $(seq 1 "$rounds"); do urls+=("$@"); done
 	# `-o` binds to one URL only, so the bodies of the rest would land on stdout
 	# — which in --jsonl mode is the report stream.
 	curl -s "${urls[@]}" > /dev/null || true
@@ -146,7 +152,7 @@ if [ -z "$(read_recycles)" ]; then
 	exit 1
 fi
 
-# Fires N rounds of the given requests and sets cost to what one round left on
+# Fires `rounds` rounds of the given requests and sets cost to what one round left on
 # the worker, or to nothing when the worker was replaced along the way. A server
 # that stops answering ends the run there, as a failure of the named check.
 measure() {
@@ -161,7 +167,7 @@ measure() {
 		$COMPOSE down -v > /dev/null 2>&1
 		exit 1
 	fi
-	cost=$(( (used_after - used_before) / N ))
+	cost=$(( (used_after - used_before) / rounds ))
 	replaced=""
 	if [ "$(read_recycles)" != "$recycles_before" ]; then
 		replaced=1
@@ -184,7 +190,7 @@ check_fatal() {
 	elif [ "$fatal_cost" -le "$allowance" ]; then
 		ok "$name"
 	else
-		bad "$name" "${fatal_cost} B per fatal over ${N}, allowed ${allowance} B"
+		bad "$name" "${fatal_cost} B per fatal over ${rounds}, allowed ${allowance} B"
 	fi
 }
 
@@ -196,6 +202,27 @@ if [ -n "$replaced" ]; then
 	bad "the control ran on one worker" "the worker was replaced during ${N} requests that all end normally"
 fi
 say "per request over ${N}: clean ${clean_cost} B"
+
+# What an ended request had of its own, the fields of its form above all, is no part of
+# what it left. Three such forms are more than the worker is replaced at, and no reason to
+# replace it, whatever is sent after them: the same again that fails or succeeds, or
+# nothing. Ahead of the phases below, which leave enough for one form on top of it to be a
+# reason.
+name="requests that fail with a large form do not have the worker replaced"
+body="$(mktemp)"
+{ printf 'text='; head -c 1572864 /dev/zero | tr '\0' x; } > "$body"
+recycles_before="$(read_recycles)"
+for _ in 1 2 3 4; do
+	curl -s -o /dev/null --data-binary "@$body" "${clean}?fatal=1" || true
+	curl -s -o /dev/null --data-binary "@$body" "${clean}?fatal=1" || true
+	curl -s -o /dev/null --data-binary "@$body" "$clean" || true
+	curl -s -o /dev/null "$clean" || true
+done
+if [ "$(read_recycles)" = "$recycles_before" ]; then
+	ok "$name"
+else
+	bad "$name" "the worker was replaced after eight fatals, each in a request with a form of 1.5 MiB"
+fi
 
 real_before="$(read_mem real)"
 recycles_before="$(read_recycles)"
@@ -211,20 +238,36 @@ else
 	bad "${N} fatals leave the worker's allocator where it was" "grew from ${real_before} to ${real_after} bytes"
 fi
 
-check_fatal "a compile error in eval'd code gives back the syntax tree it was building" \
+rounds=$(( N / 15 ))
+check_fatal "a compile error in eval'd code gives back what it was building" \
 	"$COMPILE_FATAL_ALLOWANCE" "${clean}?compile=1"
-check_fatal "a compile error in an included file gives back the syntax tree it was building" \
+check_fatal "a compile error in an included file gives back what it was building" \
 	"$COMPILE_FATAL_ALLOWANCE" "${clean}?compile=include"
+# OPcache passes a file behind a stream filter on to the compiler, which from PHP 8.5
+# records what it reports until the compile is over.
+check_fatal "a compile error in a filtered file gives back what it was building" \
+	"$COMPILE_FATAL_ALLOWANCE" "${clean}?compile=filter"
+check_fatal "a compile error in a file included once gives back both its paths" \
+	"$PATH_ALLOWANCE" "${clean}?compile=once"
+check_fatal "a fatal in the error handler of a compile gives back what that was building" \
+	"$COMPILE_FATAL_ALLOWANCE" "${clean}?compile=heard"
+
+# A second each, so only a few. The error is displayed and written out, into a buffer
+# PHP frees once that is done.
+rounds=10
+check_fatal "a request ended by its time limit leaves nothing but its message" \
+	"$TIMEOUT_ALLOWANCE" "${base%/*}/timeout/fixture_timeout_output.php?buffered=1"
 
 # A fatal that stops values in flight, each about a kilobyte that the frames it
 # interrupts were about to give back, against the same fatal from the same file
 # with nothing in flight. See fixture_fatal_temporaries.php.
+rounds=$(( N / 5 ))
 temporaries="${base}/fixture_fatal_temporaries.php"
 check_fatal "a fatal with nothing in flight costs no more than its message" \
 	"$ALLOWED_PER_FATAL" "${temporaries}?form=bare"
 bare_cost="$fatal_cost"
 for form in foreach top operand icall pending trampoline rope rope_init rope_end \
-	generator delegated waiting waiting_delegated; do
+	generator delegated waiting waiting_delegated converted fiber fiber_delegated fiber_waiting; do
 	check_fatal "a fatal gives back what its frames held in flight: ${form}" \
 		"$bare_cost" "${temporaries}?form=${form}"
 done
@@ -236,6 +279,7 @@ check_fatal "a fatal gives back the arguments of a call reported as deprecated" 
 
 # An ordinary request that leaves the Content-Type to the engine. Not a
 # difference between two paths: the whole cost.
+rounds="$N"
 curl -s -o /dev/null "${base}/fixture_no_content_type.php"
 measure "a request that sends no Content-Type of its own costs the worker nothing" \
 	"${base}/fixture_no_content_type.php"
@@ -247,6 +291,26 @@ elif [ "$cost" -le "$SLACK_PER_REQUEST" ]; then
 else
 	bad "a request that sends no Content-Type of its own costs the worker nothing" \
 		"${cost} B per request over ${N}"
+fi
+
+# The other way about: a large form an ordinary request is sent ahead of one that is ended
+# must not be taken off what that one leaves, which here is 1.5 MiB each time.
+name="what ended requests leave adds up past ordinary requests with a large form"
+recycles_before="$(read_recycles)"
+for step in 1 2 3; do
+	curl -s -o /dev/null --data-binary "@$body" "$clean" || true
+	curl -s -o /dev/null "${base}/test_bailouts_add_up_to_a_retirement.php?in=compile&step=${step}" || true
+done
+rm -f "$body"
+# Counted as the worker's thread is reaped, a moment after it has retired.
+for _ in $(seq 50); do
+	[ "$(read_recycles)" = "$recycles_before" ] || break
+	sleep 0.1
+done
+if [ "$(read_recycles)" != "$recycles_before" ]; then
+	ok "$name"
+else
+	bad "$name" "the worker was not replaced after three requests that left 1.5 MiB each"
 fi
 
 $COMPOSE down -v > /dev/null 2>&1

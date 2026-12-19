@@ -38,14 +38,26 @@ fibers/test_frames_of_a_request_ended_by_a_recycle_are_released >> ?action=check
 # in a fatal while its errors are reported, then a warning on the same thread:
 # from PHP 8.5 the engine records a compile's errors and reports them after it.
 fibers/test_compile_error_keeps_later_warnings_reported
+# What the file had declared before its error must not stand in its own way later.
+fibers/test_a_file_that_failed_to_compile_loads_once_corrected
+# Nor must the compiler be left in the middle of it when the error ends a stream whose
+# client has gone, as it is displayed.
+fibers/test_a_compile_error_its_client_left_before_is_undone
 # Fatals while a call is being set up: in a warning about an argument it is
 # being passed, and in the default of a parameter it skipped by name.
 fibers/test_fatal_in_an_argument_warning_leaves_its_slot_alone
 fibers/test_fatal_in_a_default_argument_leaves_the_call_alone
 # In a method PHP calls itself, whose object is someone else's.
 fibers/test_fatal_in_a_called_method_leaves_its_object_alone
+# In one PHP calls for an operator, whose object it holds meanwhile: __toString() for a
+# conversion, and __get(), offsetGet() and the like.
+fibers/test_fatal_in_a_conversion_to_string_gives_back_its_object
+fibers/test_fatal_in_magic_access_gives_back_its_object
+fibers/test_fatal_while_a_kept_value_is_walked
 # And as a __call() takes its arguments over, on the time limit.
 fibers/test_time_limit_on_entry_to_a_magic_call_releases_it
+# And what a request its time limit ended still has to say reaches its client.
+timeout/test_timeout_answer_is_whole
 # Fatals that leave something half done: a file being opened, a chain of
 # generators, a `finally` block, the statics of an include being destroyed.
 fibers/test_fatal_in_a_splfileobject_open_leaves_its_path_alone
@@ -58,6 +70,10 @@ fibers/test_fatal_in_a_script_run_from_c_keeps_its_variables_whole
 # A compile interrupted by its error handler, which has another compile on the
 # same thread fail: through opcache_compile_file(), and in another request.
 fibers/test_compile_error_during_a_compile_leaves_its_syntax_tree
+fibers/test_an_error_shown_beside_a_compile_leaves_autoloading_on
+fibers/test_a_fiber_left_in_a_compile_leaves_the_worker_compiling
+fibers/test_compile_error_after_a_constant_with_attributes
+fibers/test_the_file_of_a_failed_compile_is_closed_in_one_go
 # Out of memory deep in a call stack, then what the worker has left. Ahead of
 # the fatals in fibers below: on a build where the worker is left with no
 # memory_limit, those run away until the kernel ends the server, and every
@@ -67,6 +83,7 @@ fibers/test_memory_limit_holds_after_a_deep_fatal
 fibers/test_memory_limit_holds_after_a_deep_fatal_on_its_own | GET | | 500 |
 fibers/test_memory_limit_holds_after_a_deep_fatal_on_its_own_probe
 fibers/test_async_task_memory_limit_holds_after_a_deep_fatal
+fibers/test_oom_gives_back_what_a_waiting_generator_held
 fibers/test_oom_in_an_output_callback_keeps_the_worker
 fibers/test_oom_in_an_exception_destructor_runs_the_shutdown_functions
 fibers/test_oom_before_a_park_stays_with_its_request >> ?park=sleep
@@ -199,6 +216,13 @@ fibers/test_session_release_throw_after_a_bailout_skips_another_requests_handler
 fibers/test_exception_left_between_requests_fatals_on_drop >> ?action=arm
 fibers/test_exception_left_between_requests_fatals_on_drop >> ?action=check
 fibers/test_fatal_inside_a_userland_fiber_keeps_the_worker
+fibers/test_fatal_gives_back_what_a_fiber_held
+# And what code of the worker's own runs before the next request is not told the
+# last one's input: the two go together, with no request in between. One comes first, as
+# a worker whose very first request ends in a fatal does not collect cycles after it.
+fibers/test_fiber_identity
+fibers/test_the_input_of_a_request_is_gone_between_requests >> ?step=leave&secret=of-the-last-request | GET | | 500 |
+fibers/test_the_input_of_a_request_is_gone_between_requests >> ?step=look
 fibers/test_fatal_in_a_generator_in_a_fiber_keeps_the_server | GET | | 500 |
 fibers/test_fatal_in_a_generator_in_a_fiber_keeps_the_server_probe
 fibers/test_request_fiber_stays_current_after_a_fatal_in_a_fiber
@@ -264,12 +288,32 @@ fibers/test_ini_put_back_survives_a_growing_set_probe
 # A request ended inside an internal function leaves what that function held
 # behind, and nothing frees it. The worker is retired for it when the heap grew
 # by more than a threshold between two moments with no request in flight, and not
-# otherwise: a worker that kept a lot on purpose in plain code is left alone, and
-# so is one that then has a few hundred rows left behind by a sort — the growth
-# that came before it is not counted against it, which is why the pairs are in
-# this order. The time limit ends them, which no failure counter sees.
+# otherwise: a worker that kept a lot on purpose in plain code is left alone, as
+# that growth counts for half the threshold at most, and so is one that then has a
+# few hundred rows left behind by a sort, which the other half has room for. The
+# time limit ends them, which no failure counter sees.
 fibers/test_bailout_in_usort_retires_the_worker | GET | | 504 |
 fibers/test_bailout_in_usort_retires_the_worker_probe
+# The growth adds up: two requests that each leave a third of the threshold keep the
+# worker, and one more retires it. After a sort, and after a compile error, which
+# leaves no internal function's call on the stack.
+fibers/test_bailouts_add_up_to_a_retirement >> ?in=usort&step=1 | GET | | 504 |
+fibers/test_bailouts_add_up_to_a_retirement >> ?in=usort&step=2 | GET | | 504 |
+fibers/test_bailouts_add_up_to_a_retirement_probe >> ?in=usort&after=2
+fibers/test_bailouts_add_up_to_a_retirement >> ?in=usort&step=3 | GET | | 504 |
+fibers/test_bailouts_add_up_to_a_retirement_probe >> ?in=usort&after=3
+fibers/test_bailouts_add_up_to_a_retirement >> ?in=compile&step=1 | GET | | 500 |
+fibers/test_bailouts_add_up_to_a_retirement >> ?in=compile&step=2 | GET | | 500 |
+fibers/test_bailouts_add_up_to_a_retirement_probe >> ?in=compile&after=2
+fibers/test_bailouts_add_up_to_a_retirement >> ?in=compile&step=3 | GET | | 500 |
+fibers/test_bailouts_add_up_to_a_retirement_probe >> ?in=compile&after=3
+fibers/test_bailouts_add_up_to_a_retirement >> ?in=among&step=1 | GET | | 500 |
+fibers/test_bailouts_add_up_to_a_retirement >> ?in=among&step=between | GET | | 200 |
+fibers/test_bailouts_add_up_to_a_retirement >> ?in=among&step=2 | GET | | 500 |
+fibers/test_bailouts_add_up_to_a_retirement >> ?in=among&step=between | GET | | 200 |
+fibers/test_bailouts_add_up_to_a_retirement_probe >> ?in=among&after=2
+fibers/test_bailouts_add_up_to_a_retirement >> ?in=among&step=3 | GET | | 500 |
+fibers/test_bailouts_add_up_to_a_retirement_probe >> ?in=among&after=3
 
 # The fibers a worker creates keep their stacks for as long as it lives, and a
 # burst of a couple of hundred requests at once creates more of them than the
@@ -286,6 +330,7 @@ fibers/test_bailout_in_usort_after_the_fibers_were_created_retires_the_worker | 
 fibers/test_bailout_in_usort_after_the_fibers_were_created_retires_the_worker_probe
 fibers/test_bailout_outside_an_internal_function_keeps_the_worker | GET | | 504 |
 fibers/test_bailout_outside_an_internal_function_keeps_the_worker_probe
+fibers/test_bailout_in_usort_with_little_data_keeps_the_worker >> ?fill=1 | GET | | 200 |
 fibers/test_bailout_in_usort_with_little_data_keeps_the_worker | GET | | 504 |
 fibers/test_bailout_in_usort_with_little_data_keeps_the_worker_probe
 fibers/test_bailout_leak_retire_waits_for_a_parked_neighbour | GET | | 200 |
@@ -293,12 +338,12 @@ fibers/test_bailout_leak_retire_waits_for_a_parked_neighbour_probe
 
 # The first stretch a worker is busy is not judged: what a fresh worker builds on
 # its first requests (compiled scripts, caches, lazily loaded state) is not
-# something a request ended inside an internal function left behind, and judging
-# it would retire every replacement in turn for as long as timeouts keep coming.
+# something an ended request left behind, and judging it would retire
+# every replacement in turn for as long as timeouts keep coming.
 # The first line retires the worker so that the second runs on a fresh one; it
 # grows past the threshold in the same stretch it is ended in, and is left alone.
 fibers/test_bailout_first_stretch_a_worker_is_replaced | GET | | 200 |
-fibers/test_bailout_first_stretch_keeps_the_worker | GET | | 500 |
+fibers/test_bailout_first_stretch_keeps_the_worker | GET | | 504 |
 fibers/test_bailout_first_stretch_keeps_the_worker_probe
 
 # Objects that refer to themselves are garbage until the collector runs, and what
