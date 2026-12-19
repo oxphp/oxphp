@@ -117,12 +117,13 @@ opentelemetry_sdk = { version = "0.33", features = ["rt-tokio"], optional = true
 opentelemetry-otlp = { version = "0.33", default-features = false, features = [
     "grpc-tonic",       # gRPC transport
     "http-proto",       # HTTP/protobuf transport
-    "trace",            # SpanExporter — the only signal this plugin emits
+    "trace",            # SpanExporter: the request and APM spans
+    "metrics",          # MetricExporter: http.server.request.duration
     "internal-logs",    # otel self-diagnostics (channel/handshake debug lines)
     "reqwest-rustls",   # → reqwest/rustls
     "tls-roots",        # → tonic/tls-native-roots
     "tls-ring",         # → tonic/tls-ring, the TLS crypto provider of the gRPC channel
-    # OTEL_EXPORTER_OTLP_COMPRESSION / _TRACES_COMPRESSION: without the feature
+    # OTEL_EXPORTER_OTLP_COMPRESSION / _TRACES_ / _METRICS_COMPRESSION: without the feature
     # for a transport, the exporter ignores the value with a warning and sends
     # uncompressed. gzip and zstd reuse the flate2 and zstd crates above.
     "gzip-tonic",

@@ -22,15 +22,18 @@ use crate::trace_context::{flags_sampled, metadata as keys, HeadSampler, TraceCo
 
 mod export;
 mod method;
+mod metrics;
 mod resource;
 mod settings;
 pub(crate) mod spans;
 
 use export::{ExportStats, RetryingExporter};
-use settings::{ExportSettings, Transport};
+use metrics::MetricPipeline;
+use settings::{ExportSettings, MetricSettings, Signal, Transport};
 use spans::{EndedSpan, Limits, SpanParent, SpanPipeline};
 
-/// OpenTelemetry plugin — exports HTTP server spans via OTLP.
+/// OpenTelemetry plugin — exports HTTP server spans via OTLP, and the request
+/// duration metric when `OTEL_METRICS_EXPORTER` asks for it.
 ///
 /// Feature-gated behind `plugin-otel`. Reads standard `OTEL_*` env vars
 /// for configuration. When enabled, it turns the built-in trace context
@@ -38,30 +41,36 @@ use spans::{EndedSpan, Limits, SpanParent, SpanPipeline};
 /// sampled when the handler creates the request's context.
 pub struct OtelPlugin {
     enabled: bool,
-    /// Resolved in `init`, when the plugin is enabled; the pipeline is built
+    /// Resolved in `init`, when the plugin is enabled; the pipelines are built
     /// from it in `on_ready`.
     pipeline: Option<PipelineSettings>,
     spans: Arc<OnceLock<SpanPipeline>>,
+    metrics: Arc<OnceLock<MetricPipeline>>,
     export_stats: Arc<ExportStats>,
 }
 
-/// What the span pipeline is built from.
+/// What the span and metric pipelines are built from.
 struct PipelineSettings {
     export: ExportSettings,
     queue_size: usize,
     batch_size: usize,
+    /// One resource for both pipelines: it holds the `service.instance.id`
+    /// drawn for this process.
     resource: Resource,
     limits: Limits,
+    /// `None` when the metric is not exported.
+    metrics: Option<MetricSettings>,
 }
 
 impl PipelineSettings {
     fn from_env() -> Self {
         Self {
-            export: ExportSettings::from_env(),
+            export: ExportSettings::from_env(Signal::Traces),
             queue_size: settings::queue_size(settings::env_var),
             batch_size: settings::batch_size(settings::env_var),
             resource: OtelPlugin::build_resource(),
             limits: Limits::from_env(),
+            metrics: MetricSettings::from_env(),
         }
     }
 }
@@ -78,6 +87,7 @@ impl OtelPlugin {
             enabled: false,
             pipeline: None,
             spans: Arc::new(OnceLock::new()),
+            metrics: Arc::new(OnceLock::new()),
             export_stats: Arc::new(ExportStats::default()),
         }
     }
@@ -154,7 +164,8 @@ impl OtelPlugin {
         }
     }
 
-    /// The resource of every exported span, from the `OTEL_*` variables.
+    /// The resource of the exported spans and metric, from the `OTEL_*`
+    /// variables.
     fn build_resource() -> Resource {
         #[cfg(feature = "php")]
         let php_version = crate::php::version();
@@ -179,14 +190,55 @@ impl OtelPlugin {
         timeout: Duration,
         headers: &[(String, String)],
     ) -> Result<opentelemetry_otlp::SpanExporter, PluginError> {
+        let builder = opentelemetry_otlp::SpanExporter::builder().with_http();
+        Self::over_http(builder, url, timeout, headers)?
+            .build()
+            .map_err(|e| Self::http_build_error(url, e))
+    }
+
+    /// The OTLP metric exporter of `settings`.
+    fn metric_exporter(
+        settings: &MetricSettings,
+    ) -> Result<opentelemetry_otlp::MetricExporter, PluginError> {
+        let export = &settings.export;
+        let temporality = settings.temporality.temporality();
+        let builder = opentelemetry_otlp::MetricExporter::builder();
+        match export.transport {
+            Transport::Http => {
+                let url = &export.url;
+                Self::over_http(builder.with_http(), url, export.timeout, &export.headers)?
+                    .with_temporality(temporality)
+                    .build()
+                    .map_err(|e| Self::http_build_error(url, e))
+            }
+            Transport::Grpc => Self::over_grpc(builder.with_tonic(), export)?
+                .with_temporality(temporality)
+                .build()
+                .map_err(|e| PluginError::Config(format!("OTLP gRPC exporter: {e}"))),
+        }
+    }
+
+    /// An OTLP/HTTP exporter that would not build, with the URL in its
+    /// error redacted: the exporter names it as it was given.
+    fn http_build_error(url: &str, error: impl std::fmt::Display) -> PluginError {
+        let error = error.to_string().replace(url, &settings::redacted(url));
+        PluginError::Config(format!("OTLP HTTP exporter: {error}"))
+    }
+
+    /// `builder`, an OTLP/HTTP exporter's, set to send to `url`.
+    fn over_http<B: WithExportConfig + WithHttpConfig>(
+        builder: B,
+        url: &str,
+        timeout: Duration,
+        headers: &[(String, String)],
+    ) -> Result<B, PluginError> {
         let client = export::LoggingHttpClient::new(timeout, Self::endpoint_uses_tls(url))
             .map_err(|e| PluginError::Config(format!("OTLP HTTP exporter: {e}")))?;
         // The protocol is set because the builder otherwise reads the
         // protocol variables again: it takes neither `http/json` nor a value
         // with spaces around it, both of which OxPHP sends as `http/protobuf`,
         // and refuses to build when the next variable says `grpc`.
-        let mut builder = opentelemetry_otlp::SpanExporter::builder()
-            .with_http()
+        let mut builder = builder
             .with_protocol(opentelemetry_otlp::Protocol::HttpBinary)
             .with_http_client(client)
             .with_endpoint(url)
@@ -203,11 +255,7 @@ impl OtelPlugin {
                     .collect(),
             );
         }
-        // The exporter names the endpoint in its error as it was given.
-        builder.build().map_err(|e| {
-            let error = e.to_string().replace(url, &settings::redacted(url));
-            PluginError::Config(format!("OTLP HTTP exporter: {error}"))
-        })
+        Ok(builder)
     }
 
     /// The OTLP gRPC span exporter, over a channel of its own. Builds the
@@ -215,6 +263,18 @@ impl OtelPlugin {
     fn grpc_exporter(
         settings: &ExportSettings,
     ) -> Result<opentelemetry_otlp::SpanExporter, PluginError> {
+        let builder = opentelemetry_otlp::SpanExporter::builder().with_tonic();
+        Self::over_grpc(builder, settings)?
+            .build()
+            .map_err(|e| PluginError::Config(format!("OTLP gRPC exporter: {e}")))
+    }
+
+    /// `builder`, an OTLP gRPC exporter's, set to send over a channel of its
+    /// own, whose tasks it builds on the current Tokio runtime.
+    fn over_grpc<B: WithExportConfig + WithTonicConfig>(
+        builder: B,
+        settings: &ExportSettings,
+    ) -> Result<B, PluginError> {
         let timeout = settings.timeout;
         let endpoint = settings.url.clone();
         let use_tls = Self::endpoint_uses_tls(&endpoint);
@@ -225,7 +285,7 @@ impl OtelPlugin {
         // attaching it to a plaintext http:// endpoint would make the
         // build fail with NativeCertsNotFound on a host without a CA
         // store (e.g. a minimal image lacking ca-certificates), silently
-        // disabling all trace export. Gating on the scheme keeps
+        // disabling the export. Gating on the scheme keeps
         // plaintext working everywhere. Native roots = the system trust
         // store (rustls-native-certs).
         let tls = use_tls.then(|| ClientTlsConfig::new().with_native_roots());
@@ -249,14 +309,11 @@ impl OtelPlugin {
             .iter()
             .filter_map(|(name, value)| Some((name.parse().ok()?, value.parse().ok()?)))
             .collect();
-        opentelemetry_otlp::SpanExporter::builder()
-            .with_tonic()
+        Ok(builder
             .with_channel(channel)
             .with_metadata(tonic::metadata::MetadataMap::from_headers(headers))
             .with_timeout(timeout)
-            .with_retry_policy(RetryPolicy::disabled())
-            .build()
-            .map_err(|e| PluginError::Config(format!("OTLP gRPC exporter: {e}")))
+            .with_retry_policy(RetryPolicy::disabled()))
     }
 
     /// Build the span pipeline with its OTLP exporter.
@@ -297,6 +354,40 @@ impl OtelPlugin {
             pipeline.limits,
         ))
     }
+
+    /// Build the metric pipeline with its OTLP exporter, wrapped as the span
+    /// exporter is.
+    fn init_metrics(
+        &self,
+        settings: &MetricSettings,
+        resource: &Resource,
+    ) -> Result<MetricPipeline, PluginError> {
+        let within = export::retry_within(settings.export.timeout);
+        let exporter = RetryingExporter::new(
+            Self::metric_exporter(settings)?,
+            self.export_stats.clone(),
+            within,
+        );
+        let exporter = match settings.export.transport {
+            Transport::Http => exporter,
+            Transport::Grpc => {
+                let settings = settings.clone();
+                // The reader exports on a thread of its own, off the runtime
+                // the channel's tasks run on.
+                let runtime = tokio::runtime::Handle::current();
+                exporter.reconnecting(Box::new(move || {
+                    let _entered = runtime.enter();
+                    Self::metric_exporter(&settings).map_err(|e| e.to_string())
+                }))
+            }
+        };
+        Ok(MetricPipeline::new(
+            exporter,
+            settings.interval,
+            settings.aggregation,
+            resource.clone(),
+        ))
+    }
 }
 
 impl Plugin for OtelPlugin {
@@ -327,9 +418,9 @@ impl Plugin for OtelPlugin {
             spans: self.spans.clone(),
         }));
 
-        // The span pipeline is built in on_ready(): the gRPC channel starts its
+        // The pipelines are built in on_ready(): the gRPC channel starts its
         // connection task on the Tokio runtime, and init() runs before the
-        // runtime starts. Until then the handlers find the OnceLock empty and
+        // runtime starts. Until then the handlers find the OnceLocks empty and
         // export nothing.
 
         let pipeline = PipelineSettings::from_env();
@@ -339,6 +430,7 @@ impl Plugin for OtelPlugin {
             batch_size: _,
             resource,
             limits,
+            metrics,
         } = &pipeline;
         let endpoint = settings::redacted(&export.url);
         tracing::info!(
@@ -366,6 +458,28 @@ impl Plugin for OtelPlugin {
         ctx.expose_config("span_event_count_limit", limits.event_count);
         ctx.expose_config("event_attribute_count_limit", limits.event_attribute_count);
         ctx.expose_config("bsp_max_queue_size", *queue_size as u64);
+        ctx.expose_config(
+            "metrics_exporter",
+            if metrics.is_some() { "otlp" } else { "none" },
+        );
+        if let Some(metrics) = metrics {
+            let endpoint = settings::redacted(&metrics.export.url);
+            tracing::info!(
+                plugin = "otel",
+                endpoint = %endpoint,
+                protocol = metrics.export.transport.name(),
+                interval_ms = metrics.interval.as_millis() as u64,
+                "OTel request duration metric enabled (exporter deferred to on_ready)"
+            );
+            ctx.expose_config("metrics_endpoint", endpoint);
+            ctx.expose_config("metrics_protocol", metrics.export.transport.name());
+            ctx.expose_config(
+                "metric_export_interval_ms",
+                metrics.interval.as_millis() as u64,
+            );
+            ctx.expose_config("metrics_temporality", metrics.temporality.name());
+            ctx.expose_config("metrics_histogram_aggregation", metrics.aggregation.name());
+        }
         self.pipeline = Some(pipeline);
 
         // Shared with the APM plugin, whose spans go through the same batch
@@ -394,6 +508,7 @@ impl Plugin for OtelPlugin {
         ctx.on_request(OtelRequestHandler);
         ctx.on_complete(OtelCompleteHandler {
             spans: self.spans.clone(),
+            metrics: self.metrics.clone(),
             message_max,
             stacktrace_max,
             known_methods,
@@ -421,20 +536,54 @@ impl Plugin for OtelPlugin {
                 tracing::error!(plugin = "otel", error = %e, "Failed to initialize SdkTracerProvider");
             }
         }
+        let Some(settings) = &pipeline.metrics else {
+            return;
+        };
+        match self.init_metrics(settings, &pipeline.resource) {
+            Ok(metrics) => {
+                if self.metrics.set(metrics).is_err() {
+                    tracing::warn!(plugin = "otel", "metric pipeline already initialized");
+                } else {
+                    tracing::info!(
+                        plugin = "otel",
+                        "metric pipeline started (OTLP export of http.server.request.duration)"
+                    );
+                }
+            }
+            Err(e) => {
+                tracing::error!(plugin = "otel", error = %e, "Failed to initialize the metric pipeline");
+            }
+        }
     }
 
     fn shutdown(&mut self) {
         if !self.enabled {
             return;
         }
-        if let Some(spans) = self.spans.get() {
-            // The batch processor's shutdown exports what it still holds, as a
-            // flush would: a flush first would wait for a collector that does
-            // not answer twice over.
-            if let Err(e) = spans.shutdown() {
-                tracing::warn!(error = %e, "OTel provider shutdown error");
+        // Each shutdown exports what its pipeline still holds and waits for
+        // the collector up to five seconds; side by side, a collector that
+        // does not answer holds the server's stop for that once, not twice.
+        std::thread::scope(|scope| {
+            let metrics = self
+                .metrics
+                .get()
+                .map(|metrics| scope.spawn(|| metrics.shutdown()));
+            if let Some(spans) = self.spans.get() {
+                // The batch processor's shutdown exports what it still holds,
+                // as a flush would: a flush first would wait for a collector
+                // that does not answer twice over.
+                if let Err(e) = spans.shutdown() {
+                    tracing::warn!(error = %e, "OTel provider shutdown error");
+                }
             }
-        }
+            match metrics.map(|shutdown| shutdown.join()) {
+                Some(Ok(Err(e))) => {
+                    tracing::warn!(error = %e, "OTel metric pipeline shutdown error");
+                }
+                Some(Err(_)) => tracing::error!("OTel metric pipeline shutdown panicked"),
+                Some(Ok(Ok(()))) | None => {}
+            }
+        });
         tracing::info!(plugin = "otel", "OTel plugin shutdown complete");
     }
 
@@ -442,9 +591,11 @@ impl Plugin for OtelPlugin {
         if !self.enabled {
             return PluginHealth::Ok;
         }
-        match self.spans.get() {
-            Some(_) => PluginHealth::Ok,
-            None => PluginHealth::Degraded,
+        let metrics_wanted = self.pipeline.as_ref().is_some_and(|p| p.metrics.is_some());
+        if self.spans.get().is_none() || (metrics_wanted && self.metrics.get().is_none()) {
+            PluginHealth::Degraded
+        } else {
+            PluginHealth::Ok
         }
     }
 }
@@ -663,6 +814,7 @@ fn exception_event(
 
 struct OtelCompleteHandler {
     spans: Arc<OnceLock<SpanPipeline>>,
+    metrics: Arc<OnceLock<MetricPipeline>>,
     /// Byte caps for the auto-captured `exception` event's message/stacktrace.
     /// `0` disables truncation. Shared knob names with the APM plugin.
     message_max: usize,
@@ -671,9 +823,101 @@ struct OtelCompleteHandler {
     known_methods: method::KnownMethods,
 }
 
+/// The most attributes a root span carries. The vector [`request_attributes`]
+/// starts has room for all of them, so a request that goes on to build its
+/// span never grows it.
+const ROOT_SPAN_ATTRIBUTES: usize = 18;
+
+/// The attributes the root span and the request duration metric share, built
+/// once so that a request is counted under the values its span carries.
+fn request_attributes(
+    method: &str,
+    known_method: bool,
+    status_code: u16,
+    route: Option<&str>,
+    scheme: Option<&'static str>,
+    version: Option<http::Version>,
+) -> Vec<KeyValue> {
+    let mut attributes = Vec::with_capacity(ROOT_SPAN_ATTRIBUTES);
+    attributes.push(KeyValue::new(
+        semconv::HTTP_REQUEST_METHOD,
+        if known_method {
+            method.to_owned()
+        } else {
+            "_OTHER".to_owned()
+        },
+    ));
+    attributes.push(KeyValue::new(
+        semconv::HTTP_RESPONSE_STATUS_CODE,
+        i64::from(status_code),
+    ));
+    if let Some(route) = route {
+        attributes.push(KeyValue::new(semconv::HTTP_ROUTE, route.to_owned()));
+    }
+    if let Some(scheme) = scheme {
+        attributes.push(KeyValue::new(semconv::URL_SCHEME, scheme));
+    }
+    if let Some(version) = version {
+        attributes.push(KeyValue::new(
+            semconv::NETWORK_PROTOCOL_VERSION,
+            crate::request_origin::protocol_version(version),
+        ));
+    }
+    // A failed (5xx) request carries `error.type`, the status code as a
+    // string: backends group errors by it and count the error rate from the
+    // metric's points that carry it.
+    if status_code >= 500 {
+        attributes.push(KeyValue::new("error.type", status_code.to_string()));
+    }
+    attributes
+}
+
 impl PluginCompleteHandler for OtelCompleteHandler {
     fn handle(&self, view: &PluginCompleteView) {
-        // Quick guard checks before collecting owned data
+        let metrics = self.metrics.get();
+        // The sampler's decision, taken when the request's context was created.
+        let spans = self.spans.get().filter(|_| {
+            view.metadata(keys::TRACE_FLAGS)
+                .and_then(flags_sampled)
+                .unwrap_or(false)
+        });
+        if metrics.is_none() && spans.is_none() {
+            return;
+        }
+
+        let end_time = std::time::SystemTime::now();
+        let start_time = view
+            .metadata("otel.start_us")
+            .and_then(|v| v.parse().ok())
+            .map(|us| std::time::UNIX_EPOCH + Duration::from_micros(us));
+        let method = view.method;
+        let known_method = self.known_methods.contains(method);
+        let status_code = view.status;
+        let origin = view.origin();
+        let route = view
+            .route()
+            .map(|route| truncate_attr(route, ROUTE_MAX_BYTES));
+        let attributes = request_attributes(
+            method,
+            known_method,
+            status_code,
+            route.as_deref(),
+            origin.as_ref().map(|origin| origin.scheme()),
+            view.version(),
+        );
+
+        if let Some(metrics) = metrics {
+            // The root span's own duration, which the conventions ask the
+            // metric to match; the server's measure when the clock went back.
+            let duration = start_time
+                .and_then(|start| end_time.duration_since(start).ok())
+                .unwrap_or(view.duration);
+            metrics.record(duration, &attributes);
+        }
+
+        let Some(spans) = spans else {
+            return;
+        };
         let trace_id_str = match view.metadata(keys::TRACE_ID) {
             Some(v) if !v.is_empty() => v,
             _ => return,
@@ -682,37 +926,16 @@ impl PluginCompleteHandler for OtelCompleteHandler {
             Some(v) if !v.is_empty() => v,
             _ => return,
         };
-        // The sampler's decision, taken when the request's context was created.
-        if !view
-            .metadata(keys::TRACE_FLAGS)
-            .and_then(flags_sampled)
-            .unwrap_or(false)
-        {
-            return;
-        }
-        let start_us: u64 = match view.metadata("otel.start_us").and_then(|v| v.parse().ok()) {
-            Some(v) => v,
-            None => return,
-        };
-        let Some(spans) = self.spans.get() else {
+        let Some(start_time) = start_time else {
             return;
         };
 
-        // Collect owned scalars up front for the span build below.
-        let trace_id_owned = trace_id_str.to_string();
-        let span_id_owned = span_id_str.to_string();
         let parent_span_id_owned = view
             .metadata(keys::PARENT_SPAN_ID)
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string());
         let trace_state = spans::trace_state(view.metadata(keys::TRACESTATE));
-        let method = view.method.to_string();
-        let known_method = self.known_methods.contains(&method);
         let path = truncate_attr(view.path, PATH_MAX_BYTES).into_owned();
-        let route = view
-            .route()
-            .map(|route| truncate_attr(route, ROUTE_MAX_BYTES).into_owned());
-        let status_code = view.status;
         let remote_addr = view.remote_addr.ip().to_string();
         let request_id = view.request_id.to_string();
         let request_body_size = view.request_body_size;
@@ -721,8 +944,6 @@ impl PluginCompleteHandler for OtelCompleteHandler {
         let php_exec_us = view.php_exec_us.map(|v| v as i64);
         let shed_reason = view.shed_reason;
         let user_agent = view.user_agent().map(std::borrow::Cow::into_owned);
-        let origin = view.origin();
-        let version = view.version();
 
         // Auto-capture the unhandled exception / fatal that failed a 5xx request,
         // so the root SERVER span carries it without any PHP-side integration.
@@ -750,11 +971,11 @@ impl PluginCompleteHandler for OtelCompleteHandler {
         // the connection counts as drained, and the plugin shutdown after the
         // drain exports it. A detached task could still be building it then.
         {
-            let trace_id = match TraceId::from_hex(&trace_id_owned) {
+            let trace_id = match TraceId::from_hex(trace_id_str) {
                 Ok(id) => id,
                 Err(_) => return,
             };
-            let span_id = match SpanId::from_hex(&span_id_owned) {
+            let span_id = match SpanId::from_hex(span_id_str) {
                 Ok(id) => id,
                 Err(_) => return,
             };
@@ -762,39 +983,24 @@ impl PluginCompleteHandler for OtelCompleteHandler {
                 .as_deref()
                 .and_then(|s| SpanId::from_hex(s).ok());
 
-            let start_time = std::time::UNIX_EPOCH + std::time::Duration::from_micros(start_us);
-            let end_time = std::time::SystemTime::now();
-
             let name = format!(
                 "{} {}",
-                if known_method { &method } else { "HTTP" },
+                if known_method { method } else { "HTTP" },
                 route.as_deref().unwrap_or(&path),
             );
-            let mut attributes = vec![
-                KeyValue::new(
-                    semconv::HTTP_REQUEST_METHOD,
-                    if known_method {
-                        method.clone()
-                    } else {
-                        "_OTHER".to_owned()
-                    },
-                ),
+            let mut attributes = attributes;
+            attributes.extend([
                 KeyValue::new(semconv::URL_PATH, path),
-                KeyValue::new(semconv::HTTP_RESPONSE_STATUS_CODE, i64::from(status_code)),
                 KeyValue::new(semconv::CLIENT_ADDRESS, remote_addr),
                 KeyValue::new("oxphp.request_id", request_id),
-            ];
+            ]);
             if !known_method && method != "_OTHER" {
                 attributes.push(KeyValue::new(
                     semconv::HTTP_REQUEST_METHOD_ORIGINAL,
-                    truncate_attr(&method, CLIENT_VALUE_MAX_BYTES).into_owned(),
+                    truncate_attr(method, CLIENT_VALUE_MAX_BYTES).into_owned(),
                 ));
             }
-            if let Some(route) = route {
-                attributes.push(KeyValue::new(semconv::HTTP_ROUTE, route));
-            }
-            if let Some(origin) = origin {
-                attributes.push(KeyValue::new(semconv::URL_SCHEME, origin.scheme()));
+            if let Some(origin) = &origin {
                 if let Some(host) = origin.host.filter(|host| !host.is_empty()) {
                     // `server.address` is a name or an address, never the
                     // bracketed form `Host` carries an IPv6 address in.
@@ -808,12 +1014,6 @@ impl PluginCompleteHandler for OtelCompleteHandler {
                     ));
                     attributes.push(KeyValue::new(semconv::SERVER_PORT, i64::from(origin.port)));
                 }
-            }
-            if let Some(version) = version {
-                attributes.push(KeyValue::new(
-                    semconv::NETWORK_PROTOCOL_VERSION,
-                    crate::request_origin::protocol_version(version),
-                ));
             }
             if let Some(ua) = user_agent {
                 attributes.push(KeyValue::new(semconv::USER_AGENT_ORIGINAL, ua));
@@ -835,13 +1035,6 @@ impl PluginCompleteHandler for OtelCompleteHandler {
             }
             if let Some(us) = php_exec_us {
                 attributes.push(KeyValue::new("oxphp.php_exec_us", us));
-            }
-            // OTel HTTP semantic conventions: a server span for a failed (5xx)
-            // response carries `error.type`. Backends read it straight off the
-            // span for HTTP error grouping and metrics, independently of the
-            // exception event's own `exception.type`. Use the status code string.
-            if status_code >= 500 {
-                attributes.push(KeyValue::new("error.type", status_code.to_string()));
             }
             // Why admission refused the request, when it did. `error.type`
             // stays the status code: the conventions allow either, and
@@ -1239,6 +1432,7 @@ mod tests {
     fn test_otel_complete_handler_priority() {
         let handler = OtelCompleteHandler {
             spans: Arc::new(OnceLock::new()),
+            metrics: Arc::new(OnceLock::new()),
             message_max: 4096,
             stacktrace_max: 8192,
             known_methods: default_methods(),
@@ -1250,6 +1444,7 @@ mod tests {
     fn test_otel_complete_handler_no_metadata() {
         let handler = OtelCompleteHandler {
             spans: Arc::new(OnceLock::new()),
+            metrics: Arc::new(OnceLock::new()),
             message_max: 4096,
             stacktrace_max: 8192,
             known_methods: default_methods(),
@@ -1278,6 +1473,7 @@ mod tests {
     fn test_otel_complete_handler_no_start_us() {
         let handler = OtelCompleteHandler {
             spans: Arc::new(OnceLock::new()),
+            metrics: Arc::new(OnceLock::new()),
             message_max: 4096,
             stacktrace_max: 8192,
             known_methods: default_methods(),
@@ -1321,6 +1517,7 @@ mod tests {
         let captured = spans::testing::Captured::default();
         let handler = OtelCompleteHandler {
             spans: Arc::new(OnceLock::from(captured.pipeline())),
+            metrics: Arc::new(OnceLock::new()),
             message_max: 4096,
             stacktrace_max: 8192,
             known_methods: default_methods(),
@@ -1390,6 +1587,7 @@ mod tests {
         let captured = spans::testing::Captured::default();
         let handler = OtelCompleteHandler {
             spans: Arc::new(OnceLock::from(captured.pipeline())),
+            metrics: Arc::new(OnceLock::new()),
             message_max: 4096,
             stacktrace_max: 8192,
             known_methods: default_methods(),
@@ -1437,6 +1635,7 @@ mod tests {
         let captured = spans::testing::Captured::default();
         let handler = OtelCompleteHandler {
             spans: Arc::new(OnceLock::from(captured.pipeline())),
+            metrics: Arc::new(OnceLock::new()),
             message_max: 4096,
             stacktrace_max: 8192,
             known_methods,
@@ -1567,6 +1766,182 @@ mod tests {
         assert!(original.starts_with("MMM"), "{original}");
         assert!(original.ends_with("…(truncated)"), "{original}");
         assert_eq!(span.name, "HTTP /x");
+    }
+
+    /// The data points of the request duration metric and the root spans the
+    /// handler gives a `method` request for `/users/42` over HTTPS that ended
+    /// with `status` after its script set `route`, with `metadata` and ten
+    /// milliseconds by the server's own measure.
+    fn measured(
+        method: &str,
+        route: Option<&str>,
+        status: u16,
+        metadata: &[crate::events::MetadataEntry],
+    ) -> (
+        Vec<metrics::testing::Point>,
+        Vec<opentelemetry_sdk::trace::SpanData>,
+    ) {
+        let spans = spans::testing::Captured::default();
+        let points = metrics::testing::Captured::default();
+        let handler = OtelCompleteHandler {
+            spans: Arc::new(OnceLock::from(spans.pipeline())),
+            metrics: Arc::new(OnceLock::from(
+                points.pipeline(settings::HistogramAggregation::ExplicitBuckets),
+            )),
+            message_max: 4096,
+            stacktrace_max: 8192,
+            known_methods: default_methods(),
+        };
+        let uri: http::Uri = "/users/42".parse().unwrap();
+        let host = http::HeaderValue::from_static("example.com");
+        let view = PluginCompleteView::new(
+            "req1",
+            method,
+            "/users/42",
+            status,
+            std::time::Duration::from_millis(10),
+            "127.0.0.1:50000".parse().unwrap(),
+            0,
+            0,
+            metadata,
+            &[],
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .with_route(route)
+        .with_target(crate::plugin::handler::RequestTarget {
+            uri: &uri,
+            version: http::Version::HTTP_11,
+            host: Some(&host),
+            is_tls: true,
+        });
+        handler.handle(&view);
+        handler.metrics.get().unwrap().force_flush().unwrap();
+        let spans = spans.spans.lock().unwrap().clone();
+        (points.points(), spans)
+    }
+
+    fn pairs(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    /// The point of the metric is to count what sampling leaves out.
+    #[test]
+    fn a_request_sampled_out_is_counted_without_a_span() {
+        let (points, spans) = measured("GET", None, 200, &request_metadata("00", None));
+        assert!(spans.is_empty(), "{spans:?}");
+        assert_eq!(points.len(), 1, "{points:?}");
+        assert_eq!(points[0].count, 1);
+    }
+
+    /// HTTP metric conventions: the method, scheme, status code, route and
+    /// protocol version, and none of the span's attributes of a single
+    /// request, such as its path, client or host.
+    #[test]
+    fn a_request_is_counted_under_the_attributes_of_the_conventions() {
+        let (points, spans) = measured(
+            "GET",
+            Some("/users/{id}"),
+            200,
+            &request_metadata("01", None),
+        );
+        assert_eq!(spans.len(), 1);
+        assert_eq!(
+            points[0].attributes,
+            pairs(&[
+                ("http.request.method", "GET"),
+                ("http.response.status_code", "200"),
+                ("http.route", "/users/{id}"),
+                ("network.protocol.version", "1.1"),
+                ("url.scheme", "https"),
+            ])
+        );
+    }
+
+    /// As the span names them: a method the server does not know is `_OTHER`
+    /// without its spelling, which only tracing carries, and a 5xx is an
+    /// `error.type`; without a route there is no `http.route`, never the path.
+    #[test]
+    fn an_unknown_method_and_a_5xx_are_counted_as_the_span_names_them() {
+        let (points, spans) = measured("FOO", None, 503, &request_metadata("01", None));
+        assert_eq!(
+            points[0].attributes,
+            pairs(&[
+                ("error.type", "503"),
+                ("http.request.method", "_OTHER"),
+                ("http.response.status_code", "503"),
+                ("network.protocol.version", "1.1"),
+                ("url.scheme", "https"),
+            ])
+        );
+        let span: std::collections::HashMap<_, _> = spans[0]
+            .attributes
+            .iter()
+            .map(|kv| (kv.key.as_str().to_owned(), kv.value.to_string()))
+            .collect();
+        for (key, value) in &points[0].attributes {
+            assert_eq!(span.get(key), Some(value), "the span's {key}");
+        }
+    }
+
+    /// HTTP metric conventions: reported alongside a server span, the metric
+    /// is the span's duration, here 250 ms where the server measured 10.
+    #[test]
+    fn the_metric_is_the_duration_of_the_root_span() {
+        let start = std::time::SystemTime::now() - std::time::Duration::from_millis(250);
+        let start_us = start
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros()
+            .to_string();
+        let mut metadata = request_metadata("01", None);
+        metadata.retain(|(key, _)| &**key != "otel.start_us");
+        metadata.push(("otel.start_us".into(), start_us.into()));
+
+        let (points, spans) = measured("GET", None, 200, &metadata);
+        let span = &spans[0];
+        let took = span.end_time.duration_since(span.start_time).unwrap();
+        assert!(took >= std::time::Duration::from_millis(250), "{took:?}");
+        assert_eq!(points[0].sum, took.as_secs_f64());
+    }
+
+    /// The metric files a request under the route its span carries, cut.
+    #[test]
+    fn the_metric_carries_the_route_as_the_span_cuts_it() {
+        let route = format!("/{}", "r".repeat(10_000));
+        let (points, spans) = measured("GET", Some(&route), 200, &request_metadata("01", None));
+        let on_span = attribute(&spans[0].attributes, "http.route").unwrap();
+        assert_eq!(on_span.len(), ROUTE_MAX_BYTES, "{on_span}");
+        let on_metric = points[0]
+            .attributes
+            .iter()
+            .find(|(key, _)| key == "http.route")
+            .map(|(_, value)| value.as_str());
+        assert_eq!(on_metric, Some(on_span.as_str()));
+    }
+
+    /// A start after the end, from a wall clock set back during the request,
+    /// leaves the server's own measure.
+    #[test]
+    fn a_clock_set_back_leaves_the_servers_measure() {
+        let ahead = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        let start_us = ahead
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros()
+            .to_string();
+        let mut metadata = request_metadata("00", None);
+        metadata.retain(|(key, _)| &**key != "otel.start_us");
+        metadata.push(("otel.start_us".into(), start_us.into()));
+
+        let (points, _) = measured("GET", None, 200, &metadata);
+        assert_eq!(points[0].sum, 0.010);
     }
 
     /// A client that sends `_OTHER` itself has nothing to keep: the original
@@ -1912,6 +2287,59 @@ mod tests {
             .iter()
             .find(|kv| kv.key.as_str() == key)
             .map(|kv| kv.value.as_str().into_owned())
+    }
+
+    /// A request that sets every attribute a root span can carry carries
+    /// [`ROOT_SPAN_ATTRIBUTES`] of them.
+    #[test]
+    fn the_fullest_root_span_carries_root_span_attributes() {
+        use crate::executor::admission::ShedReason;
+        use crate::plugin::handler::RequestTarget;
+
+        let captured = spans::testing::Captured::default();
+        let handler = OtelCompleteHandler {
+            spans: Arc::new(OnceLock::from(captured.pipeline())),
+            metrics: Arc::new(OnceLock::new()),
+            message_max: 4096,
+            stacktrace_max: 8192,
+            known_methods: default_methods(),
+        };
+        let metadata = request_metadata("01", None);
+        let uri: http::Uri = "/".parse().unwrap();
+        let host = http::HeaderValue::from_static("shop.example");
+        let user_agent = http::HeaderValue::from_static("curl/8");
+        let view = PluginCompleteView::new(
+            "req1",
+            "FOO",
+            "/",
+            529,
+            std::time::Duration::from_millis(1),
+            "127.0.0.1:50000".parse().unwrap(),
+            1,
+            1,
+            &metadata,
+            &[],
+            None,
+            Some(1),
+            Some(1),
+            Some(ShedReason::WaitTimeout),
+            Some(&user_agent),
+        )
+        .with_route(Some("/{page}"))
+        .with_target(RequestTarget {
+            uri: &uri,
+            version: http::Version::HTTP_11,
+            host: Some(&host),
+            is_tls: false,
+        });
+        handler.handle(&view);
+        let span = captured.spans.lock().unwrap().pop().expect("a root span");
+        assert_eq!(
+            span.attributes.len(),
+            ROOT_SPAN_ATTRIBUTES,
+            "{:?}",
+            span.attributes
+        );
     }
 
     /// A refused request says why on its own span — the counter that knows is
