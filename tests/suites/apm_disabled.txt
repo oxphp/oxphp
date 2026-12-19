@@ -4,3 +4,7 @@
 # oxphp_apm_trace() must still run the callback when OTEL_APM_ENABLED is unset —
 # the span is what disappears, not the business logic.
 apm/test_trace_callback_disabled
+
+# The functions check their arguments whether APM is on or off, so a call that
+# is wrong fails where APM is off too, not first in production.
+apm/test_argument_errors

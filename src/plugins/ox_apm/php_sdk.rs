@@ -8,6 +8,9 @@
 //! argument that is not callable, with APM on or off. `oxphp_apm_route` is
 //! not a span function: the route names the OTel plugin's root span, which
 //! does not depend on APM, so it is recorded with APM on or off.
+//!
+//! Every function checks its arguments before it runs, with APM on or off, so
+//! a wrong call fails where APM is off too rather than first in production.
 
 use crate::bridge::call::{CallableOutcome, NativeCall};
 use crate::plugin::types::{PhpType, PhpValue};
@@ -31,6 +34,7 @@ pub fn register_functions(
         .param("callback", PhpType::Callable)
         .optional_param("attributes", PhpType::Array, PhpValue::Null)
         .returns(PhpType::Mixed)
+        .checked_args()
         .handler(move |call: &mut NativeCall| {
             // With APM off the span is what disappears, not the business logic:
             // the callback still runs and still gets its value forwarded, it is
@@ -95,6 +99,7 @@ pub fn register_functions(
         .param("name", PhpType::String)
         .optional_param("attributes", PhpType::Array, PhpValue::Null)
         .returns(PhpType::Int)
+        .checked_args()
         .handler(move |call: &mut NativeCall| {
             if !enabled {
                 call.ret_long(0);
@@ -121,15 +126,13 @@ pub fn register_functions(
     ctx.function("oxphp_apm_end")
         .param("span_id", PhpType::Int)
         .returns(PhpType::Void)
+        .checked_args()
         .handler(move |call: &mut NativeCall| {
             if !enabled {
                 return Ok(());
             }
 
-            let span_id = match call.arg_long(0) {
-                Ok(id) => id as u32,
-                Err(_) => return Ok(()),
-            };
+            let span_id = call.arg_long(0)? as u32;
 
             PROFILING_CONTEXT.with(|stack| {
                 stack.borrow_mut().pop(span_id);
@@ -143,6 +146,7 @@ pub fn register_functions(
         .param("value", PhpType::Mixed)
         .optional_param("span_id", PhpType::Int, PhpValue::Null)
         .returns(PhpType::Void)
+        .checked_args()
         .handler(move |call: &mut NativeCall| {
             if !enabled {
                 return Ok(());
@@ -157,19 +161,7 @@ pub fn register_functions(
             let value: std::sync::Arc<str> = std::sync::Arc::from(read_mixed_as_string(call, 1));
 
             // Determine target span: explicit span_id or current
-            let explicit_id = if call.argc() > 2 {
-                match call.arg_is_null(2) {
-                    Ok(true) => None,
-                    Ok(false) => call
-                        .arg_long(2)
-                        .ok()
-                        .map(|id| id as u32)
-                        .filter(|&id| id != 0),
-                    Err(_) => None,
-                }
-            } else {
-                None
-            };
+            let explicit_id = span_id_arg(call, 2)?;
 
             PROFILING_CONTEXT.with(|stack| {
                 let mut stack = stack.borrow_mut();
@@ -191,6 +183,7 @@ pub fn register_functions(
         .optional_param("attributes", PhpType::Array, PhpValue::Null)
         .optional_param("span_id", PhpType::Int, PhpValue::Null)
         .returns(PhpType::Void)
+        .checked_args()
         .handler(move |call: &mut NativeCall| {
             if !enabled {
                 return Ok(());
@@ -203,19 +196,7 @@ pub fn register_functions(
 
             let attrs = collect_attributes(call, 1);
 
-            let explicit_id = if call.argc() > 2 {
-                match call.arg_is_null(2) {
-                    Ok(true) => None,
-                    Ok(false) => call
-                        .arg_long(2)
-                        .ok()
-                        .map(|id| id as u32)
-                        .filter(|&id| id != 0),
-                    Err(_) => None,
-                }
-            } else {
-                None
-            };
+            let explicit_id = span_id_arg(call, 2)?;
 
             let event = SpanEvent {
                 name,
@@ -243,24 +224,13 @@ pub fn register_functions(
         .param("exception", PhpType::Mixed)
         .optional_param("span_id", PhpType::Int, PhpValue::Null)
         .returns(PhpType::Void)
+        .checked_args()
         .handler(move |call: &mut NativeCall| {
             if !enabled {
                 return Ok(());
             }
 
-            let explicit_id = if call.argc() > 1 {
-                match call.arg_is_null(1) {
-                    Ok(true) => None,
-                    Ok(false) => call
-                        .arg_long(1)
-                        .ok()
-                        .map(|id| id as u32)
-                        .filter(|&id| id != 0),
-                    Err(_) => None,
-                }
-            } else {
-                None
-            };
+            let explicit_id = span_id_arg(call, 1)?;
 
             // Capture the exception data BEFORE touching the span stack. The
             // capture re-enters the VM (getTraceAsString()); doing it with no
@@ -275,24 +245,22 @@ pub fn register_functions(
             // that key exception events on exception.type (e.g. New Relic Errors
             // Inbox) rather than being silently dropped.
             let mut captured: Option<(String, Option<String>, Option<String>)> = None;
-            if call.argc() > 0 {
-                call.capture_exception_arg(0, |cls, msg, trace| {
-                    captured = Some((
-                        cls.to_string(),
-                        msg.map(String::from),
-                        trace.map(String::from),
-                    ));
-                });
-                if captured.is_none() {
-                    if let Ok(crate::bridge::types::ValType::String) = call.arg_type(0) {
-                        if let Ok(bytes) = call.arg_bytes(0) {
-                            if !bytes.is_empty() {
-                                captured = Some((
-                                    "Error".to_string(),
-                                    Some(String::from_utf8_lossy(bytes).into_owned()),
-                                    None,
-                                ));
-                            }
+            call.capture_exception_arg(0, |cls, msg, trace| {
+                captured = Some((
+                    cls.to_string(),
+                    msg.map(String::from),
+                    trace.map(String::from),
+                ));
+            });
+            if captured.is_none() {
+                if let Ok(crate::bridge::types::ValType::String) = call.arg_type(0) {
+                    if let Ok(bytes) = call.arg_bytes(0) {
+                        if !bytes.is_empty() {
+                            captured = Some((
+                                "Error".to_string(),
+                                Some(String::from_utf8_lossy(bytes).into_owned()),
+                                None,
+                            ));
                         }
                     }
                 }
@@ -332,15 +300,13 @@ pub fn register_functions(
         .optional_param("description", PhpType::String, PhpValue::Null)
         .optional_param("span_id", PhpType::Int, PhpValue::Null)
         .returns(PhpType::Void)
+        .checked_args()
         .handler(move |call: &mut NativeCall| {
             if !enabled {
                 return Ok(());
             }
 
-            let code = match call.arg_long(0) {
-                Ok(c) => c as u8,
-                Err(_) => return Ok(()),
-            };
+            let code = call.arg_long(0)? as u8;
 
             let description = if call.argc() > 1 {
                 match call.arg_is_null(1) {
@@ -352,19 +318,7 @@ pub fn register_functions(
                 None
             };
 
-            let explicit_id = if call.argc() > 2 {
-                match call.arg_is_null(2) {
-                    Ok(true) => None,
-                    Ok(false) => call
-                        .arg_long(2)
-                        .ok()
-                        .map(|id| id as u32)
-                        .filter(|&id| id != 0),
-                    Err(_) => None,
-                }
-            } else {
-                None
-            };
+            let explicit_id = span_id_arg(call, 2)?;
 
             PROFILING_CONTEXT.with(|stack| {
                 let mut stack = stack.borrow_mut();
@@ -384,6 +338,7 @@ pub fn register_functions(
     // 8. oxphp_apm_trace_id() — no params
     ctx.function("oxphp_apm_trace_id")
         .returns(PhpType::String)
+        .checked_args()
         .handler(move |call: &mut NativeCall| {
             if !enabled {
                 call.ret_str("");
@@ -405,6 +360,7 @@ pub fn register_functions(
     // 9. oxphp_apm_span_id() — no params
     ctx.function("oxphp_apm_span_id")
         .returns(PhpType::String)
+        .checked_args()
         .handler(move |call: &mut NativeCall| {
             if !enabled {
                 call.ret_str("");
@@ -422,6 +378,7 @@ pub fn register_functions(
     // 10. oxphp_apm_header() — no params
     ctx.function("oxphp_apm_header")
         .returns(PhpType::String)
+        .checked_args()
         .handler(move |call: &mut NativeCall| {
             if !enabled {
                 call.ret_str("");
@@ -456,14 +413,9 @@ pub fn register_functions(
     ctx.function("oxphp_apm_route")
         .param("route", PhpType::String)
         .returns(PhpType::Void)
+        .checked_args()
         .handler(|call: &mut NativeCall| {
-            if call.argc() != 1 {
-                call.throw_arg_count_error(1, 1);
-            } else if call.arg_type(0)? != crate::bridge::types::ValType::String {
-                call.throw_arg_not_string(0)?;
-            } else {
-                set_route(call.arg_bytes(0)?);
-            }
+            set_route(call.arg_bytes(0)?);
             Ok(())
         })?;
 
@@ -545,6 +497,16 @@ fn capture_pending_exception() -> (String, String) {
 
 /// Collect the optional attribute array at argument `idx` into span attributes.
 ///
+/// The optional span ID at `idx`: `None` when it is absent, `null` or `0`.
+/// Its type is checked before the handler runs; one that reached here anyway
+/// would throw rather than send the call to the current span.
+fn span_id_arg(call: &NativeCall, idx: u32) -> Result<Option<u32>, crate::plugin::php::PhpError> {
+    if call.argc() <= idx || call.arg_is_null(idx)? {
+        return Ok(None);
+    }
+    Ok(Some(call.arg_long(idx)? as u32).filter(|&id| id != 0))
+}
+
 /// Shared by `oxphp_apm_trace`, `oxphp_apm_start` and `oxphp_apm_event`, which
 /// all take the same optional array in the same shape.
 fn collect_attributes(

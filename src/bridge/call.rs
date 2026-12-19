@@ -1,5 +1,5 @@
 use super::ffi;
-use super::types::ValType;
+use super::types::{ArgType, ValType};
 use crate::plugin::PhpError;
 use std::marker::PhantomData;
 use std::os::raw::{c_char, c_void};
@@ -151,13 +151,13 @@ impl<'a> NativeCall<'a> {
     }
 
     /// Throw the `TypeError` PHP's parameter parsing throws for this call's
-    /// argument `idx`, which has to be a string. Return `Ok` from the handler
-    /// after it: an `Err` would replace the exception.
-    pub fn throw_arg_not_string(&self, idx: u32) -> Result<(), PhpError> {
+    /// argument `idx`, which has to be of type `expected`. Return `Ok` from the
+    /// handler after it: an `Err` would replace the exception.
+    pub fn throw_arg_type_error(&self, idx: u32, expected: ArgType) -> Result<(), PhpError> {
         self.check_idx(idx)?;
         // SAFETY: `idx` is below `argc`, so it names one of the call's
         // argument zvals, and the handler runs inside that call.
-        unsafe { ffi::oxphp_throw_arg_not_string(self.args, idx) };
+        unsafe { ffi::oxphp_throw_arg_type_error(self.args, idx, expected as u32) };
         Ok(())
     }
 

@@ -637,8 +637,9 @@ void oxphp_throw_arg_count_error(uint32_t min_args, uint32_t max_args);
 
 /** Throw the TypeError PHP's parameter parsing throws for argument idx
  *  (0-based, at most the count passed less one) of the function being
- *  called, which takes a string there. */
-void oxphp_throw_arg_not_string(void *args, uint32_t idx);
+ *  called, which takes the type `expected` names there: 0 string, 1 ?string,
+ *  2 int, 3 ?int, 4 array, 5 ?array. Any other code throws nothing. */
+void oxphp_throw_arg_type_error(void *args, uint32_t idx, uint32_t expected);
 
 /** Get the current pending exception details. Strings are temporary. */
 void oxphp_exception_get(const char **class_out, const char **message_out, int64_t *code_out);

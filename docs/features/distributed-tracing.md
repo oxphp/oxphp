@@ -353,7 +353,7 @@ A call ended by `exit()` or `die()`, or by the destruction of a `Fiber` suspende
 
 ## APM: PHP Tracing SDK
 
-The APM plugin registers 11 `oxphp_apm_*()` functions for manual span management. They are all registered whether or not APM is enabled, so your code works without modification in any environment. With APM disabled the span functions become no-ops returning sentinel values (`0` for IDs, `""` for strings); the one exception is `oxphp_apm_trace()`, which still runs the callback it was given and still returns its value — a tracing helper that swallowed business logic when tracing happens to be off would be worse than no helper at all. `oxphp_apm_route()` is not a span function: it names the request's own span, which the OTel plugin exports with APM on or off, so it records the route either way.
+The APM plugin registers 11 `oxphp_apm_*()` functions for manual span management. They are all registered whether or not APM is enabled, so your code works without modification in any environment. With APM disabled the span functions become no-ops returning sentinel values (`0` for IDs, `""` for strings); the one exception is `oxphp_apm_trace()`, which still runs the callback it was given and still returns its value — a tracing helper that swallowed business logic when tracing happens to be off would be worse than no helper at all. `oxphp_apm_route()` is not a span function: it names the request's own span, which the OTel plugin exports with APM on or off, so it records the route either way. A call with a wrong argument throws either way: see [Argument errors](#argument-errors).
 
 ### Creating Spans
 
@@ -437,6 +437,10 @@ oxphp_apm_route('/users/{id}');
 ```
 
 See [Span Name](#span-name) for when the route is used.
+
+### Argument errors
+
+Each `oxphp_apm_*()` function checks its arguments as PHP's own functions do, with APM on or off: a wrong number of them raises an `ArgumentCountError`, and an argument of another type than its parameter's a `TypeError`. Nothing is converted, with or without `declare(strict_types=1)`: `oxphp_apm_start(null)`, `oxphp_apm_end('3')` and `oxphp_apm_end(3.0)` are refused. A `mixed` parameter, the value of `oxphp_apm_attribute()` and the exception of `oxphp_apm_error()`, takes any value. Two calls that are easy to miss throw too: an `oxphp_apm_*()` function passed as a callback to one that adds arguments, as `array_walk()` adds each key, and an array key passed as a name or key, which PHP stores as an `int` when it is a decimal integer such as `'404'`. A refused call does nothing: `oxphp_apm_trace()` does not run its callback, and a span is neither opened nor changed.
 
 ### Function Reference
 
