@@ -889,6 +889,7 @@ typedef struct _oxphp_request_fiber {
      * else index + 1). See oxphp_error_handler_lend(). */
     oxphp_error_handler_calls error_handler_calls;
     uint8_t error_handler_lent;
+    int error_handler_deaf_at;  /* see it in ext/oxphp_fiber.c; from PHP 8.5 */
 
     /* Linked list pointers for the scheduler's fiber list */
     struct _oxphp_request_fiber *next;

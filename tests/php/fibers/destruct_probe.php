@@ -18,6 +18,12 @@ if (!class_exists('OxphpDestructProbe', false)) {
         /** Held by the worker rather than by any request. */
         public static ?self $kept = null;
 
+        /** @var array{resource, string}|null an open connection, and the path to ask for on it */
+        private static ?array $next = null;
+
+        /** @var array{resource, resource}|null where the request sent that way says that it is over */
+        private static ?array $over = null;
+
         /** Set to the object itself, which only the cycle collector then frees. */
         public ?self $cycle = null;
 
@@ -34,6 +40,52 @@ if (!class_exists('OxphpDestructProbe', false)) {
         public static function mark(string $name): void
         {
             file_put_contents(self::MARK . $name, '1');
+        }
+
+        /**
+         * Prepares a request for $path that another request sends, at the moment
+         * the test is about, with sendNext(). The test then waits in waitNext()
+         * without being resumed until that one has called nextIsOver() as its last
+         * act: not on the connection, which one fiber uses at a time.
+         *
+         * @return resource what waitNext() takes
+         */
+        public static function prepareNext(string $path)
+        {
+            $sock = stream_socket_client('tcp://127.0.0.1:80', $errno, $errstr, 5.0);
+            stream_set_timeout($sock, 10);
+            self::$over = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+            stream_set_timeout(self::$over[0], 10);
+            self::$next = [$sock, $path];
+
+            return $sock;
+        }
+
+        public static function sendNext(): void
+        {
+            if (self::$next !== null) {
+                [$sock, $path] = self::$next;
+                self::$next = null;
+                fwrite($sock, "GET $path HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            }
+        }
+
+        public static function nextIsOver(): void
+        {
+            fwrite(self::$over[1], '1');
+        }
+
+        /**
+         * @param resource $sock
+         *
+         * @return string what the request answered, or nothing if it never ran
+         */
+        public static function waitNext($sock): string
+        {
+            $said = fread(self::$over[0], 1) === '1' ? (string) stream_get_contents($sock) : '';
+            self::$next = self::$over = null;
+
+            return $said;
         }
 
         /** @param list<string> $names */

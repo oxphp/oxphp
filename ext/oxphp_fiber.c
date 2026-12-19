@@ -1127,9 +1127,35 @@ static void oxphp_output_put_back(const php_output_handler *running_at_mark) {
  *       Zend/zend_builtin_functions.c */
 static __thread int oxphp_error_handler_mask = 0;
 
+/* How many handlers the stack of them held where the engine's "none" was taken off
+ * while it still shows errors: it goes back on once the stack is down to that many.
+ * 0 for none, since the first handler ever set is already one on it. */
+static __thread int oxphp_error_handler_deaf_at = 0;
+
+/* Over a bailout out of showing them, or where one may have been. */
 static void oxphp_error_handler_mask_put_back(void) {
+    oxphp_error_handler_deaf_at = 0;
     if (EG(user_error_handler_error_reporting) == 0) {
         EG(user_error_handler_error_reporting) = oxphp_error_handler_mask;
+    }
+}
+
+/* The "none" in force, if any, off the thread for now: ahead of a handler that an
+ * output handler sets, which would have the engine keep it for a restore past a
+ * bailout to bring back, and for what the worker runs while a request parks in an
+ * output handler. */
+static void oxphp_error_handler_deaf_lift(void) {
+    if (UNEXPECTED(EG(user_error_handler_error_reporting) == 0 && oxphp_error_handler_mask != 0)) {
+        oxphp_error_handler_deaf_at = zend_stack_count(&EG(user_error_handlers));
+        EG(user_error_handler_error_reporting) = oxphp_error_handler_mask;
+    }
+}
+
+static void oxphp_error_handler_deaf_again(void) {
+    if (UNEXPECTED(oxphp_error_handler_deaf_at != 0
+            && zend_stack_count(&EG(user_error_handlers)) <= oxphp_error_handler_deaf_at)) {
+        EG(user_error_handler_error_reporting) = 0;
+        oxphp_error_handler_deaf_at = 0;
     }
 }
 #endif
@@ -1337,32 +1363,82 @@ static void oxphp_pcntl_dispatch_abandoned(void) {
     pthread_sigmask(SIG_SETMASK, &oxphp_thread_signals, NULL);
 }
 
+/* A declare(ticks) function. Private to ext/standard, whose list of them tells
+ * whether they are laid out as here.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 ext/standard/basic_functions.c */
+typedef struct {
+#if PHP_VERSION_ID < 80500
+    zend_fcall_info fci;
+    zend_fcall_info_cache fci_cache;
+#else
+    zend_fcall_info_cache fci_cache;
+    zval *params;
+    uint32_t param_count;
+#endif
+    bool calling;
+} oxphp_tick_function;
+
+static zend_llist *oxphp_tick_functions_here(void) {
+    zend_llist *functions = BG(user_tick_functions);
+    return functions != NULL && functions->size == sizeof(oxphp_tick_function) ? functions : NULL;
+}
+
+/* The declare(ticks) functions the thread's first scheduler was made inside a call
+ * of, which goes on for as long as the loop does. PHP refuses to unregister one
+ * that is running, so the entries stay where they are. */
+static __thread struct {
+    const oxphp_tick_function **items;
+    uint32_t count;
+} oxphp_tick_functions_outside;
+
+static void oxphp_tick_functions_outside_forget(void) {
+    free(oxphp_tick_functions_outside.items);
+    oxphp_tick_functions_outside.items = NULL;
+    oxphp_tick_functions_outside.count = 0;
+}
+
+static void oxphp_tick_functions_outside_note(void) {
+    oxphp_tick_functions_outside_forget();
+    zend_llist *functions = oxphp_tick_functions_here();
+    if (functions == NULL) {
+        return;
+    }
+    oxphp_tick_functions_outside.items =
+        pemalloc(zend_llist_count(functions) * sizeof(*oxphp_tick_functions_outside.items), 1);
+    for (zend_llist_element *el = functions->head; el != NULL; el = el->next) {
+        const oxphp_tick_function *function = (const oxphp_tick_function *) el->data;
+        if (function->calling) {
+            oxphp_tick_functions_outside.items[oxphp_tick_functions_outside.count++] = function;
+        }
+    }
+}
+
+static bool oxphp_tick_function_is_outside(const oxphp_tick_function *function) {
+    for (uint32_t i = 0; i < oxphp_tick_functions_outside.count; i++) {
+        if (oxphp_tick_functions_outside.items[i] == function) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* Take the mark of a running call off the declare(ticks) functions. PHP takes it
  * off only as the call returns; left up, the function is never called again, nor
- * can it be unregistered. Off all of them: no request parks inside one, and no
- * recovery is made from inside one that goes on. The entries are private to
- * ext/standard, and their list tells whether they are laid out as here.
+ * can it be unregistered. Off all of them but those the loop itself is inside: no
+ * request parks inside one, and no other recovery is made from inside one that
+ * goes on.
  * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 ext/standard/basic_functions.c
  *       user_tick_function_call(), user_tick_function_compare() */
 static void oxphp_tick_functions_abandoned(void) {
-    typedef struct {
-#if PHP_VERSION_ID < 80500
-        zend_fcall_info fci;
-        zend_fcall_info_cache fci_cache;
-#else
-        zend_fcall_info_cache fci_cache;
-        zval *params;
-        uint32_t param_count;
-#endif
-        bool calling;
-    } tick_function_entry;
-
-    zend_llist *functions = BG(user_tick_functions);
-    if (functions == NULL || functions->size != sizeof(tick_function_entry)) {
+    zend_llist *functions = oxphp_tick_functions_here();
+    if (functions == NULL) {
         return;
     }
     for (zend_llist_element *el = functions->head; el != NULL; el = el->next) {
-        ((tick_function_entry *) el->data)->calling = false;
+        oxphp_tick_function *function = (oxphp_tick_function *) el->data;
+        if (!oxphp_tick_function_is_outside(function)) {
+            function->calling = false;
+        }
     }
 }
 
@@ -3579,6 +3655,7 @@ void oxphp_scheduler_init(oxphp_fiber_scheduler *sched) {
          * with its heap. */
         memset(&oxphp_error_handler_calls_of_nobody, 0, sizeof(oxphp_error_handler_calls_of_nobody));
         oxphp_vm_stack_save(&oxphp_scheduler_mark);
+        oxphp_tick_functions_outside_note();
     }
     pthread_sigmask(SIG_SETMASK, NULL, &oxphp_thread_signals);
     oxphp_fiber_error_handler_changed();
@@ -3587,7 +3664,9 @@ void oxphp_scheduler_init(oxphp_fiber_scheduler *sched) {
 void oxphp_scheduler_release_thread(oxphp_fiber_scheduler *sched) {
     if (sched->on_thread) {
         sched->on_thread = false;
-        oxphp_schedulers_on_thread--;
+        if (--oxphp_schedulers_on_thread == 0) {
+            oxphp_tick_functions_outside_forget();
+        }
     }
 }
 
@@ -5188,9 +5267,13 @@ void oxphp_fiber_error_handler_changing(void) {
         return;
     }
 #if PHP_VERSION_ID >= 80500
-    /* Ahead of the push, which would otherwise keep the engine's "none" for the
-     * restore to bring back. */
-    oxphp_error_handler_mask_put_back();
+    /* After a fatal that PHP caught itself, "none" is what it left rather than what
+     * the engine has in force. */
+    if (UNEXPECTED(CG(unclean_shutdown))) {
+        oxphp_error_handler_mask_put_back();
+    } else {
+        oxphp_error_handler_deaf_lift();
+    }
 #endif
     oxphp_error_handler_calls *calls = oxphp_error_handler_calls_here();
     if (UNEXPECTED(CG(unclean_shutdown))
@@ -5207,6 +5290,7 @@ void oxphp_fiber_error_handler_changing(void) {
 void oxphp_fiber_error_handler_changed(void) {
 #if PHP_VERSION_ID >= 80500
     oxphp_error_handler_mask = EG(user_error_handler_error_reporting);
+    oxphp_error_handler_deaf_again();
 #endif
 }
 
@@ -5236,6 +5320,14 @@ static void oxphp_error_handler_call_observer(int type, zend_string *file, uint3
     (void) file;
     (void) line;
     (void) message;
+#if PHP_VERSION_ID >= 80500
+    /* The engine reports an error of the fatal class once it has shown those it
+     * kept and put the level back itself. An E_USER_ERROR need not end in a
+     * bailout, which would say the same. */
+    if (type & E_FATAL_ERRORS) {
+        oxphp_error_handler_deaf_at = 0;
+    }
+#endif
     if (oxphp_schedulers_on_thread == 0 || !oxphp_error_handler_will_be_called(type)) {
         return;
     }
@@ -5308,6 +5400,10 @@ static void oxphp_error_handler_lend(oxphp_request_fiber *fiber) {
  * the engine puts its copy back, as for a set_error_handler(null) the handler
  * itself makes. */
 static void oxphp_error_handler_take_back(oxphp_request_fiber *fiber) {
+#if PHP_VERSION_ID >= 80500
+    oxphp_error_handler_deaf_at = fiber->error_handler_deaf_at;
+    oxphp_error_handler_deaf_again();
+#endif
     if (fiber->error_handler_lent == 0) {
         return;
     }
@@ -5353,8 +5449,14 @@ static void oxphp_error_handler_calls_of_nobody_note(void) {
 }
 
 /* Where a fatal that PHP caught itself ended the call, nothing else will put the
- * handler back for the worker. */
+ * handler back for the worker. A call that may still be running puts it back itself,
+ * and runs without it until then. */
 static void oxphp_error_handler_park(oxphp_request_fiber *fiber) {
+#if PHP_VERSION_ID >= 80500
+    oxphp_error_handler_deaf_lift();
+    fiber->error_handler_deaf_at = oxphp_error_handler_deaf_at;
+    oxphp_error_handler_deaf_at = 0;
+#endif
     if (EXPECTED(fiber->error_handler_calls.count == 0)) {
         fiber->error_handler_lent = 0;
         return;
@@ -5363,9 +5465,10 @@ static void oxphp_error_handler_park(oxphp_request_fiber *fiber) {
         oxphp_error_handler_calls_mark_returned(fiber);
     }
     oxphp_error_handler_lend(fiber);
-    if (UNEXPECTED(fiber->php_state.unclean_shutdown)) {
-        oxphp_error_handler_calls_cut_short(&fiber->error_handler_calls, &fiber->zf->context,
-                                            fiber->zf->execute_data, fiber->zf->stack_bottom, false);
+    if (UNEXPECTED(fiber->php_state.unclean_shutdown)
+            && oxphp_error_handler_calls_cut_short(&fiber->error_handler_calls, &fiber->zf->context,
+                                                   fiber->zf->execute_data, fiber->zf->stack_bottom,
+                                                   false)) {
         oxphp_error_handler_put_back_of(&fiber->error_handler_calls);
     }
 }
@@ -10129,6 +10232,9 @@ static void oxphp_scheduler_drop_exception(void) {
             sapi_module.log_message(msg, LOG_NOTICE);
         }
     }
+    /* Ahead of the output of the request about to resume, whose own handler would
+     * be taken for the one a fatal left running. */
+    oxphp_recover_from_reported_oom();
 }
 
 /* How often a release is gone back to, after a fatal in a destructor it ran or for
