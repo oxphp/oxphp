@@ -21,7 +21,7 @@ The APM plugin adds three layers of tracing on top of the OTel foundation:
 4. **Propagation to PHP** — trace IDs are injected into `$_SERVER['OXPHP_TRACE_ID']`, `$_SERVER['OXPHP_SPAN_ID']`, and `$_SERVER['OXPHP_PARENT_SPAN_ID']`, and the `traceparent` to send downstream into `$_SERVER['OXPHP_TRACEPARENT']`
 5. **Access log** — structured JSON logs include `trace_id` and `span_id` fields for log correlation
 6. **Response headers** — the updated `traceparent` header (with OxPHP's span ID) is added to the response, so downstream services can continue the trace
-7. **OTel export** (optional) — when the OTel plugin is enabled, each sampled request becomes a span exported via OTLP with HTTP semantic convention attributes. A request the sampler did not sample exports nothing: neither its own span nor the APM spans recorded inside it
+7. **OTel export** (optional) — when the OTel plugin is enabled, each sampled request becomes a span exported via OTLP with HTTP semantic convention attributes. A request the sampler did not sample exports no span: neither its own nor the APM spans recorded inside it. With `OTEL_METRICS_EXPORTER=otlp` it is still counted in the [request duration metric](#request-duration-metric)
 
 If no `traceparent` header is present, OxPHP generates a new trace ID and span ID, starting a fresh trace.
 
@@ -41,7 +41,7 @@ The OTel plugin is a compile-time feature (`plugin-otel`). When enabled, it auto
 |----------|---------|-------------|
 | `OTEL_ENABLED` | `false` | Enable the OpenTelemetry plugin. Boolean — see [Boolean values](../operations/configuration.md#boolean-values) |
 | `OTEL_EXPORTER_OTLP_PROTOCOL` | `grpc` | Export protocol: `grpc` or `http/protobuf`, in any letter case. `http/json` is not supported: it is logged at warn level and exported as `http/protobuf`, to the same endpoint |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://localhost:4317` (gRPC) or `http://localhost:4318` (HTTP) | OTLP collector endpoint. With `http/protobuf` this is the collector's base URL, and spans are sent to `/v1/traces` under it, as the OTLP specification prescribes: `http://collector:4318` sends to `http://collector:4318/v1/traces`, and `https://collector/otlp?token=t` to `https://collector/otlp/v1/traces?token=t`. An `https://` URL is exported over TLS on both transports, verified against the system trust store (the runtime image must ship a CA bundle such as `ca-certificates` — the official image installs it; an `http://` endpoint needs none); custom CA bundles and mTLS are not yet supported. `/config` shows the URL spans are sent to. It and OxPHP's log lines show the URL's user name and password, query and fragment as `***`; the OpenTelemetry library's own debug-level lines name the URL as set |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://localhost:4317` (gRPC) or `http://localhost:4318` (HTTP) | OTLP collector endpoint. With `http/protobuf` this is the collector's base URL, and spans are sent to `/v1/traces` under it, and the [request duration metric](#request-duration-metric) to `/v1/metrics`, as the OTLP specification prescribes: `http://collector:4318` sends to `http://collector:4318/v1/traces`, and `https://collector/otlp?token=t` to `https://collector/otlp/v1/traces?token=t`. An `https://` URL is exported over TLS on both transports, verified against the system trust store (the runtime image must ship a CA bundle such as `ca-certificates` — the official image installs it; an `http://` endpoint needs none); custom CA bundles and mTLS are not yet supported. `/config` shows the URL spans are sent to, and as `metrics_endpoint` the one the metric is. It and OxPHP's log lines show the URL's user name and password, query and fragment as `***`; the OpenTelemetry library's own debug-level lines name the URL as set |
 | `OTEL_EXPORTER_OTLP_TIMEOUT` | `10000` | Export timeout in milliseconds. Over gRPC it also bounds connecting to the collector, TLS handshake included, so keep it above the time that takes; an attempt that has to connect first can take up to twice the timeout. Over gRPC an export the collector does not answer within it has the next one go out on a new connection, and on Linux it also sets how soon a connection that stopped taking data is closed — see [Span export errors in the log](#span-export-errors-in-the-log). `0` means no limit, which stands for 2147483647 ms (about 24.8 days), and over gRPC on Linux leaves closing a dead connection to the system's TCP settings: a collector that takes the request and never answers then holds up every export after it, and spans that arrive meanwhile wait in the batch queue and are dropped when it is full. A value that is not a whole number from 0 to 2147483647, such as `10s` or `-1`, is logged at warn level and ignored |
 | `OTEL_EXPORTER_OTLP_HEADERS` | *(unset)* | Headers sent with every export, such as an API key: `key=value,key2=value2`. Values are percent-decoded: `%20` is a space, `%2C` a comma |
 | `OTEL_EXPORTER_OTLP_INSECURE` | `false` | Over gRPC, for an endpoint without a scheme, such as `collector:4317`: `true`, in any letter case, reaches it without TLS, as `http://collector:4317`; otherwise it is reached over TLS, as `https://collector:4317`. An endpoint that names its scheme is not affected. A value other than `true` or `false` is logged at warn level and read as `false` |
@@ -61,6 +61,11 @@ The OTel plugin is a compile-time feature (`plugin-otel`). When enabled, it auto
 | `OTEL_TRACES_SAMPLER` | `parentbased_traceidratio` | Sampling strategy: `always_on`, `always_off`, `traceidratio`, `parentbased_always_on`, `parentbased_always_off`, `parentbased_traceidratio` |
 | `OTEL_TRACES_SAMPLER_ARG` | `1.0` | Sampling ratio (0.0–1.0) for ratio-based samplers |
 | `OTEL_INSTRUMENTATION_HTTP_KNOWN_METHODS` | *(unset)* | The HTTP methods a request's span names as they are, comma-separated and case-sensitive: `GET,POST,PROPFIND`. The list replaces the default — the methods of RFC 9110, `PATCH` and `QUERY` — whole; any other method is `_OTHER` (see [Span Name](#span-name)). Each name is trimmed; an empty or spaces-only value is the same as unset. `/config` shows the list in force as `http_known_methods` |
+| `OTEL_METRICS_EXPORTER` | *(unset)* | `otlp` exports the [request duration metric](#request-duration-metric). Read in any letter case, alone or in a comma-separated list; unset, `none`, or a list without `otlp` exports no metric, and a name other than `otlp` or `none` is logged at warn level and ignored. The OpenTelemetry specification makes `otlp` the default: OxPHP departs from it and exports the metric only when asked to, because the collector or backend it is sent to has to accept metrics, which a tracing-only setup may not |
+| `OTEL_METRIC_EXPORT_INTERVAL` | `60000` | Milliseconds from the start of one metric export to the start of the next. Spaces around the value are ignored; a value that is not a whole number from 1 to 2147483647 is logged at warn level and ignored. `OTEL_METRIC_EXPORT_TIMEOUT` is not read: a metric export is bounded by the export timeout, as a span export is |
+| `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE` | `cumulative` | `cumulative`: each export of the metric carries the requests counted since the server started; `delta`: those counted since the export before. `lowmemory` is the same as `delta` for this metric. In any letter case, spaces around it ignored; another value is logged at warn level and ignored |
+| `OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION` | `explicit_bucket_histogram` | The metric's buckets. `explicit_bucket_histogram`: the bounds the HTTP semantic conventions advise, from 5 ms to 10 s. `base2_exponential_bucket_histogram`: base-2 exponential buckets, at most 160, that follow the values recorded. In any letter case, spaces around it ignored; another value is logged at warn level and ignored |
+| `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL`, `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`, `OTEL_EXPORTER_OTLP_METRICS_TIMEOUT`, `OTEL_EXPORTER_OTLP_METRICS_HEADERS`, `OTEL_EXPORTER_OTLP_METRICS_INSECURE`, `OTEL_EXPORTER_OTLP_METRICS_COMPRESSION` | *(unset)* | The export settings, for the metric only, each read before its general variable as the `TRACES` ones are for spans; the `TRACES` ones do not apply to the metric. `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` is the full URL the metric is sent to, with no path added: `https://collector/otlp/v1/metrics` |
 
 > **Note:** Invalid or out-of-range `OTEL_TRACES_SAMPLER_ARG` values are clamped to `[0.0, 1.0]` and logged at warn level. Unknown `OTEL_TRACES_SAMPLER` values fall back to `parentbased_traceidratio` and are logged.
 
@@ -78,7 +83,7 @@ The APM plugin is a compile-time feature (`plugin-apm`) that depends on the OTel
 | `OTEL_APM_SLOW_QUERY_MS` | `100` | Slow query threshold in milliseconds. Queries above this get `oxphp.db.slow=true` on their spans |
 | `OTEL_APM_DB_CAPTURE_PARAMS_ENABLED` | `false` | Record bind parameters in the `db.params` span attribute. **Values are recorded raw — unlike `db.statement`, they are not obfuscated, so this can place PII (emails, tokens, etc.) in your traces. Enable only where that is acceptable.** Boolean — see [Boolean values](../operations/configuration.md#boolean-values) |
 | `OTEL_APM_STACKTRACE_MAX_BYTES` | `8192` | Maximum size in bytes of the `exception.stacktrace` attribute. Over the cap the stacktrace is truncated from the tail (the root frame is kept) with a `…(truncated)` marker. `0` disables truncation |
-| `OTEL_APM_MESSAGE_MAX_BYTES` | `4096` | Maximum size in bytes of the `exception.message` attribute (default matches New Relic's per-attribute value limit). Over the cap the message is truncated from the tail with a `…(truncated)` marker. `0` disables truncation |
+| `OTEL_APM_MESSAGE_MAX_BYTES` | `4096` | Maximum size in bytes of the `exception.message` attribute. Over the cap the message is truncated from the tail with a `…(truncated)` marker. `0` disables truncation |
 
 ## Trace Context in PHP
 
@@ -165,7 +170,7 @@ When the OTel plugin is enabled, each HTTP request becomes a span exported to yo
 
 A request's span is named `{method} {route}` once the application has set its route with [`oxphp_apm_route()`](../php/functions.md#oxphp_apm_route), such as `GET /users/{id}`, and `{method} {path}` without one, such as `GET /users/42`. The route has to be set before the response leaves; one set after `oxphp_finish_request()`, or once a stream has started, is not used.
 
-Naming a span by its path departs from the HTTP semantic conventions, which name a span without a route by its method alone, such as `GET`. The path keeps a list of traces readable, but a backend that groups spans by name gets one group per distinct path. New Relic's transactions do not come from the span name: it names a transaction `WebTransaction/server/{method} {route}` from the `http.request.method` and `http.route` attributes, and its documentation shows `unknown` where the route is missing. Set the route to give each of the application's routes a transaction of its own.
+Naming a span by its path departs from the HTTP semantic conventions, which name a span without a route by its method alone, such as `GET`. The path keeps a list of traces readable, but a backend that groups spans by name gets one group per distinct path. New Relic's transactions do not come from the span name: it names a transaction `WebTransaction/server/{method} {route}` from the `http.request.method` and `http.route` attributes of the [request duration metric](#request-duration-metric), and its documentation shows `unknown` where the route is missing. Set the route to give each of the application's routes a transaction of its own — see [New Relic](new-relic.md).
 
 `{method}` is the request method when the span knows it: by default the methods of RFC 9110 (`GET`, `HEAD`, `POST`, `PUT`, `DELETE`, `CONNECT`, `OPTIONS`, `TRACE`), `PATCH` and `QUERY`, compared case-sensitively, or those `OTEL_INSTRUMENTATION_HTTP_KNOWN_METHODS` lists. For any other method it is `HTTP`, `http.request.method` is `_OTHER` and `http.request.method_original` keeps what the client sent, as the HTTP semantic conventions require: a client can send any token as a method, and each one would otherwise become a span name of its own. A request whose method was `get` is named `HTTP …`. To keep a method such as WebDAV's `PROPFIND` in the name, list it in the variable together with every default method you still want: the list replaces the default.
 
@@ -206,6 +211,31 @@ Every span carries the same resource, built once at startup. Each layer below go
 2. `service.name` `oxphp`; `service.instance.id`, a random UUID v4 drawn when the process starts, which `/config` shows; `process.runtime.name` `php` and `process.runtime.version`, the `PHP_VERSION` of the PHP the server runs.
 3. `OTEL_RESOURCE_ATTRIBUTES`, which can set any of the values above, such as `service.instance.id=pod-1` for an ID that outlives a restart.
 4. `OTEL_SERVICE_NAME` and `OTEL_SERVICE_VERSION`, when set and not empty.
+
+The [request duration metric](#request-duration-metric) carries the same resource, `service.instance.id` included.
+
+### Request Duration Metric
+
+With `OTEL_METRICS_EXPORTER=otlp`, OxPHP also exports `http.server.request.duration`, the request duration histogram of the HTTP semantic conventions: in seconds, under the instrumentation scope `oxphp`. It is sent as the general `OTEL_EXPORTER_OTLP_*` variables say, or the `OTEL_EXPORTER_OTLP_METRICS_*` ones where set; the `OTEL_EXPORTER_OTLP_TRACES_*` variables do not apply to it. Spans routed only by those, such as an endpoint or an API key in `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` or `OTEL_EXPORTER_OTLP_TRACES_HEADERS`, need the same set for the metric: the headers in the general or the `METRICS` variable; over gRPC the same endpoint, in either; over `http/protobuf` the collector's base URL in `OTEL_EXPORTER_OTLP_ENDPOINT`, or the metric's own full URL, ending in `/v1/metrics`, in `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`.
+
+Every request the server handles is counted, whether the sampler kept its trace or not, so the metric gives the rate, latency and error rate of all the traffic at any `OTEL_TRACES_SAMPLER_ARG`. A request gets neither a count nor a span when the HTTP library answers it before it reaches the server — a malformed request line or header, a URI or headers too large — and may get neither when its client closes the connection before the response is ready. A request's value is its root span's duration, as the conventions ask: from when the request arrived to when OxPHP handed its response to the connection. The time spent sending the body is not in it: for a streamed response, or a script that goes on after `oxphp_finish_request()`, it is the time to the response's headers.
+
+Each request is counted under these attributes, valued as on its span:
+
+| Attribute | Description |
+|-----------|-------------|
+| `http.request.method` | The method, or `_OTHER` for one the span does not know — see [Span Name](#span-name). The method the client sent is not on the metric |
+| `http.response.status_code` | Response status code |
+| `http.route` | The route the application set with [`oxphp_apm_route()`](../php/functions.md#oxphp_apm_route). Absent when it set none: the path never stands in for it |
+| `url.scheme` | `https` or `http` |
+| `network.protocol.version` | `1.0`, `1.1` or `2` |
+| `error.type` | The response status code as a string, on a `5xx` response. Absent otherwise |
+
+The span's other attributes, such as the path, the client or the host, are not on the metric: each distinct combination of attribute values is a series of its own. For the same reason a route has to be a template, such as `/users/{id}`, never a path with the ID in it. The OpenTelemetry library keeps at most 2000 combinations; the requests of any more are counted under one that carries only `otel.metric.overflow=true`.
+
+The metric is exported every `OTEL_METRIC_EXPORT_INTERVAL`, a minute by default, and once more when the server stops; the stop waits up to five seconds for that last export, while the last spans are exported. A failed export is retried and its exporter replaced on the same terms as a span export's, logged on lines of its own — see [Span export errors in the log](#span-export-errors-in-the-log) — and counted in `oxphp_otel_metric_export_failures_total` and `oxphp_otel_metric_export_retries_total` ([OpenTelemetry Export Metrics](../operations/metrics.md#opentelemetry-export-metrics)). Its counts are not sent again: with `cumulative` temporality the next export carries them in its totals, with `delta` they are lost.
+
+`/config` shows the metric's settings under `metrics_exporter`, `metrics_endpoint`, `metrics_protocol`, `metric_export_interval_ms`, `metrics_temporality` and `metrics_histogram_aggregation`. When the metric's exporter cannot be built, the error is logged, spans are still exported, and the plugin reports `"degraded"` on `/health`.
 
 ### Span Events
 
@@ -566,6 +596,8 @@ OxPHP sends spans to the collector in batches. It logs a failed export on its ow
 - `WARN` `OTel export queue is full, spans are dropped; …` — the first span that found the export queue full, logged once; `oxphp_otel_export_queue_dropped_spans_total` counts them all. Field: `queue_size`.
 - `WARN` `OTLP HTTP response broke off after its status line` — over `http/protobuf` only: the collector answered, but its connection closed or failed before the rest of the answer arrived. Fields: `status`, `error`. The export ends as that status says, and is not retried.
 
+An export of the [request duration metric](#request-duration-metric) fails the same ways, and the two `OTLP HTTP` lines above come for it too. Its own lines are `WARN` `OTLP metric export failed, retrying once`, `ERROR` `OTLP metric export failed and is not sent again` (fields `retried`, `error`), and over gRPC `WARN` `OTLP metric export got no answer within the timeout; the next export opens a new connection` and `ERROR` `OTLP metric exporter could not be built anew; the next export goes over the connection that got no answer`. The OpenTelemetry library's own line for a failed metric export is named `PeriodicReader.ExportError`.
+
 Every `ERROR` `OTLP span export failed, the batch is dropped` line comes with a second one, written by the OpenTelemetry library, for the same failed export. Its `message` is empty, and the cause is in `error` — over gRPC:
 
 ```json
@@ -598,6 +630,7 @@ The sampler decides once per request, when the request arrives. A request it doe
 ## See Also
 
 - [PHP Functions](../php/functions.md#oxphp_apm_start) -- `oxphp_apm_*()` function reference
+- [New Relic](new-relic.md) -- sending traces and the request duration metric to New Relic's OTLP endpoint
 - [Decorators](decorators.md) -- attribute-based function interception including `#[Trace]`
 - [Access Logging](access-logging.md) -- structured JSON logs with trace fields
 - [Request IDs](request-ids.md) -- how request IDs interact with trace context
