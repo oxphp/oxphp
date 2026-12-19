@@ -20,11 +20,17 @@ declare(strict_types=1);
 // its closure released once it has stopped — after the response has gone out,
 // between two slices of whatever the worker serves next.
 //
+// ?step=started-swallowed does the same, and the destructor's fatal is in the
+// close() of a session it destroys, where PHP catches it itself. With &handler=1
+// it is in the error handler that stands, called for an error raised there.
+//
 // ?step=superglobal-throw and ?step=superglobal-fatal leave the object in
 // $_GET, which the worker empties as the request ends.
 //
 // ?step=probe is a request after it: it says it ran, that a callback still runs,
 // and which worker served it.
+
+require_once __DIR__ . '/session_close_fatal_handler.php';
 
 $step = (string) ($_GET['step'] ?? '');
 $run = preg_replace('/[^0-9a-f]/', '', (string) ($_GET['run'] ?? ''));
@@ -53,8 +59,9 @@ $waitFor = static function (string $file): bool {
 // request on this worker to include this file. The fatal is a compile error,
 // which no error handler sees; the compile fails before the class is bound, so
 // nothing is declared.
-$held = static fn (string $marker, string $ending): object => new class ($marker, $ending) {
-    public function __construct(private string $marker, private string $ending)
+$raises = isset($_GET['handler']) ? $run : null;
+$held = static fn (string $marker, string $ending): object => new class ($marker, $ending, $raises) {
+    public function __construct(private string $marker, private string $ending, private ?string $run)
     {
     }
 
@@ -63,6 +70,13 @@ $held = static fn (string $marker, string $ending): object => new class ($marker
         file_put_contents($this->marker, 'ran');
         if ($this->ending === 'throw') {
             throw new \RuntimeException('thrown by a destructor run as the request ends');
+        }
+        if ($this->ending === 'swallowed') {
+            session_set_save_handler(new OxphpSessionCloseFatalHandler($this->run), false);
+            session_start();
+            session_destroy();
+            OxphpDestructProbe::mark('destroy_returned');
+            return;
         }
         eval('abstract class OxphpReleaseLeftFatal { abstract public function f() {} }');
     }
@@ -96,6 +110,7 @@ switch ($step) {
         return;
 
     case 'started':
+    case 'started-swallowed':
         $box = null;
         oxphp_async(static function () use (&$box, $base): int {
             file_put_contents("$base.task", 'running');
@@ -107,7 +122,7 @@ switch ($step) {
             echo "TASK-NEVER-RAN\n";
             return;
         }
-        $box = $held("$base.ran", 'fatal');
+        $box = $held("$base.ran", $step === 'started' ? 'fatal' : 'swallowed');
         unset($box);
         echo "DISPATCHED\n";
         return;

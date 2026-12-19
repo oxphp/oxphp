@@ -11,9 +11,10 @@ require_once __DIR__ . '/../test_helper.php';
 // there inside an open that runs in the mode turning warnings into exceptions —
 // `new DirectoryIterator()` here, `new PDO()` alike — never reaches the line
 // that puts the previous mode back. The next task the thread takes still starts
-// in the normal mode. Here the end of one task lets go of an error handler the
-// task called and removed, the last thing holding an object whose destructor
-// fatals inside such an open. ASYNC_WORKERS is 1 in this profile.
+// in the normal mode. Here the end of one task lets go of an error handler that
+// PHP let go of as its call returned over one it had installed, the last thing
+// holding an object whose destructor fatals inside such an open. ASYNC_WORKERS is 1
+// in this profile.
 
 $t = new TestCase('fatal_inside_an_error_mode_window_between_tasks_spares_the_next_task', 'fibers');
 
@@ -29,11 +30,14 @@ $dropper = oxphp_async(static function () use ($tag): void {
     require_once __DIR__ . '/error_mode_probe.php';
     $fatal = new OxphpErrorModeFatalOnRelease($tag);
     set_error_handler(static function () use ($fatal): bool {
+        set_error_handler(static fn (): bool => true);
+
         return true;
     });
     unset($fatal);
+    // The second one stays for the next task to take off, with what is under it:
+    // a handler set or restored here would let go of the first within the task.
     trigger_error("heard-$tag", E_USER_NOTICE);
-    restore_error_handler();
 });
 oxphp_async_await($dropper, 5.0);
 // Started after the other task is let go of: the thread lets go of a task before
@@ -41,8 +45,11 @@ oxphp_async_await($dropper, 5.0);
 [$fataled, $next] = oxphp_async_await(oxphp_async(static function () use ($tag): array {
     require_once __DIR__ . '/error_mode_probe.php';
     $fataled = OxphpErrorModeProbe::$fataling[$tag] ?? false;
+    $measured = OxphpErrorModeProbe::measure('next-task');
+    restore_error_handler();
+    restore_error_handler();
 
-    return [$fataled, OxphpErrorModeProbe::measure('next-task')];
+    return [$fataled, $measured];
 }), 5.0);
 oxphp_async_await($sleeper, 5.0);
 

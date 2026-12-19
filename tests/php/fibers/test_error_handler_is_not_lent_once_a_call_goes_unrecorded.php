@@ -7,20 +7,18 @@ declare(strict_types=1);
 require_once __DIR__ . '/../test_helper.php';
 require_once __DIR__ . '/error_mode_probe.php';
 
-// The server keeps a record of a limited number of calls of an error handler per
-// request, and the copies of handlers the request removed take up their room
-// until it ends. Once a call goes unrecorded, no park of the request lends the
+// The server keeps a record of a limited number of calls of an error handler made
+// one inside another. Once one goes unrecorded, no park of the request lends the
 // worker a handler: a handler that is not a Closure is told from another only by
-// where its call's frame stands, and the unrecorded call, made from the same
-// statement as a recorded one, stands where that one did. Lent, the handler of
-// that record would be one the request has removed. The other request here sets
-// nine handler objects in turn, each heard once from the same statement and
-// removed, and parks inside the ninth call.
+// where its call's frame stands and how deep in handlers it was made, and the
+// unrecorded call can match a recorded one in both. Lent, the handler of that
+// record would be one the request has removed. The other request here parks inside
+// the ninth such call, whose handler took the place of the eighth's.
 
 $run = bin2hex(random_bytes(4));
 $in = static fn (): bool => OxphpErrorModeProbe::$inWindow["saturated-$run"] ?? false;
 
-$parked = OxphpErrorModeProbe::send("mode=saturate&run=$run", 'fixture_error_handler_park.php');
+$parked = OxphpErrorModeProbe::send("mode=nest&run=$run", 'fixture_error_handler_park.php');
 for ($i = 0; $i < 100 && !$in(); $i++) {
     usleep(20_000);
 }

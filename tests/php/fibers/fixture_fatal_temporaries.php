@@ -123,6 +123,53 @@ if (!function_exists('oxphp_tmp_fatal')) {
         return "{$text}|{$fatal}";
     }
 
+    // The fatal in the error handler, which is told that the function is
+    // deprecated once the call is ready and no longer the frame's.
+    function oxphp_tmp_reported(): void
+    {
+        set_error_handler('oxphp_tmp_fatal_string');
+        oxphp_tmp_old(oxphp_tmp_blob());
+    }
+
+    #[\Deprecated]
+    function oxphp_tmp_old(string $text): void
+    {
+    }
+
+    // A generator's frame is an allocation of its own.
+    function oxphp_tmp_generator(): \Generator
+    {
+        $text = oxphp_tmp_blob();
+        foreach (oxphp_tmp_rows() as $row) {
+            yield $row;
+            oxphp_tmp_fatal_string();
+        }
+    }
+
+    function oxphp_tmp_delegated(int $levels): \Generator
+    {
+        $text = oxphp_tmp_blob();
+        yield from $levels > 1 ? oxphp_tmp_delegated($levels - 1) : oxphp_tmp_generator();
+    }
+
+    // Not iterator_count() or another function of the engine's: that holds the
+    // iterator, and through it the generator, where nothing can release it.
+    function oxphp_tmp_walk(\Generator $generator): void
+    {
+        foreach ($generator as $value) {
+        }
+    }
+
+    // The generator at its first yield, held in an object's array, and the fatal
+    // outside it.
+    function oxphp_tmp_waiting(\Generator $generator): void
+    {
+        $holder = new \stdClass();
+        $holder->list = [$generator];
+        $generator->current();
+        oxphp_tmp_fatal_string();
+    }
+
     final class OxphpTmpTaker
     {
         public function take(string ...$args): void
@@ -171,6 +218,16 @@ if ($form === 'bare') {
     oxphp_tmp_pending(new OxphpTmpTaker());
 } elseif ($form === 'trampoline') {
     oxphp_tmp_trampoline(new OxphpTmpMagic());
+} elseif ($form === 'reported') {
+    oxphp_tmp_reported();
+} elseif ($form === 'generator') {
+    oxphp_tmp_walk(oxphp_tmp_generator());
+} elseif ($form === 'waiting') {
+    oxphp_tmp_waiting(oxphp_tmp_generator());
+} elseif ($form === 'waiting_delegated') {
+    oxphp_tmp_waiting(oxphp_tmp_delegated(2));
+} elseif ($form === 'delegated') {
+    oxphp_tmp_walk(oxphp_tmp_delegated(2));
 } elseif ($form === 'rope') {
     oxphp_tmp_rope();
 } elseif ($form === 'rope_init') {

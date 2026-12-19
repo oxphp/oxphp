@@ -1,0 +1,7 @@
+# profile: xdebug
+# description: Fatals in included files while Xdebug runs PHP code in the engine's place
+
+# An include run through zend_execute_ex() is entered from C, and a fatal leaves
+# through the function that gives back its copy of the code.
+xdebug/test_fatal_in_a_static_destructor_as_an_include_ends
+xdebug/test_fatal_in_an_include_gives_back_its_code
