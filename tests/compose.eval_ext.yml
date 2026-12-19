@@ -1,0 +1,39 @@
+# manual: true
+#
+# Worker mode with an extension that evaluates PHP code from C. PHP frees such code
+# before the worker gets to see a fatal that stopped it, and nothing that ships with
+# PHP does this while a request runs.
+#
+# Marked manual because it compiles an extension at image build time, so it is
+# not worth a slot in every full run. The sweep skips it; run it on demand:
+#   ./tests/run_all.sh --profile=eval_ext
+#
+# Standalone usage:
+#   docker compose -f compose.yml -f compose.eval_ext.yml up
+services:
+  oxphp-eval_ext:
+    build:
+      context: ./fixtures/eval_ext
+      dockerfile: Dockerfile
+    ports:
+      - "80"
+    networks: [test-net]
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9090/health"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+      start_period: 5s
+    environment:
+      LOG_LEVEL: warn
+      INTERNAL_ADDR: 0.0.0.0:9090
+      WORKER_MODE_ENABLED: "true"
+      ENTRY_FILE: /var/www/html/worker/worker_entry.php
+      # One worker: the test reads what the requests before it left on the thread.
+      PHP_WORKERS: "1"
+      RUNTIME_HOOKS: "1"
+    volumes:
+      - ../www:/var/www/html
+      - ./php:/var/www/html/public/tests
+      - ./fixtures/worker:/var/www/html/worker

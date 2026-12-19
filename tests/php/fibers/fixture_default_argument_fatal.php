@@ -9,7 +9,7 @@ declare(strict_types=1);
 // fatal leaves behind include one whose arguments are all that is set up. The
 // call is made from the calling frame, as an argument of another call there
 // with ?via=nested, after the $kept object, or through zend_call_function() with
-// ?via=reflection. ?via=const has a constant make the object instead, and
+// ?via=reflection, or by a file spl_autoload() runs with ?via=loaded. ?via=const has a constant make the object instead, and
 // ?via=attributed one with an attribute, which PHP 8.5 has. With
 // ?via=autoloader the class of the default is not there, and what fatals is its
 // autoloader, the constructor of an object that is there already.
@@ -86,6 +86,7 @@ if (!isset($_GET['via'])) {
         'reflection' => (new ReflectionFunction('oxphp_default_argument_take'))->invokeArgs(['o' => $o]),
         'nested' => OxphpArgumentProbe::take2(OxphpArgumentProbe::$kept, oxphp_default_argument_take(o: $o)),
         'autoloader' => oxphp_default_argument_autoload(o: $o),
+        'loaded' => set_include_path(__DIR__) && spl_autoload('OxphpDefaultArgumentLoaded'),
         'const' => eval('const OXPHP_DEFAULT_ARGUMENT = new OxphpDefaultArgumentDep();'),
         'attributed' => eval("#[\\Deprecated]\nconst OXPHP_DEFAULT_ARGUMENT = new OxphpDefaultArgumentDep();"),
         default => oxphp_default_argument_take(o: $o),

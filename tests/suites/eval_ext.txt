@@ -1,0 +1,4 @@
+# profile: eval_ext
+# description: Fatals under code an extension evaluates from C
+
+eval_ext/test_fatal_in_evaluated_code_does_not_read_it
