@@ -328,7 +328,8 @@ typedef struct {
      * client's content written into another's buffer, and ended into the wrong
      * response. Parked whole: the next request finds the empty stack a request
      * starts with, and this one gets its layers, their content and any handler a
-     * script installed back on resume. Owned while parked. */
+     * script installed back on resume. Owned while parked. A task's are parked
+     * the same way. */
     zend_stack ob_handlers;
     php_output_handler *ob_active;
     php_output_handler *ob_running;

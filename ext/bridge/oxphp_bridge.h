@@ -884,6 +884,8 @@ void oxphp_bridge_free_unhandled(void *slot);
  * after php_module_startup(). peek() borrows a length-delimited class name (NULL
  * if none), valid until the next throw — copy it synchronously. */
 void oxphp_bridge_install_throw_hook(void);
+const char *oxphp_bridge_peek_thrown_class(size_t *out_len);
+void oxphp_bridge_clear_thrown_class(void);
 
 /* What the extension puts over hooks that PHP's own parts install as late as the end of
  * php_module_startup(), as OPcache does its compile hook. Set at MINIT; run once, after
@@ -891,8 +893,6 @@ void oxphp_bridge_install_throw_hook(void);
 typedef void (*oxphp_after_startup_fn_t)(void);
 void oxphp_bridge_set_after_startup_fn(oxphp_after_startup_fn_t fn);
 void oxphp_bridge_after_startup(void);
-const char *oxphp_bridge_peek_thrown_class(size_t *out_len);
-void oxphp_bridge_clear_thrown_class(void);
 
 /* Whether PHP's own error callback, with the state it reads now, goes on to
  * display or log this error: within error_reporting, not a warning EH_THROW

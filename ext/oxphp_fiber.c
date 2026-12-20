@@ -2603,8 +2603,10 @@ typedef struct {
     bool unloaded;       /* the frame is of a file that did not load */
     bool above_unloaded; /* and so was that one */
     bool heaps_emptied; /* oxphp_empty_locked_heaps() has run for this walk */
-    /* The object that frame was called for, where that was an operand here. */
+    /* The object that frame was called for, where that was an operand here, and whether C
+     * code had a reference to the second operand, an offset, meanwhile. */
     const zend_object *served;
+    bool offset_held;
     zend_vm_stack stack; /* the one the frames are on */
 } oxphp_frame_walk;
 
@@ -3009,6 +3011,31 @@ static void oxphp_release_rope(zend_string **rope, const zend_op *last, const ze
     }
 }
 
+/* Whether what the slot is for, as the frame stands at this opcode, can be a $this that
+ * ZEND_FETCH_THIS made. The JIT may have left the slot as it was then, with no reference
+ * taken, for as long as nothing is called through an opcode of its own. A branch made to
+ * end in the slot leaves by the jump right after, over what the others put there.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 ext/opcache/jit/zend_jit_trace.c
+ *       zend_jit_may_delay_fetch_this() */
+static bool oxphp_slot_is_for_this(const zend_op_array *op_array, const zend_op *opline, uint32_t slot) {
+    for (const zend_op *from = op_array->opcodes; from < opline; from++) {
+        if (from->opcode != ZEND_FETCH_THIS || from->result.var != slot) {
+            continue;
+        }
+        const zend_op *next = from + 1;
+        if (next->opcode == ZEND_JMP) {
+            next = OP_JMP_ADDR(next, next->op1);
+        }
+        while (next < opline && !((next->result_type & (IS_VAR | IS_TMP_VAR)) && next->result.var == slot)) {
+            next++;
+        }
+        if (next == opline) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* zend_cleanup_unfinished_execution() without the calls, and moved past a range
  * before what it holds is given up.
  * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_execute.c cleanup_live_vars() */
@@ -3031,7 +3058,10 @@ static void oxphp_release_temporaries(volatile oxphp_frame_walk *walk, const zen
                 }
                 ZEND_FALLTHROUGH;
             case ZEND_LIVE_TMPVAR:
-                oxphp_release_values(var, 1);
+                if (!oxphp_jit_can_run ||
+                    !oxphp_slot_is_for_this(op_array, bailed, range->var & ~ZEND_LIVE_MASK)) {
+                    oxphp_release_values(var, 1);
+                }
                 break;
             case ZEND_LIVE_NEW:
                 zend_object_store_ctor_failed(Z_OBJ_P(var));
@@ -3136,14 +3166,162 @@ static bool oxphp_frame_left_by_exception(zend_execute_data *ex, const zend_op *
     return false;
 }
 
-/* A temporary the opcode itself consumes: past its live range, and given back by the
- * opcode only once it is done with it. */
-static void oxphp_release_operand(zend_execute_data *ex, uint8_t type, znode_op op, const zend_object *object) {
+/* Whether the opcode gives its temporary operands up only once a method it called for
+ * one of them has returned, in the VM and in the JIT's code for it. ZEND_CASE and the two
+ * of a list never do for the first, which is in its live range still.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_vm_def.h; ext/opcache/jit/zend_jit_ir.c,
+ *       zend_jit_helpers.c */
+static bool oxphp_opcode_holds_operands(uint8_t opcode) {
+    switch (opcode) {
+        case ZEND_CONCAT:
+        case ZEND_FAST_CONCAT:
+        case ZEND_IS_EQUAL:
+        case ZEND_IS_NOT_EQUAL:
+        case ZEND_IS_SMALLER:
+        case ZEND_IS_SMALLER_OR_EQUAL:
+        case ZEND_SPACESHIP:
+        case ZEND_CASE:
+        case ZEND_FETCH_DIM_R:
+        case ZEND_FETCH_DIM_W:
+        case ZEND_FETCH_DIM_RW:
+        case ZEND_FETCH_DIM_IS:
+        case ZEND_FETCH_DIM_FUNC_ARG:
+        case ZEND_FETCH_DIM_UNSET:
+        case ZEND_FETCH_LIST_R:
+        case ZEND_FETCH_LIST_W:
+        case ZEND_FETCH_OBJ_R:
+        case ZEND_FETCH_OBJ_W:
+        case ZEND_FETCH_OBJ_RW:
+        case ZEND_FETCH_OBJ_IS:
+        case ZEND_FETCH_OBJ_FUNC_ARG:
+        case ZEND_FETCH_OBJ_UNSET:
+        case ZEND_ASSIGN_DIM:
+        case ZEND_ASSIGN_OBJ:
+        case ZEND_ASSIGN_DIM_OP:
+        case ZEND_ASSIGN_OBJ_OP:
+        case ZEND_PRE_INC_OBJ:
+        case ZEND_PRE_DEC_OBJ:
+        case ZEND_POST_INC_OBJ:
+        case ZEND_POST_DEC_OBJ:
+        case ZEND_UNSET_DIM:
+        case ZEND_UNSET_OBJ:
+        case ZEND_ISSET_ISEMPTY_DIM_OBJ:
+        case ZEND_ISSET_ISEMPTY_PROP_OBJ:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/* Whether the first operand can be one the JIT took no reference for: what the opcode
+ * just before read out of an array or a property for this one alone, or a $this that it
+ * did not even put in the slot. Code the JIT has not compiled is not told from the rest,
+ * and leaves its reference.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 ext/opcache/jit/zend_jit.c
+ *       zend_jit_may_avoid_refcounting(); zend_jit_trace.c zend_jit_may_delay_fetch_this() */
+static bool oxphp_operand_may_be_borrowed(const zend_op_array *op_array, const zend_op *opline) {
+    if (!oxphp_jit_can_run || !(opline->op1_type & (IS_VAR | IS_TMP_VAR))) {
+        return false;
+    }
+    bool this_delayed = false;
+    bool read_borrowed = false;
+    switch (opline->opcode) {
+        case ZEND_FETCH_OBJ_R:
+        case ZEND_FETCH_OBJ_IS:
+        case ZEND_FETCH_OBJ_FUNC_ARG:
+            this_delayed = read_borrowed = opline->op2_type == IS_CONST;
+            break;
+        case ZEND_FETCH_OBJ_W:
+        case ZEND_ASSIGN_OBJ:
+        case ZEND_ASSIGN_OBJ_OP:
+        case ZEND_PRE_INC_OBJ:
+        case ZEND_PRE_DEC_OBJ:
+        case ZEND_POST_INC_OBJ:
+        case ZEND_POST_DEC_OBJ:
+            this_delayed = opline->op2_type == IS_CONST;
+            break;
+        case ZEND_FETCH_DIM_R:
+        case ZEND_FETCH_DIM_IS:
+        case ZEND_FETCH_DIM_FUNC_ARG:
+            read_borrowed = true;
+            break;
+        case ZEND_ISSET_ISEMPTY_DIM_OBJ:
+            read_borrowed = !(opline->extended_value & ZEND_ISEMPTY);
+            break;
+        default:
+            break;
+    }
+    if (this_delayed && oxphp_slot_is_for_this(op_array, opline, opline->op1.var)) {
+        return true;
+    }
+    const zend_op *from = opline - 1;
+    if (!read_borrowed || !(from->result_type & (IS_VAR | IS_TMP_VAR)) || from->result.var != opline->op1.var) {
+        return false;
+    }
+    switch (from->opcode) {
+        case ZEND_FETCH_DIM_R:
+        case ZEND_FETCH_DIM_IS:
+        case ZEND_FETCH_DIM_FUNC_ARG:
+        case ZEND_FETCH_LIST_R:
+        case ZEND_FETCH_OBJ_R:
+        case ZEND_FETCH_OBJ_IS:
+        case ZEND_FETCH_OBJ_FUNC_ARG:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/* `only`: no other value than this object, unless NULL. `copied`: C code has a reference
+ * to the value as well. That one is not given up for what a variable shares, which can be
+ * another value by now. */
+static void oxphp_release_operand(zend_execute_data *ex, uint8_t type, znode_op op, const zend_object *only,
+                                  bool copied) {
     if (type & (IS_VAR | IS_TMP_VAR)) {
         zval *value = ZEND_CALL_VAR(ex, op.var);
-        if (Z_TYPE_P(value) == IS_OBJECT && Z_OBJ_P(value) == object) {
+        if (only == NULL || (Z_TYPE_P(value) == IS_OBJECT && Z_OBJ_P(value) == only)) {
+            if (copied && Z_REFCOUNTED_P(value) && !Z_ISREF_P(value)) {
+                Z_DELREF_P(value);
+            }
             oxphp_release_values(value, 1);
         }
+    }
+}
+
+static bool oxphp_operand_is(const zend_execute_data *ex, uint8_t type, znode_op op, const zend_object *object);
+
+/* The temporaries the opcode itself consumes, as it stands in a method it called for
+ * walk->served: past their live ranges, and given back by the opcode only once it is done
+ * with them. */
+static void oxphp_release_operands(const volatile oxphp_frame_walk *walk, const zend_op *opline) {
+    zend_execute_data *ex = walk->ex;
+    const zend_op_array *op_array = &ex->func->op_array;
+    const zend_op *data = opline + 1;
+    const zend_object *only = oxphp_opcode_holds_operands(opline->opcode) ? NULL : walk->served;
+    /* The JIT can have the key of an element of an array in a register, and what the slot
+     * was used for before is in there still. An object is given its key in the slot. Asked
+     * here, as the first operand is given up below.
+     * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 ext/opcache/jit/zend_jit_ir.c
+     *       zend_jit_assign_dim(), zend_jit_assign_dim_op() */
+    const bool op2_in_slot =
+        !oxphp_jit_can_run || (opline->opcode != ZEND_ASSIGN_DIM && opline->opcode != ZEND_ASSIGN_DIM_OP) ||
+        oxphp_operand_is(ex, opline->op1_type, opline->op1, walk->served);
+
+    if (!oxphp_operand_may_be_borrowed(op_array, opline)) {
+        /* The string an object is joined to has a reference more while the object is
+         * converted.
+         * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_operators.c concat_function();
+         *       Zend/zend_vm_def.h ZEND_FAST_CONCAT */
+        const bool copied = (opline->opcode == ZEND_CONCAT || opline->opcode == ZEND_FAST_CONCAT) &&
+                            (opline->op1_type & (IS_VAR | IS_TMP_VAR)) &&
+                            Z_TYPE_P(ZEND_CALL_VAR(ex, opline->op1.var)) == IS_STRING;
+        oxphp_release_operand(ex, opline->op1_type, opline->op1, only, copied);
+    }
+    if (op2_in_slot) {
+        oxphp_release_operand(ex, opline->op2_type, opline->op2, only, walk->offset_held);
+    }
+    if (data < op_array->opcodes + op_array->last && data->opcode == ZEND_OP_DATA) {
+        oxphp_release_operand(ex, data->op1_type, data->op1, only, false);
     }
 }
 
@@ -3192,11 +3370,7 @@ static void oxphp_release_in_flight(volatile oxphp_frame_walk *walk, bool leavin
     oxphp_release_open_calls(ex);
     oxphp_release_temporaries(walk, bailed);
     if (walk->served != NULL) {
-        oxphp_release_operand(ex, bailed->op1_type, bailed->op1, walk->served);
-        oxphp_release_operand(ex, bailed->op2_type, bailed->op2, walk->served);
-        if (bailed + 1 < op_array->opcodes + op_array->last && bailed[1].opcode == ZEND_OP_DATA) {
-            oxphp_release_operand(ex, bailed[1].op1_type, bailed[1].op1, walk->served);
-        }
+        oxphp_release_operands(walk, bailed);
     }
     oxphp_release_put_off(walk, bailed);
 }
@@ -3362,7 +3536,8 @@ static bool oxphp_operand_is(const zend_execute_data *ex, uint8_t type, znode_op
     return Z_TYPE_P(value) == IS_OBJECT && Z_OBJ_P(value) == object;
 }
 
-/* Whether the object is an operand of the opcode the frame is at, $this included. */
+/* Whether the object is an operand of the opcode the frame is at, $this included: one that
+ * ZEND_FETCH_THIS made may not be in its slot under the JIT. */
 static bool oxphp_frame_works_on(const zend_execute_data *ex, const zend_object *object) {
     const zend_op_array *op_array = &ex->func->op_array;
     const zend_op *opline = ex->opline;
@@ -3370,10 +3545,13 @@ static bool oxphp_frame_works_on(const zend_execute_data *ex, const zend_object 
         return false;
     }
     const uint32_t op1_kind = ZEND_VM_OP1_FLAGS(zend_get_opcode_flags(opline->opcode)) & ZEND_VM_OP_MASK;
+    const bool op1_is_this = (opline->op1_type == IS_UNUSED && op1_kind == ZEND_VM_OP_THIS) ||
+                             ((opline->op1_type & (IS_VAR | IS_TMP_VAR)) &&
+                              oxphp_slot_is_for_this(op_array, opline, opline->op1.var));
     const zend_op *data = opline + 1;
-    return oxphp_operand_is(ex, opline->op1_type, opline->op1, object) ||
+    return (op1_is_this && Z_OBJ(ex->This) == object) ||
+           oxphp_operand_is(ex, opline->op1_type, opline->op1, object) ||
            oxphp_operand_is(ex, opline->op2_type, opline->op2, object) ||
-           (opline->op1_type == IS_UNUSED && op1_kind == ZEND_VM_OP_THIS && Z_OBJ(ex->This) == object) ||
            ((opline->opcode == ZEND_RECV || opline->opcode == ZEND_RECV_INIT) &&
             oxphp_operand_is(ex, IS_CV, opline->result, object)) ||
            (data < op_array->opcodes + op_array->last && data->opcode == ZEND_OP_DATA &&
@@ -3419,8 +3597,9 @@ static bool oxphp_frame_is_method_called_from_c(const zend_execute_data *ex) {
 /* Whether `ex` is a method the engine called to do what an opcode of the frame below
  * asked of an object: convert it to a string, give it a property or an element, count
  * or iterate it. `held` is how many references to the object C code then had in its
- * locals. Below an internal function this cannot be told from a callback, for which
- * none is held, and an object that no operand names may be called for anything.
+ * locals, and `offset_held` whether it had one to the offset of the element. Below an
+ * internal function this cannot be told from a callback, for which none is held, and an
+ * object that no operand names may be called for anything.
  *
  * The standard handlers hold one, and so do count() and the iterator a foreach starts.
  * ArrayObject and SplFixedArray have handlers that call the method without;
@@ -3432,7 +3611,7 @@ static bool oxphp_frame_is_method_called_from_c(const zend_execute_data *ex) {
  *       zend_user_it_new_iterator(), zend_user_it_get_iterator(); Zend/zend_execute.c
  *       zend_fe_reset_iterator(); Zend/zend_vm_def.h ZEND_COUNT;
  *       ext/spl/spl_array.c, ext/spl/spl_fixedarray.c, ext/spl/spl_observer.c */
-static bool oxphp_frame_serves_operand(const zend_execute_data *ex, uint32_t *held) {
+static bool oxphp_frame_serves_operand(const zend_execute_data *ex, uint32_t *held, bool *offset_held) {
     const zend_execute_data *below = ex->prev_execute_data;
     if (!oxphp_frame_is_method_called_from_c(ex) || ZEND_CALL_NUM_ARGS(ex) == 4 ||
         oxphp_frame_code(below) == NULL) {
@@ -3462,6 +3641,7 @@ static bool oxphp_frame_serves_operand(const zend_execute_data *ex, uint32_t *he
                  handlers->write_dimension == zend_std_write_dimension &&
                  handlers->has_dimension == zend_std_has_dimension &&
                  handlers->unset_dimension == zend_std_unset_dimension);
+        *offset_held = *held != 0;
     } else if (opcode == ZEND_COUNT) {
         *held = object->handlers->count_elements == NULL;
     } else if (iteration != NULL && func == iteration->zf_new_iterator) {
@@ -3864,7 +4044,8 @@ static int oxphp_heap_compare(void *x, void *y, zval *object) {
 static zend_object *oxphp_heap_create(zend_class_entry *ce) {
     zend_object *object = oxphp_next_heap_create(ce);
     const oxphp_heap_object *of = oxphp_heap_object_of(object);
-    if (of->compare != NULL && oxphp_schedulers_on_thread != 0) {
+    /* A worker's boot has no scheduler yet, and what it makes the requests use. */
+    if (of->compare != NULL && (oxphp_schedulers_on_thread != 0 || oxphp_bridge_is_worker_mode())) {
         of->heap->cmp = oxphp_heap_compare;
     }
     return object;
@@ -4040,7 +4221,8 @@ static void oxphp_put_class_back(const volatile oxphp_frame_walk *walk) {
     if (!(ce->ce_flags & ZEND_ACC_IMMUTABLE) && !(called && !(ce->ce_flags & begun))) {
         zend_class_entry *whole = oxphp_class_linked_from(ce);
         if (whole == NULL) {
-            /* Compiled for this worker alone, and nobody has it as it was. Until the worker
+            /* Nobody has it as it was: compiled for this worker alone, or linked to a class
+             * that is, for which the inheritance cache is not asked. Until the worker
              * is replaced, declaring it is an error: its name is taken, and one without a
              * name asks for a trait that is not there. */
             if (!named) {
@@ -4053,7 +4235,7 @@ static void oxphp_put_class_back(const volatile oxphp_frame_walk *walk) {
                     ce->parent = NULL;
                 }
             }
-            oxphp_log_server("oxphp: a fatal left a class half built that OPcache has no copy of — this "
+            oxphp_log_server("oxphp: a fatal left a class half built that cannot be built again — this "
                              "worker is retiring and the pool will replace it");
             oxphp_bridge_schedule_exit();
             return;
@@ -4092,6 +4274,7 @@ static void oxphp_release_frame(volatile oxphp_frame_walk *walk) {
     zend_object *owner = NULL;
     uint32_t owned = 1; /* how many references to the owner there are to give back */
     const zend_object *served = NULL;
+    bool offset_held = false;
     zend_function *trampoline = NULL;
     zend_op_array *code = NULL;
 
@@ -4188,7 +4371,7 @@ static void oxphp_release_frame(volatile oxphp_frame_walk *walk) {
         } else if (oxphp_frame_constructs_constant(ex)) {
             owner = Z_OBJ(ex->This);
             zend_object_store_ctor_failed(owner);
-        } else if (oxphp_frame_serves_operand(ex, &owned)) {
+        } else if (oxphp_frame_serves_operand(ex, &owned, &offset_held)) {
             owner = Z_OBJ(ex->This);
             served = owner;
         }
@@ -4208,6 +4391,7 @@ static void oxphp_release_frame(volatile oxphp_frame_walk *walk) {
     walk->destroyed = generator || (from_c && ex->func->common.scope != NULL &&
                                     ex->func == ex->func->common.scope->destructor);
     walk->served = served;
+    walk->offset_held = offset_held;
     walk->above_unloaded = walk->unloaded;
     walk->unloaded = false;
     walk->above = ex;
@@ -4420,12 +4604,15 @@ static HashTable *oxphp_fiber_get_gc(zend_object *object, zval **table, int *num
     return last;
 }
 
+static void oxphp_fiber_dtor_obj(zend_object *object);
+
 static void oxphp_object_handlers_minit(void) {
     if (oxphp_next_generator_handlers != NULL) {
         return;
     }
     oxphp_next_fiber_handlers = zend_ce_fiber->default_object_handlers;
     oxphp_fiber_handlers = *oxphp_next_fiber_handlers;
+    oxphp_fiber_handlers.dtor_obj = oxphp_fiber_dtor_obj;
     oxphp_fiber_handlers.free_obj = oxphp_fiber_free_obj;
     oxphp_fiber_handlers.get_gc = oxphp_fiber_get_gc;
     zend_ce_fiber->default_object_handlers = &oxphp_fiber_handlers;
@@ -5171,7 +5358,10 @@ static void oxphp_recover_from_bailout(const oxphp_vm_stack_mark *mark) {
  * short. */
 static bool oxphp_recover_from_reported_oom(void) {
     if (UNEXPECTED(CG(unclean_shutdown))) {
-        oxphp_drop_swallowed_bailout_frame();
+        /* Whatever is current: a fatal that was not PHP's to catch has been recovered
+         * from by now, and the driver of a pool thread has no frame to tell by. */
+        oxphp_bailout_frame.context = NULL;
+        oxphp_bailout_frame.frame = NULL;
         oxphp_swallowed_fatal_lift();
         oxphp_recovery_put_back(&oxphp_scheduler_mark);
     }
@@ -6053,6 +6243,31 @@ static void oxphp_output_stack_free(zend_stack *handlers) {
  *       main/streams/streams.c php_stream_locate_url_wrapper(),
  *       Zend/zend_execute_API.c zend_lookup_class_ex(),
  *       Zend/zend_gc.c zend_gc_collect_cycles() */
+
+/* The output buffers a request or a task waits with, the note of the handler it waits
+ * inside included. On the thread, the next one's would be opened on them and ended from
+ * them: PHP frees the buffer it ended and takes the topmost off, whichever that is.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 main/output.c php_output_stack_pop() */
+static void oxphp_output_stack_park(oxphp_request_fiber *fiber) {
+    fiber->php_state.ob_handlers = OG(handlers);
+    fiber->php_state.ob_active = OG(active);
+    fiber->php_state.ob_running = OG(running);
+    zend_stack_init(&OG(handlers), sizeof(php_output_handler *));
+    OG(active) = NULL;
+    OG(running) = NULL;
+}
+
+/* Over a stack with no buffer on it. One that a destructor run as a task ended has
+ * opened there is lost. */
+static void oxphp_output_stack_unpark(oxphp_request_fiber *fiber) {
+    zend_stack_destroy(&OG(handlers));
+    OG(handlers) = fiber->php_state.ob_handlers;
+    OG(active) = fiber->php_state.ob_active;
+    OG(running) = fiber->php_state.ob_running;
+    zend_stack_init(&fiber->php_state.ob_handlers, sizeof(php_output_handler *));
+    fiber->php_state.ob_active = NULL;
+    fiber->php_state.ob_running = NULL;
+}
 
 /* Move the thread's header callback into `dst`, leaving none registered. */
 static void oxphp_header_callback_take(oxphp_header_callback *dst) {
@@ -8074,9 +8289,15 @@ static void oxphp_scheduler_destroy_active(oxphp_request_fiber *fiber) {
      * through the handler it was opened with. */
     oxphp_session_release_orphan();
     oxphp_session_restore(fiber);
+    /* And its output buffers: one that waits in an output handler is unwound
+     * through the code that takes that handler off the stack and frees it.
+     * What the unwind leaves of them goes back for the payload's free below.
+     * (A task has been unwound by now, see oxphp_fiber_dtor_obj().) */
+    oxphp_output_stack_unpark(fiber);
     /* Before the bridge context below: the unwind runs PHP, which still
      * reads it. */
     oxphp_fiber_release_guarded(fiber);
+    oxphp_output_stack_park(fiber);
     /* And after it, for the same reason: the unwind is PHP, so the request
      * is still using — and can still take — a socket stream on its way out.
      * A fiber suspended mid-request may hold claims whose entries would name
@@ -9403,6 +9624,46 @@ static void oxphp_fiber_reset_outcome(oxphp_request_fiber *fiber)
     fiber->drain_kill = false;
 }
 
+/* End the output buffers a request opened, which are those above `level`, and send its
+ * headers; or all that are left of a task's. */
+static void oxphp_fiber_end_output(const oxphp_request_fiber *fiber, int level, oxphp_vm_stack_mark *mark) {
+    volatile bool ended;
+    volatile int bailed_at = level;
+    do {
+        ended = true;
+        zend_try {
+            if (fiber->task_mode) {
+                php_output_end_all();
+            } else {
+                /* php_output_end() only pops a handler that can be removed, and
+                 * answers FAILURE for one that cannot — zlib's output compression
+                 * is the common case. Such a handler stays: looping on it would
+                 * not end. */
+                while (php_output_get_level() > level && php_output_end() == SUCCESS) {
+                    /* ended one layer */
+                }
+                sapi_send_headers();
+            }
+        } zend_catch {
+            oxphp_recover_from_bailout(mark);
+            /* The layers below are still to be ended, and left standing they
+             * would take the output of what runs next. The recovery disabled
+             * the handler that bailed out, so the next turn gets past it; a
+             * second bailout at one level is over a layer that stays. */
+            if (php_output_get_level() > level && php_output_get_level() != bailed_at) {
+                bailed_at = php_output_get_level();
+                ended = false;
+            }
+        } zend_end_try();
+    } while (!ended);
+    /* One that PHP caught itself in there is recovered from as one that
+     * reached the catch above is, and filed no more than that one. */
+    if (UNEXPECTED(CG(unclean_shutdown))) {
+        oxphp_drop_swallowed_bailout_frame();
+        oxphp_recover_from_bailout(mark);
+    }
+}
+
 /* The loop every fiber runs, as the body of the fabricated callable the engine
  * starts it with. Its C stack is allocated once by zend_fiber_start and reused
  * for every request or task assigned to this fiber: after each one the loop
@@ -9597,6 +9858,10 @@ static ZEND_NAMED_FUNCTION(oxphp_fiber_loop_handler) {
                 oxphp_drop_swallowed_bailout_frame();
                 oxphp_recover_from_bailout(&mark);
             }
+
+            /* The output buffers it left open end with it, as a request's do. What
+             * comes out of them has no client, as anything a task writes. */
+            oxphp_fiber_end_output(fiber, 0, &mark);
 
 #if PHP_VERSION_ID >= 80500
             /* And the backtrace of a fatal the task raised, with everything its
@@ -10007,38 +10272,7 @@ static ZEND_NAMED_FUNCTION(oxphp_fiber_loop_handler) {
          * thread-wide, and anything standing on it below this mark was opened
          * for the worker rather than for this request. Both calls are no-ops for
          * a request that has already flushed. */
-        volatile bool ended;
-        volatile int bailed_at = ob_level;
-        do {
-            ended = true;
-            zend_try {
-                /* php_output_end() only pops a handler that can be removed, and
-                 * answers FAILURE for one that cannot — zlib's output compression
-                 * is the common case. Stopping there leaves that handler where the
-                 * request left it, which is what happened to every buffer before
-                 * this loop existed; looping on it would not end. */
-                while (php_output_get_level() > ob_level && php_output_end() == SUCCESS) {
-                    /* ended one layer */
-                }
-                sapi_send_headers();
-            } zend_catch {
-                oxphp_recover_from_bailout(&mark);
-                /* The layers below are still the request's, and left standing
-                 * they would take the next one's output. The recovery disabled
-                 * the handler that bailed out, so the next turn gets past it; a
-                 * second bailout at one level is over a layer that stays. */
-                if (php_output_get_level() > ob_level && php_output_get_level() != bailed_at) {
-                    bailed_at = php_output_get_level();
-                    ended = false;
-                }
-            } zend_end_try();
-        } while (!ended);
-        /* One that PHP caught itself in there is recovered from as one that
-         * reached the catch above is, and filed no more than that one. */
-        if (UNEXPECTED(CG(unclean_shutdown))) {
-            oxphp_drop_swallowed_bailout_frame();
-            oxphp_recover_from_bailout(&mark);
-        }
+        oxphp_fiber_end_output(fiber, ob_level, &mark);
         /* The flush above is the one write of the request that is not the
          * request's: a client that left before it is a client that left after
          * being served. Drop the claim rather than file it. */
@@ -10627,12 +10861,7 @@ void oxphp_fiber_save_php_state(oxphp_request_fiber *fiber) {
      * what it was given to transform. The bytes stay where the request put them
      * and reach ub_write when it flushes or ends, with this fiber's Rust ctx
      * installed, since a resume restores that before returning to PHP. */
-    fiber->php_state.ob_handlers = OG(handlers);
-    fiber->php_state.ob_active = OG(active);
-    fiber->php_state.ob_running = OG(running);
-    zend_stack_init(&OG(handlers), sizeof(php_output_handler *));
-    OG(active) = NULL;
-    OG(running) = NULL;
+    oxphp_output_stack_park(fiber);
     /* With where its output started and its own bits of OG(flags). The other
      * bits are the thread's: PHP_OUTPUT_ACTIVATED says the stack exists at all,
      * and PHP_OUTPUT_DISABLED comes only from a HEAD boot request, a failed
@@ -10978,13 +11207,7 @@ void oxphp_fiber_restore_php_state(oxphp_request_fiber *fiber) {
      * request starts at level zero, which is what every path into one leaves:
      * the reset before a worker's first request flattens the stack, and no later
      * request opens a default buffer for the next one to stand on. */
-    zend_stack_destroy(&OG(handlers));
-    OG(handlers) = fiber->php_state.ob_handlers;
-    OG(active) = fiber->php_state.ob_active;
-    OG(running) = fiber->php_state.ob_running;
-    zend_stack_init(&fiber->php_state.ob_handlers, sizeof(php_output_handler *));
-    fiber->php_state.ob_active = NULL;
-    fiber->php_state.ob_running = NULL;
+    oxphp_output_stack_unpark(fiber);
     if (OG(output_start_filename)) {
         zend_string_release(OG(output_start_filename));
     }
@@ -12953,11 +13176,11 @@ void oxphp_scheduler_finalize_fiber(oxphp_fiber_scheduler *sched, oxphp_request_
  * the memory ceiling, the consecutive-error breaker — and the loop that serves
  * requests leaves the tick as soon as it sees that, with whatever else it was
  * multiplexing still parked. The teardown that follows does not finish those
- * requests: it unwinds them through the Fiber object's destructor, which
- * restores none of the state a parked request holds, so their finally blocks,
- * destructors and shutdown functions run against whatever the worker thread has
- * standing — another request's superglobals, headers and output stack, and a
- * response bound for nobody. Their clients get the server's generic worker-error
+ * requests: it unwinds them through the Fiber object's destructor, with no more
+ * of the state a parked request holds than its session and its output buffers, so
+ * their finally blocks, destructors and shutdown functions run against whatever
+ * the worker thread has standing — another request's superglobals and headers, and
+ * a response bound for nobody. Their clients get the server's generic worker-error
  * page, and nothing anywhere says why.
  *
  * Ended here instead, by the same route the drain sweep ends a straggler: each
@@ -14228,12 +14451,12 @@ int oxphp_scheduler_tick(oxphp_fiber_scheduler *sched) {
  *
  * Reuses the HTTP fiber struct (oxphp_request_fiber + its task_* fields).
  * Unlike HTTP request fibers, task fibers carry no per-request superglobal /
- * SAPI-header / Rust-TLS state, so their switch wrappers move nothing but the
- * C-stack bounds and the task's last error — concurrent suspended tasks are
- * otherwise kept apart by the Zend VM state zend_fiber_switch_context carries
- * per switching frame, which is the same thing that keeps userland Fibers
- * apart.
- * Superglobals and output buffers stay shared on the worker
+ * SAPI-header / Rust-TLS state, so their switch wrappers
+ * (oxphp_task_start_fiber(), oxphp_task_resume_fiber()) move less: concurrent
+ * suspended tasks are otherwise kept apart by the Zend VM state
+ * zend_fiber_switch_context carries per switching frame, which is the same
+ * thing that keeps userland Fibers apart.
+ * Superglobals stay shared on the worker
  * (background tasks are read-only w.r.t. them — same as the previous
  * synchronous model, which never reset superglobals between tasks).
  *
@@ -14254,31 +14477,38 @@ static void oxphp_task_start_fiber(oxphp_fiber_scheduler *sched, oxphp_request_f
 static void oxphp_task_resume_fiber(oxphp_fiber_scheduler *sched,
                                     oxphp_request_fiber *fiber, zval *value);
 
-/* The note of the output handler a task parks inside goes with it. The tasks of a
- * thread share one stack of buffers, where the handler stays; noted as running, it
- * would have PHP free every handler, this one included, at the next buffer another
- * task starts or ends, and would be taken for the one a fatal of that task left.
- * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 main/output.c php_output_lock_error() */
-static void oxphp_task_output_park(oxphp_request_fiber *fiber) {
-    fiber->php_state.ob_running = OG(running);
-    OG(running) = NULL;
-}
-
-static void oxphp_task_output_unpark(oxphp_request_fiber *fiber) {
-    OG(running) = fiber->php_state.ob_running;
-    fiber->php_state.ob_running = NULL;
-}
-
-/* A task that came back from its slice suspended takes its directory and mask
- * with it. One that finished has put its mask back already and leaves its
+/* A task that came back from its slice suspended takes its output buffers, directory
+ * and mask with it. One that finished has put its mask back already and leaves its
  * directory for the next task's start to undo: the fiber goes on to that task,
  * and what was parked on it would be handed to that task's first resume. */
 static void oxphp_task_park_thread_state(oxphp_request_fiber *fiber) {
     if (!fiber->completed) {
         oxphp_swallowed_fatal_park(fiber);
-        oxphp_task_output_park(fiber);
+        oxphp_output_stack_park(fiber);
         oxphp_fiber_park_cwd(fiber);
         oxphp_fiber_park_umask(fiber);
+    }
+}
+
+/* The end of a pool thread's request has PHP end the Fiber of a task still waiting, by
+ * resuming it, ahead of oxphp_async_sched_shutdown(). Its output buffers are on the thread
+ * for that: one that waits in an output handler goes back into the code that takes the
+ * handler off the stack and frees it. A bailout out of it leaves them there, for the
+ * request's end. */
+static void oxphp_fiber_dtor_obj(zend_object *object) {
+    oxphp_request_fiber *task = NULL;
+    if (oxphp_task_sched_inited && oxphp_fiber_is_ours((zend_fiber *) object)) {
+        task = oxphp_task_sched.fibers_head;
+        while (task != NULL && (task->completed || &task->zf->std != object)) {
+            task = task->next;
+        }
+    }
+    if (task != NULL) {
+        oxphp_output_stack_unpark(task);
+    }
+    oxphp_next_fiber_handlers->dtor_obj(object);
+    if (task != NULL) {
+        oxphp_output_stack_park(task);
     }
 }
 
@@ -14458,7 +14688,7 @@ static void oxphp_task_resume_fiber(oxphp_fiber_scheduler *sched,
     oxphp_fiber_unpark_cwd(fiber);
     oxphp_fiber_unpark_umask(fiber);
     oxphp_swallowed_fatal_unpark(fiber);
-    oxphp_task_output_unpark(fiber);
+    oxphp_output_stack_unpark(fiber);
     oxphp_fiber_enter(fiber, value);
     oxphp_task_park_thread_state(fiber);
     oxphp_task_last_error_park(fiber);

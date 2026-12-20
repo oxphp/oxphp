@@ -282,6 +282,29 @@ oxphp_worker(function () {
             }
             // unreachable
 
+        case '/asyncoutput': // leaves a task that waits in its own output handler and
+                             // goes back to waiting whenever it is cancelled
+            oxphp_async(static function (): void {
+                ob_start(static function (): string {
+                    error_log('asyncoutput-waiting');
+                    try {
+                        for (;;) {
+                            try {
+                                oxphp_sleep(60.0);
+                            } catch (\Throwable) {
+                            }
+                        }
+                    } finally {
+                        error_log('asyncoutput-level=' . ob_get_level());
+                    }
+                });
+                echo 'x';
+                ob_end_flush();
+            });
+            oxphp_sleep(0.5);
+            echo 'asyncoutput-done';
+            return;
+
         case '/spin': // CPU-bound loop: only a vm_interrupt kick can reach it
             for (;;) {
                 // burn until cancelled

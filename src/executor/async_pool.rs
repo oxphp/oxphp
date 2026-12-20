@@ -566,9 +566,10 @@ fn async_worker_thread(
                 }
 
                 // Reset PHP state before a task only when the worker is idle —
-                // doing it while other fibers are suspended would clobber their
-                // output buffers / error state. Concurrent tasks share the
-                // worker's superglobals, as in the previous synchronous model.
+                // doing it while other fibers are suspended would clobber what
+                // error and output state of theirs stays on the thread, such as
+                // ob_implicit_flush(). Concurrent tasks share the worker's
+                // superglobals, as in the previous synchronous model.
                 if in_flight.is_empty() {
                     unsafe { ffi::oxphp_async_reset() };
                 }

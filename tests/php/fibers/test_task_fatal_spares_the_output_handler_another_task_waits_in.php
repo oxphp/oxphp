@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 // An output handler of one oxphp_async() task goes on working after another task
 // on its thread did something to output, or failed, while the handler waited.
-// Tasks on a thread share PHP's one stack of output buffers.
 //
 //   (none)      the other task fails with a plain fatal: its recovery is not to
 //               take the waiting handler for one the fatal left;

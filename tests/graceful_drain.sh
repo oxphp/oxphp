@@ -148,6 +148,10 @@
 # writes for ever from inside an internal function is held back by nothing but
 # the deadline. There its next write ends it, and the client gets its answer.
 #
+# Scenario W (a task that outlasts the async pool's drain in its own output
+# handler): PHP ends it as the pool thread's request ends, with the task's
+# buffers in place, so that the handler is taken off the stack it stands on.
+#
 # NOT wired into run_all.sh or CI (like tests/cli_run.sh) — run manually after
 # touching the drain machinery (fiber sweep, cancel plumbing, drain latches).
 #
@@ -193,6 +197,7 @@ DRAIN_T="drain_t_$$"
 DRAIN_U="drain_u_$$"
 DRAIN_U2="drain_u2_$$"
 DRAIN_V="drain_v_$$"
+DRAIN_W="drain_w_$$"
 # Ephemeral free port unless the caller pins one via PORT=.
 PORT="${PORT:-$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')}"
 PASS=0
@@ -204,7 +209,7 @@ bad()  { printf '  \033[31mFAIL\033[0m %s\n' "$1"; FAIL=$((FAIL + 1)); }
 
 cleanup() {
 	docker rm -f "$DRAIN_A" "$DRAIN_B" "$DRAIN_C" "$DRAIN_D" "$DRAIN_E" "$DRAIN_F" "$DRAIN_G" "$DRAIN_H" "$DRAIN_I" "$DRAIN_J" "$DRAIN_J2" "$DRAIN_J3" "$DRAIN_K" "$DRAIN_K2" "$DRAIN_L" "$DRAIN_L2" "$DRAIN_L3" "$DRAIN_L4" "$DRAIN_L5" "$DRAIN_L6" "$DRAIN_L7" "$DRAIN_S3" "$DRAIN_M" "$DRAIN_N" "$DRAIN_O" "$DRAIN_P" \
-		"$DRAIN_Q" "$DRAIN_R" "$DRAIN_S" "$DRAIN_S2" "$DRAIN_T" "$DRAIN_U" "$DRAIN_U2" "$DRAIN_V" >/dev/null 2>&1
+		"$DRAIN_Q" "$DRAIN_R" "$DRAIN_S" "$DRAIN_S2" "$DRAIN_T" "$DRAIN_U" "$DRAIN_U2" "$DRAIN_V" "$DRAIN_W" >/dev/null 2>&1
 	rm -rf "$TMP"
 }
 trap cleanup EXIT
@@ -1475,6 +1480,30 @@ else
 	bad "V: container failed to start"; docker logs "$DRAIN_V" 2>&1 | tail -5
 fi
 docker rm -f "$DRAIN_V" >/dev/null 2>&1
+
+# ── Scenario W: a task waiting in its own output handler ─────
+# PHP's own allocator does not notice a block freed twice.
+if EXTRA_ENV="-e USE_ZEND_ALLOC=0" start_container "$DRAIN_W" 2; then
+	ok "W: container up"
+	curl -fsS --max-time 20 "http://localhost:${PORT}/asyncoutput" > "$TMP/w" 2>&1
+	docker kill -s TERM "$DRAIN_W" >/dev/null
+	ELAPSED=$(wait_exit_seconds "$DRAIN_W" 20)
+	logs="$(docker logs "$DRAIN_W" 2>&1)"
+	printf '%s' "$logs" | grep -q "asyncoutput-waiting" \
+		&& printf '%s' "$logs" | grep -q "abandoning in-flight fibers" \
+		&& ok "W: the task outlasted the pool's drain" \
+		|| bad "W: the task did not outlast the pool's drain: the premise did not hold"
+	printf '%s' "$logs" | grep -q "asyncoutput-level=1" \
+		&& ok "W: its output handler ended with its buffer in place" \
+		|| bad "W: no buffer in place ($(printf '%s' "$logs" | grep -o 'asyncoutput-level=.*' | head -c 40))"
+	status=$(docker inspect -f '{{.State.ExitCode}}' "$DRAIN_W" 2>/dev/null)
+	[ "$status" = "0" ] \
+		&& ok "W: exited with status 0, ${ELAPSED}s after SIGTERM" \
+		|| bad "W: exit status $status"
+else
+	bad "W: container failed to start"; docker logs "$DRAIN_W" 2>&1 | tail -5
+fi
+docker rm -f "$DRAIN_W" >/dev/null 2>&1
 
 echo
 echo "== result: $PASS passed, $FAIL failed =="
