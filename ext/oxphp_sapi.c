@@ -14307,7 +14307,7 @@ static int oxphp_mark_cancelled_bailout(oxphp_cancel_reason_t reason) {
      *
      * Only for a client that left. A timeout, a drain or a supervisor giving
      * up all mean the script must stop being run (what a timeout leaves to run is
-     * let through below), and a hard drain kick has
+     * let through above), and a hard drain kick has
      * to be able to unwind a request whose cell already holds CLIENT_ABORT.
      *
      * And not for a request that is streaming. Letting a request finish is

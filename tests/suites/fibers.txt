@@ -34,6 +34,9 @@ fibers/test_frame_release_goes_on_after_a_destructor_that_bails_out
 # A request paused as its worker is replaced: what its frames held, and the next.
 fibers/test_frames_of_a_request_ended_by_a_recycle_are_released >> ?action=trigger
 fibers/test_frames_of_a_request_ended_by_a_recycle_are_released >> ?action=check
+# A request that waits again and again as its worker is replaced, in output handlers.
+fibers/test_output_handler_a_recycle_ends_has_its_buffer >> ?action=trigger
+fibers/test_output_handler_a_recycle_ends_has_its_buffer >> ?action=check
 # Compiles OPcache leaves to the engine, one ending in a compile error and one
 # in a fatal while its errors are reported, then a warning on the same thread:
 # from PHP 8.5 the engine records a compile's errors and reports them after it.
@@ -58,8 +61,10 @@ fibers/test_fatal_in_a_called_method_leaves_its_object_alone
 # conversion, and __get(), offsetGet() and the like.
 fibers/test_fatal_in_a_conversion_to_string_gives_back_its_object
 fibers/test_fatal_in_magic_access_gives_back_its_object
+fibers/test_fatal_gives_back_what_the_opcode_was_given
 fibers/test_fatal_while_a_kept_value_is_walked
 fibers/test_fatal_while_a_heap_is_put_in_order_keeps_the_server
+fibers/test_fatal_in_a_heap_made_at_boot_keeps_the_server
 # While an attribute's object is made, for which PHP has a frame of no function.
 fibers/test_fatal_while_an_attribute_is_instantiated_keeps_the_server
 # And as a __call() takes its arguments over, on the time limit.
@@ -434,6 +439,8 @@ fibers/test_task_fatal_inside_an_output_handler_leaves_the_next_its_output >> ?w
 fibers/test_task_fatal_spares_the_output_handler_another_task_waits_in
 fibers/test_task_fatal_spares_the_output_handler_another_task_waits_in >> ?other=ob
 fibers/test_task_can_await_inside_an_output_handler
+fibers/test_tasks_keep_their_output_buffers_apart
+fibers/test_caught_fatal_between_tasks_spares_the_thread
 
 # A cycle collection while a Fiber waits in an included file, whose variables are those
 # of the function around it, takes what is garbage and nothing else.

@@ -24,6 +24,10 @@ $bootInfo = [
 // belongs to the boot, not to any request the worker serves.
 $sharedState['boot_request'] = oxphp_http_request();
 
+// What fibers/test_fatal_in_a_heap_made_at_boot_keeps_the_server uses up: a request
+// cannot make another like them.
+$sharedState['boot_heaps'] = include __DIR__ . '/boot_heaps.php';
+
 // An ini directive set during the worker boot phase, for the test that a
 // request's own ini_set() is undone against what boot left rather than against
 // the engine default. user_agent is PHP_INI_ALL and is read only by the http://
