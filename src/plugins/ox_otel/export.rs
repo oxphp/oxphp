@@ -3163,6 +3163,107 @@ mod tests {
         }
     }
 
+    /// A gRPC endpoint that answers every call with its headers and part of
+    /// a message, then breaks off: it resets the call or, with `close`, drops
+    /// the connection. Counts the calls.
+    async fn grpc_server_cut_after_headers(close: bool) -> (SocketAddr, Arc<AtomicUsize>) {
+        // How long after the first part of the answer it breaks off: long
+        // enough for the headers to be on the wire. A reset sent while they
+        // are still queued drops them unsent (h2 0.4.17 `send_reset`), and the
+        // call then got no answer at all.
+        const SENT: Duration = Duration::from_millis(100);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let calls = counted.clone();
+                let cut = Arc::new(tokio::sync::Notify::new());
+                let cutting = cut.clone();
+                tokio::spawn(async move {
+                    let service = service_fn(move |req: hyper::Request<Incoming>| {
+                        let (calls, cut) = (calls.clone(), cutting.clone());
+                        async move {
+                            let _ = req.into_body().collect().await;
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            // The five-byte prefix of a nine-byte message,
+                            // and one byte of it.
+                            let part = futures_util::stream::iter([Ok::<_, std::io::Error>(
+                                Frame::data(Bytes::from_static(&[0, 0, 0, 0, 9, 1])),
+                            )]);
+                            let rest = futures_util::stream::once(async move {
+                                tokio::time::sleep(SENT).await;
+                                if close {
+                                    cut.notify_one();
+                                    std::future::pending::<()>().await;
+                                }
+                                Err(std::io::Error::other("cut"))
+                            });
+                            let body = StreamBody::new(futures_util::StreamExt::chain(part, rest));
+                            Ok::<_, Infallible>(
+                                hyper::Response::builder()
+                                    .header("content-type", "application/grpc")
+                                    .body(body)
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let connection = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), service);
+                    tokio::select! {
+                        _ = connection => {}
+                        _ = cut.notified() => {}
+                    }
+                });
+            }
+        });
+        (addr, calls)
+    }
+
+    /// An answer that broke off after its headers is one the collector may
+    /// have acted on, so it is not sent again.
+    #[test]
+    fn a_grpc_answer_that_breaks_off_after_its_headers_is_not_retried() {
+        for close in [false, true] {
+            let rt = runtime();
+            let (collector, calls) = rt.block_on(grpc_server_cut_after_headers(close));
+            let _guard = rt.enter();
+            let plugin = OtelPlugin::new();
+            let pipeline = pipeline_for(&plugin, Protocol::Grpc, collector);
+
+            end_span(&pipeline, "cut");
+            let started = Instant::now();
+            let flushed = pipeline.force_flush();
+
+            // The default export timeout of 10 s leaves a window of a second.
+            assert!(
+                started.elapsed() < RETRY_WITHIN_MAX,
+                "close {close}: the export failed outside the retry window, so the test \
+                 proves nothing: {flushed:?}"
+            );
+            let Err(OTelSdkError::InternalFailure(message)) = &flushed else {
+                panic!("close {close}: {flushed:?}");
+            };
+            assert!(
+                message.contains("error reading a body from connection"),
+                "close {close}: the answer did not break off after its headers: {message}"
+            );
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "close {close}: the collector's answer broke off and it was sent the batch \
+                 again: {message}"
+            );
+            assert_eq!(
+                counters(&plugin.export_stats),
+                (1, 1, 0),
+                "close {close}: (failures, failed_spans, retries): {message}"
+            );
+            let _ = pipeline.shutdown();
+        }
+    }
+
     #[test]
     fn an_error_status_over_http_is_not_retried() {
         // 401, as for a wrong API key, which the OTLP specification forbids
