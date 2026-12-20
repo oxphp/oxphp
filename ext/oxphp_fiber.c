@@ -4348,6 +4348,11 @@ static void oxphp_fiber_free_obj(zend_object *object) {
     oxphp_next_fiber_handlers->free_obj(object);
 }
 
+/* NULL as well for a file run with no PHP code around it. */
+static zend_array *oxphp_frame_symbol_table(const zend_execute_data *ex) {
+    return (ZEND_CALL_INFO(ex) & ZEND_CALL_HAS_SYMBOL_TABLE) ? ex->symbol_table : NULL;
+}
+
 /* An included file and eval()ed code run in the table of variables of the code around
  * them, and the engine's handler reports a table once for each frame that has it: the
  * collector then takes what is in there for garbage while it is in use, or never for it.
@@ -4362,12 +4367,14 @@ static void oxphp_fiber_free_obj(zend_object *object) {
 static const zend_execute_data *oxphp_hide_shared_tables(zend_execute_data *ex) {
     zend_execute_data *inner = NULL;
     for (; ex != NULL; ex = ex->prev_execute_data) {
-        if (ZEND_CALL_INFO(ex) & ZEND_CALL_HAS_SYMBOL_TABLE) {
-            if (inner != NULL && ex->symbol_table != NULL && inner->symbol_table == ex->symbol_table) {
-                inner->symbol_table = (zend_array *) &zend_empty_array;
-            }
-            inner = ex;
+        const zend_array *table = oxphp_frame_symbol_table(ex);
+        if (table == NULL) {
+            continue;
         }
+        if (inner != NULL && inner->symbol_table == table) {
+            inner->symbol_table = (zend_array *) &zend_empty_array;
+        }
+        inner = ex;
     }
     return inner;
 }
@@ -4375,16 +4382,17 @@ static const zend_execute_data *oxphp_hide_shared_tables(zend_execute_data *ex) 
 static void oxphp_show_shared_tables(zend_execute_data *ex) {
     zend_execute_data *inner = NULL; /* the innermost frame of those that share the next table */
     for (; ex != NULL; ex = ex->prev_execute_data) {
-        if (!(ZEND_CALL_INFO(ex) & ZEND_CALL_HAS_SYMBOL_TABLE)) {
+        zend_array *table = oxphp_frame_symbol_table(ex);
+        if (table == NULL) {
             continue;
         }
         if (inner == NULL) {
             inner = ex;
         }
-        if (ex->symbol_table != &zend_empty_array) {
+        if (table != &zend_empty_array) {
             for (; inner != ex; inner = inner->prev_execute_data) {
-                if (ZEND_CALL_INFO(inner) & ZEND_CALL_HAS_SYMBOL_TABLE) {
-                    inner->symbol_table = ex->symbol_table;
+                if (oxphp_frame_symbol_table(inner) != NULL) {
+                    inner->symbol_table = table;
                 }
             }
             inner = NULL;
