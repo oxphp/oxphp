@@ -4348,6 +4348,70 @@ static void oxphp_fiber_free_obj(zend_object *object) {
     oxphp_next_fiber_handlers->free_obj(object);
 }
 
+/* An included file and eval()ed code run in the table of variables of the code around
+ * them, and the engine's handler reports a table once for each frame that has it: the
+ * collector then takes what is in there for garbage while it is in use, or never for it.
+ * So the frames inside have an empty one while it looks. The outermost keeps its own: the
+ * handler returns the last it came to, and the collector writes to that. Files that run
+ * with no PHP code around them have no table to hide: it skips those. Nothing in there
+ * bails out: the buffer it fills is all it allocates, and that is put off or ends the
+ * process.
+ * Returns the outermost frame that has a table, if any.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_fibers.c zend_fiber_object_gc();
+ *       Zend/zend_execute.c zend_unfinished_execution_gc_ex() */
+static const zend_execute_data *oxphp_hide_shared_tables(zend_execute_data *ex) {
+    zend_execute_data *inner = NULL;
+    for (; ex != NULL; ex = ex->prev_execute_data) {
+        if (ZEND_CALL_INFO(ex) & ZEND_CALL_HAS_SYMBOL_TABLE) {
+            if (inner != NULL && ex->symbol_table != NULL && inner->symbol_table == ex->symbol_table) {
+                inner->symbol_table = (zend_array *) &zend_empty_array;
+            }
+            inner = ex;
+        }
+    }
+    return inner;
+}
+
+static void oxphp_show_shared_tables(zend_execute_data *ex) {
+    zend_execute_data *inner = NULL; /* the innermost frame of those that share the next table */
+    for (; ex != NULL; ex = ex->prev_execute_data) {
+        if (!(ZEND_CALL_INFO(ex) & ZEND_CALL_HAS_SYMBOL_TABLE)) {
+            continue;
+        }
+        if (inner == NULL) {
+            inner = ex;
+        }
+        if (ex->symbol_table != &zend_empty_array) {
+            for (; inner != ex; inner = inner->prev_execute_data) {
+                if (ZEND_CALL_INFO(inner) & ZEND_CALL_HAS_SYMBOL_TABLE) {
+                    inner->symbol_table = ex->symbol_table;
+                }
+            }
+            inner = NULL;
+        }
+    }
+}
+
+static HashTable *oxphp_fiber_get_gc(zend_object *object, zval **table, int *num) {
+    const zend_fiber *fiber = (zend_fiber *) object;
+    const zend_execute_data *outermost = NULL;
+    if (fiber->context.status == ZEND_FIBER_STATUS_SUSPENDED && fiber->caller == NULL) {
+        outermost = oxphp_hide_shared_tables(fiber->execute_data);
+    }
+    HashTable *last = oxphp_next_fiber_handlers->get_gc(object, table, num);
+    if (outermost != NULL) {
+        oxphp_show_shared_tables(fiber->execute_data);
+        /* A file run by C code with no PHP code in the Fiber below it: the table is that
+         * of the code that started the Fiber.
+         * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_vm_execute.h zend_execute();
+         *       Zend/zend_execute_API.c zend_rebuild_symbol_table() */
+        if (ZEND_CALL_KIND(outermost) == ZEND_CALL_TOP_CODE) {
+            last = NULL;
+        }
+    }
+    return last;
+}
+
 static void oxphp_object_handlers_minit(void) {
     if (oxphp_next_generator_handlers != NULL) {
         return;
@@ -4355,6 +4419,7 @@ static void oxphp_object_handlers_minit(void) {
     oxphp_next_fiber_handlers = zend_ce_fiber->default_object_handlers;
     oxphp_fiber_handlers = *oxphp_next_fiber_handlers;
     oxphp_fiber_handlers.free_obj = oxphp_fiber_free_obj;
+    oxphp_fiber_handlers.get_gc = oxphp_fiber_get_gc;
     zend_ce_fiber->default_object_handlers = &oxphp_fiber_handlers;
 
     oxphp_next_generator_handlers = zend_ce_generator->default_object_handlers;
