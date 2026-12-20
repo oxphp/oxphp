@@ -224,6 +224,20 @@ else
 	bad "$name" "the worker was replaced after eight fatals, each in a request with a form of 1.5 MiB"
 fi
 
+# The same where the fatal ends the release of the superglobals themselves, by name, with
+# the arrays PHP read the form into still to come.
+name="nor does a fatal that ends the release of such a form"
+recycles_before="$(read_recycles)"
+for _ in 1 2 3 4; do
+	curl -s -o /dev/null --data-binary "@$body" "${clean}?late=1" || true
+	curl -s -o /dev/null "$clean" || true
+done
+if [ "$(read_recycles)" = "$recycles_before" ]; then
+	ok "$name"
+else
+	bad "$name" "the worker was replaced after four fatals, each in a request with a form of 1.5 MiB"
+fi
+
 real_before="$(read_mem real)"
 recycles_before="$(read_recycles)"
 check_fatal "a fatal costs a worker no more than the same request without one" \

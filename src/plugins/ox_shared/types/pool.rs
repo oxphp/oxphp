@@ -169,7 +169,8 @@ pub(crate) fn current_request() -> u64 {
 /// called on it. Exported as `oxphp_shared_pool_destroy_skipped_total`.
 #[derive(Clone, Copy)]
 pub enum SkipReason {
-    /// Its own thread freed it with no PHP code executing there.
+    /// Its own thread freed it with no PHP code executing there, or after
+    /// memory ran out, when the engine calls none.
     NoFrame = 0,
     /// The pool was torn down on another thread, which forgot it.
     OtherThread = 1,
@@ -204,6 +205,14 @@ fn note_destroy_rc(rc: c_int) {
 fn bailout_held_back() -> bool {
     // SAFETY: reads a thread-local of the bridge; no arguments.
     unsafe { ffi::oxphp_bridge_deferred_bailout_pending() != 0 }
+}
+
+/// Whether PHP ran out of memory on this thread and calls no `$destroy`
+/// until the script that did has ended. An eviction then leaves the slots
+/// where they are: they can have their `$destroy` later.
+fn out_of_memory() -> bool {
+    // SAFETY: reads a thread-local of the engine; no arguments.
+    unsafe { ffi::oxphp_bridge_out_of_memory() != 0 }
 }
 
 /// Whether `Shared\Registry` must refuse to bind a pool to a name on the
@@ -1019,6 +1028,9 @@ impl PoolInner {
     /// nothing of the idle map held and a bailout held back — here for the
     /// serve loop to recover from, as it raises `thread_idle`.
     pub fn evict_stale_on_current_thread(&self, reason: EvictReason) -> u64 {
+        if out_of_memory() {
+            return 0;
+        }
         let me = current_thread_key();
         let timeout = self.idle_timeout;
         let Some(shard) = self.idle.get(&me) else {
@@ -1058,6 +1070,9 @@ impl PoolInner {
     /// Called only from the `evict()` handler, so `$destroy` runs with a
     /// bailout held back for the dispatch stub to raise again.
     pub fn evict_all_on_current_thread(&self, reason: EvictReason) -> u64 {
+        if out_of_memory() {
+            return 0;
+        }
         let me = current_thread_key();
         let Some(shard) = self.idle.get(&me) else {
             return 0;
@@ -1081,7 +1096,8 @@ impl PoolInner {
     /// The slot a bailout ended `$destroy` on counts as destroyed — its
     /// budget is refunded and nothing frees it — and no `$destroy` runs
     /// after it: the slots not reached yet go back to the deque, as old as
-    /// they were.
+    /// they were. The same on running out of memory, where the slot it
+    /// ended on has been freed.
     fn destroy_taken(&self, me: ThreadKey, taken: Vec<PoolSlot>, reason: EvictReason) -> u64 {
         let (destroyed, unreached) = self.destroy_until_bailout(taken);
         self.put_back(me, unreached.collect());
@@ -1091,10 +1107,9 @@ impl PoolInner {
 
     /// Run `$destroy` on `slots`, slots of the calling thread taken out of
     /// the pool, in order, with a bailout held back rather than raised, and
-    /// stop at the first one a bailout ends. Returns how many were
-    /// destroyed — the one a bailout ended counts: its budget is refunded
-    /// and nothing frees it — and the slots not reached, whose budget is
-    /// still taken.
+    /// stop at the first one a bailout or running out of memory ends.
+    /// Returns how many were destroyed, that one included, and the slots not
+    /// reached, whose budget is still taken.
     fn destroy_until_bailout(&self, slots: Vec<PoolSlot>) -> (u64, std::vec::IntoIter<PoolSlot>) {
         if slots.is_empty() {
             return (0, slots.into_iter());
@@ -1558,11 +1573,16 @@ impl SharedInner for PoolInner {
         // Out of the map before any `$destroy` runs, as in
         // `evict_all_on_current_thread`.
         let me = current_thread_key();
-        let Some((_, deque)) = self.idle.remove(&me) else {
-            return;
-        };
-        let slots = Vec::from(deque.into_inner().unwrap_or_else(|e| e.into_inner()));
-        self.destroy_taken(me, slots, EvictReason::Shutdown);
+        // Again where running out of memory ended the walk: no bailout is
+        // held back then, and the slots put back are freed without `$destroy`
+        // rather than kept to the thread's end.
+        while let Some((_, deque)) = self.idle.remove(&me) {
+            let slots = Vec::from(deque.into_inner().unwrap_or_else(|e| e.into_inner()));
+            self.destroy_taken(me, slots, EvictReason::Shutdown);
+            if bailout_held_back() {
+                break;
+            }
+        }
     }
 
     fn children(&self, _out: &mut Vec<SharedRef>) {
@@ -3937,6 +3957,48 @@ mod tests {
         });
     }
 
+    /// The same drop with `$destroy` running out of memory on the first slot.
+    /// No bailout is held back then, so the other two are freed, without
+    /// `$destroy`, rather than left to the thread's end.
+    #[cfg(not(feature = "php"))]
+    #[test]
+    fn drop_frees_the_rest_after_destroy_ran_out_of_memory() {
+        use crate::bridge::ffi::{
+            mock_pool_destroy, mock_pool_heap_calls, mock_set_out_of_memory,
+            mock_take_deferred_bailout, OXPHP_SHARED_INVOKE_BAILOUT,
+        };
+        on_own_thread_within_5s(|| {
+            open_request_token();
+            let p = inner_with_fccs(3);
+            park_three(&p);
+            let seen = std::rc::Rc::new(RefCell::new(Vec::new()));
+            let log = std::rc::Rc::clone(&seen);
+            mock_pool_destroy(Some(Box::new(move |slot| {
+                log.borrow_mut().push(slot as usize);
+                mock_set_out_of_memory(true);
+                OXPHP_SHARED_INVOKE_BAILOUT
+            })));
+            let calls = mock_pool_heap_calls();
+            let skipped = destroy_skipped_total(SkipReason::NoFrame);
+
+            p.on_drop();
+            mock_pool_destroy(None);
+            mock_set_out_of_memory(false);
+
+            assert_eq!(*seen.borrow(), vec![1], "no $destroy after the first");
+            assert!(!mock_take_deferred_bailout());
+            assert_eq!(
+                mock_pool_heap_calls() - calls,
+                5,
+                "three slots freed, then both callables"
+            );
+            assert_eq!((p.size(), p.idle_count()), (0, 0));
+            assert_eq!(p.evicted_shutdown_total(), 3);
+            assert!(destroy_skipped_total(SkipReason::NoFrame) >= skipped + 2);
+            close_request_token();
+        });
+    }
+
     /// The same drop with a bailout already held back — by a `$destroy`
     /// that ran earlier in the same Rust call — runs no PHP at all.
     #[cfg(not(feature = "php"))]
@@ -4290,6 +4352,26 @@ mod tests {
                 vec![9]
             );
             assert_eq!(p.size(), 1);
+        });
+    }
+
+    #[cfg(not(feature = "php"))]
+    #[test]
+    fn evict_leaves_the_pool_alone_once_memory_ran_out() {
+        use crate::bridge::ffi::{mock_pool_heap_calls, mock_set_out_of_memory};
+        on_own_thread_within_5s(|| {
+            let p = inner_with_idle(3, Duration::from_millis(100));
+            let ages = park_three(&p);
+            let calls = mock_pool_heap_calls();
+
+            mock_set_out_of_memory(true);
+            assert_eq!(p.evict_all_on_current_thread(EvictReason::Manual), 0);
+            assert_eq!(p.evict_stale_on_current_thread(EvictReason::IdleTimeout), 0);
+            mock_set_out_of_memory(false);
+
+            assert_eq!(mock_pool_heap_calls(), calls, "no slot was freed");
+            assert_eq!(parked(&p), vec![(1, ages[0]), (2, ages[1]), (3, ages[2])]);
+            assert_eq!(p.evict_all_on_current_thread(EvictReason::Manual), 3);
         });
     }
 
@@ -5810,6 +5892,51 @@ mod tests {
                 (1, 1),
                 "the pool not reached keeps its stale slot"
             );
+            pool.reclaim_budget_for_dead_worker(me);
+            close_request_token();
+        });
+    }
+
+    /// The walk over two pools, the `$destroy` of the first running out of
+    /// memory: no bailout is held back then, and the second pool keeps its
+    /// stale slot all the same.
+    #[cfg(not(feature = "php"))]
+    #[test]
+    fn idle_drain_leaves_the_pools_after_one_that_ran_out_of_memory() {
+        use crate::bridge::ffi::{
+            mock_pool_destroy, mock_set_out_of_memory, mock_take_deferred_bailout,
+            OXPHP_SHARED_INVOKE_BAILOUT,
+        };
+        use crate::plugins::ox_shared::eviction::drain_stale_in;
+        on_own_thread_within_5s(|| {
+            open_request_token();
+            let me = current_thread_key();
+            let reg = registry_no_other_walk_sees();
+            let entries: Vec<Arc<Entry>> = (0..2)
+                .map(|_| pool_with_a_slot_idle_for_10s(reg, Duration::from_millis(100), me))
+                .collect();
+            let kept = entries.clone();
+            let calls = std::rc::Rc::new(Cell::new(0));
+            let count = std::rc::Rc::clone(&calls);
+            mock_pool_destroy(Some(Box::new(move |_| {
+                count.set(count.get() + 1);
+                mock_set_out_of_memory(true);
+                OXPHP_SHARED_INVOKE_BAILOUT
+            })));
+
+            drain_stale_in(entries);
+            mock_pool_destroy(None);
+            mock_set_out_of_memory(false);
+
+            assert_eq!(calls.get(), 1);
+            assert!(!mock_take_deferred_bailout());
+            let left = |entry: &Arc<Entry>| {
+                let pool = (*entry.inner).as_any_pool().unwrap();
+                (pool.size(), pool.idle_count())
+            };
+            assert_eq!(left(&kept[0]), (0, 0));
+            assert_eq!(left(&kept[1]), (1, 1), "its stale slot is still there");
+            let pool = (*kept[1].inner).as_any_pool().unwrap();
             pool.reclaim_budget_for_dead_worker(me);
             close_request_token();
         });

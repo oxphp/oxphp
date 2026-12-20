@@ -276,9 +276,8 @@ switch ($case) {
         break;
 
     case 'oom':
-        // One idle slot, whose $destroy runs out of memory. Only one: calling a
-        // second $destroy after it fails with an error of its own, which is a
-        // fatal, and would retire the worker whatever became of the first.
+        // One idle slot, whose $destroy runs out of memory. The worker has to be
+        // retired for that alone: no fatal error reaches the eviction.
         $calls = Registry::counter("pool-idle-oom-calls-$run", static fn (): Counter => new Counter());
         $p = Registry::pool("pool-idle-oom-$run", static fn (): Pool => new Pool(
             factory: static fn (): \stdClass => new \stdClass(),

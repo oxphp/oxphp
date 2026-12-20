@@ -4,10 +4,9 @@ declare(strict_types=1);
 
 // Opens a session under the client's cookie, writes into it, and parks with it
 // open. The request fixture_session_bailout_put_back.php serves, parked when this
-// one arrives, ends in a fatal error after its response, and that error ends the
-// worker's serve loop while this request is parked holding the session — and
-// with it the files handler's lock on the session. The probe then looks at what
-// the worker script's own shutdown made of it.
+// one arrives, ends in a fatal error after its response, while this request is
+// parked holding the session — and with it the files handler's lock on the
+// session. This one runs to its end all the same, which writes the session.
 //
 // Driven by tests/scripts/verify_worker_session_closed_after_a_bailout.sh, not
 // by a suite. Included inside the worker's handler, where $requestCount is in
@@ -22,15 +21,15 @@ set_exception_handler(null);
 ini_set('session.use_strict_mode', '0');
 
 session_start();
-$_SESSION['marker'] = 'written by the worker script shutdown';
+$_SESSION['marker'] = 'written by the request that held it';
 file_put_contents('/tmp/oxphp-session-bailout-held', json_encode([
     'request_count' => $requestCount,
     'id' => session_id(),
 ]));
 
-// Hooked: parks this request with its session open. The fatal error ends the
-// worker long before the park would.
-oxphp_sleep(5.0);
+// Hooked: parks this request with its session open. Past the fatal error, which
+// comes 1.5 s into the other request.
+oxphp_sleep(3.0);
 
 header('Content-Type: application/json');
 echo json_encode(['reached' => 'the end of the park']);

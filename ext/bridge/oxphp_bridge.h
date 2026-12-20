@@ -829,8 +829,8 @@ typedef void (*oxphp_decorator_end_fn_t)(
 
 /* Extract exception data from a PHP Throwable `ex` (a zend_object*, passed as
  * void* to keep this header Zend-free). `*out_class` / `*out_class_len` is a
- * borrowed interned identifier (valid while `ex` lives), length-delimited
- * because an anonymous class name embeds a NUL. `*out_message` and `*out_trace`
+ * borrowed interned identifier (the class's own, so valid for the request),
+ * length-delimited because an anonymous class name embeds a NUL. `*out_message` and `*out_trace`
  * are both malloc'd copies (of `*out_message_len` / `*out_trace_len` bytes, or
  * NULL/0) that the caller MUST free() — they are length-delimited so embedded
  * NULs are preserved and they carry no borrow into `ex`. An `ex` that is not a
@@ -839,8 +839,10 @@ typedef void (*oxphp_decorator_end_fn_t)(
  * EG(exception) is always saved, cleared around the getTraceAsString() method
  * call (which Zend refuses with an exception pending, and which is wrapped in a
  * bailout guard), and restored — so a live in-flight exception (the decorator
- * path) is never dropped or turned into a fatal, and a live exception on any
- * other path is preserved rather than released. */
+ * path) is not turned into a fatal. One case releases it: the call ended in an
+ * exit, for running out of memory or from an error handler, and that stands in
+ * EG(exception) instead on return. `ex` is gone then where the slot held its
+ * last reference. */
 void oxphp_exception_capture(void *ex,
     const char **out_class, size_t *out_class_len,
     char **out_message, size_t *out_message_len,
@@ -1840,6 +1842,10 @@ const void *oxphp_bridge_current_task_trace(void);
 int oxphp_bridge_deferred_bailout_pending(void);
 int oxphp_bridge_take_deferred_bailout(void);
 
+/* 1 from the moment the calling thread goes past memory_limit until the script
+ * that did is ended: the engine calls no callback and no destructor meanwhile. */
+int oxphp_bridge_out_of_memory(void);
+
 /** Call Rust async dispatch. Returns promise_id (>= 0) or -1 on error. */
 int64_t oxphp_bridge_async_dispatch(
     void *op_array, void *static_vars, void *this_ptr,
@@ -1882,6 +1888,11 @@ void oxphp_bridge_cleanup_outstanding_promises(void);
 typedef void (*oxphp_cleanup_promises_for_fiber_fn_t)(uint64_t fiber_id);
 void oxphp_bridge_set_cleanup_promises_for_fiber(oxphp_cleanup_promises_for_fiber_fn_t fn);
 void oxphp_bridge_cleanup_promises_for_fiber(uint64_t fiber_id);
+
+/* Whether that cleanup would find a promise of the fiber's. */
+typedef bool (*oxphp_fiber_owns_promises_fn_t)(uint64_t fiber_id);
+void oxphp_bridge_set_fiber_owns_promises(oxphp_fiber_owns_promises_fn_t fn);
+bool oxphp_bridge_fiber_owns_promises(uint64_t fiber_id);
 
 /* ─── Deferred Promise Drain (worker mode) ───────────────────
  * A finished request fiber's still-running fire-and-forget promises are moved
@@ -2853,11 +2864,15 @@ void oxphp_scope_callable_check_register(void);
 /* $destroy($resource) + slot release. See oxphp_bridge.c for
  * the full contract. `destroy_fcc_heap` may be NULL (skip
  * invocation). Exceptions are captured via
- * oxphp_bridge_capture_fatal and cleared. A bailout is held back
- * for the C code the Rust caller returns to, and the slot is then
- * left unfreed. Returns 0, OXPHP_SHARED_INVOKE_SKIPPED (2) when
- * $destroy was given but no PHP code is executing on the thread to
- * call it from, or OXPHP_SHARED_INVOKE_BAILOUT (-4). */
+ * oxphp_bridge_capture_fatal and cleared, but for the exit $destroy
+ * unwinds with when it runs out of memory, which is left pending. A
+ * bailout is held back for the C code the Rust caller returns to, and
+ * the slot is then left unfreed. Returns 0, OXPHP_SHARED_INVOKE_SKIPPED
+ * (2) when $destroy was given but not called, for no PHP code executing
+ * on the thread to call it from or for memory having run out before, or
+ * OXPHP_SHARED_INVOKE_BAILOUT (-4) after a bailout or on running out of
+ * memory here: no $destroy is called after either until what the request
+ * or task was running has ended. */
 int oxphp_pool_destroy_invoke_guarded(void *destroy_fcc_heap, void *slot_zv_heap);
 
 /* Park the calling fiber for `duration_us` while Shared\Pool::acquire waits

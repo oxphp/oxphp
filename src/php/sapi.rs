@@ -5997,6 +5997,13 @@ unsafe extern "C" fn cleanup_outstanding_promises_callback() {
     drop(prefetched);
 }
 
+/// Whether `fiber_id` has promises its per-fiber cleanup would find: the
+/// scheduler's finalize opens a window around that cleanup only then.
+/// Called on the thread that owns them.
+extern "C" fn fiber_owns_promises_callback(fiber_id: u64) -> bool {
+    PROMISE_OWNER.with(|m| m.borrow().values().any(|&owner| owner == fiber_id))
+}
+
 /// Per-fiber callback: clean up promises owned by the fiber that just
 /// completed, leaving sibling fibers' live promises alone. Called via the bridge
 /// from a worker-mode request fiber's end, inside that fiber (and again from the
@@ -6390,6 +6397,8 @@ pub fn register_fiber_callbacks() {
 /// begin processing requests. It wires up the Rust dispatch functions so the
 /// C extension's `oxphp_async()` and `oxphp_async_await()` can call into Rust.
 pub fn register_async_callbacks() {
+    // SAFETY: each setter only stores the pointer, and takes the signature the
+    // bridge calls it with.
     unsafe {
         crate::bridge::ffi::oxphp_bridge_set_async_dispatch(Some(async_dispatch_callback));
         crate::bridge::ffi::oxphp_bridge_set_await_dispatch(Some(await_dispatch_callback));
@@ -6402,6 +6411,9 @@ pub fn register_async_callbacks() {
         ));
         crate::bridge::ffi::oxphp_bridge_set_cleanup_promises_for_fiber(Some(
             cleanup_promises_for_fiber_callback,
+        ));
+        crate::bridge::ffi::oxphp_bridge_set_fiber_owns_promises(Some(
+            fiber_owns_promises_callback,
         ));
     }
 }
@@ -7142,8 +7154,12 @@ mod tests {
         let (probe, seen) = ReleaseProbe::new(91_000_001);
         prefetch_owned(91_000_001, 7, Some(Box::new(probe)));
         prefetch_owned(91_000_002, 8, None);
+        assert!(fiber_owns_promises_callback(7));
 
         unsafe { cleanup_promises_for_fiber_callback(7) };
+
+        assert!(!fiber_owns_promises_callback(7));
+        assert!(fiber_owns_promises_callback(8));
 
         assert!(
             seen.released.load(SeqCst),

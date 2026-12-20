@@ -6,10 +6,11 @@
 # While it serves, a worker keeps the thread's execution timer for the requests
 # it runs, armed only while one of them is running, so between two requests
 # nothing is armed. A fatal error raised there leaves the serve loop by a long
-# jump: a destructor of what a request put back into a superglobal while the
-# request was letting go of them is one way, run by the worker's own end of that
-# request after its response has gone out. A shutdown function that destructor
-# registered first is left on the thread for the worker script's own shutdown,
+# jump where nothing recovers from it: the handler of an output buffer the worker
+# ends as it resets the thread for the next request is one way, opened by a
+# destructor the bounded release of what the last request left did not get past.
+# A shutdown function that handler registered first is left on the thread for the
+# worker script's own shutdown,
 # and PHP runs a script's shutdown functions before it stops the script's timer,
 # so one that blocks is ended by the limit — and would otherwise hold the
 # worker's thread for as long as it blocks.
@@ -67,10 +68,14 @@ except Exception: print("")'
 # limit. Its response goes out before the fatal error.
 left="$(curl -s --max-time 10 "${base}/tests/workertimer/fixture_fatal_destructor_after_the_response.php")"
 if [ "$(printf '%s' "$left" | count_of)" = "1" ]; then
-	ok "premise: the request that puts the object back is answered, by the fresh worker"
+	ok "premise: the request that leaves the objects is answered, by the fresh worker"
 else
-	bad "premise: the request that puts the object back is answered, by the fresh worker" "answered: $left"
+	bad "premise: the request that leaves the objects is answered, by the fresh worker" "answered: $left"
 fi
+
+# The worker resets the thread once it has the next request in hand, so this one
+# goes down with it.
+curl -s -o /dev/null --max-time 10 "${base}/?action=count" || true
 
 # The probe spins for 8 s; the limit, when it is armed, ends it after 2.
 log=""
@@ -82,7 +87,7 @@ for _ in $(seq 1 60); do
 	sleep 0.25
 done
 
-if echo "$log" | grep -q 'OxphpWorkerTimerDestructorFatal' \
+if echo "$log" | grep -q 'OxphpWorkerTimerHandlerFatal' \
 	&& echo "$log" | grep -q 'oxphp-worker-shutdown-probe: started'; then
 	ok "premise: a fatal error between requests ended the serve loop and the worker script's shutdown ran"
 else

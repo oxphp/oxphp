@@ -1378,6 +1378,12 @@ void *oxphp_arg_array(void *args, uint32_t idx) {
  * share a header, because this file is a separate shared library. */
 #define OXPHP_BRIDGE_EXCEPTION_DRAIN_LIMIT 16u
 
+/* The exception the engine unwinds with for exit(), an overrun of memory_limit
+ * or a fiber ended while suspended, rather than one a script threw. */
+static bool oxphp_is_exit(const zend_object *ex) {
+    return zend_is_unwind_exit(ex) || zend_is_graceful_exit(ex);
+}
+
 void oxphp_exception_capture(void *ex_v,
     const char **out_class, size_t *out_class_len,
     char **out_message, size_t *out_message_len,
@@ -1430,10 +1436,7 @@ void oxphp_exception_capture(void *ex_v,
      * A spent max_execution_time ends it with a zend_bailout (longjmp), and so
      * does a spent memory_limit where no PHP frame is running. Where one is, the
      * engine reports the overrun at the call's entry or once it returns, as the
-     * exception exit() raises. That lands in the slot the loop below empties, so
-     * the overrun does not end the request and the caller's exception goes on in
-     * its place: the reverse of the engine, which raises the overrun over any
-     * exception in flight.
+     * exception exit() raises, which is kept below.
      * SYNC: php-src/Zend/zend_execute_API.c zend_call_function();
      *       php-src/Zend/zend_alloc.c zend_handle_delayed_oom()
      * The zend_try exists only to run our own cleanup on
@@ -1444,7 +1447,7 @@ void oxphp_exception_capture(void *ex_v,
      * propagates to request shutdown.
      * NOTE: on a stack of N decorated frames the exception fires this end hook
      * per frame, so the trace is formatted O(N) times on the (cold) error path. */
-    zend_object *saved = EG(exception);
+    zend_object *volatile saved = EG(exception);
     EG(exception) = NULL;
 
     zval trace_ret;
@@ -1502,13 +1505,19 @@ void oxphp_exception_capture(void *ex_v,
      * spin here for ever; past the ceiling the last object is dropped with its
      * destructor refused, which is what IS_OBJ_DESTRUCTOR_CALLED buys.
      *
+     * Never an exit: that is the engine ending the code that called this, for
+     * running out of memory or for an exit() in that error handler. Dropped, the
+     * code would run on, after an overrun with every callback refused and every
+     * destructor skipped. It takes the place of the caller's exception, as it
+     * does of any in flight when the engine raises it.
+     *
      * And under the same guard the call above has, doing the same cleanup. A
      * fatal out of a destructor here is a bailout leaving a function that has
      * already taken the caller's exception out of the slot: without this the
      * restore never happens, so the caller's in-flight exception goes with the
      * only reference to it and both malloc'd out-strings leak. */
     zend_try {
-        for (unsigned turn = 0; EG(exception); turn++) {
+        for (unsigned turn = 0; EG(exception) && !oxphp_is_exit(EG(exception)); turn++) {
             zend_object *stray = EG(exception);
             EG(exception) = NULL;
             if (turn >= OXPHP_BRIDGE_EXCEPTION_DRAIN_LIMIT) {
@@ -1522,6 +1531,11 @@ void oxphp_exception_capture(void *ex_v,
             }
             OBJ_RELEASE(stray);
         }
+        if (EG(exception) && saved) {
+            zend_object *given_up = saved;
+            saved = NULL;
+            OBJ_RELEASE(given_up);
+        }
     } zend_catch {
         free(*out_message);
         *out_message = NULL;
@@ -1532,7 +1546,9 @@ void oxphp_exception_capture(void *ex_v,
         EG(exception) = saved;
         zend_bailout();
     } zend_end_try();
-    EG(exception) = saved;
+    if (!EG(exception)) {
+        EG(exception) = saved;
+    }
 }
 
 void oxphp_arg_exception_capture(
@@ -4117,6 +4133,16 @@ void oxphp_bridge_set_cleanup_promises_for_fiber(oxphp_cleanup_promises_for_fibe
     rust_cleanup_promises_for_fiber = fn;
 }
 
+static oxphp_fiber_owns_promises_fn_t rust_fiber_owns_promises = NULL;
+
+void oxphp_bridge_set_fiber_owns_promises(oxphp_fiber_owns_promises_fn_t fn) {
+    rust_fiber_owns_promises = fn;
+}
+
+bool oxphp_bridge_fiber_owns_promises(uint64_t fiber_id) {
+    return rust_fiber_owns_promises != NULL && rust_fiber_owns_promises(fiber_id);
+}
+
 /* The promise cleanups and the deferred drain below release promise results
  * and the closures promises were dispatched with. A result can hold the last
  * reference to a Shared\Pool, whose teardown runs $destroy on this thread's
@@ -4125,8 +4151,8 @@ void oxphp_bridge_set_cleanup_promises_for_fiber(oxphp_cleanup_promises_for_fibe
  * returned (see OXPHP_SHARED_RUN_GUARDED). Raised again as soon as it has,
  * before anything else runs. It lands where a fatal raised at this point would
  * land anyway: in the zend_try of the window each of these runs in — a request
- * fiber's end for the per-fiber cleanup, the serve loop's for the drain and
- * for the per-fiber cleanup the scheduler's finalize repeats — and for the
+ * fiber's end for the per-fiber cleanup, the scheduler's finalize where it
+ * repeats that cleanup, the serve loop's for the drain — and for the
  * thread-wide cleanup, which runs in RSHUTDOWN, in the one the request
  * shutdown guard puts around each module's RSHUTDOWN: a traditional thread is
  * then retired, and any other thread is already on its way out. */
@@ -8317,7 +8343,8 @@ int oxphp_shared_wrapper_new(zval *out, uint8_t type_tag, const void *entry_ptr)
 #define OXPHP_SHARED_INVOKE_BAD_CALLABLE -1
 #define OXPHP_SHARED_INVOKE_BAD_RETURN  -2
 /* The pool destroy helpers below freed the slot without calling the
- * $destroy they were given: no PHP code is executing on the thread. */
+ * $destroy they were given: no PHP code is executing on the thread, or it has
+ * run out of memory. */
 #define OXPHP_SHARED_INVOKE_SKIPPED     2
 /* A bailout ended the helper, which is being held back — see
  * OXPHP_SHARED_RUN_GUARDED. Returned by every helper below that runs under
@@ -8361,6 +8388,12 @@ static __thread int oxphp_shared_deferred_bailout = 0;
 
 int oxphp_bridge_deferred_bailout_pending(void) {
     return oxphp_shared_deferred_bailout;
+}
+
+int oxphp_bridge_out_of_memory(void) {
+    /* A thread PHP never started on has no engine state to ask: the Rust tests
+     * that build with PHP evict on such threads. */
+    return TSRMLS_CACHE != NULL && ZEND_HAS_OOM();
 }
 
 int oxphp_bridge_take_deferred_bailout(void) {
@@ -9854,6 +9887,10 @@ void oxphp_pool_slot_free(void *slot_zv_heap) {
  *    too and say so: with no frame to return to, a throw from
  *    $destroy would end as a fatal error, or in a user exception
  *    handler run from inside the pool's teardown.
+ *  - If $destroy runs out of memory, the exit the engine unwinds it with
+ *    is left set, for the code that called into the pool to end with, and
+ *    OXPHP_SHARED_INVOKE_BAILOUT says to stop: until a recovery the engine
+ *    refuses to call the $destroy of the next slot.
  *  - If $destroy throws, its exception is dropped so that the caller
  *    can go on to the next slot. The message is handed to
  *    `oxphp_bridge_capture_fatal`, which only a failed async task reads
@@ -9870,16 +9907,23 @@ void oxphp_pool_slot_free(void *slot_zv_heap) {
  *    the middle of the unwinding.
  *
  * Frees `slot_zv_heap` (zval_ptr_dtor + efree) and returns
- * OXPHP_SHARED_INVOKE_SKIPPED when a $destroy was given and no PHP
- * code was executing to call it from, 0 otherwise — never a failure
- * of $destroy — unless a bailout ends it, which
- * oxphp_pool_destroy_invoke_guarded() holds back. */
+ * OXPHP_SHARED_INVOKE_SKIPPED when a $destroy was given and could not
+ * be called: no PHP code was executing to call it from, or memory had
+ * run out before. OXPHP_SHARED_INVOKE_BAILOUT when it ran out here, 0
+ * otherwise — never another failure of $destroy — unless a bailout ends
+ * it, which oxphp_pool_destroy_invoke_guarded() holds back. */
 static int oxphp_pool_destroy_invoke_unguarded(void *destroy_fcc_heap, void *slot_zv_heap) {
     if (!slot_zv_heap) return 0;
     zval *slot = (zval *)slot_zv_heap;
-    int skipped = destroy_fcc_heap && !EG(current_execute_data);
+    /* From then on the engine refuses every call, and the refusal is a fatal
+     * error of its own here, which would leave the slot unfreed and cut short
+     * the unwinding that let go of the pool.
+     * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_execute_API.c
+     *       zend_call_function(), zend_call_known_function() */
+    const bool out_of_memory = ZEND_HAS_OOM();
+    int skipped = destroy_fcc_heap && (out_of_memory || !EG(current_execute_data));
 
-    if (destroy_fcc_heap && EG(current_execute_data)) {
+    if (destroy_fcc_heap && !skipped) {
         oxphp_pool_fcc_t *heap = (oxphp_pool_fcc_t *)destroy_fcc_heap;
 
         /* An exception set on entry is not $destroy's: it was in flight
@@ -9925,7 +9969,7 @@ static int oxphp_pool_destroy_invoke_unguarded(void *destroy_fcc_heap, void *slo
 
         zval_ptr_dtor(&args[0]);
 
-        if (EG(exception)) {
+        if (EG(exception) && !(ZEND_HAS_OOM() && oxphp_is_exit(EG(exception)))) {
             zend_object *ex = EG(exception);
             zend_class_entry *ce = ex->ce;
             zval rv;
@@ -9952,7 +9996,8 @@ static int oxphp_pool_destroy_invoke_unguarded(void *destroy_fcc_heap, void *slo
         /* Put back once $destroy's own is dropped. An exception set here was
          * thrown by a destructor the release above ran, and the one set
          * aside is chained to it, as the engine chains it to one a destructor
-         * throws. What is released below — $destroy's return value, then the
+         * throws; or it is the exit $destroy ran out of memory with, which
+         * takes its place. What is released below — $destroy's return value, then the
          * slot — is released with an exception set again, and the engine
          * guards any destructor that runs there from it itself. */
         if (pending) {
@@ -9970,6 +10015,11 @@ static int oxphp_pool_destroy_invoke_unguarded(void *destroy_fcc_heap, void *slo
 
     zval_ptr_dtor(slot);
     efree(slot);
+    /* Asked last, and not of EG(exception): the slot's own destructor can run
+     * out of memory too, and code under $destroy can drop the exit it raises. */
+    if (!out_of_memory && ZEND_HAS_OOM()) {
+        return OXPHP_SHARED_INVOKE_BAILOUT;
+    }
     return skipped ? OXPHP_SHARED_INVOKE_SKIPPED : 0;
 }
 
@@ -9978,11 +10028,11 @@ static int oxphp_pool_destroy_invoke_unguarded(void *destroy_fcc_heap, void *slo
  * (its last reference let go of on the thread that parked the slots).
  * Returns
  * OXPHP_SHARED_INVOKE_BAILOUT when a bailout ended $destroy or freeing
- * the slot, or one was already waiting to be raised again. The slot is
- * not freed then. The bailout may have come from freeing it. Or it may
- * have come from releasing what $destroy returned, and then freeing the
- * slot could run a destructor, while no userland may run before the
- * bailout is raised again. */
+ * the slot, or one was already waiting to be raised again, and when either
+ * ran out of memory with no bailout. The slot is not freed after a bailout.
+ * The bailout may have come from freeing it. Or it may have come from
+ * releasing what $destroy returned, and then freeing the slot could run a
+ * destructor, while no userland may run before the bailout is raised again. */
 int oxphp_pool_destroy_invoke_guarded(void *destroy_fcc_heap, void *slot_zv_heap) {
     int rc;
     OXPHP_SHARED_RUN_GUARDED(rc, oxphp_pool_destroy_invoke_unguarded(

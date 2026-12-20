@@ -1,27 +1,25 @@
 #!/usr/bin/env bash
-# Verify that a session a request holds open while it is parked is written and
-# closed — and the store's lock on it let go — when a fatal error between two
-# slices ends the worker's serve loop.
+# Verify that a fatal error between two slices costs neither a request parked with
+# its session open nor the sessions: the request gets its answer, its session is
+# written, and the store's lock on it is let go.
 #
 # A request parked with its session open has that session taken off the thread
 # while it waits, so that the requests run beside it find none there. A fatal
-# error raised between two slices leaves the serve loop by a long jump: a
-# destructor of what another request put back into a superglobal while it was
-# letting go of them is one way, run by the worker's own end of that request
-# after its response has gone out. What follows is the worker script's own
-# shutdown, which writes and closes a session it finds open, as the end of any
-# script does — and finds none unless the parked request's is put back first.
-# Left off the thread, the files handler's descriptor keeps its lock on that
-# session for as long as the process lives, and every later request with that
-# cookie waits for it holding a worker thread.
+# error raised between two slices — in the destructor of what another request put
+# back into a superglobal while it was letting go of them, run by the worker's own
+# end of that request after its response has gone out — belongs to no request, and
+# the worker recovers from it where it was raised. Ending the serve loop instead,
+# it would take the parked request with it.
 #
 # The destructor that ends in the fatal error also opens a session of its own
-# first, as PHP run outside any request can: what is standing on the thread is
-# given back before the parked request's session is put there, or its lock is
-# lost the same way.
+# first, as PHP run outside any request can. What is standing on the thread is
+# given back before the parked request's session is put there; otherwise the files
+# handler's descriptor keeps its lock on that session for as long as the process
+# lives, and every later request with that cookie waits for it holding a worker
+# thread.
 #
-# Verified from outside the container on purpose: the code under test runs after
-# the worker's serve loop has gone, where no request is left to report on it.
+# Driven from outside because it takes two requests in flight on one worker and a
+# third to look at what they left.
 #
 # Usage: verify_worker_session_closed_after_a_bailout.sh [--jsonl]
 #   --jsonl  emit one result object per check on stdout instead of a human
@@ -54,8 +52,7 @@ bad() {
 	fail=1
 }
 
-# A fresh worker, so that the one the fatal error ends is the one this check
-# armed, and the probe's count says it was replaced.
+# A fresh worker, so that the probe's count says whether it was replaced.
 $COMPOSE up -d --wait --force-recreate >&2
 port="$($COMPOSE port oxphp-fibers 80 | head -1 | cut -d: -f2)"
 base="http://127.0.0.1:${port}"
@@ -90,7 +87,7 @@ fi
 
 # The request whose end raises the fatal error, after its response. It parks
 # first: a worker with a session parked open on it takes in no other request, so
-# the one that ends the loop has to be in flight before the session is opened.
+# this one has to be in flight before the session is opened.
 curl -s --max-time 20 "${base}/tests/fibers/fixture_session_bailout_put_back.php?orphan=${orphan}" \
 	> "$put_out" 2>/dev/null &
 put_pid=$!
@@ -111,57 +108,56 @@ else
 	bad "premise: the request that puts the object back is answered" "answered: $put"
 fi
 
-# Served by the worker the pool boots in place of the one the fatal error ended;
-# the queue lets it wait for the boot.
 probe="$(curl -s --max-time 20 "${base}/tests/fibers/fixture_session_bailout_probe.php?id=${sid}&orphan=${orphan}" || true)"
 
-# Both edges of the window: the request holding the session had opened it under
-# the client's cookie when the destructor ran, and it never got back from its
-# park — so the fatal error came while it was parked holding the session.
+# The request holding the session had opened it under the client's cookie when the
+# destructor ran, so the fatal error came while it was parked holding the session.
 if [ "$(printf '%s' "$probe" | field destructor.held_id)" = "$sid" ]; then
 	ok "premise: the request holding the session had opened it under the client's cookie when the destructor ran"
 else
 	bad "premise: the request holding the session had opened it under the client's cookie when the destructor ran" \
 		"probe: $probe"
 fi
-if printf '%s' "$held" | grep -q 'the end of the park'; then
-	bad "premise: the request holding the session was still parked when the fatal error ended the worker" \
-		"it answered: $held"
-else
-	ok "premise: the request holding the session was still parked when the fatal error ended the worker"
-fi
 if [ "$(printf '%s' "$probe" | field destructor.orphan_status)" = "2" ]; then
 	ok "premise: the destructor had a session of its own open when it ended in the fatal error"
 else
 	bad "premise: the destructor had a session of its own open when it ended in the fatal error" "probe: $probe"
 fi
-if [ "$(printf '%s' "$probe" | field request_count)" = "1" ]; then
-	ok "premise: the probe is served by the worker that replaced the one the fatal error ended"
+
+log="$($COMPOSE logs oxphp-fibers 2>&1)"
+if echo "$log" | grep -q 'OxphpSessionBailoutDestructorFatal'; then
+	ok "premise: the destructor ended in a fatal error"
 else
-	bad "premise: the probe is served by the worker that replaced the one the fatal error ended" "probe: $probe"
+	bad "premise: the destructor ended in a fatal error" "not in the log"
 fi
-# By a long jump: the code after the oxphp_worker() call, which the request that
-# put the object back armed, did not run, and left the mark standing that it
-# takes down.
-if [ "$(printf '%s' "$probe" | field armed)" = "true" ] \
-	&& [ "$(printf '%s' "$probe" | field after_loop)" = "null" ]; then
-	ok "premise: the fatal error left the serve loop by a long jump, past the code after it"
+
+if printf '%s' "$held" | grep -q 'the end of the park'; then
+	ok "the request parked with its session open is answered"
 else
-	bad "premise: the fatal error left the serve loop by a long jump, past the code after it" "probe: $probe"
+	bad "the request parked with its session open is answered" "it answered: $held"
+fi
+# The fourth request of the same worker, which never reached the code after its
+# oxphp_worker() call.
+if [ "$(printf '%s' "$probe" | field request_count)" = "4" ] \
+	&& [ "$(printf '%s' "$probe" | field armed)" = "true" ] \
+	&& [ "$(printf '%s' "$probe" | field after_loop)" = "null" ]; then
+	ok "the worker goes on serving"
+else
+	bad "the worker goes on serving" "probe: $probe"
 fi
 
 free="$(printf '%s' "$probe" | field session.free)"
 if [ "$free" = "true" ]; then
-	ok "the store's lock on the session is let go once the fatal error has ended the serve loop"
+	ok "the store's lock on the parked request's session is let go"
 else
-	bad "the store's lock on the session is let go once the fatal error has ended the serve loop" \
+	bad "the store's lock on the parked request's session is let go" \
 		"exists: $(printf '%s' "$probe" | field session.exists), free: ${free:-?}"
 fi
 
 if printf '%s' "$probe" | field session.contents | grep -q '^marker|'; then
-	ok "the worker script's shutdown wrote the session the parked request held open"
+	ok "the session the parked request held open is written"
 else
-	bad "the worker script's shutdown wrote the session the parked request held open" \
+	bad "the session the parked request held open is written" \
 		"file holds: $(printf '%s' "$probe" | field session.contents)"
 fi
 
@@ -177,7 +173,7 @@ fi
 # the request would wait for it holding the one worker.
 if [ "$free" = "true" ]; then
 	next="$(curl -s --max-time 10 "${base}/tests/fibers/fixture_session_bailout_probe.php?id=${sid}&start=1")"
-	if [ "$(printf '%s' "$next" | field marker)" = "written by the worker script shutdown" ]; then
+	if [ "$(printf '%s' "$next" | field marker)" = "written by the request that held it" ]; then
 		ok "the next request with that cookie opens the session and finds what was written"
 	else
 		bad "the next request with that cookie opens the session and finds what was written" "answered: $next"
@@ -189,12 +185,12 @@ fi
 
 log="$($COMPOSE logs oxphp-fibers 2>&1)"
 if echo "$log" | grep -qiE "segmentation fault|SIGSEGV|SIGABRT|panicked at"; then
-	bad "the worker's exit leaves no crash in the log" "$(echo "$log" | grep -iE "segmentation fault|SIGSEGV|SIGABRT|panicked at" | head -1)"
+	bad "no crash in the log" "$(echo "$log" | grep -iE "segmentation fault|SIGSEGV|SIGABRT|panicked at" | head -1)"
 else
-	ok "the worker's exit leaves no crash in the log"
+	ok "no crash in the log"
 fi
 
 $COMPOSE down -v > /dev/null 2>&1
 
-[ -n "$JSONL" ] || [ "$fail" != "0" ] || echo "PASS: a session held open by a parked request is written and closed when a fatal error ends the serve loop"
+[ -n "$JSONL" ] || [ "$fail" != "0" ] || echo "PASS: a fatal error between two slices spares a request parked with its session open"
 exit "$fail"

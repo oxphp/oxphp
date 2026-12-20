@@ -1,6 +1,10 @@
 # profile: fibers
 # description: Fiber-visible semantics of a worker-mode request — identity, nesting, suspend and resume refusal, blocked-switch fallback, bounded suspension refusal, and the state a request must not inherit from or leave to another
 
+# A request or a task that starts on a heap another one filled to memory_limit fails by
+# itself. First in the suite: it takes a thread that has no idle fiber to reuse.
+fibers/test_start_on_a_full_heap_fails_what_started
+
 fibers/test_fiber_identity
 fibers/test_nested_userland_fiber
 fibers/test_foreign_suspend_is_refused
@@ -573,6 +577,14 @@ fibers/test_fatal_report_outside_a_fiber_can_switch | GET | | 500 |
 fibers/test_fatal_report_outside_a_fiber_can_switch_probe
 fibers/test_channel_wait_in_a_destructor_between_requests_throws >> ?catch=1
 fibers/test_channel_wait_in_a_destructor_between_requests_throws >> ?catch=0
+
+# A request whose script runs on after it ran out of memory ends at the first wait it
+# reaches. A fatal in what a request left past its end costs neither the worker nor the
+# requests parked on it.
+fibers/test_wait_after_a_dropped_out_of_memory_exit_ends_the_request
+fibers/test_fatal_past_the_end_spares_the_neighbours >> ?way=put_back
+fibers/test_fatal_past_the_end_spares_the_neighbours >> ?way=client
+fibers/test_fatal_past_the_end_spares_the_neighbours >> ?way=promise
 
 # How close to the end of its C stack a request or a task may recurse before the
 # engine throws. The second line drives an internal function that uses a lot of

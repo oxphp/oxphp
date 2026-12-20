@@ -1,0 +1,11 @@
+# profile: fiberstack32k
+# description: A request whose fiber has no stack left for PHP code is answered 500, and the server goes on serving
+
+# PHP 8.4 and 8.5 refuse the first call the request makes, PHP 8.6 the one its fiber
+# is started with. The fourth is answered by the worker that replaces the one the
+# three before it retire there.
+fiberstack/probe | GET | | 500 |
+fiberstack/probe | GET | | 500 |
+fiberstack/probe | GET | | 500 |
+fiberstack/probe | GET | | 500 |
+log ~Maximum call stack size of 0 bytes

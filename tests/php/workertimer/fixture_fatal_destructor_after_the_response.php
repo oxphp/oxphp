@@ -2,15 +2,17 @@
 
 declare(strict_types=1);
 
-// Puts an object into $_GET whose destructor puts another one back. The first is
-// let go of as the request ends, inside its fiber; the second only by the
-// worker's own end of the request, after the response has gone out and outside
-// any fiber, where no request is left to end. The fatal error its destructor
-// ends in leaves the worker's serve loop by a long jump. A fatal in the cycle
-// collection the worker runs every hundredth request would not: that one retires
-// the worker through the end of the loop.
+// Leaves objects whose destructors leave another behind every time one is let go
+// of: one in $_GET registers a shutdown function that holds the next, and that
+// one puts another into $_GET and opens an output buffer. The worker recovers
+// from a fatal error in anything it lets go of between two requests, but goes
+// back over what that leaves a bounded number of times only, so the last buffer
+// is still open as it resets the thread for the next request. The reset ends the
+// buffer, and the fatal error its handler ends in leaves the worker's serve loop
+// by a long jump. A fatal in the cycle collection the worker runs every hundredth
+// request would not: that one retires the worker through the end of the loop.
 //
-// Before that the destructor registers a shutdown function, as code that defers
+// Before that the handler registers a shutdown function, as code that defers
 // its work to the end of the script does. Registered where no request is
 // running, it is left on the thread when the fatal error ends the loop, and the
 // worker script's own shutdown runs it. It runs PHP code for longer than any
@@ -43,10 +45,26 @@ if (($_GET['action'] ?? '') === 'after_loop') {
     return;
 }
 
-if (!class_exists('OxphpWorkerTimerFatalAfterTheResponse', false)) {
-    final class OxphpWorkerTimerFatalAfterTheResponse
+if (!class_exists('OxphpWorkerTimerLeavesAnother', false)) {
+    final class OxphpWorkerTimerLeavesAnother
     {
+        public function __construct(private bool $inGet)
+        {
+        }
+
         public function __destruct()
+        {
+            $next = new self(!$this->inGet);
+            if ($this->inGet) {
+                register_shutdown_function(static function () use ($next): void {
+                });
+                return;
+            }
+            $_GET['leaves_another'] = $next;
+            ob_start(self::endsInAFatal(...));
+        }
+
+        private static function endsInAFatal(string $buffer): string
         {
             register_shutdown_function(static function (): void {
                 $start = microtime(true);
@@ -60,21 +78,15 @@ if (!class_exists('OxphpWorkerTimerFatalAfterTheResponse', false)) {
                 }
                 error_log(sprintf('oxphp-worker-shutdown-probe: finished after %.1fs', $ran));
             });
-            engine_fatal('OxphpWorkerTimerDestructorFatal');
-        }
-    }
+            engine_fatal('OxphpWorkerTimerHandlerFatal');
 
-    final class OxphpWorkerTimerPutsBack
-    {
-        public function __destruct()
-        {
-            $_GET['put_back'] = new OxphpWorkerTimerFatalAfterTheResponse();
+            return $buffer;
         }
     }
 }
 
 set_time_limit(7);
 OxphpAfterLoop::arm();
-$_GET['puts_back'] = new OxphpWorkerTimerPutsBack();
+$_GET['leaves_another'] = new OxphpWorkerTimerLeavesAnother(true);
 
-echo json_encode(['put_back' => true, 'request_count' => $requestCount]);
+echo json_encode(['left' => true, 'request_count' => $requestCount]);
