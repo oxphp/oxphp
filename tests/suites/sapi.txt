@@ -15,3 +15,4 @@ sapi/test_extension_loaded
 sapi/test_named_args
 sapi/test_named_args_skip_optional
 sapi/test_collection_passes_a_fiber_whose_files_have_no_variables
+sapi/test_collection_takes_a_fiber_whose_file_has_no_variables

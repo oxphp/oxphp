@@ -11,10 +11,15 @@ require_once __DIR__ . '/include_wait_probe.php';
 
 $t = new TestCase('collection_spares_the_code_around_a_fiber_that_loads_a_file', 'fibers');
 
-$start = static function () use ($t): void {
+// A name of its own each time: spl_autoload() passes by a file the worker has loaded.
+$file = 'oxphp-waits-' . bin2hex(random_bytes(6));
+$copy = sys_get_temp_dir() . "/$file.inc";
+copy(__DIR__ . '/../sapi/fixture_waits_without_variables.inc', $copy);
+
+$start = static function () use ($t, $file): void {
     $mine = new IncludeWaitProbe('mine');
     $fiber = new Fiber('spl_autoload');
-    $fiber->start('fixture_waits_without_variables', '.inc');
+    $fiber->start($file, '.inc');
     $t->assertTrue('the Fiber waits in the file', $fiber->isSuspended());
     $touched = [$fiber, $mine];
     unset($touched);
@@ -27,7 +32,8 @@ $start = static function () use ($t): void {
     }
 };
 
-$path = (string) set_include_path(__DIR__ . '/../sapi');
+$path = (string) set_include_path(sys_get_temp_dir());
 $start();
 set_include_path($path);
+unlink($copy);
 $t->done();
