@@ -1,4 +1,4 @@
-//! Where spans and metrics are exported to, over which transport, how long an
+//! Where spans, metrics and logs are exported to, over which transport, how long an
 //! export may take and which headers it carries: the `OTEL_EXPORTER_OTLP_*`
 //! variables OxPHP reads itself, resolved as the OTLP exporter specification
 //! says; the sizes of the batch processor's queue and batches; and whether,
@@ -17,6 +17,10 @@
 
 use std::time::Duration;
 
+use opentelemetry_sdk::logs::{
+    OTEL_BLRP_MAX_EXPORT_BATCH_SIZE, OTEL_BLRP_MAX_EXPORT_BATCH_SIZE_DEFAULT,
+    OTEL_BLRP_MAX_QUEUE_SIZE, OTEL_BLRP_MAX_QUEUE_SIZE_DEFAULT,
+};
 use opentelemetry_sdk::metrics::Temporality;
 use opentelemetry_sdk::trace::{
     OTEL_BSP_MAX_EXPORT_BATCH_SIZE, OTEL_BSP_MAX_EXPORT_BATCH_SIZE_DEFAULT,
@@ -29,6 +33,7 @@ use opentelemetry_sdk::trace::{
 pub(super) enum Signal {
     Traces,
     Metrics,
+    Logs,
 }
 
 impl Signal {
@@ -38,6 +43,7 @@ impl Signal {
         let signal = match self {
             Signal::Traces => "TRACES",
             Signal::Metrics => "METRICS",
+            Signal::Logs => "LOGS",
         };
         format!("OTEL_EXPORTER_OTLP_{signal}_{setting}")
     }
@@ -47,6 +53,7 @@ impl Signal {
         match self {
             Signal::Traces => "v1/traces",
             Signal::Metrics => "v1/metrics",
+            Signal::Logs => "v1/logs",
         }
     }
 
@@ -336,25 +343,69 @@ impl MetricSettings {
     }
 }
 
-/// Whether `OTEL_METRICS_EXPORTER` names `otlp`, in any letter case, alone or
-/// in a comma-separated list. Unset, it does not: where the specification's
-/// default is `otlp`, OxPHP exports metrics only when asked to. Any other
-/// exporter but `none` is logged and ignored.
+/// How PHP's log records are exported.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct LogSettings {
+    pub(super) export: ExportSettings,
+    /// `OTEL_BLRP_MAX_QUEUE_SIZE`, read as [`queue_size`].
+    pub(super) queue_size: usize,
+    /// `OTEL_BLRP_MAX_EXPORT_BATCH_SIZE`, read as [`batch_size`]: the
+    /// processor cuts it to the queue size.
+    pub(super) batch_size: usize,
+}
+
+impl LogSettings {
+    /// `None` when logs are not exported: `OTEL_LOGS_EXPORTER` does not name
+    /// `otlp`, as [`names_otlp`] reads it.
+    pub(super) fn from_env() -> Option<Self> {
+        Self::resolve(env_var)
+    }
+
+    fn resolve(env: impl Fn(&str) -> Option<String>) -> Option<Self> {
+        if !names_otlp(&env, "OTEL_LOGS_EXPORTER", "logs") {
+            return None;
+        }
+        Some(Self {
+            export: ExportSettings::resolve(Signal::Logs, &env),
+            queue_size: item_count(
+                &env,
+                OTEL_BLRP_MAX_QUEUE_SIZE,
+                OTEL_BLRP_MAX_QUEUE_SIZE_DEFAULT,
+                "log records",
+            ),
+            batch_size: item_count(
+                &env,
+                OTEL_BLRP_MAX_EXPORT_BATCH_SIZE,
+                OTEL_BLRP_MAX_EXPORT_BATCH_SIZE_DEFAULT,
+                "log records",
+            ),
+        })
+    }
+}
+
+/// Whether `OTEL_METRICS_EXPORTER` names `otlp`; see [`names_otlp`].
 fn otlp_metrics(env: &impl Fn(&str) -> Option<String>) -> bool {
-    const NAME: &str = "OTEL_METRICS_EXPORTER";
-    let Some(list) = env(NAME) else {
+    names_otlp(env, "OTEL_METRICS_EXPORTER", "metrics")
+}
+
+/// Whether the exporter variable `name` names `otlp`, in any letter case,
+/// alone or in a comma-separated list. Unset, it does not: where the
+/// specification's default is `otlp`, OxPHP exports the signal only when
+/// asked to. Any other exporter but `none` is logged and ignored.
+fn names_otlp(env: &impl Fn(&str) -> Option<String>, name: &str, signal: &str) -> bool {
+    let Some(list) = env(name) else {
         return false;
     };
     let mut otlp = false;
-    for name in list.split(',').map(str::trim).filter(|n| !n.is_empty()) {
-        if name.eq_ignore_ascii_case("otlp") {
+    for exporter in list.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+        if exporter.eq_ignore_ascii_case("otlp") {
             otlp = true;
-        } else if !name.eq_ignore_ascii_case("none") {
+        } else if !exporter.eq_ignore_ascii_case("none") {
             tracing::warn!(
                 plugin = "otel",
-                env = NAME,
-                value = %name,
-                "unsupported metrics exporter, expected otlp or none; ignored"
+                env = name,
+                value = %exporter,
+                "unsupported {signal} exporter, expected otlp or none; ignored"
             );
         }
     }
@@ -432,10 +483,11 @@ fn aggregation(value: &impl Fn(&str) -> Option<String>) -> HistogramAggregation 
 /// given this number over its own reading, which does not trim, so that the
 /// spans that do not fit are counted against the size it uses.
 pub(super) fn queue_size(env: impl Fn(&str) -> Option<String>) -> usize {
-    span_count(
+    item_count(
         &env,
         OTEL_BSP_MAX_QUEUE_SIZE,
         OTEL_BSP_MAX_QUEUE_SIZE_DEFAULT,
+        "spans",
     )
 }
 
@@ -444,14 +496,20 @@ pub(super) fn queue_size(env: impl Fn(&str) -> Option<String>) -> usize {
 /// the variables, so it is given this one too: cut to its own reading of the
 /// queue size, a batch could end up smaller than the queue it is given allows.
 pub(super) fn batch_size(env: impl Fn(&str) -> Option<String>) -> usize {
-    span_count(
+    item_count(
         &env,
         OTEL_BSP_MAX_EXPORT_BATCH_SIZE,
         OTEL_BSP_MAX_EXPORT_BATCH_SIZE_DEFAULT,
+        "spans",
     )
 }
 
-fn span_count(env: &impl Fn(&str) -> Option<String>, name: &str, default: usize) -> usize {
+fn item_count(
+    env: &impl Fn(&str) -> Option<String>,
+    name: &str,
+    default: usize,
+    items: &str,
+) -> usize {
     let Some(value) = env(name) else {
         return default;
     };
@@ -464,7 +522,7 @@ fn span_count(env: &impl Fn(&str) -> Option<String>, name: &str, default: usize)
             plugin = "otel",
             env = name,
             value = %value,
-            "invalid OTel batch processor size, expected a whole number of spans; ignored"
+            "invalid OTel batch processor size, expected a whole number of {items}; ignored"
         );
         default
     })
@@ -565,6 +623,130 @@ mod tests {
         let mut vars = vars.to_vec();
         vars.push(("OTEL_METRICS_EXPORTER", "otlp"));
         metrics(&vars).expect("on").export
+    }
+
+    fn logs(vars: &[(&str, &str)]) -> Option<LogSettings> {
+        LogSettings::resolve(var(vars))
+    }
+
+    /// What `f` logs, its own thread's lines only.
+    fn logged(f: impl FnOnce()) -> String {
+        // While one dispatcher is live, tracing-core 0.1.36 sets a call site's
+        // interest from the subscriber of the thread that reaches it first
+        // (`has_just_one`), and never again: a site another test's thread
+        // reaches first, with no subscriber, stays off for this one. A second
+        // dispatcher, kept for the whole run, has every site ask them all.
+        static SECOND: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+        SECOND.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+        let logged = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = logged.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || Writer(writer.clone()))
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        let out = logged.lock().unwrap().clone();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn a_capture_sees_a_call_site_another_thread_reaches_first() {
+        fn warn_from_a_call_site_of_its_own() {
+            tracing::warn!("reached from two threads");
+        }
+        let out = logged(|| {
+            std::thread::spawn(warn_from_a_call_site_of_its_own)
+                .join()
+                .unwrap();
+            warn_from_a_call_site_of_its_own();
+        });
+        assert!(out.contains("reached from two threads"), "{out:?}");
+    }
+
+    #[test]
+    fn logs_are_exported_only_when_the_exporter_variable_names_otlp() {
+        let out = logged(|| {
+            assert!(logs(&[]).is_none());
+            for off in ["", "  ", "none", "console", "logging"] {
+                assert!(logs(&[("OTEL_LOGS_EXPORTER", off)]).is_none(), "{off:?}");
+            }
+            for on in ["otlp", "OTLP", " Otlp ", "none, otlp", "console,otlp"] {
+                assert!(logs(&[("OTEL_LOGS_EXPORTER", on)]).is_some(), "{on:?}");
+            }
+        });
+        assert!(
+            out.contains("unsupported logs exporter, expected otlp or none; ignored"),
+            "{out}"
+        );
+        assert!(
+            out.contains("env=\"OTEL_LOGS_EXPORTER\" value=console"),
+            "{out}"
+        );
+        assert_eq!(out.matches(" WARN ").count(), 3, "{out}");
+    }
+
+    #[test]
+    fn the_logs_signal_reads_its_own_variables_first() {
+        let own = logs(&[
+            ("OTEL_LOGS_EXPORTER", "otlp"),
+            ("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "http://c:4318/x"),
+            ("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", "http/protobuf"),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://general:4318"),
+            (
+                "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+                "http://metrics:4318/m",
+            ),
+        ])
+        .expect("on")
+        .export;
+        assert_eq!(own.transport, Transport::Http);
+        assert_eq!(own.url, "http://c:4318/x");
+
+        let general = logs(&[
+            ("OTEL_LOGS_EXPORTER", "otlp"),
+            ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://c:4318"),
+        ])
+        .expect("on")
+        .export;
+        assert_eq!(general.url, "http://c:4318/v1/logs");
+    }
+
+    #[test]
+    fn blrp_sizes_default_to_the_specification() {
+        let sizes = |vars: &[(&str, &str)]| {
+            let mut vars = vars.to_vec();
+            vars.push(("OTEL_LOGS_EXPORTER", "otlp"));
+            let settings = logs(&vars).expect("on");
+            (settings.queue_size, settings.batch_size)
+        };
+        assert_eq!(sizes(&[]), (2048, 512));
+        assert_eq!(
+            sizes(&[
+                ("OTEL_BLRP_MAX_QUEUE_SIZE", " 100 "),
+                ("OTEL_BLRP_MAX_EXPORT_BATCH_SIZE", "500"),
+            ]),
+            (100, 500)
+        );
+        let out = logged(|| {
+            assert_eq!(
+                sizes(&[
+                    ("OTEL_BLRP_MAX_QUEUE_SIZE", "many"),
+                    ("OTEL_BLRP_MAX_EXPORT_BATCH_SIZE", "-1"),
+                ]),
+                (2048, 512)
+            );
+        });
+        assert!(
+            out.contains("expected a whole number of log records; ignored"),
+            "{out}"
+        );
+        assert!(
+            out.contains("env=\"OTEL_BLRP_MAX_QUEUE_SIZE\" value=many"),
+            "{out}"
+        );
+        // The span processor's variables are not the log processor's.
+        assert_eq!(sizes(&[("OTEL_BSP_MAX_QUEUE_SIZE", "7")]), (2048, 512));
     }
 
     #[test]

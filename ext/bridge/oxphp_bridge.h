@@ -894,6 +894,28 @@ void oxphp_bridge_after_startup(void);
 const char *oxphp_bridge_peek_thrown_class(size_t *out_len);
 void oxphp_bridge_clear_thrown_class(void);
 
+/* Whether PHP's own error callback, with the state it reads now, goes on to
+ * display or log this error: within error_reporting, not a warning EH_THROW
+ * turns into an exception, not a repeat ignore_repeated_errors silences.
+ * file and message are the callback's zend_string pointers. Call it before
+ * that callback runs. */
+int oxphp_bridge_php_logs_error(int orig_type, const void *file, uint32_t lineno,
+                                const void *message);
+
+/* PG(log_errors): whether PHP's error callback writes a line for an error it
+ * reports, once the engine has started (main/main.c, PHP 8.4 to 8.6). */
+int oxphp_bridge_log_errors(void);
+
+/* The backtrace of the fatal being reported on PHP 8.5+, as PHP logs it after
+ * "Stack trace:": at most cap bytes copied into buf, the whole length returned;
+ * 0 when there is none and on PHP 8.4. */
+size_t oxphp_bridge_fatal_backtrace(char *buf, size_t cap);
+
+/* The syslog level OxPHP's own lines pass to sapi_module.log_message: PHP
+ * passes only LOG_EMERG..LOG_DEBUG (0-7) and -1 (error_log() type 4), so the
+ * log hook tells these apart from PHP's and keeps them out of the OTLP export. */
+#define OXPHP_LOG_SERVER 1000
+
 /* Marks the request on the calling thread as failed, through a callback Rust
  * sets once before any PHP thread runs; a no-op until then. */
 typedef void (*oxphp_request_failed_fn_t)(void);
@@ -1796,6 +1818,17 @@ void oxphp_bridge_set_request_end_check(oxphp_request_end_check_fn_t fn);
  * Returns 0 when no SAPI callback is registered. */
 int oxphp_bridge_request_end_pending(void);
 
+/** Register the SAPI getter behind `oxphp_bridge_current_task_trace`: the
+ *  task fiber running on the thread is the SAPI's to know, as for the
+ *  in-fiber check. */
+typedef const void *(*oxphp_task_trace_fn_t)(void);
+void oxphp_bridge_set_task_trace_getter(oxphp_task_trace_fn_t fn);
+
+/* The trace context the async task running on this thread was spawned with
+ * (the `task_trace` of oxphp_bridge_async_spawn, borrowed), or NULL when no
+ * task fiber runs here or no SAPI getter is registered. */
+const void *oxphp_bridge_current_task_trace(void);
+
 /* A bailout that ended a call into PHP made from Rust code — a Shared\*
  * handler, the idle-timeout eviction, the teardown of a Shared\Pool — held
  * back so the Rust frames could return. Pending: 1 while held, else 0 —
@@ -2660,7 +2693,8 @@ int     oxphp_async_synthetic_promise_cancel(int64_t id);
  */
 typedef int64_t (*oxphp_async_sched_spawn_fn_t)(
     void *op_array, void *static_vars, int bind_this,
-    uint32_t argc, void *args, void *cancel_cell, int code_in_request_memory);
+    uint32_t argc, void *args, void *cancel_cell, int code_in_request_memory,
+    const void *task_trace);
 typedef int (*oxphp_async_sched_tick_fn_t)(void);
 typedef int64_t (*oxphp_async_sched_poll_fn_t)(
     void **out_retval, const char **out_exc_class, const char **out_exc_message);
@@ -2678,7 +2712,8 @@ void oxphp_bridge_set_async_sched_callbacks(
 
 int64_t oxphp_bridge_async_spawn(
     void *op_array, void *static_vars, int bind_this,
-    uint32_t argc, void *args, void *cancel_cell, int code_in_request_memory);
+    uint32_t argc, void *args, void *cancel_cell, int code_in_request_memory,
+    const void *task_trace);
 int     oxphp_bridge_async_tick(void);
 int64_t oxphp_bridge_async_poll_completed(
     void **out_retval, const char **out_exc_class, const char **out_exc_message);

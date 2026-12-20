@@ -66,6 +66,13 @@ impl Default for CancelShared {
     }
 }
 
+/// The trace context of the request that dispatched a task, which the
+/// records PHP logs while the task runs carry. Behind an `Arc` in
+/// [`AsyncTask`], not a `Box`: the task's fiber reads it by address while the
+/// task runs, and moving a `Box` would claim that address for the `Box` alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskTrace(pub crate::plugin::PhpLogTrace);
+
 /// A task dispatched from a PHP worker thread to the async worker pool.
 ///
 /// Contains all the data needed to execute a PHP closure on a different thread:
@@ -115,6 +122,9 @@ pub struct AsyncTask {
     /// `EG(vm_interrupt)` address. Checked by the async worker before/during
     /// execution; the address lets the awaiter interrupt a CPU-bound fiber.
     pub cancelled: Arc<CancelShared>,
+    /// The dispatching request's trace context, for the records the task
+    /// logs: `None` outside a request, or when no plugin takes PHP's logs.
+    pub trace: Option<Arc<TaskTrace>>,
     /// One-shot channel to send the result back to the originating PHP worker.
     pub result_tx: tokio::sync::oneshot::Sender<AsyncResult>,
 }
@@ -282,6 +292,7 @@ mod tests {
             code_in_request_memory: false,
             opcache_hold: None,
             cancelled: cancelled.clone(),
+            trace: None,
             result_tx: tx,
         };
 

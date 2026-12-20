@@ -459,6 +459,25 @@ extern "C" {
     /// right after copying the class of an Uncaught `E_ERROR` fatal.
     pub fn oxphp_bridge_clear_thrown_class();
 
+    /// Whether PHP's own error callback, with the state it reads now, goes on
+    /// to display or log this error: within `error_reporting`, not a warning
+    /// `EH_THROW` turns into an exception, not a repeat `ignore_repeated_errors`
+    /// silences. `file` and `message` are the error callback's. Call it before
+    /// that callback runs, which overwrites the state it reads.
+    pub fn oxphp_bridge_php_logs_error(
+        type_: c_int,
+        file: *const zend_string,
+        lineno: u32,
+        message: *const zend_string,
+    ) -> c_int;
+    /// `PG(log_errors)`: whether PHP's error callback writes a line for an
+    /// error it reports, once the engine has started.
+    pub fn oxphp_bridge_log_errors() -> c_int;
+    /// The backtrace of the fatal being reported, on PHP 8.5+, as PHP logs it
+    /// after "Stack trace:": at most `cap` bytes copied into `buf`, the whole
+    /// length returned; 0 when there is none and on PHP 8.4.
+    pub fn oxphp_bridge_fatal_backtrace(buf: *mut c_char, cap: usize) -> usize;
+
     /// Set the callback that marks the request on the calling thread as failed.
     /// Call once, before any PHP thread runs.
     pub fn oxphp_bridge_set_request_failed_callback(f: Option<unsafe extern "C" fn()>);

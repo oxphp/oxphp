@@ -195,7 +195,7 @@ These metrics require `ASYNC_WORKERS` set to a non-zero value, and each has its 
 
 ## OpenTelemetry Export Metrics
 
-These metrics require `OTEL_ENABLED=true`. They count the batches of spans OxPHP sends to the OTLP collector — the request spans, and the APM spans when the APM plugin is on — and the spans that never got into one, and the exports of the [request duration metric](../features/distributed-tracing.md#request-duration-metric) when `OTEL_METRICS_EXPORTER=otlp`.
+These metrics require `OTEL_ENABLED=true`. They count the batches of spans OxPHP sends to the OTLP collector — the request spans, and the APM spans when the APM plugin is on — and the spans that never got into one, the exports of the [request duration metric](../features/distributed-tracing.md#request-duration-metric) when `OTEL_METRICS_EXPORTER=otlp`, and the batches of [PHP's log records](../features/distributed-tracing.md#php-logs) when `OTEL_LOGS_EXPORTER=otlp`.
 
 | Metric | Type | Description |
 |--------|------|-------------|
@@ -205,12 +205,18 @@ These metrics require `OTEL_ENABLED=true`. They count the batches of spans OxPHP
 | `oxphp_otel_export_queue_dropped_spans_total` | counter | Spans dropped before export because the export queue (`OTEL_BSP_MAX_QUEUE_SIZE`, 2048 spans by default) was full |
 | `oxphp_otel_metric_export_failures_total` | counter | Exports of the request duration metric that failed — after the retry, where one was made. They are not sent again |
 | `oxphp_otel_metric_export_retries_total` | counter | Exports of the request duration metric retried once, on the same terms as a span export |
+| `oxphp_otel_log_export_failures_total` | counter | Exports of PHP's log records that failed — after the retry, where one was made. Their records are not sent again |
+| `oxphp_otel_log_export_failed_records_total` | counter | Log records carried by those failed exports |
+| `oxphp_otel_log_export_retries_total` | counter | Exports of log records retried once, on the same terms as a span export |
+| `oxphp_otel_log_queue_dropped_records_total` | counter | Log records dropped before export because their export queue (`OTEL_BLRP_MAX_QUEUE_SIZE`, 2048 records by default) was full, or, for one logged before the server was ready, the buffer of that size it waits in |
 
 An export is retried once when its first attempt fails within half of `OTEL_EXPORTER_OTLP_TIMEOUT`, and at most one second, without an answer from the collector: the connection was reset or closed, or could not be made — most often because a load balancer or NAT dropped it while it sat idle between exports. An error status the collector answers with, such as a rejected API key or throttling, is not retried: the OTLP specification forbids retrying most of them, and the exporter does not pass on the delay a throttling collector asks for. A retry that delivers the batch is counted only in `oxphp_otel_export_retries_total`. An attempt that runs into the export timeout is not retried, so a slow collector is not sent the same batch twice. When the collector did receive the first attempt before the connection broke, the retry delivers those spans a second time. For the same reason, an export counted as failed may still have reached the collector.
 
 An export of the request duration metric is retried on the same terms, within half of its own export timeout — `OTEL_EXPORTER_OTLP_METRICS_TIMEOUT` where set — and counted in `oxphp_otel_metric_export_retries_total` and `oxphp_otel_metric_export_failures_total` instead. With `delta` temporality, a retry of an export the collector did receive counts that interval's requests twice.
 
-Spans wait in the export queue until their batch goes out. When they end faster than the collector takes them in — a slow or unreachable collector, a long `OTEL_EXPORTER_OTLP_TIMEOUT`, requests with many APM spans — the queue fills, and every span that finds it full is dropped and counted in `oxphp_otel_export_queue_dropped_spans_total`. The first one dropped is also logged, once, at warn level. Those spans are in none of the other counters.
+An export of log records is retried on the same terms, within half of its own export timeout — `OTEL_EXPORTER_OTLP_LOGS_TIMEOUT` where set — and counted in the `oxphp_otel_log_export_*` counters instead.
+
+Spans wait in the export queue until their batch goes out. When they end faster than the collector takes them in — a slow or unreachable collector, a long `OTEL_EXPORTER_OTLP_TIMEOUT`, requests with many APM spans — the queue fills, and every span that finds it full is dropped and counted in `oxphp_otel_export_queue_dropped_spans_total`. The first one dropped is also logged, once, at warn level. Those spans are in none of the other counters. Log records wait in a queue of their own, and one that finds it full — a script that logs faster than the collector takes the records in — is dropped and counted in `oxphp_otel_log_queue_dropped_records_total`, the first one logged once at warn level.
 
 ## Grafana Dashboard Tips
 

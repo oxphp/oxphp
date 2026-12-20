@@ -22,6 +22,7 @@ use crate::plugins::client_errors::redacted;
 use crate::trace_context::{flags_sampled, metadata as keys, HeadSampler, TraceContext};
 
 mod export;
+mod logs;
 mod method;
 mod metrics;
 mod resource;
@@ -29,12 +30,14 @@ mod settings;
 pub(crate) mod spans;
 
 use export::{ExportStats, RetryingExporter};
+use logs::{LogLimits, LogPipeline, LogSink, OtelLogHandler};
 use metrics::MetricPipeline;
-use settings::{ExportSettings, MetricSettings, Signal, Transport};
+use settings::{ExportSettings, LogSettings, MetricSettings, Signal, Transport};
 use spans::{EndedSpan, Limits, SpanParent, SpanPipeline};
 
-/// OpenTelemetry plugin — exports HTTP server spans via OTLP, and the request
-/// duration metric when `OTEL_METRICS_EXPORTER` asks for it.
+/// OpenTelemetry plugin — exports HTTP server spans via OTLP, the request
+/// duration metric when `OTEL_METRICS_EXPORTER` asks for it, and PHP's log
+/// records when `OTEL_LOGS_EXPORTER` does.
 ///
 /// Feature-gated behind `plugin-otel`. Reads standard `OTEL_*` env vars
 /// for configuration. When enabled, it turns the built-in trace context
@@ -47,20 +50,25 @@ pub struct OtelPlugin {
     pipeline: Option<PipelineSettings>,
     spans: Arc<OnceLock<SpanPipeline>>,
     metrics: Arc<OnceLock<MetricPipeline>>,
+    /// Set in `init` when PHP's logs are exported.
+    logs: Option<Arc<LogSink>>,
     export_stats: Arc<ExportStats>,
 }
 
-/// What the span and metric pipelines are built from.
+/// What the span, metric and log pipelines are built from.
 struct PipelineSettings {
     export: ExportSettings,
     queue_size: usize,
     batch_size: usize,
-    /// One resource for both pipelines: it holds the `service.instance.id`
+    /// One resource for every pipeline: it holds the `service.instance.id`
     /// drawn for this process.
     resource: Resource,
     limits: Limits,
     /// `None` when the metric is not exported.
     metrics: Option<MetricSettings>,
+    /// `None` when PHP's logs are not exported.
+    logs: Option<LogSettings>,
+    log_limits: LogLimits,
 }
 
 impl PipelineSettings {
@@ -72,6 +80,8 @@ impl PipelineSettings {
             resource: OtelPlugin::build_resource(),
             limits: Limits::from_env(),
             metrics: MetricSettings::from_env(),
+            logs: LogSettings::from_env(),
+            log_limits: LogLimits::from_env(),
         }
     }
 }
@@ -89,6 +99,7 @@ impl OtelPlugin {
             pipeline: None,
             spans: Arc::new(OnceLock::new()),
             metrics: Arc::new(OnceLock::new()),
+            logs: None,
             export_stats: Arc::new(ExportStats::default()),
         }
     }
@@ -214,6 +225,24 @@ impl OtelPlugin {
             }
             Transport::Grpc => Self::over_grpc(builder.with_tonic(), export)?
                 .with_temporality(temporality)
+                .build()
+                .map_err(|e| PluginError::Config(format!("OTLP gRPC exporter: {e}"))),
+        }
+    }
+
+    /// The OTLP log exporter, sending as `export` says.
+    fn log_exporter(
+        export: &ExportSettings,
+    ) -> Result<opentelemetry_otlp::LogExporter, PluginError> {
+        let builder = opentelemetry_otlp::LogExporter::builder();
+        match export.transport {
+            Transport::Http => {
+                let url = &export.url;
+                Self::over_http(builder.with_http(), url, export.timeout, &export.headers)?
+                    .build()
+                    .map_err(|e| Self::http_build_error(url, e))
+            }
+            Transport::Grpc => Self::over_grpc(builder.with_tonic(), export)?
                 .build()
                 .map_err(|e| PluginError::Config(format!("OTLP gRPC exporter: {e}"))),
         }
@@ -389,6 +418,44 @@ impl OtelPlugin {
             resource.clone(),
         ))
     }
+
+    /// Build the log pipeline with its OTLP exporter, wrapped as the span
+    /// exporter is.
+    fn init_logs(
+        &self,
+        settings: &LogSettings,
+        resource: &Resource,
+        limits: LogLimits,
+    ) -> Result<LogPipeline, PluginError> {
+        let export = &settings.export;
+        let within = export::retry_within(export.timeout);
+        let exporter = RetryingExporter::new(
+            Self::log_exporter(export)?,
+            self.export_stats.clone(),
+            within,
+        );
+        let exporter = match export.transport {
+            Transport::Http => exporter,
+            Transport::Grpc => {
+                let export = export.clone();
+                // The batch processor exports on a thread of its own, off the
+                // runtime the channel's tasks run on.
+                let runtime = tokio::runtime::Handle::current();
+                exporter.reconnecting(Box::new(move || {
+                    let _entered = runtime.enter();
+                    Self::log_exporter(&export).map_err(|e| e.to_string())
+                }))
+            }
+        };
+        Ok(LogPipeline::new(
+            exporter,
+            settings.queue_size,
+            settings.batch_size,
+            resource.clone(),
+            self.export_stats.clone(),
+            limits,
+        ))
+    }
 }
 
 impl Plugin for OtelPlugin {
@@ -432,6 +499,8 @@ impl Plugin for OtelPlugin {
             resource,
             limits,
             metrics,
+            logs,
+            log_limits: _,
         } = &pipeline;
         let endpoint = redacted(&export.url);
         tracing::info!(
@@ -480,6 +549,25 @@ impl Plugin for OtelPlugin {
             );
             ctx.expose_config("metrics_temporality", metrics.temporality.name());
             ctx.expose_config("metrics_histogram_aggregation", metrics.aggregation.name());
+        }
+        ctx.expose_config(
+            "logs_exporter",
+            if logs.is_some() { "otlp" } else { "none" },
+        );
+        if let Some(logs) = logs {
+            let endpoint = redacted(&logs.export.url);
+            tracing::info!(
+                plugin = "otel",
+                endpoint = %endpoint,
+                protocol = logs.export.transport.name(),
+                "OTel export of PHP logs enabled (exporter deferred to on_ready)"
+            );
+            ctx.expose_config("logs_endpoint", endpoint);
+            ctx.expose_config("logs_protocol", logs.export.transport.name());
+            ctx.expose_config("blrp_max_queue_size", logs.queue_size as u64);
+            let sink = Arc::new(LogSink::new(logs.queue_size, self.export_stats.clone()));
+            ctx.on_php_thread(OtelLogHandler { logs: sink.clone() });
+            self.logs = Some(sink);
         }
         self.pipeline = Some(pipeline);
 
@@ -537,22 +625,39 @@ impl Plugin for OtelPlugin {
                 tracing::error!(plugin = "otel", error = %e, "Failed to initialize SdkTracerProvider");
             }
         }
-        let Some(settings) = &pipeline.metrics else {
-            return;
-        };
-        match self.init_metrics(settings, &pipeline.resource) {
-            Ok(metrics) => {
-                if self.metrics.set(metrics).is_err() {
-                    tracing::warn!(plugin = "otel", "metric pipeline already initialized");
-                } else {
-                    tracing::info!(
-                        plugin = "otel",
-                        "metric pipeline started (OTLP export of http.server.request.duration)"
-                    );
+        if let Some(settings) = &pipeline.metrics {
+            match self.init_metrics(settings, &pipeline.resource) {
+                Ok(metrics) => {
+                    if self.metrics.set(metrics).is_err() {
+                        tracing::warn!(plugin = "otel", "metric pipeline already initialized");
+                    } else {
+                        tracing::info!(
+                            plugin = "otel",
+                            "metric pipeline started (OTLP export of http.server.request.duration)"
+                        );
+                    }
+                }
+                Err(e) => {
+                    tracing::error!(plugin = "otel", error = %e, "Failed to initialize the metric pipeline");
                 }
             }
-            Err(e) => {
-                tracing::error!(plugin = "otel", error = %e, "Failed to initialize the metric pipeline");
+        }
+        if let (Some(settings), Some(sink)) = (&pipeline.logs, &self.logs) {
+            match self.init_logs(settings, &pipeline.resource, pipeline.log_limits) {
+                Ok(logs) => {
+                    if sink.start(Some(logs)) {
+                        tracing::info!(
+                            plugin = "otel",
+                            "log pipeline started (OTLP export of PHP logs)"
+                        );
+                    } else {
+                        tracing::warn!(plugin = "otel", "log pipeline already initialized");
+                    }
+                }
+                Err(e) => {
+                    sink.start(None);
+                    tracing::error!(plugin = "otel", error = %e, "Failed to initialize the log pipeline");
+                }
             }
         }
     }
@@ -563,12 +668,18 @@ impl Plugin for OtelPlugin {
         }
         // Each shutdown exports what its pipeline still holds and waits for
         // the collector up to five seconds; side by side, a collector that
-        // does not answer holds the server's stop for that once, not twice.
+        // does not answer holds the server's stop for that once, not once a
+        // pipeline.
         std::thread::scope(|scope| {
             let metrics = self
                 .metrics
                 .get()
                 .map(|metrics| scope.spawn(|| metrics.shutdown()));
+            let logs = self
+                .logs
+                .as_ref()
+                .and_then(|sink| sink.pipeline())
+                .map(|logs| scope.spawn(|| logs.shutdown()));
             if let Some(spans) = self.spans.get() {
                 // The batch processor's shutdown exports what it still holds,
                 // as a flush would: a flush first would wait for a collector
@@ -584,6 +695,13 @@ impl Plugin for OtelPlugin {
                 Some(Err(_)) => tracing::error!("OTel metric pipeline shutdown panicked"),
                 Some(Ok(Ok(()))) | None => {}
             }
+            match logs.map(|shutdown| shutdown.join()) {
+                Some(Ok(Err(e))) => {
+                    tracing::warn!(error = %e, "OTel log pipeline shutdown error");
+                }
+                Some(Err(_)) => tracing::error!("OTel log pipeline shutdown panicked"),
+                Some(Ok(Ok(()))) | None => {}
+            }
         });
         tracing::info!(plugin = "otel", "OTel plugin shutdown complete");
     }
@@ -593,7 +711,14 @@ impl Plugin for OtelPlugin {
             return PluginHealth::Ok;
         }
         let metrics_wanted = self.pipeline.as_ref().is_some_and(|p| p.metrics.is_some());
-        if self.spans.get().is_none() || (metrics_wanted && self.metrics.get().is_none()) {
+        let logs_missing = self
+            .logs
+            .as_ref()
+            .is_some_and(|sink| sink.pipeline().is_none());
+        if self.spans.get().is_none()
+            || (metrics_wanted && self.metrics.get().is_none())
+            || logs_missing
+        {
             PluginHealth::Degraded
         } else {
             PluginHealth::Ok
@@ -1354,6 +1479,35 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("secret"), "{out}");
+    }
+
+    /// `/config` says whether PHP's logs are exported, and where to,
+    /// without the credentials a URL can carry.
+    #[test]
+    fn the_config_shows_the_logs_exporter() {
+        let off = [("OTEL_ENABLED", Some("true")), ("OTEL_LOGS_EXPORTER", None)];
+        let config = with_env(&off, || init_otel_plugin(&mut OtelPlugin::new()).0);
+        assert_eq!(config["logs_exporter"], "none");
+        assert!(!config.contains_key("logs_endpoint"));
+
+        let on = [
+            ("OTEL_ENABLED", Some("true")),
+            ("OTEL_LOGS_EXPORTER", Some("otlp")),
+            ("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", Some("http/protobuf")),
+            (
+                "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+                Some("https://user:secret@logs.example.com/v1/logs"),
+            ),
+            ("OTEL_BLRP_MAX_QUEUE_SIZE", Some("100")),
+        ];
+        let config = with_env(&on, || init_otel_plugin(&mut OtelPlugin::new()).0);
+        assert_eq!(config["logs_exporter"], "otlp");
+        assert_eq!(
+            config["logs_endpoint"],
+            "https://***@logs.example.com/v1/logs"
+        );
+        assert_eq!(config["logs_protocol"], "http/protobuf");
+        assert_eq!(config["blrp_max_queue_size"], 100);
     }
 
     struct LogWriter(Arc<std::sync::Mutex<Vec<u8>>>);

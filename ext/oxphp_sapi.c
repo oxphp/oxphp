@@ -2173,6 +2173,16 @@ int oxphp_in_oxphp_fiber(void) {
     return OXPHP_IN_FIBER_CAN_PARK;
 }
 
+/* The trace context the task fiber running on this thread was spawned with;
+ * NULL on a request fiber (no cancel cell) or with no fiber running. A
+ * userland fiber nested in the task still answers the task's. */
+static const void *oxphp_current_task_trace(void) {
+    if (oxphp_current_fiber == NULL || oxphp_current_fiber->cancel_cell == NULL) {
+        return NULL;
+    }
+    return oxphp_current_fiber->task_trace;
+}
+
 static inline bool oxphp_fiber_can_park(void)
 {
     return oxphp_in_oxphp_fiber() == OXPHP_IN_FIBER_CAN_PARK;
@@ -11558,7 +11568,7 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
                                      "before it could retire for an OPcache restart",
                                      oxphp_bridge_get_worker_id());
                             if (sapi_module.log_message != NULL) {
-                                sapi_module.log_message(msg, LOG_NOTICE);
+                                sapi_module.log_message(msg, OXPHP_LOG_SERVER);
                             }
                         }
                         continue;
@@ -11572,7 +11582,7 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
                                  "the idle-timeout eviction)",
                                  oxphp_bridge_get_worker_id());
                         if (sapi_module.log_message != NULL) {
-                            sapi_module.log_message(msg, LOG_NOTICE);
+                            sapi_module.log_message(msg, OXPHP_LOG_SERVER);
                         }
                         oxphp_bridge_schedule_exit();
                         break;
@@ -11682,7 +11692,7 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
                          "an exception one of them threw was dropped",
                          oxphp_bridge_get_worker_id());
                 if (sapi_module.log_message != NULL) {
-                    sapi_module.log_message(msg, LOG_NOTICE);
+                    sapi_module.log_message(msg, OXPHP_LOG_SERVER);
                 }
                 oxphp_bridge_schedule_exit();
                 break;
@@ -11762,7 +11772,7 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
                              "limit cannot be put back in force",
                              oxphp_bridge_get_worker_id());
                     if (sapi_module.log_message != NULL) {
-                        sapi_module.log_message(msg, LOG_NOTICE);
+                        sapi_module.log_message(msg, OXPHP_LOG_SERVER);
                     }
                     oxphp_bridge_schedule_exit();
                     break;
@@ -11778,7 +11788,7 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
                              "handle",
                              oxphp_bridge_get_worker_id());
                     if (sapi_module.log_message != NULL) {
-                        sapi_module.log_message(msg, LOG_NOTICE);
+                        sapi_module.log_message(msg, OXPHP_LOG_SERVER);
                     }
                     oxphp_bridge_schedule_exit();
                     break;
@@ -11794,7 +11804,7 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
                              "that was ended before its code returned",
                              oxphp_bridge_get_worker_id());
                     if (sapi_module.log_message != NULL) {
-                        sapi_module.log_message(msg, LOG_NOTICE);
+                        sapi_module.log_message(msg, OXPHP_LOG_SERVER);
                     }
                     oxphp_bridge_schedule_exit();
                     break;
@@ -11822,7 +11832,7 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
                              "have kept what they held",
                              oxphp_bridge_get_worker_id(), left_behind);
                     if (sapi_module.log_message != NULL) {
-                        sapi_module.log_message(msg, LOG_NOTICE);
+                        sapi_module.log_message(msg, OXPHP_LOG_SERVER);
                     }
                     oxphp_bridge_schedule_exit();
                     break;
@@ -15222,6 +15232,7 @@ PHP_MINIT_FUNCTION(oxphp_sapi)
     /* Register fiber-await callback so Rust can call it via the bridge. */
     oxphp_bridge_set_fiber_await(oxphp_fiber_suspend_for_await);
     oxphp_bridge_set_in_fiber_check(oxphp_in_oxphp_fiber);
+    oxphp_bridge_set_task_trace_getter(oxphp_current_task_trace);
     oxphp_bridge_set_request_end_check(oxphp_request_end_pending);
     oxphp_bridge_set_fiber_yield(oxphp_fiber_suspend_for_yield);
     oxphp_bridge_set_fiber_sleep(oxphp_fiber_sleep_us);

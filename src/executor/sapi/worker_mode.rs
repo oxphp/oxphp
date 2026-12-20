@@ -239,6 +239,9 @@ fn worker_mode_thread(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs_f64();
+    // The shutdown functions and destructors run outside any request, also
+    // when the last one ended without an answer.
+    sapi::mark_request_answered();
     unsafe {
         bindings::oxphp_bridge_set_request_time(shutdown_secs);
         crate::php::thread::close_request();

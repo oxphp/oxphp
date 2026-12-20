@@ -20,6 +20,7 @@ use crate::php::request_decode::{header_field_value, parse_cookie_pairs, value_p
 use crate::php::response_spool::{self, Spool, Spooled};
 use crate::php::stream_wait::{NoRoom, StreamSender};
 use crate::plugin::php::{PluginNativeFunction, PluginNativeFunctionDef};
+use crate::plugin::{PhpLogEntry, PhpLogSource, PhpLogTrace};
 use crate::request_origin;
 use crate::types::{ScriptRequest, ScriptResponse};
 
@@ -490,6 +491,10 @@ pub(crate) struct RequestData {
     body_offset: usize,
     /// Whether this slot has been populated for the current request.
     active: bool,
+    /// The worker request in the slot has been answered. The slot stays
+    /// filled until the next one, but what PHP logs from then on belongs to
+    /// no request.
+    answered: bool,
     /// Which request the slot holds while `active`, unique in the process.
     /// A Request object keeps the value it was created under and refuses to
     /// answer once the slot holds another.
@@ -560,6 +565,7 @@ impl RequestData {
             body: Bytes::new(),
             body_offset: 0,
             active: false,
+            answered: false,
             seq: 0,
             sg_enabled: true,
             method_str: String::new(),
@@ -592,6 +598,7 @@ impl RequestData {
     fn activate(&mut self) {
         static NEXT_SEQ: AtomicU64 = AtomicU64::new(1);
         self.active = true;
+        self.answered = false;
         self.seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -1173,6 +1180,7 @@ pub fn request_failed() -> bool {
 /// Must be called BEFORE php_request_startup().
 pub fn set_request_data(req: &ScriptRequest) {
     fill_request_data(req);
+    crate::php::php_log::EchoMark::clear();
 
     // Set SG(request_info) so PHP parses $_GET, $_POST, $_FILES, $_COOKIE.
     // This MUST happen before php_request_startup().
@@ -2286,6 +2294,115 @@ unsafe extern "C" fn oxphp_log_message(message: *const c_char, syslog_type: c_in
     } else {
         tracing::warn!(php_message = %text, "PHP log");
     }
+
+    // Until the error callback is ours PHP is starting, and what it logs is an
+    // error of its own written as a line, such as an extension it cannot load:
+    // exported, it would pass for an error_log() message.
+    if syslog_type != crate::php::php_log::OXPHP_LOG_SERVER
+        && ORIGINAL_ERROR_CB.get().is_some()
+        && !crate::php::php_log::EchoMark::take_if_echo(syslog_type, msg.to_bytes())
+    {
+        export_php_log(PhpLogSource::ErrorLog, &text, None, None, None, None);
+    }
+}
+
+/// The worker request on this thread has been answered: what PHP logs from
+/// now until the next request starts carries no trace.
+pub(crate) fn mark_request_answered() {
+    let _ = REQUEST_DATA.try_with(|data| {
+        if let Ok(mut data) = data.try_borrow_mut() {
+            data.answered = true;
+        }
+    });
+}
+
+/// Hand a record PHP logged to the plugins that take them, with the trace
+/// context of the request running now. Builds nothing when no plugin does.
+fn export_php_log(
+    source: PhpLogSource,
+    message: &str,
+    file: Option<&str>,
+    line: Option<u32>,
+    exception_type: Option<&str>,
+    stacktrace: Option<&str>,
+) {
+    let handlers = crate::plugin::php_thread::installed();
+    if !handlers.takes_php_logs() {
+        return;
+    }
+    handlers.php_logged(&PhpLogEntry {
+        source,
+        message,
+        file,
+        line,
+        exception_type,
+        stacktrace,
+        time: std::time::SystemTime::now(),
+        trace: current_log_trace(),
+    });
+}
+
+/// The trace context of the request running on this thread: its trace, and
+/// with APM on, the span `oxphp_apm_span_id()` answers (without draining the
+/// profiler's buffer), else the request's own span. On a thread with no
+/// request, that of the async task running there.
+fn current_log_trace() -> Option<PhpLogTrace> {
+    // Off, the context holds only the profiler's spans, which are not exported.
+    #[cfg(feature = "plugin-apm")]
+    let apm_on = crate::plugins::ox_apm::enabled();
+    #[cfg(not(feature = "plugin-apm"))]
+    let apm_on = false;
+    let request = REQUEST_DATA
+        .try_with(|data| {
+            let data = data.try_borrow().ok()?;
+            if !data.active || data.answered {
+                return None;
+            }
+            let trace = |span_id: &str| {
+                crate::php::php_log::trace_from_hex(
+                    &data.trace_id_str,
+                    span_id,
+                    &data.traceparent_str,
+                )
+            };
+            let apm = apm_on
+                .then(|| {
+                    crate::profiling::PROFILING_CONTEXT
+                        .try_with(|context| {
+                            let context = context.try_borrow().ok()?;
+                            context.current().map(|span| trace(&span.span_id))
+                        })
+                        .ok()
+                        .flatten()
+                })
+                .flatten();
+            Some(apm.unwrap_or_else(|| trace(&data.span_id_str)))
+        })
+        .ok()
+        .flatten();
+    match request {
+        Some(trace) => trace,
+        None => crate::php::php_log::task_trace(),
+    }
+}
+
+/// The most of a fatal error's backtrace read for a log record; the exporter
+/// cuts it shorter.
+const FATAL_BACKTRACE_READ: usize = 16 * 1024;
+
+/// The backtrace PHP 8.5+ keeps of the fatal error being reported, `None` on
+/// PHP 8.4 and when there is none.
+///
+/// # Safety
+/// Called from the error callback, on the thread of the error.
+unsafe fn fatal_backtrace() -> Option<String> {
+    let mut buf = vec![0u8; FATAL_BACKTRACE_READ];
+    let len = bindings::oxphp_bridge_fatal_backtrace(buf.as_mut_ptr().cast(), buf.len());
+    if len == 0 {
+        return None;
+    }
+    buf.truncate(len.min(FATAL_BACKTRACE_READ));
+    Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
 // ─── Structured Error Logging via zend_error_cb ─────────────
@@ -2325,24 +2442,12 @@ unsafe extern "C" fn mark_request_failed_callback() {
 /// PHP uses bitmask values; uncaught exceptions may have high bits set (e.g. 0x1000001).
 fn error_type_str(error_type: c_int) -> (&'static str, &'static str) {
     // Match the low 15 bits — PHP's standard E_* constants live in 1..16384
-    match error_type & 0x7FFF {
-        1 => ("error", "E_ERROR"),
-        2 => ("warn", "E_WARNING"),
-        4 => ("error", "E_PARSE"),
-        8 => ("info", "E_NOTICE"),
-        16 => ("error", "E_CORE_ERROR"),
-        32 => ("warn", "E_CORE_WARNING"),
-        64 => ("error", "E_COMPILE_ERROR"),
-        128 => ("warn", "E_COMPILE_WARNING"),
-        256 => ("error", "E_USER_ERROR"),
-        512 => ("warn", "E_USER_WARNING"),
-        1024 => ("info", "E_USER_NOTICE"),
-        2048 => ("info", "E_STRICT"),
-        4096 => ("error", "E_RECOVERABLE_ERROR"),
-        8192 => ("info", "E_DEPRECATED"),
-        16384 => ("info", "E_USER_DEPRECATED"),
-        _ => ("warn", "E_UNKNOWN"),
-    }
+    let level = match error_type & 0x7FFF {
+        1 | 4 | 16 | 64 | 256 | 4096 => "error",
+        8 | 1024 | 2048 | 8192 | 16384 => "info",
+        _ => "warn",
+    };
+    (level, crate::plugin::php_error_type_name(error_type))
 }
 
 unsafe extern "C" fn oxphp_error_cb(
@@ -2463,6 +2568,27 @@ unsafe extern "C" fn oxphp_error_cb(
         None
     };
 
+    // Before PHP's own callback, which overwrites the state this reads. An error
+    // PHP will not log is not exported either; nor is the server's own unwind
+    // for a client that hung up, as with the log level above.
+    let reported = crate::plugin::php_thread::installed().takes_php_logs()
+        && bindings::oxphp_bridge_php_logs_error(type_, error_filename, error_lineno, message) != 0;
+    if reported && !(level == "error" && is_client_abort_fatal(&msg)) {
+        let stacktrace = if level == "error" {
+            fatal_backtrace()
+        } else {
+            None
+        };
+        export_php_log(
+            PhpLogSource::EngineError { error_type: type_ },
+            &msg,
+            (!error_filename.is_null()).then_some(&*file),
+            Some(error_lineno),
+            exception_class.as_deref(),
+            stacktrace.as_deref(),
+        );
+    }
+
     // Capture error into REQUEST_ERRORS for inclusion in ScriptResponse.
     REQUEST_ERRORS.with(|errors| {
         errors.borrow_mut().push(crate::types::PhpScriptError {
@@ -2479,7 +2605,15 @@ unsafe extern "C" fn oxphp_error_cb(
     // Delegate to original callback for PHP's standard error handling
     // (display_errors output, user error handlers, fatal abort, etc.)
     if let Some(&original) = ORIGINAL_ERROR_CB.get() {
+        // The line PHP logs for this error is the record already exported.
+        // Armed only when PHP writes one: a fatal error does not come back,
+        // and a mark no line takes would stay up through the request's
+        // shutdown functions.
+        if reported && bindings::oxphp_bridge_log_errors() != 0 {
+            crate::php::php_log::EchoMark::arm();
+        }
         original(type_, error_filename, error_lineno, message);
+        crate::php::php_log::EchoMark::clear();
     }
 }
 
@@ -3642,6 +3776,21 @@ unsafe fn take_worker_unhandled_exception() {
         "PHP: {}",
         exc.message
     );
+    let text = crate::php::php_log::uncaught_text(
+        exc.exception_class.as_deref().unwrap_or_default(),
+        &exc.message,
+        &exc.file,
+        exc.line,
+        exc.stacktrace.as_deref(),
+    );
+    export_php_log(
+        PhpLogSource::UncaughtException,
+        &text,
+        Some(&exc.file),
+        Some(exc.line),
+        exc.exception_class.as_deref(),
+        exc.stacktrace.as_deref(),
+    );
     // At the front: the handler exception ended the request before its
     // shutdown functions ran, and `extract_unhandled_exception` reports the
     // earliest error-level entry, so an error a shutdown function raised would
@@ -3657,6 +3806,15 @@ unsafe fn take_worker_unhandled_exception() {
 /// # Safety
 /// Called from C code via function pointer.
 unsafe extern "C" fn worker_send_callback() -> std::os::raw::c_int {
+    // Whichever way the callback returns, the request has its answer by then.
+    struct Answered;
+    impl Drop for Answered {
+        fn drop(&mut self) {
+            mark_request_answered();
+        }
+    }
+    let _answered = Answered;
+
     // The script has ended, so its profile is complete whichever way the
     // response goes below.
     #[cfg(any(feature = "plugin-apm", feature = "plugin-profiler"))]
@@ -4672,6 +4830,11 @@ pub unsafe extern "C" fn async_dispatch_callback(
             crate::php::opcache_restart::task_hold()
         },
         cancelled: cancelled.clone(),
+        trace: crate::plugin::php_thread::installed()
+            .takes_php_logs()
+            .then(current_log_trace)
+            .flatten()
+            .map(|trace| Arc::new(crate::async_types::TaskTrace(trace))),
         result_tx,
     };
 

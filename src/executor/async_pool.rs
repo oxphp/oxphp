@@ -280,6 +280,9 @@ struct InFlight {
     /// Holds OPcache restarts back until the fiber, which runs the task's code
     /// from the shared memory, is released.
     _opcache_hold: Option<crate::php::opcache_restart::Hold>,
+    /// The dispatching request's trace context, which the fiber borrows by
+    /// address until it is released.
+    _trace: Option<Arc<crate::async_types::TaskTrace>>,
 }
 
 /// Returns the in-flight permit a dequeued task holds (reserved at dispatch) on
@@ -670,6 +673,13 @@ fn async_worker_thread(
                 if task.opcache_hold.is_some() {
                     crate::php::opcache_restart::adopt();
                 }
+                let task_trace = task
+                    .trace
+                    .as_deref()
+                    .map_or(std::ptr::null(), |trace| trace as *const _ as *const c_void);
+                // A fatal error in a task that ended before PHP logged its line
+                // leaves the mark for that line up.
+                crate::php::php_log::EchoMark::clear();
 
                 // Spawn the task into a scheduler fiber. The closure is
                 // reconstructed and run to its first suspend or completion
@@ -678,8 +688,9 @@ fn async_worker_thread(
                 // SAFETY: on this pool thread, inside its open PHP request;
                 // `local_args` and `local_static_vars` were deserialized onto
                 // this thread's heap above and `op_array_buf` is freed only
-                // after the call, and `cancel_cell` points into `task.cancelled`,
-                // which `InFlight` keeps alive for as long as the fiber can read it.
+                // after the call, and `cancel_cell` points into `task.cancelled`
+                // and `task_trace` into `task.trace`, both of which `InFlight`
+                // keeps alive for as long as the fiber can read them.
                 let fiber_id = unsafe {
                     ffi::oxphp_bridge_async_spawn(
                         task.op_array_buf as *const c_void,
@@ -689,6 +700,7 @@ fn async_worker_thread(
                         local_args,
                         cancel_cell,
                         task.code_in_request_memory as c_int,
+                        task_trace,
                     )
                 };
 
@@ -720,6 +732,7 @@ fn async_worker_thread(
                         result_tx: task.result_tx,
                         cancelled: task.cancelled.clone(),
                         _opcache_hold: task.opcache_hold,
+                        _trace: task.trace,
                     },
                 );
                 // The InFlight entry now owns the permit; drain releases it.

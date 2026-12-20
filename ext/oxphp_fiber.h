@@ -809,6 +809,10 @@ typedef struct _oxphp_request_fiber {
                                      * The awaiter sets it cross-thread and kicks vm_interrupt; the
                                      * interrupt handler reads it to unwind a CPU-bound task fiber.
                                      * NULL for HTTP request fibers. */
+    const void *task_trace;         /* borrowed: the Rust TaskTrace of the request that dispatched
+                                     * this task, kept alive by the pool until the fiber is
+                                     * released; read only while the fiber runs. NULL for HTTP
+                                     * request fibers and for a task dispatched outside a request. */
     _Atomic(uint8_t) *request_cancel_ptr; /* borrowed: this HTTP request's CancelReason cell
                                      * (Rust CancellationState). Captured in
                                      * oxphp_scheduler_create_fiber (both request paths run the
@@ -1556,7 +1560,8 @@ bool oxphp_session_slot_waits_for(const oxphp_request_fiber *waiter,
  * scheduler fills them in. */
 int64_t oxphp_async_sched_spawn(void *op_array, void *static_vars,
                                 int bind_this, uint32_t argc, void *args,
-                                void *cancel_cell, int code_in_request_memory);
+                                void *cancel_cell, int code_in_request_memory,
+                                const void *task_trace);
 int     oxphp_async_sched_tick(void);
 int64_t oxphp_async_sched_poll_completed(void **out_retval,
                                          const char **out_exc_class,

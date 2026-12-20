@@ -24,6 +24,94 @@ pub enum RequestScope {
     EachRequest,
 }
 
+/// Where a PHP log record came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhpLogSource {
+    /// An error the engine raised (`E_*` in `error_type`), as PHP's own error
+    /// callback would display or log it: within `error_reporting`, not taken
+    /// by a handler set with `set_error_handler()`.
+    EngineError { error_type: i32 },
+    /// A message passed to `error_log()` that reached the SAPI's logger.
+    ErrorLog,
+    /// An exception that left a worker-mode request uncaught: the request
+    /// fiber takes it before the engine turns it into an "Uncaught" fatal.
+    UncaughtException,
+}
+
+impl PhpLogSource {
+    /// The OpenTelemetry severity number and text of a record: PHP's own
+    /// syslog level for an error type (`php_error_cb`, `main/main.c`), mapped
+    /// as the OpenTelemetry log data model maps syslog levels (Error 17, Warning
+    /// 13, Notice 10, Informational 9), and the word PHP writes before the
+    /// message. `error_log()` logs at Notice and has no word.
+    pub fn severity(&self) -> (u8, Option<&'static str>) {
+        match self {
+            Self::ErrorLog => (10, None),
+            Self::UncaughtException => (17, Some("Fatal error")),
+            Self::EngineError { error_type } => match error_type & 0x7FFF {
+                1 | 16 | 64 | 256 => (17, Some("Fatal error")),
+                4096 => (17, Some("Recoverable fatal error")),
+                4 => (17, Some("Parse error")),
+                2 | 32 | 128 | 512 => (13, Some("Warning")),
+                8 | 1024 => (10, Some("Notice")),
+                8192 | 16384 => (9, Some("Deprecated")),
+                _ => (10, Some("Unknown error")),
+            },
+        }
+    }
+}
+
+/// The name of PHP's `E_*` constant for `error_type`, whose bits above
+/// `E_ALL` are not read; `E_UNKNOWN` for a value that is none of them.
+pub fn php_error_type_name(error_type: i32) -> &'static str {
+    match error_type & 0x7FFF {
+        1 => "E_ERROR",
+        2 => "E_WARNING",
+        4 => "E_PARSE",
+        8 => "E_NOTICE",
+        16 => "E_CORE_ERROR",
+        32 => "E_CORE_WARNING",
+        64 => "E_COMPILE_ERROR",
+        128 => "E_COMPILE_WARNING",
+        256 => "E_USER_ERROR",
+        512 => "E_USER_WARNING",
+        1024 => "E_USER_NOTICE",
+        2048 => "E_STRICT",
+        4096 => "E_RECOVERABLE_ERROR",
+        8192 => "E_DEPRECATED",
+        16384 => "E_USER_DEPRECATED",
+        _ => "E_UNKNOWN",
+    }
+}
+
+/// The trace context of the request a record was written in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PhpLogTrace {
+    pub trace_id: [u8; 16],
+    /// The span open when the record was written: the innermost APM span, or
+    /// the request's own.
+    pub span_id: [u8; 8],
+    pub sampled: bool,
+}
+
+/// A record PHP logged, borrowed for the length of
+/// [`PluginPhpThreadHandler::php_logged`].
+#[derive(Clone, Debug)]
+pub struct PhpLogEntry<'a> {
+    pub source: PhpLogSource,
+    pub message: &'a str,
+    pub file: Option<&'a str>,
+    pub line: Option<u32>,
+    /// The class of the exception, for an uncaught one.
+    pub exception_type: Option<&'a str>,
+    /// The stack trace of an exception a worker's handler let out, or the
+    /// backtrace of a fatal error, where PHP keeps one (8.5 and later).
+    pub stacktrace: Option<&'a str>,
+    pub time: std::time::SystemTime,
+    /// `None` outside a request.
+    pub trace: Option<PhpLogTrace>,
+}
+
 /// Receives the lifecycle events of PHP threads. Every method defaults to
 /// doing nothing, so a handler implements only the events it needs.
 ///
@@ -123,6 +211,19 @@ pub trait PluginPhpThreadHandler: Send + Sync {
     fn fiber_dropped(&self, fiber_id: u64) {
         let _ = fiber_id;
     }
+    /// PHP logged a record on this thread: an engine error, an `error_log()`
+    /// message or a worker-mode exception nothing caught. Raised in plugin
+    /// init order, on the thread and at the moment the record was written,
+    /// possibly in the middle of a PHP call: the handler must not block, must
+    /// not call into PHP and must not log through PHP.
+    fn php_logged(&self, entry: &PhpLogEntry<'_>) {
+        let _ = entry;
+    }
+    /// Whether [`Self::php_logged`] does anything. While no handler does, the
+    /// server builds no records.
+    fn takes_php_logs(&self) -> bool {
+        false
+    }
 
     /// `bytes`, a value serialized on this thread, is about to be handed to
     /// another thread, and this thread is about to release the value it was
@@ -206,6 +307,16 @@ impl PhpThreadHandlers {
         for h in self.0.iter().rev() {
             h.fiber_dropped(fiber_id);
         }
+    }
+
+    pub fn php_logged(&self, entry: &PhpLogEntry<'_>) {
+        for h in &self.0 {
+            h.php_logged(entry);
+        }
+    }
+
+    pub fn takes_php_logs(&self) -> bool {
+        self.0.iter().any(|h| h.takes_php_logs())
     }
 
     /// What every handler needs kept alive for `bytes`, as one value: `None`
@@ -345,6 +456,9 @@ mod tests {
         fn fiber_dropped(&self, fiber_id: u64) {
             self.push(&format!("dropped({fiber_id})"));
         }
+        fn php_logged(&self, entry: &PhpLogEntry<'_>) {
+            self.push(&format!("logged({})", entry.message));
+        }
         fn value_leaving_thread(&self, bytes: &[u8]) -> Option<Box<dyn Any + Send>> {
             self.push(&format!("leaving({})", bytes.len()));
             self.keep
@@ -407,6 +521,101 @@ mod tests {
                 "a:stopping",
             ]
         );
+    }
+
+    fn entry(source: PhpLogSource, message: &str) -> PhpLogEntry<'_> {
+        PhpLogEntry {
+            source,
+            message,
+            file: None,
+            line: None,
+            exception_type: None,
+            stacktrace: None,
+            time: std::time::SystemTime::UNIX_EPOCH,
+            trace: None,
+        }
+    }
+
+    #[test]
+    fn php_logs_are_taken_once_one_handler_takes_them() {
+        struct Takes;
+        impl PluginPhpThreadHandler for Takes {
+            fn takes_php_logs(&self) -> bool {
+                true
+            }
+        }
+        let (h, _) = two_recorders(false, false);
+        assert!(!h.takes_php_logs());
+        assert!(!PhpThreadHandlers::default().takes_php_logs());
+        let mut handlers = h.0;
+        handlers.push(Box::new(Takes));
+        assert!(PhpThreadHandlers::new(handlers).takes_php_logs());
+    }
+
+    #[test]
+    fn php_logged_reaches_every_handler_in_init_order() {
+        let (h, log) = two_recorders(false, false);
+        h.php_logged(&entry(PhpLogSource::ErrorLog, "m"));
+        assert_eq!(*log.lock().unwrap(), ["a:logged(m)", "b:logged(m)"]);
+    }
+
+    /// PHP's own syslog level for each error type (main/main.c, php_error_cb),
+    /// then the OpenTelemetry log data model's syslog mapping (Appendix B).
+    #[test]
+    fn severity_follows_php_syslog_levels_and_appendix_b() {
+        let engine = |error_type| PhpLogSource::EngineError { error_type }.severity();
+        for (error_type, expected) in [
+            (1, (17, Some("Fatal error"))),   // E_ERROR
+            (16, (17, Some("Fatal error"))),  // E_CORE_ERROR
+            (64, (17, Some("Fatal error"))),  // E_COMPILE_ERROR
+            (256, (17, Some("Fatal error"))), // E_USER_ERROR
+            (4096, (17, Some("Recoverable fatal error"))),
+            (4, (17, Some("Parse error"))),      // E_PARSE
+            (2, (13, Some("Warning"))),          // E_WARNING
+            (32, (13, Some("Warning"))),         // E_CORE_WARNING
+            (128, (13, Some("Warning"))),        // E_COMPILE_WARNING
+            (512, (13, Some("Warning"))),        // E_USER_WARNING
+            (8, (10, Some("Notice"))),           // E_NOTICE
+            (1024, (10, Some("Notice"))),        // E_USER_NOTICE
+            (8192, (9, Some("Deprecated"))),     // E_DEPRECATED
+            (16384, (9, Some("Deprecated"))),    // E_USER_DEPRECATED
+            (2048, (10, Some("Unknown error"))), // E_STRICT, gone from PHP
+            (0x8000, (10, Some("Unknown error"))),
+        ] {
+            assert_eq!(engine(error_type), expected, "{error_type}");
+        }
+        // The engine's callback can see a type with bits above E_ALL set.
+        assert_eq!(engine(0x1_0000 | 2), (13, Some("Warning")));
+        assert_eq!(PhpLogSource::ErrorLog.severity(), (10, None));
+        assert_eq!(
+            PhpLogSource::UncaughtException.severity(),
+            (17, Some("Fatal error"))
+        );
+    }
+
+    #[test]
+    fn an_error_type_is_named_by_its_php_constant() {
+        for (error_type, name) in [
+            (1, "E_ERROR"),
+            (2, "E_WARNING"),
+            (4, "E_PARSE"),
+            (8, "E_NOTICE"),
+            (16, "E_CORE_ERROR"),
+            (32, "E_CORE_WARNING"),
+            (64, "E_COMPILE_ERROR"),
+            (128, "E_COMPILE_WARNING"),
+            (256, "E_USER_ERROR"),
+            (512, "E_USER_WARNING"),
+            (1024, "E_USER_NOTICE"),
+            (2048, "E_STRICT"),
+            (4096, "E_RECOVERABLE_ERROR"),
+            (8192, "E_DEPRECATED"),
+            (16384, "E_USER_DEPRECATED"),
+            (0, "E_UNKNOWN"),
+            (0x8000 | 2, "E_WARNING"),
+        ] {
+            assert_eq!(php_error_type_name(error_type), name, "{error_type}");
+        }
     }
 
     #[test]

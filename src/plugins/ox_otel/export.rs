@@ -1,5 +1,5 @@
-//! The exporters the OTel plugin hands to the batch span processor and to the
-//! periodic metric reader.
+//! The exporters the OTel plugin hands to the batch span and log processors
+//! and to the periodic metric reader.
 //!
 //! The SDK's batch processor gives the exporter each batch by value and, when
 //! the export returns an error, logs it and drops the batch: it neither retries
@@ -18,7 +18,7 @@ use std::fmt::Write as _;
 use std::future::Future;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -27,6 +27,7 @@ use hyper_util::client::legacy::connect::dns::Name;
 use hyper_util::client::legacy::connect::HttpConnector;
 use opentelemetry_http::{Bytes, HttpError, Request, Response};
 use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
+use opentelemetry_sdk::logs::{LogBatch, LogExporter};
 use opentelemetry_sdk::metrics::data::ResourceMetrics;
 use opentelemetry_sdk::metrics::exporter::PushMetricExporter;
 use opentelemetry_sdk::metrics::Temporality;
@@ -355,6 +356,10 @@ pub(super) struct ExportStats {
     queue_dropped: AtomicU64,
     metric_failures: AtomicU64,
     metric_retries: AtomicU64,
+    log_failures: AtomicU64,
+    log_failed_records: AtomicU64,
+    log_retries: AtomicU64,
+    log_queue_dropped: AtomicU64,
 }
 
 /// What one export carries, as its log lines and counters tell it.
@@ -362,18 +367,31 @@ pub(super) struct ExportStats {
 enum Batch {
     Spans(usize),
     Metrics,
+    Logs(usize),
+}
+
+/// What an [`ExportQueue`] holds.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Queued {
+    Spans,
+    LogRecords,
 }
 
 impl ExportStats {
-    /// A span was dropped because the export queue was full.
-    pub(super) fn queue_full(&self) {
-        self.queue_dropped.fetch_add(1, Ordering::Relaxed);
+    /// An item was dropped because its export queue was full.
+    pub(super) fn queue_full(&self, queued: Queued) {
+        let counter = match queued {
+            Queued::Spans => &self.queue_dropped,
+            Queued::LogRecords => &self.log_queue_dropped,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
     }
 
     fn retried(&self, batch: Batch) {
         let counter = match batch {
             Batch::Spans(_) => &self.retries,
             Batch::Metrics => &self.metric_retries,
+            Batch::Logs(_) => &self.log_retries,
         };
         counter.fetch_add(1, Ordering::Relaxed);
     }
@@ -386,6 +404,11 @@ impl ExportStats {
             }
             Batch::Metrics => {
                 self.metric_failures.fetch_add(1, Ordering::Relaxed);
+            }
+            Batch::Logs(records) => {
+                self.log_failures.fetch_add(1, Ordering::Relaxed);
+                self.log_failed_records
+                    .fetch_add(records as u64, Ordering::Relaxed);
             }
         }
     }
@@ -422,6 +445,26 @@ impl ExportStats {
                 "OTLP metric exports retried after a first attempt that failed fast, without an answer from the collector.",
                 &self.metric_retries,
             ),
+            (
+                "oxphp_otel_log_export_failures_total",
+                "OTLP log exports that failed, after the retry where one was made. Their records are not sent again.",
+                &self.log_failures,
+            ),
+            (
+                "oxphp_otel_log_export_failed_records_total",
+                "Log records carried by the OTLP log exports that failed.",
+                &self.log_failed_records,
+            ),
+            (
+                "oxphp_otel_log_export_retries_total",
+                "OTLP log exports retried after a first attempt that failed fast, without an answer from the collector.",
+                &self.log_retries,
+            ),
+            (
+                "oxphp_otel_log_queue_dropped_records_total",
+                "Log records dropped before export because the export queue (OTEL_BLRP_MAX_QUEUE_SIZE) was full.",
+                &self.log_queue_dropped,
+            ),
         ];
         for (name, help, value) in counters {
             let _ = writeln!(out, "# HELP {name} {help}");
@@ -431,7 +474,136 @@ impl ExportStats {
     }
 }
 
-/// Wraps the OTLP span or metric exporter; see the module documentation.
+/// The items handed to a batch processor and not yet to its exporter.
+///
+/// The span and log processors drop an item that finds their queue full and
+/// keep the count to themselves: opentelemetry_sdk 0.33.1 logs the first drop,
+/// and the total only at shutdown. An item is admitted here first, against the
+/// same size. The processor's queue never holds more items than this count, so
+/// it never fills, and an item that does not fit is dropped here, where it is
+/// counted.
+#[derive(Debug)]
+pub(super) struct ExportQueue {
+    capacity: usize,
+    queued: AtomicUsize,
+    stats: Arc<ExportStats>,
+    holds: Queued,
+    warned: AtomicBool,
+}
+
+impl ExportQueue {
+    pub(super) fn new(capacity: usize, stats: Arc<ExportStats>, holds: Queued) -> Self {
+        Self {
+            capacity,
+            queued: AtomicUsize::new(0),
+            stats,
+            holds,
+            warned: AtomicBool::new(false),
+        }
+    }
+
+    /// Take a place for one item: false, and counted, when there is none.
+    pub(super) fn admit(&self) -> bool {
+        let admitted = self
+            .queued
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
+                (queued < self.capacity).then_some(queued + 1)
+            })
+            .is_ok();
+        if !admitted {
+            self.stats.queue_full(self.holds);
+            if !self.warned.swap(true, Ordering::Relaxed) {
+                match self.holds {
+                    Queued::Spans => tracing::warn!(
+                        plugin = "otel",
+                        queue_size = self.capacity,
+                        "OTel export queue is full, spans are dropped; \
+                         oxphp_otel_export_queue_dropped_spans_total counts them, \
+                         and this is logged once"
+                    ),
+                    Queued::LogRecords => tracing::warn!(
+                        plugin = "otel",
+                        queue_size = self.capacity,
+                        "OTel log export queue is full, PHP log records are dropped; \
+                         oxphp_otel_log_queue_dropped_records_total counts them, \
+                         and this is logged once"
+                    ),
+                }
+            }
+        }
+        admitted
+    }
+
+    /// `count` admitted items have left the processor's queue for its exporter.
+    fn taken(&self, count: usize) {
+        let _ = self
+            .queued
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
+                debug_assert!(queued >= count, "{count} items taken, {queued} queued");
+                // Saturating: a count gone below zero would wrap and fill
+                // the queue for good.
+                Some(queued.saturating_sub(count))
+            });
+    }
+}
+
+/// The exporter a batch processor hands its batches to: tells the queue a
+/// batch has left it, then hands the batch on.
+#[derive(Debug)]
+pub(super) struct Dequeued<E> {
+    inner: E,
+    queue: Arc<ExportQueue>,
+}
+
+impl<E> Dequeued<E> {
+    pub(super) fn new(inner: E, queue: Arc<ExportQueue>) -> Self {
+        Self { inner, queue }
+    }
+}
+
+impl<E: SpanExporter> SpanExporter for Dequeued<E> {
+    async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
+        self.queue.taken(batch.len());
+        self.inner.export(batch).await
+    }
+
+    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
+        self.inner.shutdown_with_timeout(timeout)
+    }
+
+    fn shutdown(&self) -> OTelSdkResult {
+        self.inner.shutdown()
+    }
+
+    fn force_flush(&self) -> OTelSdkResult {
+        self.inner.force_flush()
+    }
+
+    fn set_resource(&mut self, resource: &Resource) {
+        self.inner.set_resource(resource);
+    }
+}
+
+impl<E: LogExporter> LogExporter for Dequeued<E> {
+    async fn export(&self, batch: LogBatch<'_>) -> OTelSdkResult {
+        self.queue.taken(batch.iter().count());
+        self.inner.export(batch).await
+    }
+
+    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
+        self.inner.shutdown_with_timeout(timeout)
+    }
+
+    fn shutdown(&self) -> OTelSdkResult {
+        self.inner.shutdown()
+    }
+
+    fn set_resource(&mut self, resource: &Resource) {
+        self.inner.set_resource(resource);
+    }
+}
+
+/// Wraps the OTLP span, metric or log exporter; see the module documentation.
 #[derive(Debug)]
 pub(super) struct RetryingExporter<E> {
     /// Taken out for each export, so that a replacement does not wait for
@@ -510,6 +682,11 @@ impl<E> RetryingExporter<E> {
                         "OTLP metric export got no answer within the timeout; \
                          the next export opens a new connection"
                     ),
+                    Batch::Logs(_) => tracing::warn!(
+                        plugin = "otel",
+                        "OTLP log export got no answer within the timeout; \
+                         the next export opens a new connection"
+                    ),
                 }
             }
             Err(error) => match batch {
@@ -523,6 +700,12 @@ impl<E> RetryingExporter<E> {
                     plugin = "otel",
                     error = %error,
                     "OTLP metric exporter could not be built anew; the next export \
+                     goes over the connection that got no answer"
+                ),
+                Batch::Logs(_) => tracing::error!(
+                    plugin = "otel",
+                    error = %error,
+                    "OTLP log exporter could not be built anew; the next export \
                      goes over the connection that got no answer"
                 ),
             },
@@ -566,6 +749,12 @@ impl<E> RetryingExporter<E> {
                         error = %error,
                         "OTLP metric export failed, retrying once"
                     ),
+                    Batch::Logs(records) => tracing::warn!(
+                        plugin = "otel",
+                        records,
+                        error = %error,
+                        "OTLP log export failed, retrying once"
+                    ),
                 }
                 self.stats.retried(batch);
                 // Blocking is fine here: the batch processor and the metric
@@ -592,6 +781,13 @@ impl<E> RetryingExporter<E> {
                     retried,
                     error = %error,
                     "OTLP metric export failed and is not sent again"
+                ),
+                Batch::Logs(records) => tracing::error!(
+                    plugin = "otel",
+                    records,
+                    retried,
+                    error = %error,
+                    "OTLP log export failed, the batch is dropped"
                 ),
             }
             if let Some(reconnect) = &self.reconnect {
@@ -672,6 +868,42 @@ impl<E: PushMetricExporter> PushMetricExporter for RetryingExporter<E> {
 
     fn temporality(&self) -> Temporality {
         self.current().temporality()
+    }
+}
+
+/// The batch processor hands each export the records by reference, so a
+/// retry sends the same records again without a copy.
+impl<E: LogExporter> LogExporter for RetryingExporter<E> {
+    async fn export(&self, batch: LogBatch<'_>) -> OTelSdkResult {
+        let records: Vec<_> = batch.iter().collect();
+        self.export_with(
+            Batch::Logs(records.len()),
+            |inner| {
+                let batch = LogBatch::new(&records);
+                async move { inner.export(batch).await }
+            },
+            |exporter| {
+                if let Some(resource) = &self.resource {
+                    exporter.set_resource(resource);
+                }
+            },
+        )
+        .await
+    }
+
+    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
+        self.current().shutdown_with_timeout(timeout)
+    }
+
+    fn set_resource(&mut self, resource: &Resource) {
+        let inner = self.inner.get_mut().unwrap_or_else(PoisonError::into_inner);
+        // As for spans: only an export holds a second reference.
+        let unshared = Arc::get_mut(inner);
+        debug_assert!(unshared.is_some(), "the resource set during an export");
+        if let Some(inner) = unshared {
+            inner.set_resource(resource);
+        }
+        self.resource = Some(resource.clone());
     }
 }
 
@@ -819,6 +1051,34 @@ mod tests {
 
         fn temporality(&self) -> Temporality {
             Temporality::Delta
+        }
+    }
+
+    /// [`Shared`] for the log processor: an export records the bodies of
+    /// its records.
+    #[derive(Debug)]
+    struct SharedLogs(Arc<Scripted>);
+
+    impl LogExporter for SharedLogs {
+        async fn export(&self, batch: LogBatch<'_>) -> OTelSdkResult {
+            self.0.play(
+                batch
+                    .iter()
+                    .map(|(record, _)| match record.body() {
+                        Some(opentelemetry::logs::AnyValue::String(body)) => body.to_string(),
+                        other => format!("{other:?}"),
+                    })
+                    .collect(),
+            )
+        }
+
+        fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
+            self.0.shut_down.lock().unwrap().push(timeout);
+            Ok(())
+        }
+
+        fn set_resource(&mut self, resource: &Resource) {
+            *self.0.resource.lock().unwrap() = Some(resource.clone());
         }
     }
 
@@ -1108,6 +1368,80 @@ mod tests {
             .shutdown_with_timeout(Duration::from_secs(3))
             .unwrap();
         assert_eq!(second.flushed.load(Ordering::SeqCst), 1);
+        assert_eq!(*second.shut_down.lock().unwrap(), [Duration::from_secs(3)]);
+    }
+
+    /// A log export goes through the same retry and replacement as a span
+    /// export, counted with its records on counters of its own.
+    #[test]
+    fn log_export_failures_are_counted_apart_from_spans() {
+        use opentelemetry::logs::{LogRecord as _, Logger as _, LoggerProvider as _};
+
+        let first = Arc::new(Scripted::new(&[
+            (FAST, Outcome::InternalFailure),
+            (FAST, Outcome::Ok),
+            (FAST, Outcome::InternalFailure),
+            (FAST, Outcome::NoAnswer),
+        ]));
+        let second = Arc::new(Scripted::new(&[(FAST, Outcome::Ok)]));
+        let built = Arc::new(AtomicUsize::new(0));
+        let stats = Arc::new(ExportStats::default());
+        let rebuild: Rebuild<SharedLogs> = {
+            let (second, built) = (second.clone(), built.clone());
+            Box::new(move || {
+                built.fetch_add(1, Ordering::SeqCst);
+                Ok(SharedLogs(second.clone()))
+            })
+        };
+        let mut exporter = RetryingExporter::new(SharedLogs(first.clone()), stats.clone(), WINDOW)
+            .reconnecting(rebuild);
+        let resource = Resource::builder_empty()
+            .with_attribute(KeyValue::new("service.name", "logs"))
+            .build();
+        LogExporter::set_resource(&mut exporter, &resource);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+
+        let provider = opentelemetry_sdk::logs::SdkLoggerProvider::builder().build();
+        let logger = provider.logger("test");
+        let mut a = logger.create_log_record();
+        a.set_body("a".into());
+        let mut b = logger.create_log_record();
+        b.set_body("b".into());
+        let scope = InstrumentationScope::builder("test").build();
+        let records = [(&a, &scope), (&b, &scope)];
+        let export = || rt.block_on(exporter.export(LogBatch::new(&records)));
+
+        assert!(export().is_ok(), "the retry delivered");
+        assert_eq!(first.exported.lock().unwrap().len(), 2);
+        assert!(export().is_err());
+        assert_eq!(built.load(Ordering::SeqCst), 1, "replaced after no answer");
+        assert!(export().is_ok());
+        assert_eq!(
+            *second.exported.lock().unwrap(),
+            vec![vec!["a".to_string(), "b".to_string()]]
+        );
+        assert_eq!(*second.resource.lock().unwrap(), Some(resource));
+
+        let mut out = String::new();
+        stats.collect(&mut out);
+        for line in [
+            "oxphp_otel_log_export_failures_total 1",
+            "oxphp_otel_log_export_failed_records_total 2",
+            "oxphp_otel_log_export_retries_total 2",
+            "oxphp_otel_export_failures_total 0",
+            "oxphp_otel_export_failed_spans_total 0",
+            "oxphp_otel_export_retries_total 0",
+            "oxphp_otel_metric_export_failures_total 0",
+        ] {
+            assert!(
+                out.lines().any(|l| l == line),
+                "missing {line:?} in:\n{out}"
+            );
+        }
+
+        LogExporter::shutdown_with_timeout(&exporter, Duration::from_secs(3)).unwrap();
         assert_eq!(*second.shut_down.lock().unwrap(), [Duration::from_secs(3)]);
     }
 
@@ -1715,6 +2049,87 @@ mod tests {
         // has ended.
         let shut_down = pipeline.shutdown();
         assert!(shut_down.is_ok(), "{shut_down:?}");
+    }
+
+    /// The log pipeline of the plugin, built from the variables as `on_ready`
+    /// builds it, exporting to `endpoint` over `protocol`.
+    fn log_pipeline_for(
+        plugin: &OtelPlugin,
+        protocol: Protocol,
+        endpoint: SocketAddr,
+    ) -> super::super::logs::LogPipeline {
+        let endpoint = format!("http://{endpoint}");
+        let vars = [
+            ("OTEL_LOGS_EXPORTER", Some("otlp")),
+            ("OTEL_EXPORTER_OTLP_PROTOCOL", Some(protocol.name())),
+            ("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", None),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", Some(endpoint.as_str())),
+            ("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", None),
+            ("OTEL_EXPORTER_OTLP_TIMEOUT", None),
+            ("OTEL_EXPORTER_OTLP_LOGS_TIMEOUT", None),
+            ("OTEL_EXPORTER_OTLP_HEADERS", None),
+            ("OTEL_EXPORTER_OTLP_LOGS_HEADERS", None),
+            ("OTEL_EXPORTER_OTLP_COMPRESSION", None),
+            ("OTEL_EXPORTER_OTLP_LOGS_COMPRESSION", None),
+        ];
+        with_env(&vars, || {
+            let settings = PipelineSettings::from_env();
+            let logs = settings.logs.as_ref().expect("logs on");
+            plugin.init_logs(logs, &settings.resource, settings.log_limits)
+        })
+        .expect("log pipeline built")
+    }
+
+    fn php_warning(message: &str) -> crate::plugin::PhpLogEntry<'_> {
+        crate::plugin::PhpLogEntry {
+            source: crate::plugin::PhpLogSource::EngineError { error_type: 2 },
+            message,
+            file: Some("/app/a.php"),
+            line: Some(1),
+            exception_type: None,
+            stacktrace: None,
+            time: std::time::SystemTime::now(),
+            trace: None,
+        }
+    }
+
+    #[test]
+    fn php_logs_reach_the_collector_over_both_transports() {
+        for protocol in Protocol::BOTH {
+            let rt = runtime();
+            let (collector, calls) = rt.block_on(protocol.ok_server());
+            let _guard = rt.enter();
+            let plugin = OtelPlugin::new();
+            let pipeline = log_pipeline_for(&plugin, protocol, collector);
+
+            pipeline.emit(&php_warning("over the wire"));
+            let shut_down = pipeline.shutdown();
+            assert!(shut_down.is_ok(), "{}: {shut_down:?}", protocol.name());
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "{}", protocol.name());
+        }
+    }
+
+    #[test]
+    fn php_logs_over_http_go_to_v1_logs() {
+        let rt = runtime();
+        let (collector, _, received) = rt.block_on(http_server(200));
+        let _guard = rt.enter();
+        let plugin = OtelPlugin::new();
+        let pipeline = log_pipeline_for(&plugin, Protocol::Http, collector);
+
+        pipeline.emit(&php_warning("on its own path"));
+        pipeline.shutdown().expect("shutdown");
+        let received = received.lock().unwrap();
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].path, "/v1/logs");
+        assert_eq!(received[0].content_type, "application/x-protobuf");
+        assert!(
+            received[0]
+                .body
+                .windows(b"on its own path".len())
+                .any(|w| w == b"on its own path"),
+            "the record is not in the body of its export"
+        );
     }
 
     /// What the collector saw of one export: the encoding it was named with,
