@@ -20,6 +20,10 @@ use OxPHP\Shared\Registry;
 //
 // The fixture's pools park two slots, and $destroy fatals on the first one the
 // teardown reaches.
+//
+// Running out of memory ends the request another way, and the engine calls no
+// callback until it has: the slots left go without $destroy, whether it ran out
+// in $destroy or in the code that held the pool.
 
 $t = new TestCase('shared_pool_drop_fatal', 'fibers');
 
@@ -61,18 +65,29 @@ $unfinished = static function (): ?int {
     return $summary['total_entries'] - $listed;
 };
 
-/** Pool slots let go of without their $destroy because their request ended. */
-$skipped = static function (): int {
+/** Pool slots let go of without their $destroy for $reason. */
+$skipped = static function (string $reason): int {
     $metrics = (string) file_get_contents('http://127.0.0.1:9090/metrics');
 
-    return preg_match('/^oxphp_shared_pool_destroy_skipped_total\{reason="request_ended"\} (\d+)$/m', $metrics, $m)
+    return preg_match("/^oxphp_shared_pool_destroy_skipped_total\{reason=\"$reason\"\} (\d+)$/m", $metrics, $m)
         ? (int) $m[1]
         : -1;
 };
 
-foreach (['unset', 'weak', 'map_remove', 'map_clear'] as $how) {
+// How the pool goes => how often $destroy ran, why the other slots went without
+// it, and how many did.
+$cases = [
+    'unset' => [1, 'request_ended', 1],
+    'weak' => [1, 'request_ended', 1],
+    'map_remove' => [1, 'request_ended', 1],
+    'map_clear' => [1, 'request_ended', 1],
+    'destroy_oom' => [1, 'no_frame', 1],
+    'local_oom' => [0, 'no_frame', 2],
+    'two_oom' => [1, 'no_frame', 3],
+];
+foreach ($cases as $how => [$ran, $reason, $without]) {
     $unfinishedBefore = $unfinished();
-    $skippedBefore = $skipped();
+    $skippedBefore = $skipped($reason);
 
     $resp = $get("case=pool_drop_$how&run=$run");
     $t->assertMatch("$how: the fatal ended the inner request with a 500", $resp, '#^HTTP/\S+ 500 #');
@@ -84,14 +99,14 @@ foreach (['unset', 'weak', 'map_remove', 'map_clear'] as $how) {
 
     $slug = str_replace('_', '-', $how);
     $calls = Registry::counter("closure-fatal-pool-drop-$slug-calls-$run", static fn (): Counter => new Counter());
-    $t->assertSame("$how: \$destroy ran once, and not after the fatal", $calls->get(), 1);
+    $t->assertSame("$how: \$destroy did not run after the fatal", $calls->get(), $ran);
     $unfinishedAfter = $unfinished();
     $t->assertSame(
         "$how: the pool's teardown ran to its end",
         $unfinishedBefore === null || $unfinishedAfter === null ? null : $unfinishedAfter - $unfinishedBefore,
         0
     );
-    $t->assertSame("$how: the slot it did not reach went without \$destroy", $skipped() - $skippedBefore, 1);
+    $t->assertSame("$how: the slots it did not reach went without \$destroy", $skipped($reason) - $skippedBefore, $without);
 }
 
 // The pool of the weak case was weakly referenced and a WeakMap key: both let

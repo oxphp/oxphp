@@ -277,11 +277,11 @@ breaker/test_breaker_stream_walk_session_fatal_retires
 
 # The failures that are not a bailout. A request that catches the server's
 # refusal to let it suspend its own fiber and tries again is ended after a
-# bounded number of refusals; the graceful exit that ends it answers 200, but
-# the request did not run to its end, and three of them retire the worker.
-breaker/test_breaker_suspend_retry >> /tests/fibers/fixture_suspend_retry.php | GET | | 200 |
-breaker/test_breaker_suspend_retry >> /tests/fibers/fixture_suspend_retry.php | GET | | 200 |
-breaker/test_breaker_suspend_retry >> /tests/fibers/fixture_suspend_retry.php | GET | | 200 |
+# bounded number of refusals and answers 500, since it did not run to its end, and
+# three of them retire the worker.
+breaker/test_breaker_suspend_retry >> /tests/fibers/fixture_suspend_retry.php | GET | | 500 |
+breaker/test_breaker_suspend_retry >> /tests/fibers/fixture_suspend_retry.php | GET | | 500 |
+breaker/test_breaker_suspend_retry >> /tests/fibers/fixture_suspend_retry.php | GET | | 500 |
 breaker/test_breaker_replaced
 log ~oxphp: worker 0 request failed (fiber refused to park) — 3 in a row
 log ~Worker mode thread retired after consecutive request failures

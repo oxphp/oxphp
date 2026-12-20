@@ -383,6 +383,7 @@ pub unsafe fn oxphp_bridge_set_await_poll(_f: Option<unsafe extern "C" fn(i64) -
 pub unsafe fn oxphp_bridge_set_cleanup_promises(_f: Option<unsafe extern "C" fn()>) {}
 pub unsafe fn oxphp_bridge_cleanup_outstanding_promises() {}
 pub unsafe fn oxphp_bridge_set_cleanup_promises_for_fiber(_f: Option<unsafe extern "C" fn(u64)>) {}
+pub unsafe fn oxphp_bridge_set_fiber_owns_promises(_f: Option<unsafe extern "C" fn(u64) -> bool>) {}
 
 // ── Deferred promise drain (worker mode) ──
 pub unsafe fn oxphp_bridge_set_deferred_drain_callbacks(
@@ -1103,7 +1104,15 @@ thread_local! {
     static MOCK_POOL_PARK: std::cell::RefCell<Option<MockPoolPark>> =
         const { std::cell::RefCell::new(None) };
     static MOCK_DEFERRED_BAILOUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static MOCK_OUT_OF_MEMORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static MOCK_POOL_DESTROY_FCC: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Host tests: the engine's note that the calling thread ran out of memory,
+/// which a destroy hook sets to stand for running out in `$destroy`.
+#[cfg(test)]
+pub fn mock_set_out_of_memory(on: bool) {
+    MOCK_OUT_OF_MEMORY.set(on);
 }
 
 /// Host tests: the `$destroy` handle the calling thread's last guarded
@@ -1201,6 +1210,8 @@ pub unsafe fn oxphp_pool_slot_free(_slot_zv_heap: *mut c_void) {
 }
 /// As under OXPHP_SHARED_RUN_GUARDED: a bailout the hook stands for is held
 /// back, and while one is, the call is refused without running anything.
+/// Running out of memory holds none back, and a slot after it is freed
+/// without `$destroy`.
 pub unsafe fn oxphp_pool_destroy_invoke_guarded(
     destroy_fcc_heap: *mut c_void,
     slot_zv_heap: *mut c_void,
@@ -1210,8 +1221,11 @@ pub unsafe fn oxphp_pool_destroy_invoke_guarded(
     }
     MOCK_POOL_DESTROY_FCC.with(|f| f.set(destroy_fcc_heap as usize));
     count_pool_heap_call();
+    if MOCK_OUT_OF_MEMORY.get() {
+        return OXPHP_SHARED_INVOKE_SKIPPED;
+    }
     let rc = run_mock_pool_destroy(slot_zv_heap);
-    if rc == OXPHP_SHARED_INVOKE_BAILOUT {
+    if rc == OXPHP_SHARED_INVOKE_BAILOUT && !MOCK_OUT_OF_MEMORY.get() {
         MOCK_DEFERRED_BAILOUT.set(true);
     }
     rc
@@ -1233,6 +1247,10 @@ pub unsafe fn oxphp_pool_park_guarded(duration_us: u64) -> c_int {
         MOCK_DEFERRED_BAILOUT.set(true);
     }
     rc
+}
+
+pub unsafe fn oxphp_bridge_out_of_memory() -> c_int {
+    c_int::from(MOCK_OUT_OF_MEMORY.get())
 }
 
 pub unsafe fn oxphp_bridge_deferred_bailout_pending() -> c_int {

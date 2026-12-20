@@ -290,6 +290,7 @@ extern "C" {
     pub fn oxphp_bridge_set_cleanup_promises(f: Option<unsafe extern "C" fn()>);
     pub fn oxphp_bridge_cleanup_outstanding_promises();
     pub fn oxphp_bridge_set_cleanup_promises_for_fiber(f: Option<unsafe extern "C" fn(u64)>);
+    pub fn oxphp_bridge_set_fiber_owns_promises(f: Option<unsafe extern "C" fn(u64) -> bool>);
 
     // ── Deferred promise drain (worker mode): poll + pending predicate ──
     pub fn oxphp_bridge_set_deferred_drain_callbacks(
@@ -426,6 +427,9 @@ extern "C" {
     /// is held back for the dispatch stub to raise again. A dispatcher that sees
     /// it neither throws nor logs: the request is already over.
     pub fn oxphp_bridge_deferred_bailout_pending() -> c_int;
+    /// 1 from the moment this thread goes past `memory_limit` until the
+    /// script that did is ended: the engine calls no callback meanwhile.
+    pub fn oxphp_bridge_out_of_memory() -> c_int;
     /// Cooperatively yield the current task fiber for one scheduler cycle.
     /// Returns 1 if it suspended (in a fiber), 0 if not in a fiber, -3 if
     /// the task was cancelled while yielded.
@@ -599,6 +603,9 @@ extern "C" {
     /// `$destroy($resource)`, then the slot freed, with a bailout held
     /// back: returns `OXPHP_SHARED_INVOKE_BAILOUT` and frees nothing when
     /// one ended `$destroy`, or was already waiting to be raised again.
+    /// Returns the same, with the slot freed and no bailout held back, when
+    /// `$destroy` or the slot's destructor ran out of memory: for the slots
+    /// after it the answer is then `OXPHP_SHARED_INVOKE_SKIPPED`.
     /// Only from code that returns to C which raises it again — a plugin
     /// handler's dispatch stub, the serve loop's idle point, a free_obj
     /// handler, the scheduler's promise release. One caller has none: the
@@ -915,7 +922,8 @@ pub const OXPHP_SHARED_INVOKE_PHP_THREW: c_int = 1;
 /// "Not called": the pool destroy helpers freed the slot without calling
 /// the `$destroy` they were given, because no PHP code is executing on the
 /// thread — a callback without a frame to return to turns a throw into a
-/// fatal error.
+/// fatal error — or because memory has run out, after which the engine
+/// calls nothing.
 pub const OXPHP_SHARED_INVOKE_SKIPPED: c_int = 2;
 /// "Cannot invoke at all": null pointer, `zend_fcall_info_init` failed, etc.
 /// The callable argument itself is unusable. Defined to mirror the C-side

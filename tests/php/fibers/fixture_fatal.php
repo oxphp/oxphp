@@ -17,6 +17,10 @@ declare(strict_types=1);
 // With ?compile=heard the fatal is the error handler's own, which the compiler told of
 // something in code that would compile.
 //
+// ?late=1 ends normally and leaves the fatal to a destructor: that of the last thing in
+// $_REQUEST, itself the last of the superglobals to be let go of by name. What came after
+// it in the array would stay behind with the array, as after any such fatal.
+//
 // Otherwise the request ends normally, which makes it the control the fatals are
 // measured against — and, sent between two fatals, it is what keeps the worker
 // from being retired as one that fails every request.
@@ -81,6 +85,16 @@ if (isset($_GET['compile'])) {
     }
     require_once __DIR__ . '/../engine_fatal.php';
     engine_fatal('OxphpProbeCompileFatal');
+}
+
+if (isset($_GET['late'])) {
+    $_REQUEST['last'] = new class {
+        public function __destruct()
+        {
+            oxphp_probe_fatal();
+            oxphp_probe_fatal();
+        }
+    };
 }
 
 $names = array_map(

@@ -49,6 +49,14 @@ $fatal = static function (): void {
     eval('abstract class OxphpSharedClosureFatal { abstract public function f() {} }');
 };
 
+// Runs out of memory, which the engine reports and then ends the request for with
+// the exception exit() raises rather than by bailing out.
+$outOfMemory = static function (): void {
+    for ($s = 'x';;) {
+        $s .= $s;
+    }
+};
+
 // A value a callable can return that the method cannot store, and whose
 // destructor raises that fatal: the method frees it once the callable has
 // returned, with what it holds still held.
@@ -63,21 +71,37 @@ $fatalOnDestruct = static fn (): object => new class ($fatal) {
     }
 };
 
+// The same, with the exception that ends the request dropped: array_sum() drops
+// any that its addition fails with, so the code that called it runs on, here to
+// an exception of its own.
+$outOfMemoryDropped = static function () use ($outOfMemory): void {
+    register_shutdown_function(restore_error_handler(...));
+    set_error_handler(static function () use ($outOfMemory): bool {
+        $outOfMemory();
+
+        return true;
+    });
+    array_sum([1, '5 apples']);
+    throw new \RuntimeException('thrown after the memory ran out');
+};
+
 // A pool nothing but the caller holds, with two idle slots this thread parked
 // and a $destroy that counts its calls in the Registry counter $name and fatals
 // on the older slot — released first, and the first the pool's teardown
-// reaches. $destroy calls $first, when given, before anything else.
-$poolOfTwo = static function (string $name, ?\Closure $first = null) use ($fatal): Pool {
+// reaches. $destroy calls $first, when given, before anything else, and $end,
+// when given, in place of $fatal.
+$poolOfTwo = static function (string $name, ?\Closure $first = null, ?\Closure $end = null) use ($fatal): Pool {
+    $end ??= $fatal;
     $calls = Registry::counter($name, static fn (): Counter => new Counter());
     $p = new Pool(
         factory: static fn (): \stdClass => new \stdClass(),
-        destroy: static function (\stdClass $r) use ($calls, $fatal, $first): void {
+        destroy: static function (\stdClass $r) use ($calls, $end, $first): void {
             if ($first !== null) {
                 $first();
             }
             $calls->add();
             if ($r->fatal ?? false) {
-                $fatal();
+                $end();
             }
         },
         maxSize: 2,
@@ -212,17 +236,38 @@ try {
             break;
 
         case 'pool_destroy':
+        case 'pool_destroy_oom':
+        case 'pool_destroy_oom_dropped':
+        case 'pool_destroy_oom_destructor':
             // Two idle slots, and evict() takes both off the deque before it
             // runs $destroy on the first. $destroy fatals on that one — the
             // older, released first — and only on it, so the test can tell
-            // the slot the fatal was destroying from the one never reached.
-            $calls = Registry::counter("closure-fatal-pool-destroy-calls-$run", static fn (): Counter => new Counter());
-            $p = Registry::pool("closure-fatal-pool-destroy-$run", static fn (): Pool => new Pool(
-                factory: static fn (): \stdClass => new \stdClass(),
-                destroy: static function (\stdClass $r) use ($calls, $fatal): void {
+            // the slot the fatal was destroying from the one never reached. In
+            // the last case $destroy returns, and the object in that slot runs
+            // out of memory in its destructor as the slot is freed.
+            $end = match ($case) {
+                'pool_destroy' => $fatal,
+                'pool_destroy_oom' => $outOfMemory,
+                'pool_destroy_oom_dropped' => $outOfMemoryDropped,
+                'pool_destroy_oom_destructor' => static function (): void {
+                },
+            };
+            $calls = Registry::counter("closure-fatal-$case-calls-$run", static fn (): Counter => new Counter());
+            $p = Registry::pool("closure-fatal-$case-$run", static fn (): Pool => new Pool(
+                factory: static fn (): object => new class () {
+                    public ?string $name = null;
+                    public bool $fatal = false;
+                    public ?\Closure $onDestruct = null;
+
+                    public function __destruct()
+                    {
+                        $this->onDestruct?->__invoke();
+                    }
+                },
+                destroy: static function (object $r) use ($calls, $end): void {
                     $calls->add();
-                    if ($r->fatal ?? false) {
-                        $fatal();
+                    if ($r->fatal) {
+                        $end();
                     }
                 },
                 maxSize: 2,
@@ -231,8 +276,42 @@ try {
             $newer = $p->tryAcquire();
             $older->get()->fatal = true;
             $newer->get()->name = 'newer';
+            if ($case === 'pool_destroy_oom_destructor') {
+                $older->get()->onDestruct = $outOfMemory;
+            }
             $older->release();
             $newer->release();
+            $p->evict();
+            break;
+
+        case 'pool_evict_oom_pending':
+        case 'pool_evict_oom_dropped':
+            // Two idle slots, and evict() called with memory out already:
+            // before the engine has reported it, which it does once evict() has
+            // returned, or after the exception it ends the request with was
+            // dropped.
+            $calls = Registry::counter("closure-fatal-$case-calls-$run", static fn (): Counter => new Counter());
+            $p = Registry::pool("closure-fatal-$case-$run", static fn (): Pool => new Pool(
+                factory: static fn (): \stdClass => new \stdClass(),
+                destroy: static function () use ($calls): void {
+                    $calls->add();
+                },
+                maxSize: 2,
+            ));
+            $older = $p->tryAcquire();
+            $newer = $p->tryAcquire();
+            $older->release();
+            $newer->release();
+            if ($case === 'pool_evict_oom_dropped') {
+                try {
+                    $outOfMemoryDropped();
+                } catch (\RuntimeException) {
+                }
+                $p->evict();
+                break;
+            }
+            $s = str_repeat('x', intdiv(ini_parse_quantity(ini_get('memory_limit')) * 3, 5));
+            $s .= $s;
             $p->evict();
             break;
 
@@ -290,6 +369,31 @@ try {
             // holds the map's lock.
             $map = Registry::map("closure-fatal-pool-drop-map-clear-$run", static fn (): Map => new Map());
             $map->set('pool', $poolOfTwo("closure-fatal-pool-drop-map-clear-calls-$run"));
+            $map->clear();
+            break;
+
+        case 'pool_drop_destroy_oom':
+            // As pool_drop_unset, with $destroy running out of memory.
+            $p = $poolOfTwo("closure-fatal-pool-drop-destroy-oom-calls-$run", null, $outOfMemory);
+            unset($p);
+            break;
+
+        case 'pool_drop_local_oom':
+            // Memory runs out in a function that holds the pool in a local: the
+            // engine lets go of the pool as it ends the function.
+            (static function () use ($poolOfTwo, $outOfMemory, $run): void {
+                $p = $poolOfTwo("closure-fatal-pool-drop-local-oom-calls-$run");
+                $outOfMemory();
+            })();
+            break;
+
+        case 'pool_drop_two_oom':
+            // clear() lets go of two pools, and the $destroy of the one it
+            // reaches first runs out of memory.
+            $map = Registry::map("closure-fatal-pool-drop-two-oom-$run", static fn (): Map => new Map());
+            foreach (['a', 'b'] as $key) {
+                $map->set($key, $poolOfTwo("closure-fatal-pool-drop-two-oom-calls-$run", null, $outOfMemory));
+            }
             $map->clear();
             break;
 

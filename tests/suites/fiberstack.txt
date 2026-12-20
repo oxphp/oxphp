@@ -2,11 +2,10 @@
 # description: A request fiber the engine refuses a stack is logged with the engine's reason, counted by the breaker, and leaves nothing pending for the code after the worker loop
 
 # Three requests, none of which gets a fiber, so the worker retires after the
-# third. The status is what a request answers when no fiber was started for it,
-# not what this profile is about.
-fiberstack/probe | GET | | 200 |
-fiberstack/probe | GET | | 200 |
-fiberstack/probe | GET | | 200 |
+# third.
+fiberstack/probe | GET | | 500 |
+fiberstack/probe | GET | | 500 |
+fiberstack/probe | GET | | 500 |
 log ~oxphp: worker 0 request fiber would not start: Fiber stack size is too small
 log ~oxphp: worker 0 request failed (fiber would not start) — 3 in a row
 log ~Worker mode thread retired after consecutive request failures

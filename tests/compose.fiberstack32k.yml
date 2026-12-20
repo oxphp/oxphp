@@ -1,0 +1,38 @@
+# Worker mode with a fiber.stack_size (fiberstack32k.ini) the engine accepts but
+# keeps all of free of PHP code, for zend.reserved_stack_size: the first call in
+# every request fails. A profile of its own because nothing else can be served
+# here.
+#
+# Standalone usage:
+#   docker compose -f compose.yml -f compose.fiberstack32k.yml up
+services:
+  oxphp-fiberstack32k:
+    build:
+      context: ..
+      dockerfile: docker/dev/Dockerfile
+      args:
+        PHP_VERSION:
+        BASE_IMAGE:
+    ports:
+      - "80"
+    networks: [test-net]
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9090/health"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+      start_period: 5s
+    environment:
+      LOG_LEVEL: warn
+      INTERNAL_ADDR: 0.0.0.0:9090
+      WORKER_MODE_ENABLED: "true"
+      ENTRY_FILE: /var/www/html/worker/worker_entry.php
+      PHP_WORKERS: "1"
+      # The request after a retire waits for the replacement worker to boot.
+      QUEUE_WAIT_TIMEOUT_MS: "10000"
+    volumes:
+      - ../www:/var/www/html
+      - ./php:/var/www/html/public/tests
+      - ./fixtures/worker:/var/www/html/worker
+      - ./fiberstack32k.ini:/usr/local/etc/php/conf.d/zz-fiberstack32k.ini:ro

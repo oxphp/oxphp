@@ -5,26 +5,23 @@ declare(strict_types=1);
 // Puts an object into $_GET whose destructor puts another one back. The first is
 // let go of as the request ends, inside its fiber; the second only by the
 // worker's own end of the request, after the response has gone out and outside
-// any fiber, where no request is left to end. The fatal error its destructor
-// ends in leaves the worker's serve loop by a long jump. A fatal in the cycle
-// collection the worker runs every hundredth request would not: that one retires
-// the worker through the end of the loop, which ends each parked request itself.
+// any fiber, where no request is left to end. The worker recovers from the fatal
+// error its destructor ends in, and carries on.
 //
 // The request parks first, so that the worker takes in the request that holds
 // the session beside it: once that one has parked with its session open, the
 // worker takes in no other until it is closed, and only a request already in
-// flight can end the loop while it waits. Before the fatal error the destructor
-// notes what that request had noted by then, for the probe to check that the
-// session was open when the loop ended.
+// flight can end while it waits. Before the fatal error the destructor notes what
+// that request had noted by then, for the probe to check that the session was
+// open when the fatal error came.
 //
 // With ?orphan=<id> the destructor first opens a session of its own under that
 // id, as PHP run outside any request can, and leaves it open: the session the
 // parked request holds goes back on the thread on top of whatever is standing
-// there, so this one has to be given back first or its lock goes the way the
-// parked request's would.
+// there, so this one has to be given back first or its lock is never let go.
 //
 // The request also arms the code after the oxphp_worker() call in the worker
-// entry script, which the long jump skips; the probe says whether it ran.
+// entry script; the probe says whether the worker got there.
 //
 // Driven by tests/scripts/verify_worker_session_closed_after_a_bailout.sh, not
 // by a suite. Included inside the worker's handler, where $requestCount is in

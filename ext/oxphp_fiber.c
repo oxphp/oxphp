@@ -375,15 +375,20 @@ static bool oxphp_report_pending_oom(void) {
  * had returned. A socket wait sets the exception aside across its park and puts
  * it back, so the unwind would go on there, but only when the wait ended — for
  * the stream closing above, with no room on it, at the stream's timeout.
- * Refused, the wait ends at once and the unwind goes on. Internal code that
- * drops that exception — a
- * RecursiveIteratorIterator with CATCH_GET_CHILD drops any a child iterator
- * raises — leaves the fiber running its code with nothing pending, and every
- * wait it reaches then ends at once as well.
+ * Refused, the wait ends at once and the unwind goes on. Internal code can drop
+ * that exception — array_sum() drops whatever the error handler its addition
+ * calls leaves pending (8.4.29, 8.5.14, 8.6.1) — and the fiber then runs on with
+ * nothing pending, while the engine refuses every callback and destructor.
+ * Raised again here, so the unwind goes on from the first wait that code
+ * reaches.
  * SYNC: php-src/Zend/zend_fibers.c zend_fiber_capture_vm_state() */
 bool oxphp_park_refused_for_oom(void) {
     if (oxphp_report_pending_oom()) return true;
-    return oxphp_engine_reported_oom();
+    if (!oxphp_engine_reported_oom()) return false;
+    if (EG(exception) == NULL && EG(current_execute_data) != NULL) {
+        zend_throw_unwind_exit();
+    }
+    return true;
 }
 
 /* Clears the engine's note that it reported running out of memory — see
@@ -5857,6 +5862,15 @@ static void oxphp_fiber_drop_switch_value(zval *value) {
     gc_enable(gc_was_enabled);
 }
 
+/* A request that came apart with no fatal to set its status: 500, unless it had
+ * set one other than 200. */
+static void oxphp_fiber_answer_failure(void) {
+    oxphp_bridge_mark_request_failed();
+    if (SG(sapi_headers).http_response_code == 200) {
+        SG(sapi_headers).http_response_code = 500;
+    }
+}
+
 /* End a request or task that will not stop suspending itself. A graceful exit is
  * what the engine uses to unwind a fiber nobody will resume again: no catch block
  * matches it, so this terminates however many nested try/catch frames the retry
@@ -5921,6 +5935,9 @@ static void oxphp_fiber_end_after_refusals(oxphp_request_fiber *fiber) {
      * scheduler does not wait for a resume that will never come. */
     if (fiber->zf->context.status != ZEND_FIBER_STATUS_SUSPENDED) {
         fiber->completed = true;
+    }
+    if (!fiber->task_mode) {
+        oxphp_fiber_answer_failure();
     }
     fiber->handler_failed = true;
     fiber->failure_source = "fiber refused to park";
@@ -5989,36 +6006,87 @@ static void oxphp_fiber_refuse_foreign_suspend(oxphp_request_fiber *fiber) {
 
 /* Defined with the rest of the task scheduler. */
 static void task_capture_exception(oxphp_request_fiber *fiber);
+static void task_capture_fatal(oxphp_request_fiber *fiber);
 
 /* The frame a fiber is started over where the scheduler has none of its own:
  * the async worker's driver. Internal, as the engine's own bottom frame of a
  * fiber is (zend_fiber_function, Zend/zend_fibers.c). */
 static zend_function oxphp_fiber_start_function = { ZEND_INTERNAL_FUNCTION };
 
-/* The engine refused the fiber a stack and threw why. A task takes that as its
- * outcome. A request has no code of its own running yet to hand it to, and its
- * response says nothing of the cause, so it is logged. Either way it is then
- * dropped whole: left pending, it would reach the next request or task the
- * scheduler runs, or the code after the worker loop. */
+/* Ends the request or task whose fiber was started and never ran its loop. The
+ * engine threw why: it could not allocate the fiber a stack, or the call the
+ * fiber is started with was refused — on PHP 8.6 for a stack no larger than
+ * zend.reserved_stack_size, and on every version where starting the fiber took
+ * the thread past memory_limit, in which case the exception is the one exit()
+ * raises and the error is already reported. A task takes it as its outcome. A
+ * request has no code of its own running yet to hand it to, and its response
+ * says nothing of the cause, so it is logged. Either way it is then dropped
+ * whole: left pending, it would reach the next request or task the scheduler
+ * runs, or the code after the worker loop.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_execute_API.c
+ *       zend_call_function(), Zend/zend_fibers.c zend_fiber_execute() */
 static void oxphp_fiber_start_refused(oxphp_request_fiber *fiber) {
-    if (!EG(exception)) {
-        return;
-    }
+    fiber->completed = true;
+    fiber->handler_failed = true;
+    fiber->failure_source = "fiber would not start";
+
+    zend_object *ex = EG(exception);
+    const bool threw = ex != NULL && !zend_is_unwind_exit(ex);
     if (fiber->task_mode) {
-        task_capture_exception(fiber);
-    } else if (sapi_module.log_message != NULL) {
-        zend_object *ex = EG(exception);
-        zval rv;
-        zval *msg_zv = zend_read_property(ex->ce, ex, "message", sizeof("message") - 1, 1, &rv);
+        if (threw) {
+            task_capture_exception(fiber);
+        } else {
+            task_capture_fatal(fiber);
+        }
+    } else {
+        oxphp_fiber_answer_failure();
+        const char *why = oxphp_engine_reported_oom() ? "out of memory" : "(no message)";
+        if (threw) {
+            zval rv;
+            zval *msg_zv = zend_read_property(ex->ce, ex, "message", sizeof("message") - 1, 1, &rv);
+            if (msg_zv && Z_TYPE_P(msg_zv) == IS_STRING) {
+                why = Z_STRVAL_P(msg_zv);
+            }
+        }
         char msg[256];
         snprintf(msg, sizeof(msg), "oxphp: worker %d request fiber would not start: %s",
-                 oxphp_bridge_get_worker_id(),
-                 msg_zv && Z_TYPE_P(msg_zv) == IS_STRING ? Z_STRVAL_P(msg_zv) : "(no message)");
+                 oxphp_bridge_get_worker_id(), why);
         /* As the breaker's line in oxphp_scheduler_finalize_fiber(), and for
          * the same reasons: warn level, and in the server log. */
-        sapi_module.log_message(msg, OXPHP_LOG_SERVER);
+        oxphp_log_server(msg);
     }
     oxphp_discard_pending_exception();
+}
+
+/* The Fiber object a request or task runs as. Its C stack and VM stack are
+ * allocated by zend_fiber_start on first entry, from oxphp_fiber_enter — not
+ * here. create_object has no failure to handle: past memory_limit the allocator
+ * hands out the memory all the same, and the engine reports the error later
+ * (8.4.29, 8.5.14, 8.6.1). */
+static void oxphp_fiber_make_object(oxphp_request_fiber *fiber) {
+    fiber->zf = (zend_fiber *)zend_ce_fiber->create_object(zend_ce_fiber);
+    oxphp_fiber_loop_fci(&fiber->zf->fci, &fiber->zf->fci_cache);
+    fiber->saved_stack_base = NULL;
+    fiber->saved_stack_limit = NULL;
+}
+
+static void oxphp_fiber_release(oxphp_request_fiber *fiber);
+
+/* Takes a fiber off the free list, NULL for none. One the engine switched into
+ * and whose loop never ran, or was left, is dead and cannot be entered again: it
+ * gets a new object. One it had no stack for was never switched into, and is
+ * started again as it is. */
+static oxphp_request_fiber *oxphp_fiber_take_free(oxphp_fiber_scheduler *sched) {
+    oxphp_request_fiber *fiber = sched->free_list;
+    if (fiber == NULL) {
+        return NULL;
+    }
+    sched->free_list = fiber->next;
+    if (UNEXPECTED(fiber->zf->context.status == ZEND_FIBER_STATUS_DEAD)) {
+        oxphp_fiber_release(fiber);
+        oxphp_fiber_make_object(fiber);
+    }
+    return fiber;
 }
 
 void oxphp_fiber_enter(oxphp_request_fiber *fiber, zval *value) {
@@ -6047,23 +6115,25 @@ void oxphp_fiber_enter(oxphp_request_fiber *fiber, zval *value) {
             start_frame.func = &oxphp_fiber_start_function;
             EG(current_execute_data) = &start_frame;
         }
-        zend_result started = zend_fiber_start(fiber->zf, &retval);
-        if (started == FAILURE) {
-            EG(fiber_stack_size) = oxphp_fiber_stack_size_live;
+        zend_fiber_start(fiber->zf, &retval);
+        oxphp_fiber_resume_token = NULL;
+        /* The loop takes the handoff on its first line. Asked of that, not of
+         * what zend_fiber_start answers: it answers SUCCESS once the switch was
+         * made, and the engine may have refused the call on the other side. */
+        const bool refused = oxphp_fiber_starting != NULL;
+        if (UNEXPECTED(refused)) {
             oxphp_fiber_starting = NULL;
-            oxphp_fiber_resume_token = NULL;
-            fiber->completed = true;
-            fiber->handler_failed = true;
-            fiber->failure_source = "fiber would not start";
+            EG(fiber_stack_size) = oxphp_fiber_stack_size_live;
             /* Still over the start frame: dropping the exception can run a
              * destructor, and one that throws over no frame exits as above. */
             oxphp_fiber_start_refused(fiber);
         }
         EG(current_execute_data) = caller_frame;
-        if (started == FAILURE) {
+        if (UNEXPECTED(refused)) {
+            /* Where it ran out of memory the engine's note of that still stands:
+             * every window and every switch into a fiber lifts it first. */
             return;
         }
-        oxphp_fiber_resume_token = NULL;
     } else {
         oxphp_fiber_resume_token = fiber;
         zend_fiber_resume(fiber->zf, value, &retval);
@@ -8186,9 +8256,9 @@ static void oxphp_fiber_free_task_payload(oxphp_request_fiber *fiber) {
 }
 
 /* Release a fiber's execution resources — the Fiber object it runs as, and with
- * it the C and VM stacks the engine allocated for that object. Called at
- * scheduler teardown, where a fiber can still be suspended in the middle of its
- * request or task.
+ * it the C and VM stacks the engine allocated for that object. Called for a dead
+ * fiber that is to be used again, and at scheduler teardown, where a fiber can
+ * still be suspended in the middle of its request or task.
  *
  * The Fiber object's destructor is what resumes such a fiber with a graceful
  * exit, so the work unwinds through the loop's zend_try instead of being
@@ -8447,9 +8517,13 @@ static void oxphp_capture_unhandled(zend_object *ex) {
     size_t cls_len = 0, msg_len = 0, trace_len = 0;
     oxphp_exception_capture(ex, &cls, &cls_len, &msg, &msg_len, &trace, &trace_len);
 
+    /* Where the capture ended in an exit, that stands there and `ex` is gone.
+     * Compared and not kept alive by a reference: a bailout out of the capture
+     * would leave the reference, and the trace with it, to the worker's end. */
+    const bool stands = EG(exception) == ex;
     zval rv_f, rv_l;
-    zval *fz = zend_read_property(ex->ce, ex, "file", sizeof("file") - 1, 1, &rv_f);
-    zval *lz = zend_read_property(ex->ce, ex, "line", sizeof("line") - 1, 1, &rv_l);
+    zval *fz = !stands ? NULL : zend_read_property(ex->ce, ex, "file", sizeof("file") - 1, 1, &rv_f);
+    zval *lz = !stands ? NULL : zend_read_property(ex->ce, ex, "line", sizeof("line") - 1, 1, &rv_l);
     const char *file = (fz && Z_TYPE_P(fz) == IS_STRING) ? Z_STRVAL_P(fz) : NULL;
     size_t file_len = (fz && Z_TYPE_P(fz) == IS_STRING) ? Z_STRLEN_P(fz) : 0;
     uint32_t line = (lz && Z_TYPE_P(lz) == IS_LONG) ? (uint32_t)Z_LVAL_P(lz) : 0;
@@ -9614,8 +9688,6 @@ static void oxphp_fiber_late_release(oxphp_request_fiber *fiber,
     oxphp_file_late_oom(fiber, mark);
 }
 
-static void task_capture_fatal(oxphp_request_fiber *fiber);
-
 /* What a request or task leaves on the fiber it ran on about how it ended, and
  * whether the server ended it. A fiber is reused, from the free list or by its
  * own loop, and the next request or task it runs must start with none of it. */
@@ -10538,19 +10610,13 @@ oxphp_request_fiber *oxphp_scheduler_create_fiber(
     zend_fcall_info *fci,
     zend_fcall_info_cache *fcc
 ) {
-    oxphp_request_fiber *fiber;
-    bool reused = false;
-
-    if (sched->free_list) {
-        /* Reuse from free list — C stack already allocated (looping coroutine).
-         * Don't memset the whole struct — preserve context and stack limits. */
-        fiber = sched->free_list;
-        sched->free_list = fiber->next;
-        reused = true;
-    } else {
-        /* Allocate new fiber + C stack (mmap — only happens once per fiber) */
+    /* Reused: the loop is parked inside zend_fiber_suspend, waiting to be
+     * resumed, and keeps both stacks, so the struct is not cleared either. */
+    oxphp_request_fiber *fiber = oxphp_fiber_take_free(sched);
+    if (fiber == NULL) {
         fiber = ecalloc(1, sizeof(oxphp_request_fiber));
         oxphp_fibers_created++;
+        oxphp_fiber_make_object(fiber);
     }
 
     fiber->fiber_id = oxphp_next_fiber_id++;
@@ -10568,18 +10634,6 @@ oxphp_request_fiber *oxphp_scheduler_create_fiber(
      * (dangling once that request's CancellationState is dropped). Re-installed
      * into the bridge ctx on every resume — see oxphp_fiber_restore_php_state. */
     fiber->request_cancel_ptr = oxphp_bridge_get_cancel_ptr();
-
-    if (!reused) {
-        /* Create the Fiber object this request runs as. The C stack and the VM
-         * stack are allocated by zend_fiber_start on first entry, from
-         * oxphp_fiber_enter — not here. */
-        /* create_object allocates through the Zend allocator, which bails out
-         * rather than returning NULL, so there is no failure to handle. */
-        fiber->zf = (zend_fiber *)zend_ce_fiber->create_object(zend_ce_fiber);
-        oxphp_fiber_loop_fci(&fiber->zf->fci, &fiber->zf->fci_cache);
-    }
-    /* Reused fibers: the loop is parked inside zend_fiber_suspend, waiting to be
-     * resumed, and keeps both stacks. No re-init needed. */
 
     /* Add to scheduler's active list */
     fiber->prev = sched->fibers_tail;
@@ -12849,6 +12903,16 @@ static void oxphp_fiber_release_beside_boot(void) {
 #endif
 }
 
+static bool oxphp_request_symbols_stand(void) {
+    for (size_t i = 0; i < OXPHP_SYMBOL_GLOBAL_COUNT; i++) {
+        if (zend_hash_str_exists(&EG(symbol_table), oxphp_symbol_global_names[i].name,
+                                 oxphp_symbol_global_names[i].len)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* Does anything stand that the releases let go of? One of them can run a
  * destructor that leaves it where they have already been: an error of the fatal
  * class leaves a backtrace even when an error handler takes it over.
@@ -12878,13 +12942,7 @@ static bool oxphp_fiber_unowned_stands(bool boot_stands) {
     if (OG(active) != NULL || BG(user_shutdown_function_names) != NULL) {
         return true;
     }
-    for (size_t i = 0; i < OXPHP_SYMBOL_GLOBAL_COUNT; i++) {
-        if (zend_hash_str_exists(&EG(symbol_table), oxphp_symbol_global_names[i].name,
-                                 oxphp_symbol_global_names[i].len)) {
-            return true;
-        }
-    }
-    return false;
+    return oxphp_request_symbols_stand();
 }
 
 /* Let go of what stands on the thread ahead of a request, a new one or one a
@@ -13024,6 +13082,35 @@ static void oxphp_end_request_superglobals(void) {
     }
 }
 
+static bool oxphp_request_superglobals_stand(void) {
+    if (oxphp_request_symbols_stand()) {
+        return true;
+    }
+    for (int i = 0; i < 6; i++) {
+        if (i != TRACK_VARS_ENV && Z_TYPE(PG(http_globals)[i]) == IS_ARRAY
+            && zend_hash_num_elements(Z_ARRVAL(PG(http_globals)[i])) > 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The promises a request's end left to finalize. On the scheduler's own frame,
+ * where a fatal in a destructor this runs would end the serve loop and every
+ * request the worker holds. One pass: a bailout is held back until the cleanup
+ * has gone through all of them. */
+static void oxphp_finalize_promises(const oxphp_request_fiber *fiber) {
+    oxphp_vm_stack_mark mark;
+    oxphp_window_mark(&mark);
+    zend_try {
+        oxphp_bridge_cleanup_promises_for_fiber(fiber->fiber_id);
+    } zend_catch {
+        oxphp_recover_from_bailout(&mark);
+    } zend_end_try();
+    oxphp_recover_from_reported_oom();
+    oxphp_scheduler_drop_exception();
+}
+
 void oxphp_scheduler_finalize_fiber(oxphp_fiber_scheduler *sched, oxphp_request_fiber *fiber) {
     /* Precondition: this fiber's coroutine is parked at the bottom of its
      * request loop. Finalize both sends the response and recycles the fiber, and
@@ -13122,9 +13209,10 @@ void oxphp_scheduler_finalize_fiber(oxphp_fiber_scheduler *sched, oxphp_request_
      * time out despite the tasks succeeding). The fiber's end has done this
      * already, inside the fiber and where a fatal is the request's (see
      * oxphp_fiber_late_release()); this is for a fiber that never reached its
-     * end and for a promise a destructor there dispatched, and finds nothing
-     * otherwise. */
-    oxphp_bridge_cleanup_promises_for_fiber(fiber->fiber_id);
+     * end and for a promise a destructor there dispatched. */
+    if (UNEXPECTED(oxphp_bridge_fiber_owns_promises(fiber->fiber_id))) {
+        oxphp_finalize_promises(fiber);
+    }
 
     /* Release what this request's body parses left behind — their uploaded-file
      * temp files and their buffered bodies — and the php://input streams it
@@ -13155,13 +13243,16 @@ void oxphp_scheduler_finalize_fiber(oxphp_fiber_scheduler *sched, oxphp_request_
      * sent: the serve loop reads the heap once no request is in flight, to
      * tell what they left in it. A request parked meanwhile has lost its own
      * there as this one started or resumed. */
-    oxphp_end_request_superglobals();
+    if (UNEXPECTED(oxphp_request_superglobals_stand())) {
+        oxphp_fiber_release_unowned(oxphp_end_request_superglobals);
+        oxphp_scheduler_drop_exception();
+    }
     oxphp_reset_filter_input_storage();
     oxphp_unload_failed(fiber);
 
     /* Do NOT release the fiber — its loop is parked at the bottom, keeping the C
-     * and VM stacks alive for the next request. oxphp_fiber_release runs only in
-     * scheduler_destroy (final cleanup). */
+     * and VM stacks alive for the next request. One whose loop is not, having
+     * never run, is replaced as it is taken off the free list. */
 
     if (sched->first_alone == fiber) {
         sched->first_alone = NULL;
@@ -14726,25 +14817,11 @@ int64_t oxphp_async_sched_spawn(void *op_array, void *static_vars,
         return -1; /* at per-worker capacity */
     }
 
-    oxphp_request_fiber *fiber;
-    bool reused = false;
-    if (sched->free_list) {
-        fiber = sched->free_list;
-        sched->free_list = fiber->next;
-        reused = true;
-    } else {
+    oxphp_request_fiber *fiber = oxphp_fiber_take_free(sched);
+    if (fiber == NULL) {
         fiber = ecalloc(1, sizeof(oxphp_request_fiber));
         oxphp_fibers_created++;
-    }
-
-    if (!reused) {
-        /* Create the Fiber object this task runs as. The C stack and the VM
-         * stack are allocated by zend_fiber_start on first entry, from
-         * oxphp_fiber_enter — not here. */
-        /* create_object allocates through the Zend allocator, which bails out
-         * rather than returning NULL, so there is no failure to handle. */
-        fiber->zf = (zend_fiber *)zend_ce_fiber->create_object(zend_ce_fiber);
-        oxphp_fiber_loop_fci(&fiber->zf->fci, &fiber->zf->fci_cache);
+        oxphp_fiber_make_object(fiber);
     }
 
     fiber->fiber_id = oxphp_next_fiber_id++;

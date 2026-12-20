@@ -14,7 +14,11 @@ use OxPHP\Shared\Registry;
 // runs $destroy on each in turn. A fatal inside $destroy has to end the request
 // as it would anywhere else, and the slots evict() had taken but not yet
 // reached have to stay in the pool: otherwise they and the budget they hold are
-// gone for the life of the process.
+// gone for the life of the process. Running out of memory in $destroy is the
+// same, though the engine ends the request for it another way: it calls no
+// callback until then, so evict() must not go on to the next slot — whether
+// $destroy ran out of memory, code under it dropped the exception the engine ends
+// the request with, or the object in the slot ran out in its destructor.
 //
 // A $destroy may also use the pool it is destroying a slot of. evict() must
 // not be holding anything that use waits on.
@@ -45,42 +49,87 @@ $get = static function (string $query): string {
 // The fixture parks two slots and calls evict(); $destroy fatals on the older
 // one, the first evict() reaches.
 
-$resp = $get("case=pool_destroy&run=$run");
-$t->assertMatch('the fatal ended the inner request with a 500', $resp, '#^HTTP/\S+ 500 #');
-$t->assertNotContains('nothing past the fatal ran', $resp, 'NOT-REACHED');
+foreach (['pool_destroy', 'pool_destroy_oom', 'pool_destroy_oom_dropped', 'pool_destroy_oom_destructor'] as $case) {
+    $resp = $get("case=$case&run=$run");
+    $t->assertMatch("$case: the inner request was answered with a 500", $resp, '#^HTTP/\S+ 500 #');
+    if ($case === 'pool_destroy_oom_dropped') {
+        $t->assertContains("$case: the script ran on", $resp, 'NOT-REACHED');
+        $t->assertNotContains("$case: what \$destroy threw did not reach it", $resp, 'CAUGHT');
+    } else {
+        $t->assertNotContains("$case: nothing past the fatal ran", $resp, 'NOT-REACHED');
+    }
 
-// A worker retires after three requests in a row end in a bailout. A request
-// that completes in between keeps this one in service.
-$t->assertMatch('a request after it completes', $get('case=none'), '#^HTTP/\S+ 200 #');
+    // A worker retires after three requests in a row end in a bailout. A request
+    // that completes in between keeps this one in service.
+    $t->assertMatch("$case: a request after it completes", $get('case=none'), '#^HTTP/\S+ 200 #');
 
-$calls = Registry::counter("closure-fatal-pool-destroy-calls-$run", static fn (): Counter => new Counter());
-$p = Registry::pool(
-    "closure-fatal-pool-destroy-$run",
-    static fn (): Pool => new Pool(factory: static fn (): \stdClass => new \stdClass(), destroy: null, maxSize: 2)
+    $calls = Registry::counter("closure-fatal-$case-calls-$run", static fn (): Counter => new Counter());
+    $p = Registry::pool(
+        "closure-fatal-$case-$run",
+        static fn (): Pool => new Pool(factory: static fn (): \stdClass => new \stdClass(), destroy: null, maxSize: 2)
+    );
+
+    // The slot the fatal was destroying counts as gone, and its budget with it;
+    // the one evict() never reached is idle again. This profile runs one worker,
+    // so this request is on the thread both slots belong to.
+    $stats = $p->stats();
+    $t->assertSame("$case: the pool holds one slot", $stats->size(), 1);
+    $t->assertSame("$case: that slot is idle", $stats->idle(), 1);
+
+    // Nothing ran after the fatal: $destroy was not called on the other slot.
+    $t->assertSame("$case: \$destroy ran once", $calls->get(), 1);
+
+    $kept = $p->tryAcquire();
+    $t->assertSame("$case: the slot evict() did not reach is handed out", $kept?->get()->name ?? null, 'newer');
+
+    $fresh = $p->tryAcquire();
+    $t->assertNotNull("$case: the budget of the destroyed slot mints a new one", $fresh);
+    $t->assertNull("$case: and that one is new", $fresh?->get()->name ?? null);
+
+    // Both go back to the deque the fatal was emptying.
+    $kept?->release();
+    $fresh?->release();
+    $t->assertSame("$case: evict() destroys both", $p->evict(), 2);
+    $t->assertSame("$case: \$destroy ran on both", $calls->get(), 3);
+}
+
+// ── evict() with memory out already ──────────────────────────────────────────
+// No $destroy can run, so evict() has to leave the slots where they are.
+
+foreach (['pool_evict_oom_pending', 'pool_evict_oom_dropped'] as $case) {
+    $t->assertMatch("$case: the inner request was answered with a 500", $get("case=$case&run=$run"), '#^HTTP/\S+ 500 #');
+    $t->assertMatch("$case: a request after it completes", $get('case=none'), '#^HTTP/\S+ 200 #');
+    $calls = Registry::counter("closure-fatal-$case-calls-$run", static fn (): Counter => new Counter());
+    $p = Registry::pool(
+        "closure-fatal-$case-$run",
+        static fn (): Pool => new Pool(factory: static fn (): \stdClass => new \stdClass(), destroy: null, maxSize: 2)
+    );
+    $t->assertSame("$case: both slots are idle", $p->stats()->idle(), 2);
+    $t->assertSame("$case: \$destroy did not run", $calls->get(), 0);
+    $t->assertSame("$case: evict() destroys them now", $p->evict(), 2);
+    $t->assertSame("$case: \$destroy ran on both", $calls->get(), 2);
+}
+
+// ── $destroy calls exit() ─────────────────────────────────────────────────────
+// That ends the call and nothing else, as a throw does: unlike the exception
+// $destroy ends with when it runs out of memory, which is of the same kind.
+$exited = 0;
+$exits = new Pool(
+    factory: static fn (): \stdClass => new \stdClass(),
+    destroy: static function (\stdClass $r) use (&$exited): void {
+        $exited++;
+        exit;
+    },
+    maxSize: 2,
 );
-
-// The slot the fatal was destroying counts as gone, and its budget with it;
-// the one evict() never reached is idle again. This profile runs one worker,
-// so this request is on the thread both slots belong to.
-$stats = $p->stats();
-$t->assertSame('the pool holds one slot', $stats->size(), 1);
-$t->assertSame('that slot is idle', $stats->idle(), 1);
-
-// Nothing ran after the fatal: $destroy was not called on the other slot.
-$t->assertSame('$destroy ran once', $calls->get(), 1);
-
-$kept = $p->tryAcquire();
-$t->assertSame('the slot evict() did not reach is handed out', $kept?->get()->name ?? null, 'newer');
-
-$fresh = $p->tryAcquire();
-$t->assertNotNull('the budget of the destroyed slot mints a new one', $fresh);
-$t->assertNull('and that one is new', $fresh?->get()->name ?? null);
-
-// Both go back to the deque the fatal was emptying.
-$kept?->release();
-$fresh?->release();
-$t->assertSame('evict() destroys both', $p->evict(), 2);
-$t->assertSame('$destroy ran on both', $calls->get(), 3);
+$a = $exits->tryAcquire();
+$b = $exits->tryAcquire();
+$a->release();
+$b->release();
+unset($a, $b);
+$t->assertSame('evict() goes on past a $destroy that calls exit()', $exits->evict(), 2);
+$t->assertSame('and runs it on both slots', $exited, 2);
+unset($exits);
 
 // ── $destroy uses the pool ───────────────────────────────────────────────────
 // Last: an evict() that waits on itself never returns, and this profile has one

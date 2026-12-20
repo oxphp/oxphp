@@ -2,16 +2,16 @@
 
 declare(strict_types=1);
 
-// Served by the worker that replaces the one a fatal error between two slices
-// ended (see fixture_session_bailout_put_back.php): reports what that worker left
-// of the session fixture_session_held_at_a_bailout.php held open, and of the one
+// Served after a fatal error between two slices (see
+// fixture_session_bailout_put_back.php): reports what has become of the session
+// fixture_session_held_at_a_bailout.php held open, and of the one
 // the destructor opened under ?orphan= — whether the store's lock on each is
 // still taken and what its file holds — beside what the fixtures noted on the
-// way, and whether the code after the oxphp_worker() call ran.
+// way, and whether the worker left its serve loop.
 //
 // The lock is tried without waiting. The files handler locks with flock(), for
 // which two descriptors of one file contend even inside one process, so a lock
-// the old worker's descriptor still holds refuses this one instead of holding
+// a descriptor left open still holds refuses this one instead of holding
 // the thread. With ?start=1 the probe opens the session itself, as the next
 // request with that cookie would — worth asking only once the lock is known to
 // be free, since otherwise that wait would hold this worker for good.
