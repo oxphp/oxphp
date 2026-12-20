@@ -11808,7 +11808,9 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
                     }
                     left_behind = MAX(left_behind + grew, 0);
                 }
-                if (judged || !warmed_up) {
+                /* Lowered by any request: one that let a cache go has not given back
+                 * what was left behind ahead of it. */
+                if (judged || !warmed_up || (int64_t)(heap - pool) < collected_heap) {
                     collected_heap = (int64_t)(heap - pool);
                 }
                 if (left_behind > OXPHP_BAILOUT_LEAK_RETIRE_BYTES && judged) {
@@ -14246,6 +14248,20 @@ static int oxphp_request_end_pending(void)
  * left to read what it produced. The loop is the only place that knows which of
  * the two this is, so it decides; see cancel_bailout_pending. */
 static int oxphp_mark_cancelled_bailout(oxphp_cancel_reason_t reason) {
+    /* A request its time limit has ended is unwound already, and what writes is the
+     * rest of that: the error's own display, a buffer sent at the end, its shutdown
+     * functions. Ended here as well, it would lose all of them, and the memory the
+     * engine frees once the error has been shown. While it has a client: PHP takes the
+     * limit off ahead of the shutdown functions, so one that writes for as long as
+     * there is somebody to read has nothing else to end it. The reason cell goes on
+     * naming the limit, so the response itself is asked. */
+    if (reason == OXPHP_CANCEL_TIMEOUT && oxphp_cancel_already_delivered()) {
+        if (!oxphp_bridge_client_gone()) {
+            return 0;
+        }
+        reason = OXPHP_CANCEL_CLIENT_ABORT;
+    }
+
     /* A client that leaves does not get to leave the worker inconsistent.
      *
      * Userland keeps state across a call the only way the language offers —
@@ -14332,15 +14348,6 @@ static int oxphp_mark_cancelled_bailout(oxphp_cancel_reason_t reason) {
             || (oxphp_bridge_is_worker_mode()
                 && (!oxphp_bridge_is_streaming()
                     || oxphp_fiber_recovery_absorbs_writes())))) {
-        return 0;
-    }
-
-    /* A request its time limit has ended is unwound already, and what writes is the
-     * rest of that: the error's own display, a buffer sent at the end, its shutdown
-     * functions. Ended here as well, it would lose all of them, and the memory the
-     * engine frees once the error has been shown. Still bounded, by the hard phase of
-     * a drain, as code that writes nothing is. */
-    if (reason == OXPHP_CANCEL_TIMEOUT && oxphp_cancel_already_delivered()) {
         return 0;
     }
 

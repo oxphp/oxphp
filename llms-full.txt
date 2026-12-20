@@ -8442,7 +8442,7 @@ The header timeout protects against slowloris-style attacks, where a client send
 PHP execution timing is delegated entirely to PHP. When `max_execution_time` is exceeded, PHP ends the script with the fatal error `Maximum execution time of N seconds exceeded`, and:
 
 - `connection_status() & PHP_CONNECTION_TIMEOUT` is set, so userland code can detect the cause.
-- All `register_shutdown_function()` callbacks run, exactly as under PHP-FPM, and without a time limit of their own. What they write goes to the client after what the script had written, and the error message where `display_errors` is on. A `504.html` in `ERROR_PAGES_DIR` replaces all of it.
+- All `register_shutdown_function()` callbacks run, exactly as under PHP-FPM, and without a time limit of their own. What they write goes to the client after what the script had written, and the error message where `display_errors` is on. A `504.html` in `ERROR_PAGES_DIR` replaces all of it. If the client leaves meanwhile, they learn of it as the script would: see [Detecting client disconnects](sse.md#detecting-client-disconnects).
 - OxPHP returns HTTP `504 Gateway Timeout` in place of any status the script had set, unless the response's headers had already gone out — a streamed response is then cut short instead (see [When a stream fails](sse.md#when-a-stream-fails)) — and the fatal error is written to the error log.
 
 ### Wall-clock, not CPU time

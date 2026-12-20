@@ -169,6 +169,7 @@ pub fn run(opts: RunOptions) -> i32 {
         crate::php::thread::guard_request_shutdown();
         bindings::oxphp_compile_slots_install();
         bindings::oxphp_opcode_handlers_table_build();
+        bindings::oxphp_bridge_after_startup();
 
         // Bridge TLS for this (main) thread so SG()/EG() resolve correctly
         // from liboxphp_bridge.so, then mark it as worker 0.

@@ -12,10 +12,21 @@ declare(strict_types=1);
 // ?in=among is the second with a request between two of them, ?step=between, that runs to its
 // end and leaves more garbage than they leave in all: cycles, which the worker collects
 // before it looks at what an ended request left.
+//
+// ?in=cleared is the second over a cache of 20 MiB, which ?step=fill puts on the worker
+// ahead of the first of them and ?step=clear takes off after it. That room is not theirs.
 
 require_once __DIR__ . '/bailout_leak_probe.php';
 
-$in = in_array($_GET['in'] ?? '', ['compile', 'among'], true) ? $_GET['in'] : 'usort';
+$in = in_array($_GET['in'] ?? '', ['compile', 'among', 'cleared'], true) ? $_GET['in'] : 'usort';
+if ($_GET['step'] === 'fill') {
+    OxphpBailoutLeak::$retained['cache'] = str_repeat('x', 20 * 1024 * 1024);
+    exit('filled');
+}
+if ($_GET['step'] === 'clear') {
+    unset(OxphpBailoutLeak::$retained['cache']);
+    exit('cleared');
+}
 if ($_GET['step'] === 'between') {
     OxphpBailoutLeak::cycles(OxphpBailoutLeak::CYCLES);
     OxphpBailoutLeak::note("adding_{$in}", 'roots', gc_status()['roots']);

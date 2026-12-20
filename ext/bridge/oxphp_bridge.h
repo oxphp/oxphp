@@ -883,6 +883,13 @@ void oxphp_bridge_free_unhandled(void *slot);
  * after php_module_startup(). peek() borrows a length-delimited class name (NULL
  * if none), valid until the next throw — copy it synchronously. */
 void oxphp_bridge_install_throw_hook(void);
+
+/* What the extension puts over hooks that PHP's own parts install as late as the end of
+ * php_module_startup(), as OPcache does its compile hook. Set at MINIT; run once, after
+ * that startup and before any other thread runs PHP. */
+typedef void (*oxphp_after_startup_fn_t)(void);
+void oxphp_bridge_set_after_startup_fn(oxphp_after_startup_fn_t fn);
+void oxphp_bridge_after_startup(void);
 const char *oxphp_bridge_peek_thrown_class(size_t *out_len);
 void oxphp_bridge_clear_thrown_class(void);
 
@@ -1137,8 +1144,16 @@ typedef size_t (*oxphp_ub_write_fn_t)(const char *str, size_t str_length);
  * request is to stop. Returns 1 when the output was kept for want of room,
  * else 0. */
 typedef int    (*oxphp_flush_fn_t)(void *server_context, int wait_here, int *room_fd);
+/* Nonzero once nobody is left to take what the running request writes. */
+typedef int    (*oxphp_client_gone_fn_t)(void);
 
-void oxphp_bridge_set_sapi_callbacks(oxphp_ub_write_fn_t ub_write, oxphp_flush_fn_t flush);
+void oxphp_bridge_set_sapi_callbacks(oxphp_ub_write_fn_t ub_write, oxphp_flush_fn_t flush,
+                                     oxphp_client_gone_fn_t client_gone);
+
+/** Whether the running request has lost its client, asked of the response itself:
+ * the cancel cell keeps the first reason given, so one that was cancelled for
+ * another reason never gets CLIENT_ABORT in there. */
+bool oxphp_bridge_client_gone(void);
 
 /** C wrapper for ub_write — checks cancellation, then calls Rust impl. */
 size_t oxphp_bridge_ub_write(const char *str, size_t str_length);

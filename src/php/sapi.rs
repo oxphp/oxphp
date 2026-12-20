@@ -1669,8 +1669,14 @@ pub fn build_sapi_module() -> sapi_module_struct {
     // Register Rust implementations with the bridge so the C wrappers can call them.
     // The C wrappers check deadline/cancellation BEFORE calling Rust, and bailout
     // from C (longjmp stays within C frames, never crosses Rust FFI).
+    // SAFETY: stores pointers to functions that live as long as the process, before
+    // PHP starts and so before any thread could call one.
     unsafe {
-        bindings::oxphp_bridge_set_sapi_callbacks(Some(oxphp_ub_write), Some(oxphp_flush));
+        bindings::oxphp_bridge_set_sapi_callbacks(
+            Some(oxphp_ub_write),
+            Some(oxphp_flush),
+            Some(oxphp_client_gone),
+        );
     }
 
     sapi_module_struct {
@@ -2019,18 +2025,34 @@ unsafe fn check_client_disconnected() {
     if bindings::oxphp_bridge_get_cancel_reason() != 0 {
         return;
     }
-    let disconnected = EARLY_TX
-        .with(|slot| slot.borrow().as_ref().is_some_and(|(_, tx)| tx.is_closed()))
-        || STREAM_TX.with(|slot| {
-            slot.borrow()
-                .as_ref()
-                .is_some_and(|stream| stream.is_closed())
-        });
-    if disconnected {
+    if receiver_dropped() {
         tracing::warn!("Client disconnected, requesting PHP cancellation");
         let _ = bindings::oxphp_bridge_set_cancel_reason(1 /* CLIENT_ABORT */);
         bindings::oxphp_bridge_request_interrupt();
     }
+}
+
+/// Whether what was to take the response is gone.
+fn receiver_dropped() -> bool {
+    EARLY_TX.with(|slot| slot.borrow().as_ref().is_some_and(|(_, tx)| tx.is_closed()))
+        || STREAM_TX.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_some_and(|stream| stream.is_closed())
+        })
+}
+
+/// Whether nobody is left to take what the request writes: its client has gone,
+/// or it streams and was answered with something in place of the stream (see
+/// `send_streaming_headers`), where nothing else would end its loop. One that
+/// ended its response itself writes to nobody by its own choice and goes on.
+unsafe extern "C" fn oxphp_client_gone() -> c_int {
+    let gone = receiver_dropped()
+        || (bindings::oxphp_bridge_is_streaming()
+            && !bindings::oxphp_bridge_is_finished()
+            && was_early_sent()
+            && !stream_open());
+    gone as c_int
 }
 
 unsafe extern "C" fn oxphp_ub_write(str: *const c_char, str_length: usize) -> usize {

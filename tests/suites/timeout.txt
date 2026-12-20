@@ -11,6 +11,8 @@ timeout/test_timeout_sets_connection_status >> ?action=trigger | GET | | 504
 timeout/test_timeout_sets_connection_status >> ?action=check
 # What such a request still has to say reaches its client. The test is that client.
 timeout/test_timeout_answer_is_whole
+# And goes no further once that client has left.
+timeout/test_client_left_after_a_timeout
 
 # A stream's flush that waits on its worker thread for room in its queue still
 # ends at the time limit, and keeps what its output handler threw pending

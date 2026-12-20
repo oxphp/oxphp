@@ -40,6 +40,11 @@ fibers/test_frames_of_a_request_ended_by_a_recycle_are_released >> ?action=check
 fibers/test_compile_error_keeps_later_warnings_reported
 # What the file had declared before its error must not stand in its own way later.
 fibers/test_a_file_that_failed_to_compile_loads_once_corrected
+# Nor what it had by the time a class in it did not link, or a file it needs did not load.
+fibers/test_a_file_that_failed_to_load_loads_once_corrected
+fibers/test_a_file_that_did_load_stays_loaded
+# A class that does not link inside a function is left whole for the next call.
+fibers/test_a_class_in_a_function_that_failed_to_link_keeps_the_server
 # Nor must the compiler be left in the middle of it when the error ends a stream whose
 # client has gone, as it is displayed.
 fibers/test_a_compile_error_its_client_left_before_is_undone
@@ -54,10 +59,15 @@ fibers/test_fatal_in_a_called_method_leaves_its_object_alone
 fibers/test_fatal_in_a_conversion_to_string_gives_back_its_object
 fibers/test_fatal_in_magic_access_gives_back_its_object
 fibers/test_fatal_while_a_kept_value_is_walked
+fibers/test_fatal_while_a_heap_is_put_in_order_keeps_the_server
+# While an attribute's object is made, for which PHP has a frame of no function.
+fibers/test_fatal_while_an_attribute_is_instantiated_keeps_the_server
 # And as a __call() takes its arguments over, on the time limit.
 fibers/test_time_limit_on_entry_to_a_magic_call_releases_it
 # And what a request its time limit ended still has to say reaches its client.
 timeout/test_timeout_answer_is_whole
+# And goes no further once that client has left.
+timeout/test_client_left_after_a_timeout
 # Fatals that leave something half done: a file being opened, a chain of
 # generators, a `finally` block, the statics of an include being destroyed.
 fibers/test_fatal_in_a_splfileobject_open_leaves_its_path_alone
@@ -314,6 +324,14 @@ fibers/test_bailouts_add_up_to_a_retirement >> ?in=among&step=between | GET | | 
 fibers/test_bailouts_add_up_to_a_retirement_probe >> ?in=among&after=2
 fibers/test_bailouts_add_up_to_a_retirement >> ?in=among&step=3 | GET | | 500 |
 fibers/test_bailouts_add_up_to_a_retirement_probe >> ?in=among&after=3
+# A cache taken off between two of them takes nothing off what they left.
+fibers/test_bailouts_add_up_to_a_retirement >> ?in=cleared&step=fill | GET | | 200 |
+fibers/test_bailouts_add_up_to_a_retirement >> ?in=cleared&step=1 | GET | | 500 |
+fibers/test_bailouts_add_up_to_a_retirement >> ?in=cleared&step=clear | GET | | 200 |
+fibers/test_bailouts_add_up_to_a_retirement >> ?in=cleared&step=2 | GET | | 500 |
+fibers/test_bailouts_add_up_to_a_retirement_probe >> ?in=cleared&after=2
+fibers/test_bailouts_add_up_to_a_retirement >> ?in=cleared&step=3 | GET | | 500 |
+fibers/test_bailouts_add_up_to_a_retirement_probe >> ?in=cleared&after=3
 
 # The fibers a worker creates keep their stacks for as long as it lives, and a
 # burst of a couple of hundred requests at once creates more of them than the

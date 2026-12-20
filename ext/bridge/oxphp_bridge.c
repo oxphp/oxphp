@@ -3062,10 +3062,17 @@ zend_object *oxphp_plugin_clone_object(zend_object *obj) {
  */
 static oxphp_ub_write_fn_t rust_ub_write = NULL;
 static oxphp_flush_fn_t    rust_flush    = NULL;
+static oxphp_client_gone_fn_t rust_client_gone = NULL;
 
-void oxphp_bridge_set_sapi_callbacks(oxphp_ub_write_fn_t ub_write, oxphp_flush_fn_t flush) {
-    rust_ub_write = ub_write;
-    rust_flush    = flush;
+void oxphp_bridge_set_sapi_callbacks(oxphp_ub_write_fn_t ub_write, oxphp_flush_fn_t flush,
+                                     oxphp_client_gone_fn_t client_gone) {
+    rust_ub_write    = ub_write;
+    rust_flush       = flush;
+    rust_client_gone = client_gone;
+}
+
+bool oxphp_bridge_client_gone(void) {
+    return rust_client_gone != NULL && rust_client_gone() != 0;
 }
 
 /* Set once at MINIT by the extension, before any worker thread exists — same
@@ -5522,6 +5529,18 @@ void oxphp_bridge_install_throw_hook(void) {
     }
     prev_throw_exception_hook = zend_throw_exception_hook;
     zend_throw_exception_hook = oxphp_throw_exception_hook;
+}
+
+static oxphp_after_startup_fn_t ext_after_startup = NULL;
+
+void oxphp_bridge_set_after_startup_fn(oxphp_after_startup_fn_t fn) {
+    ext_after_startup = fn;
+}
+
+void oxphp_bridge_after_startup(void) {
+    if (ext_after_startup != NULL) {
+        ext_after_startup();
+    }
 }
 
 static oxphp_request_failed_fn_t rust_request_failed = NULL;
