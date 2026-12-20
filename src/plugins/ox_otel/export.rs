@@ -1566,6 +1566,54 @@ mod tests {
         assert_eq!(exported.load(Ordering::SeqCst), 3);
     }
 
+    /// The spans of each export, and the bytes of their attribute values.
+    #[derive(Debug, Clone, Default)]
+    struct Exports(Arc<Mutex<Vec<(usize, usize)>>>);
+
+    impl SpanExporter for Exports {
+        async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
+            let bytes = batch
+                .iter()
+                .flat_map(|span| &span.attributes)
+                .map(|kv| kv.value.as_str().len())
+                .sum();
+            self.0.lock().unwrap().push((batch.len(), bytes));
+            Ok(())
+        }
+    }
+
+    /// Spans each with a long attribute, such as an SQL statement: a batch of
+    /// them is over the 10^6 bytes a request New Relic takes.
+    #[test]
+    fn a_burst_of_long_spans_goes_out_in_exports_a_collector_takes() {
+        let exports = Exports::default();
+        let pipeline = SpanPipeline::batched(
+            exports.clone(),
+            2048,
+            512,
+            Arc::default(),
+            &Resource::builder_empty().build(),
+            Default::default(),
+        );
+        for _ in 0..600 {
+            end_span_with(
+                &pipeline,
+                "long",
+                vec![KeyValue::new("db.query.text", "x".repeat(8192))],
+            );
+        }
+        pipeline.shutdown().expect("shutdown");
+
+        let exports = exports.0.lock().unwrap();
+        assert_eq!(exports.iter().map(|&(spans, _)| spans).sum::<usize>(), 600);
+        for &(spans, bytes) in exports.iter() {
+            assert!(
+                bytes < 1_000_000,
+                "one export of {spans} spans carries {bytes} bytes of attributes"
+            );
+        }
+    }
+
     #[test]
     fn the_retry_window_is_half_the_timeout_capped_at_a_second() {
         assert_eq!(
