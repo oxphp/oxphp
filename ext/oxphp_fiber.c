@@ -8275,6 +8275,10 @@ static void oxphp_fiber_release_guarded(oxphp_request_fiber *fiber) {
     oxphp_bridge_net_set_abort(0);
 }
 
+/* Defined with the parking of a request, which takes the rewriter's state along. */
+static void oxphp_url_rewriter_unpark(oxphp_request_fiber *fiber);
+static void oxphp_url_rewriter_release(void);
+
 /* Tear down a fiber that is still in the middle of its request. */
 static void oxphp_scheduler_destroy_active(oxphp_request_fiber *fiber) {
     /* The destructor below resumes the fiber without the scheduler, so its
@@ -8290,13 +8294,17 @@ static void oxphp_scheduler_destroy_active(oxphp_request_fiber *fiber) {
     oxphp_session_release_orphan();
     oxphp_session_restore(fiber);
     /* And its output buffers: one that waits in an output handler is unwound
-     * through the code that takes that handler off the stack and frees it.
+     * through the code that takes that handler off the stack and frees it, and
+     * gives what it returned to the one below. The URL rewriter's reads what it
+     * appends from the thread, so that comes back too.
      * What the unwind leaves of them goes back for the payload's free below.
      * (A task has been unwound by now, see oxphp_fiber_dtor_obj().) */
     oxphp_output_stack_unpark(fiber);
+    oxphp_url_rewriter_unpark(fiber);
     /* Before the bridge context below: the unwind runs PHP, which still
      * reads it. */
     oxphp_fiber_release_guarded(fiber);
+    oxphp_url_rewriter_release();
     oxphp_output_stack_park(fiber);
     /* And after it, for the same reason: the unwind is PHP, so the request
      * is still using — and can still take — a socket stream on its way out.
@@ -9859,6 +9867,11 @@ static ZEND_NAMED_FUNCTION(oxphp_fiber_loop_handler) {
                 oxphp_recover_from_bailout(&mark);
             }
 
+            /* An exception out of one of those destructors stays pending, as the
+             * loop's frame is no user code: reported first, since PHP calls no
+             * output handler while one is. */
+            oxphp_report_late_exception(fiber, &mark);
+
             /* The output buffers it left open end with it, as a request's do. What
              * comes out of them has no client, as anything a task writes. */
             oxphp_fiber_end_output(fiber, 0, &mark);
@@ -9887,8 +9900,8 @@ static ZEND_NAMED_FUNCTION(oxphp_fiber_loop_handler) {
              * done; the end of its next task tries again. */
             oxphp_fiber_heap_back_under_limit();
 
-            /* Either free above can also leave an exception standing: a
-             * destructor that throws, run by what was let go of. Nothing catches
+            /* An output handler, or a destructor run by what was let go of since,
+             * can leave an exception standing as well. Nothing catches
              * it on the way — the loop's frame is no user code, so the engine
              * leaves it pending rather than rethrowing it — and the scheduler
              * drops whatever a parking fiber hands it, so unless it is reported

@@ -7,6 +7,14 @@ declare(strict_types=1);
 // the request that starts it is there.
 
 if (!class_exists('TaskTurns', false)) {
+    final class TaskThrowsAsItGoes
+    {
+        public function __destruct()
+        {
+            throw new \RuntimeException('thrown as it goes');
+        }
+    }
+
     final class TaskTurns
     {
         public function __construct(private string $base)
@@ -30,7 +38,8 @@ if (!class_exists('TaskTurns', false)) {
 
         public function said(string $mark): string
         {
-            return (string) @file_get_contents("{$this->base}.{$mark}");
+            $file = "{$this->base}.{$mark}";
+            return is_file($file) ? (string) file_get_contents($file) : '';
         }
 
         public function forget(): void
