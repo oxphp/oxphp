@@ -1360,7 +1360,10 @@ fi
 docker rm -f "$DRAIN_S3" >/dev/null 2>&1
 
 # ── Scenario T: a connection that sent nothing ───────────────
-if start_container "$DRAIN_T" 10; then
+# The drain closes it at once, often before the server counts what is left to wait
+# for, so the count in the log does not say whether it was there. The line its end
+# leaves at the debug level does.
+if start_container "$DRAIN_T" 10 debug; then
 	ok "T: container up"
 	# From inside the container, for the reason Scenario Q gives.
 	docker exec -d "$DRAIN_T" sh -c 'sleep 30 | nc 127.0.0.1 80'
@@ -1368,8 +1371,7 @@ if start_container "$DRAIN_T" 10; then
 	docker kill -s TERM "$DRAIN_T" >/dev/null
 	ELAPSED=$(wait_exit_seconds "$DRAIN_T" 20)
 	logs="$(docker logs "$DRAIN_T" 2>&1)"
-	printf '%s' "$logs" | grep "Draining in-flight connections" \
-		| grep -Eq 'active_connections=1|"active_connections":1' \
+	printf '%s' "$logs" | grep -q "Connection closed before its first bytes were read: server draining" \
 		&& ok "T: the silent connection was open when the drain began" \
 		|| bad "T: no silent connection at the drain: the premise did not hold"
 	printf '%s' "$logs" | grep -q "Connection error" \
