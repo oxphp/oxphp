@@ -119,6 +119,7 @@ opentelemetry-otlp = { version = "0.33", default-features = false, features = [
     "http-proto",       # HTTP/protobuf transport
     "trace",            # SpanExporter: the request and APM spans
     "metrics",          # MetricExporter: http.server.request.duration
+    "logs",             # LogExporter: PHP's errors and error_log() messages
     "internal-logs",    # otel self-diagnostics (channel/handshake debug lines)
     "reqwest-rustls",   # → reqwest/rustls
     "tls-roots",        # → tonic/tls-native-roots

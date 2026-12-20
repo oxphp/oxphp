@@ -83,6 +83,7 @@ pub(crate) unsafe fn close_request() {
     drop(request_open);
     bindings::php_request_shutdown(std::ptr::null_mut());
     crate::php::opcache_restart::request_closed();
+    crate::php::php_log::EchoMark::clear();
     installed().request_frame_closed();
 }
 

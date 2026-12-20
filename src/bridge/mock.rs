@@ -576,6 +576,21 @@ pub fn set_mock_request_end_pending(pending: bool) {
 pub unsafe fn oxphp_bridge_request_end_pending() -> c_int {
     MOCK_REQUEST_END_PENDING.with(|c| c.get()) as c_int
 }
+
+thread_local! {
+    static MOCK_TASK_TRACE: std::cell::Cell<*const c_void> = const { std::cell::Cell::new(std::ptr::null()) };
+}
+
+/// Host tests: what `oxphp_bridge_current_task_trace` answers on the calling
+/// thread.
+#[cfg(test)]
+pub fn set_mock_task_trace(trace: *const c_void) {
+    MOCK_TASK_TRACE.with(|c| c.set(trace));
+}
+
+pub unsafe fn oxphp_bridge_current_task_trace() -> *const c_void {
+    MOCK_TASK_TRACE.with(|c| c.get())
+}
 pub unsafe fn oxphp_bridge_fiber_yield() -> c_int {
     0 // not in fiber — blocking path on host
 }
@@ -647,6 +662,7 @@ pub unsafe fn oxphp_bridge_async_spawn(
     _args: *mut c_void,
     _cancel_cell: *mut c_void,
     _code_in_request_memory: c_int,
+    _task_trace: *const c_void,
 ) -> i64 {
     -1
 }

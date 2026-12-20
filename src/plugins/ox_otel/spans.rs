@@ -11,9 +11,9 @@
 //! [`ExportQueue`] has room for it.
 
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use opentelemetry::trace::{
     Event, SpanContext, SpanId, SpanKind, Status, TraceContextExt, TraceFlags, TraceId, TraceState,
@@ -26,7 +26,7 @@ use opentelemetry_sdk::trace::{
 };
 use opentelemetry_sdk::Resource;
 
-use super::export::ExportStats;
+use super::export::{Dequeued, ExportQueue, ExportStats, Queued};
 
 /// A span that has ended, of a request the sampler kept.
 pub(crate) struct EndedSpan {
@@ -94,23 +94,7 @@ impl Limits {
     /// The limits `env` sets. A value that is empty or only spaces counts as
     /// unset; one that is not a whole number is logged and counts as unset.
     fn resolve(env: impl Fn(&str) -> Option<String>) -> Self {
-        let limit = |name: &str| -> Option<u32> {
-            let value = env(name)?;
-            let value = value.trim();
-            if value.is_empty() {
-                return None;
-            }
-            let parsed = value.parse().ok();
-            if parsed.is_none() {
-                tracing::warn!(
-                    plugin = "otel",
-                    env = name,
-                    value = %value,
-                    "invalid OTel limit, expected a whole number from 0 to 4294967295; ignored"
-                );
-            }
-            parsed
-        };
+        let limit = |name: &str| env_limit(&env, name);
         let general_count = limit("OTEL_ATTRIBUTE_COUNT_LIMIT");
         let general_length = limit("OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT");
         Self {
@@ -126,6 +110,27 @@ impl Limits {
                 .unwrap_or(DEFAULT_COUNT_LIMIT),
         }
     }
+}
+
+/// The limit `env` sets in `name`. A value that is empty or only spaces
+/// counts as unset; one that is not a whole number is logged and counts as
+/// unset.
+pub(super) fn env_limit(env: &impl Fn(&str) -> Option<String>, name: &str) -> Option<u32> {
+    let value = env(name)?;
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let parsed = value.parse().ok();
+    if parsed.is_none() {
+        tracing::warn!(
+            plugin = "otel",
+            env = name,
+            value = %value,
+            "invalid OTel limit, expected a whole number from 0 to 4294967295; ignored"
+        );
+    }
+    parsed
 }
 
 /// Whether `sampler` keeps a server span of trace `trace_id`, asked as the
@@ -157,98 +162,6 @@ pub(crate) fn trace_state(tracestate: Option<&str>) -> TraceState {
         .unwrap_or_default()
 }
 
-/// The spans handed to the batch processor and not yet to its exporter.
-///
-/// The processor drops a span that finds its queue full and keeps the count to
-/// itself: opentelemetry_sdk 0.33.1 logs the first drop, and the total only at
-/// shutdown. A span is admitted here first, against the same size. The
-/// processor's queue never holds more spans than this count, so it never fills,
-/// and a span that does not fit is dropped here, where it is counted.
-#[derive(Debug)]
-struct ExportQueue {
-    capacity: usize,
-    queued: AtomicUsize,
-    stats: Arc<ExportStats>,
-    warned: AtomicBool,
-}
-
-impl ExportQueue {
-    fn new(capacity: usize, stats: Arc<ExportStats>) -> Self {
-        Self {
-            capacity,
-            queued: AtomicUsize::new(0),
-            stats,
-            warned: AtomicBool::new(false),
-        }
-    }
-
-    /// Take a place for one span: false, and counted, when there is none.
-    fn admit(&self) -> bool {
-        let admitted = self
-            .queued
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
-                (queued < self.capacity).then_some(queued + 1)
-            })
-            .is_ok();
-        if !admitted {
-            self.stats.queue_full();
-            if !self.warned.swap(true, Ordering::Relaxed) {
-                tracing::warn!(
-                    plugin = "otel",
-                    queue_size = self.capacity,
-                    "OTel export queue is full, spans are dropped; \
-                     oxphp_otel_export_queue_dropped_spans_total counts them, \
-                     and this is logged once"
-                );
-            }
-        }
-        admitted
-    }
-
-    /// `count` admitted spans have left the processor's queue for its exporter.
-    fn taken(&self, count: usize) {
-        let _ = self
-            .queued
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
-                debug_assert!(queued >= count, "{count} spans taken, {queued} queued");
-                // Saturating: a count gone below zero would wrap and fill
-                // the queue for good.
-                Some(queued.saturating_sub(count))
-            });
-    }
-}
-
-/// The exporter the batch processor hands its batches to: tells the queue a
-/// batch has left it, then hands the batch on.
-#[derive(Debug)]
-struct Dequeued<E> {
-    inner: E,
-    queue: Arc<ExportQueue>,
-}
-
-impl<E: SpanExporter> SpanExporter for Dequeued<E> {
-    async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
-        self.queue.taken(batch.len());
-        self.inner.export(batch).await
-    }
-
-    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
-        self.inner.shutdown_with_timeout(timeout)
-    }
-
-    fn shutdown(&self) -> OTelSdkResult {
-        self.inner.shutdown()
-    }
-
-    fn force_flush(&self) -> OTelSdkResult {
-        self.inner.force_flush()
-    }
-
-    fn set_resource(&mut self, resource: &Resource) {
-        self.inner.set_resource(resource);
-    }
-}
-
 /// The span limits and the processor that every exported span passes
 /// through, with the processor's resource already set.
 #[derive(Debug)]
@@ -267,7 +180,7 @@ impl SpanPipeline {
         resource: &Resource,
         limits: Limits,
     ) -> Self {
-        let queue = ExportQueue::new(usize::MAX, Arc::default());
+        let queue = ExportQueue::new(usize::MAX, Arc::default(), Queued::Spans);
         Self::with_queue(processor, Arc::new(queue), resource, limits)
     }
 
@@ -284,11 +197,8 @@ impl SpanPipeline {
         resource: &Resource,
         limits: Limits,
     ) -> Self {
-        let queue = Arc::new(ExportQueue::new(queue_size, stats));
-        let exporter = Dequeued {
-            inner: exporter,
-            queue: Arc::clone(&queue),
-        };
+        let queue = Arc::new(ExportQueue::new(queue_size, stats, Queued::Spans));
+        let exporter = Dequeued::new(exporter, Arc::clone(&queue));
         let config = BatchConfigBuilder::default()
             .with_max_queue_size(queue_size)
             .with_max_export_batch_size(batch_size)
@@ -417,7 +327,7 @@ fn shorten_values(attributes: &mut [KeyValue], max: usize) {
     }
 }
 
-fn shorten(value: &mut StringValue, max: usize) {
+pub(super) fn shorten(value: &mut StringValue, max: usize) {
     let text = value.as_str();
     // A string has no more characters than bytes.
     if text.len() <= max {

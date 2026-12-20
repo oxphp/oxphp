@@ -3780,6 +3780,16 @@ static int oxphp_flush_park(int room_fd, uint64_t duration_us) {
     return sapi_fiber_sleep != NULL ? sapi_fiber_sleep(duration_us) : 0;
 }
 
+static oxphp_task_trace_fn_t sapi_task_trace = NULL;
+
+void oxphp_bridge_set_task_trace_getter(oxphp_task_trace_fn_t fn) {
+    sapi_task_trace = fn;
+}
+
+const void *oxphp_bridge_current_task_trace(void) {
+    return sapi_task_trace != NULL ? sapi_task_trace() : NULL;
+}
+
 static oxphp_in_fiber_check_fn_t sapi_in_fiber_check = NULL;
 
 void oxphp_bridge_set_in_fiber_check(oxphp_in_fiber_check_fn_t fn) {
@@ -3838,11 +3848,12 @@ void oxphp_bridge_set_async_sched_callbacks(
 
 int64_t oxphp_bridge_async_spawn(
     void *op_array, void *static_vars, int bind_this,
-    uint32_t argc, void *args, void *cancel_cell, int code_in_request_memory
+    uint32_t argc, void *args, void *cancel_cell, int code_in_request_memory,
+    const void *task_trace
 ) {
     if (sched_async_spawn != NULL) {
         return sched_async_spawn(op_array, static_vars, bind_this, argc, args, cancel_cell,
-                                 code_in_request_memory);
+                                 code_in_request_memory, task_trace);
     }
     return -1; /* no scheduler registered */
 }
@@ -5616,6 +5627,65 @@ void oxphp_bridge_clear_thrown_class(void) {
     free(thrown_class);
     thrown_class = NULL;
     thrown_class_len = 0;
+}
+
+/* Whether php_error_cb (main/main.c, PHP 8.4 to 8.6), given this error with
+ * the state it reads now, goes on to display or log it: not a repeat that
+ * ignore_repeated_errors silences, not a warning that EH_THROW turns into an
+ * exception, and within error_reporting. Where it then writes the line
+ * (log_errors, error_log) is not asked. Call before php_error_cb runs: it
+ * overwrites PG(last_error_*). */
+int oxphp_bridge_php_logs_error(int orig_type, const void *file_ptr, uint32_t lineno,
+                                const void *message_ptr) {
+    zend_string *file = (zend_string *)file_ptr;
+    zend_string *message = (zend_string *)message_ptr;
+    int type = orig_type & E_ALL;
+    if (PG(ignore_repeated_errors) && PG(last_error_message) && message
+            && zend_string_equals(PG(last_error_message), message)
+            && (PG(ignore_repeated_source)
+                || ((int64_t)PG(last_error_lineno) == (int64_t)lineno
+                    && file && zend_string_equals(PG(last_error_file), file)))) {
+        return 0;
+    }
+    if (EG(error_handling) == EH_THROW) {
+        switch (type) {
+            case E_WARNING:
+            case E_CORE_WARNING:
+            case E_COMPILE_WARNING:
+            case E_USER_WARNING:
+                return 0;
+            default:
+                break;
+        }
+    }
+    return (EG(error_reporting) & type) || (type & E_CORE);
+}
+
+int oxphp_bridge_log_errors(void) {
+    return PG(log_errors) ? 1 : 0;
+}
+
+/* The backtrace PHP 8.5+ keeps of the fatal being reported
+ * (EG(last_fatal_error_backtrace), set before zend_error_cb runs), as
+ * php_error_cb writes it after "Stack trace:". Copies at most cap bytes into
+ * buf and returns the whole length; 0 when there is none, and below 8.5. */
+size_t oxphp_bridge_fatal_backtrace(char *buf, size_t cap) {
+#if PHP_VERSION_ID >= 80500
+    if (Z_ISUNDEF(EG(last_fatal_error_backtrace))) {
+        return 0;
+    }
+    zend_string *trace = zend_trace_to_string(Z_ARRVAL(EG(last_fatal_error_backtrace)), true);
+    size_t len = ZSTR_LEN(trace);
+    if (buf && cap) {
+        memcpy(buf, ZSTR_VAL(trace), len < cap ? len : cap);
+    }
+    zend_string_release(trace);
+    return len;
+#else
+    (void)buf;
+    (void)cap;
+    return 0;
+#endif
 }
 
 /* === Async Promise: Async Reset === */

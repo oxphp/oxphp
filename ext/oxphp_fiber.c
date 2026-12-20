@@ -1715,7 +1715,7 @@ bool oxphp_fiber_recovery_absorbs_writes(void) {
  * SYNC: php-src/main/main.c php_log_err_with_severity() */
 void oxphp_log_server(const char *line) {
     if (sapi_module.log_message != NULL) {
-        sapi_module.log_message(line, LOG_NOTICE);
+        sapi_module.log_message(line, OXPHP_LOG_SERVER);
     }
 }
 
@@ -5257,7 +5257,7 @@ static void oxphp_log_dropped_exception(void) {
              has_msg ? Z_STRVAL_P(mz) : "",
              (fz && Z_TYPE_P(fz) == IS_STRING) ? Z_STRVAL_P(fz) : "(unknown)",
              (lz && Z_TYPE_P(lz) == IS_LONG) ? Z_LVAL_P(lz) : (zend_long) 0);
-    sapi_module.log_message(line, LOG_NOTICE);
+    sapi_module.log_message(line, OXPHP_LOG_SERVER);
 }
 
 static bool oxphp_serve_loop_drop_exception(oxphp_vm_stack_mark *mark);
@@ -5753,7 +5753,7 @@ static void oxphp_fiber_start_refused(oxphp_request_fiber *fiber) {
                  msg_zv && Z_TYPE_P(msg_zv) == IS_STRING ? Z_STRVAL_P(msg_zv) : "(no message)");
         /* As the breaker's line in oxphp_scheduler_finalize_fiber(), and for
          * the same reasons: warn level, and in the server log. */
-        sapi_module.log_message(msg, LOG_NOTICE);
+        sapi_module.log_message(msg, OXPHP_LOG_SERVER);
     }
     oxphp_discard_pending_exception();
 }
@@ -12497,7 +12497,7 @@ static void oxphp_scheduler_drop_exception(void) {
                  "thrown where no request or task was running to catch it",
                  oxphp_bridge_get_worker_id());
         if (sapi_module.log_message != NULL) {
-            sapi_module.log_message(msg, LOG_NOTICE);
+            sapi_module.log_message(msg, OXPHP_LOG_SERVER);
         }
     }
     /* Ahead of the output of the request about to resume, whose own handler would
@@ -12794,7 +12794,7 @@ void oxphp_scheduler_finalize_fiber(oxphp_fiber_scheduler *sched, oxphp_request_
          * told to look: with error_log set, php_log_err writes to that file and
          * the server log never sees it. */
         if (sapi_module.log_message != NULL) {
-            sapi_module.log_message(msg, LOG_NOTICE);
+            sapi_module.log_message(msg, OXPHP_LOG_SERVER);
         }
     } else if (fiber->handler_threw) {
         /* neutral */
@@ -14138,7 +14138,7 @@ int oxphp_scheduler_tick(oxphp_fiber_scheduler *sched) {
                  "the release of an async task a finished request left running",
                  oxphp_bridge_get_worker_id());
         if (sapi_module.log_message != NULL) {
-            sapi_module.log_message(msg, LOG_NOTICE);
+            sapi_module.log_message(msg, OXPHP_LOG_SERVER);
         }
     }
 
@@ -14402,7 +14402,8 @@ static void oxphp_task_resume_fiber(oxphp_fiber_scheduler *sched,
 
 int64_t oxphp_async_sched_spawn(void *op_array, void *static_vars,
                                 int bind_this, uint32_t argc, void *args,
-                                void *cancel_cell, int code_in_request_memory) {
+                                void *cancel_cell, int code_in_request_memory,
+                                const void *task_trace) {
     oxphp_fiber_scheduler *sched = oxphp_task_sched_get();
 
     if (sched->fiber_count >= OXPHP_MAX_FIBERS) {
@@ -14437,6 +14438,7 @@ int64_t oxphp_async_sched_spawn(void *op_array, void *static_vars,
     fiber->timed_out = false;
     fiber->await_deadline_ns = 0;
     fiber->cancel_cell = (_Atomic(uint8_t) *)cancel_cell;
+    fiber->task_trace = task_trace;
     fiber->request_cancel_ptr = NULL; /* task fibers carry no HTTP request cell */
     oxphp_fiber_clear_suspend(fiber);
     oxphp_fiber_reset_outcome(fiber);

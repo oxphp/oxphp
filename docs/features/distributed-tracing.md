@@ -21,7 +21,7 @@ The APM plugin adds three layers of tracing on top of the OTel foundation:
 4. **Propagation to PHP** — trace IDs are injected into `$_SERVER['OXPHP_TRACE_ID']`, `$_SERVER['OXPHP_SPAN_ID']`, and `$_SERVER['OXPHP_PARENT_SPAN_ID']`, and the `traceparent` to send downstream into `$_SERVER['OXPHP_TRACEPARENT']`
 5. **Access log** — structured JSON logs include `trace_id` and `span_id` fields for log correlation
 6. **Response headers** — the updated `traceparent` header (with OxPHP's span ID) is added to the response, so downstream services can continue the trace
-7. **OTel export** (optional) — when the OTel plugin is enabled, each sampled request becomes a span exported via OTLP with HTTP semantic convention attributes. A request the sampler did not sample exports no span: neither its own nor the APM spans recorded inside it. With `OTEL_METRICS_EXPORTER=otlp` it is still counted in the [request duration metric](#request-duration-metric)
+7. **OTel export** (optional) — when the OTel plugin is enabled, each sampled request becomes a span exported via OTLP with HTTP semantic convention attributes. A request the sampler did not sample exports no span: neither its own nor the APM spans recorded inside it. With `OTEL_METRICS_EXPORTER=otlp` it is still counted in the [request duration metric](#request-duration-metric). With `OTEL_LOGS_EXPORTER=otlp` what PHP logs while it runs is exported as [log records](#php-logs) in its trace, sampled or not
 
 If no `traceparent` header is present, OxPHP generates a new trace ID and span ID, starting a fresh trace.
 
@@ -41,7 +41,7 @@ The OTel plugin is a compile-time feature (`plugin-otel`). When enabled, it auto
 |----------|---------|-------------|
 | `OTEL_ENABLED` | `false` | Enable the OpenTelemetry plugin. Boolean — see [Boolean values](../operations/configuration.md#boolean-values) |
 | `OTEL_EXPORTER_OTLP_PROTOCOL` | `grpc` | Export protocol: `grpc` or `http/protobuf`, in any letter case. `http/json` is not supported: it is logged at warn level and exported as `http/protobuf`, to the same endpoint |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://localhost:4317` (gRPC) or `http://localhost:4318` (HTTP) | OTLP collector endpoint. With `http/protobuf` this is the collector's base URL, and spans are sent to `/v1/traces` under it, and the [request duration metric](#request-duration-metric) to `/v1/metrics`, as the OTLP specification prescribes: `http://collector:4318` sends to `http://collector:4318/v1/traces`, and `https://collector/otlp?token=t` to `https://collector/otlp/v1/traces?token=t`. An `https://` URL is exported over TLS on both transports, verified against the system trust store (the runtime image must ship a CA bundle such as `ca-certificates` — the official image installs it; an `http://` endpoint needs none); custom CA bundles and mTLS are not yet supported. `/config` shows the URL spans are sent to, and as `metrics_endpoint` the one the metric is. It and OxPHP's log lines show the URL's user name and password, query and fragment as `***`; the OpenTelemetry library's own debug-level lines name the URL as set |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://localhost:4317` (gRPC) or `http://localhost:4318` (HTTP) | OTLP collector endpoint. With `http/protobuf` this is the collector's base URL, and spans are sent to `/v1/traces` under it, the [request duration metric](#request-duration-metric) to `/v1/metrics` and [PHP's log records](#php-logs) to `/v1/logs`, as the OTLP specification prescribes: `http://collector:4318` sends to `http://collector:4318/v1/traces`, and `https://collector/otlp?token=t` to `https://collector/otlp/v1/traces?token=t`. An `https://` URL is exported over TLS on both transports, verified against the system trust store (the runtime image must ship a CA bundle such as `ca-certificates` — the official image installs it; an `http://` endpoint needs none); custom CA bundles and mTLS are not yet supported. `/config` shows the URL spans are sent to, as `metrics_endpoint` the one the metric is, and as `logs_endpoint` the one log records are. It and OxPHP's log lines show the URL's user name and password, query and fragment as `***`; the OpenTelemetry library's own debug-level lines name the URL as set |
 | `OTEL_EXPORTER_OTLP_TIMEOUT` | `10000` | Export timeout in milliseconds. Over gRPC it also bounds connecting to the collector, TLS handshake included, so keep it above the time that takes; an attempt that has to connect first can take up to twice the timeout. Over gRPC an export the collector does not answer within it has the next one go out on a new connection, and on Linux it also sets how soon a connection that stopped taking data is closed — see [Span export errors in the log](#span-export-errors-in-the-log). `0` means no limit, which stands for 2147483647 ms (about 24.8 days), and over gRPC on Linux leaves closing a dead connection to the system's TCP settings: a collector that takes the request and never answers then holds up every export after it, and spans that arrive meanwhile wait in the batch queue and are dropped when it is full. A value that is not a whole number from 0 to 2147483647, such as `10s` or `-1`, is logged at warn level and ignored |
 | `OTEL_EXPORTER_OTLP_HEADERS` | *(unset)* | Headers sent with every export, such as an API key: `key=value,key2=value2`. Values are percent-decoded: `%20` is a space, `%2C` a comma |
 | `OTEL_EXPORTER_OTLP_INSECURE` | `false` | Over gRPC, for an endpoint without a scheme, such as `collector:4317`: `true`, in any letter case, reaches it without TLS, as `http://collector:4317`; otherwise it is reached over TLS, as `https://collector:4317`. An endpoint that names its scheme is not affected. A value other than `true` or `false` is logged at warn level and read as `false` |
@@ -53,10 +53,12 @@ The OTel plugin is a compile-time feature (`plugin-otel`). When enabled, it auto
 | `OTEL_RESOURCE_ATTRIBUTES` | *(unset)* | More resource attributes: `deployment.environment=prod,cloud.region=us-east-1`. Keys and values are trimmed and percent-decoded: write a comma in either as `%2C`, an `=` in a key as `%3D`, a space as `%20`. A list with an error in it — a pair without `=` or without a key, a `%` not followed by two hex digits, a key or value that does not decode to UTF-8 — is logged at error level and ignored whole. See [Resource](#resource) |
 | `OTEL_BSP_MAX_QUEUE_SIZE` | `2048` | Spans the export queue holds while they wait for their batch to go out. A span that finds it full is dropped and counted in `oxphp_otel_export_queue_dropped_spans_total`, and the first one is logged at warn level. Spaces around the value are ignored; a value that is not a whole number is logged at warn level and ignored |
 | `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` | `512` | The most spans one export carries, cut to `OTEL_BSP_MAX_QUEUE_SIZE`; read the same way. The other `OTEL_BSP_*` variables are read by the OpenTelemetry library |
-| `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT` | *(unset: no limit)* | Characters a string attribute value of a span or span event may have, each string of a string array counted alone. A longer one is cut to that many. Resource attributes are never cut |
-| `OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT` | *(unset)* | The same, read before `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT` |
-| `OTEL_ATTRIBUTE_COUNT_LIMIT` | `128` | Attributes a span or span event may carry. The first ones are kept, and the span or event counts the rest as dropped |
+| `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT` | *(unset: no limit)* | Characters a string attribute value of a span, span event or log record may have, each string of a string array counted alone. A longer one is cut to that many. Resource attributes and a log record's body are never cut by it |
+| `OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT` | *(unset)* | The same, for spans and span events, read before `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT` |
+| `OTEL_LOGRECORD_ATTRIBUTE_VALUE_LENGTH_LIMIT` | *(unset)* | The same, for log records, read before `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT` |
+| `OTEL_ATTRIBUTE_COUNT_LIMIT` | `128` | Attributes a span, span event or log record may carry. The first ones are kept, and a span or event counts the rest as dropped |
 | `OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT`, `OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT` | *(unset)* | The same, for spans and for span events, each read before `OTEL_ATTRIBUTE_COUNT_LIMIT` |
+| `OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT` | *(unset)* | Attributes a log record may carry, read before `OTEL_ATTRIBUTE_COUNT_LIMIT`. A record has at most five; under a lower limit the first ones, in the order [PHP Logs](#php-logs) lists them, are kept and the rest left out |
 | `OTEL_SPAN_EVENT_COUNT_LIMIT` | `128` | Events a span may carry. The first ones are kept, and the span counts the rest as dropped |
 | `OTEL_TRACES_SAMPLER` | `parentbased_traceidratio` | Sampling strategy: `always_on`, `always_off`, `traceidratio`, `parentbased_always_on`, `parentbased_always_off`, `parentbased_traceidratio` |
 | `OTEL_TRACES_SAMPLER_ARG` | `1.0` | Sampling ratio (0.0–1.0) for ratio-based samplers |
@@ -66,6 +68,11 @@ The OTel plugin is a compile-time feature (`plugin-otel`). When enabled, it auto
 | `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE` | `cumulative` | `cumulative`: each export of the metric carries the requests counted since the server started; `delta`: those counted since the export before. `lowmemory` is the same as `delta` for this metric. In any letter case, spaces around it ignored; another value is logged at warn level and ignored |
 | `OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION` | `explicit_bucket_histogram` | The metric's buckets. `explicit_bucket_histogram`: the bounds the HTTP semantic conventions advise, from 5 ms to 10 s. `base2_exponential_bucket_histogram`: base-2 exponential buckets, at most 160, that follow the values recorded. In any letter case, spaces around it ignored; another value is logged at warn level and ignored |
 | `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL`, `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`, `OTEL_EXPORTER_OTLP_METRICS_TIMEOUT`, `OTEL_EXPORTER_OTLP_METRICS_HEADERS`, `OTEL_EXPORTER_OTLP_METRICS_INSECURE`, `OTEL_EXPORTER_OTLP_METRICS_COMPRESSION` | *(unset)* | The export settings, for the metric only, each read before its general variable as the `TRACES` ones are for spans; the `TRACES` ones do not apply to the metric. `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` is the full URL the metric is sent to, with no path added: `https://collector/otlp/v1/metrics` |
+| `OTEL_LOGS_EXPORTER` | *(unset)* | `otlp` exports [PHP's log records](#php-logs). Read as `OTEL_METRICS_EXPORTER` is: in any letter case, alone or in a comma-separated list; anything else exports none. The OpenTelemetry specification makes `otlp` the default: OxPHP exports log records only when asked to, as it does the metric |
+| `OTEL_BLRP_MAX_QUEUE_SIZE` | `2048` | Log records the export queue holds while they wait for their batch to go out. A record that finds it full is dropped and counted in `oxphp_otel_log_queue_dropped_records_total`, and the first one is logged at warn level. Read as `OTEL_BSP_MAX_QUEUE_SIZE` is |
+| `OTEL_BLRP_MAX_EXPORT_BATCH_SIZE` | `512` | The most log records one export carries, cut to `OTEL_BLRP_MAX_QUEUE_SIZE`; read the same way |
+| `OTEL_BLRP_SCHEDULE_DELAY` | `1000` | Milliseconds a log record may wait for a batch that is not full. Read by the OpenTelemetry library. `OTEL_BLRP_EXPORT_TIMEOUT` is not read: a log export is bounded by the export timeout, as a span export is |
+| `OTEL_EXPORTER_OTLP_LOGS_PROTOCOL`, `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`, `OTEL_EXPORTER_OTLP_LOGS_TIMEOUT`, `OTEL_EXPORTER_OTLP_LOGS_HEADERS`, `OTEL_EXPORTER_OTLP_LOGS_INSECURE`, `OTEL_EXPORTER_OTLP_LOGS_COMPRESSION` | *(unset)* | The export settings, for log records only, each read before its general variable as the `METRICS` ones are for the metric; neither the `TRACES` nor the `METRICS` ones apply to log records. `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` is the full URL log records are sent to, with no path added: `https://collector/otlp/v1/logs` |
 
 > **Note:** Invalid or out-of-range `OTEL_TRACES_SAMPLER_ARG` values are clamped to `[0.0, 1.0]` and logged at warn level. Unknown `OTEL_TRACES_SAMPLER` values fall back to `parentbased_traceidratio` and are logged.
 
@@ -236,6 +243,49 @@ The span's other attributes, such as the path, the client or the host, are not o
 The metric is exported every `OTEL_METRIC_EXPORT_INTERVAL`, a minute by default, and once more when the server stops; the stop waits up to five seconds for that last export, while the last spans are exported. A failed export is retried and its exporter replaced on the same terms as a span export's, logged on lines of its own — see [Span export errors in the log](#span-export-errors-in-the-log) — and counted in `oxphp_otel_metric_export_failures_total` and `oxphp_otel_metric_export_retries_total` ([OpenTelemetry Export Metrics](../operations/metrics.md#opentelemetry-export-metrics)). Its counts are not sent again: with `cumulative` temporality the next export carries them in its totals, with `delta` they are lost.
 
 `/config` shows the metric's settings under `metrics_exporter`, `metrics_endpoint`, `metrics_protocol`, `metric_export_interval_ms`, `metrics_temporality` and `metrics_histogram_aggregation`. When the metric's exporter cannot be built, the error is logged, spans are still exported, and the plugin reports `"degraded"` on `/health`.
+
+### PHP Logs
+
+With `OTEL_LOGS_EXPORTER=otlp`, OxPHP also exports what PHP logs as OpenTelemetry log records, under the instrumentation scope `oxphp`, each in the trace of the request that logged it: a backend can show a request's errors beside its trace. The records are sent as the general `OTEL_EXPORTER_OTLP_*` variables say, or the `OTEL_EXPORTER_OTLP_LOGS_*` ones where set; the `TRACES` and `METRICS` variables do not apply to them. Exported are:
+
+- **The errors PHP raises**, or a script with `trigger_error()` — fatal errors, warnings, notices and deprecations — that `error_reporting` lets through. They are exported whether `log_errors` is on or off and wherever `error_log` sends PHP's own line for them. An exception no code catches is reported by PHP as a fatal error, and exported as one with its class in `exception.type`.
+- **`error_log()` messages that go to the server's log**: with no `error_log` directive set, the default, or sent with message type 4. Monolog's `ErrorLogHandler`, which Laravel's `errorlog` channel uses, writes through `error_log()`.
+- **In worker mode, an exception the handler lets out**, which OxPHP catches to answer the request with a `500`. Its body reads as PHP's line for an uncaught exception, without the exceptions chained to it as its previous ones, which PHP's line puts first, and without what a `__toString()` of the class's own would write.
+
+Not exported:
+
+- An error that a handler set with `set_error_handler()` handles, by returning anything but `false`: PHP does not log it either. What the handler passes to `error_log()` is exported.
+- A repeat that `ignore_repeated_errors` silences: the same message as the error before it, from the same file and line or, with `ignore_repeated_source`, from anywhere. PHP does not log it either.
+- A warning that the function raising it turns into an exception, as `new SplFileObject()` does for a file it cannot open.
+- `error_log()` messages that go elsewhere: with `error_log` set to a file or to `syslog`, or sent with message type 1 (mail) or 3 (a file). Loggers that write to a stream or file of their own, such as Monolog's `StreamHandler` to `php://stderr`, are not seen at all.
+- PHP's own log line for an error that was exported, which would bring the error twice, and OxPHP's own log lines.
+- What PHP logs while it starts, before any script runs, such as a warning about an extension it cannot load.
+
+A record's body is the message, cut to 8 KiB with a `…(truncated)` marker; its timestamp is when PHP raised or logged it. Its severity follows PHP's level:
+
+| PHP's level | `severity_text` | `severity_number` |
+|-------------|-----------------|-------------------|
+| Fatal error (`E_ERROR`, `E_CORE_ERROR`, `E_COMPILE_ERROR`, `E_USER_ERROR`), an uncaught exception | `Fatal error` | 17 (`ERROR`) |
+| `E_RECOVERABLE_ERROR` | `Recoverable fatal error` | 17 (`ERROR`) |
+| `E_PARSE` | `Parse error` | 17 (`ERROR`) |
+| Warning (`E_WARNING`, `E_CORE_WARNING`, `E_COMPILE_WARNING`, `E_USER_WARNING`) | `Warning` | 13 (`WARN`) |
+| Notice (`E_NOTICE`, `E_USER_NOTICE`) | `Notice` | 10 (`INFO2`) |
+| Deprecation (`E_DEPRECATED`, `E_USER_DEPRECATED`) | `Deprecated` | 9 (`INFO`) |
+| An `error_log()` message | *(none)* | 10 (`INFO2`) |
+
+The record carries the trace and span IDs of the request, and its sampled flag. With the APM plugin on, the span is the one [`oxphp_apm_span_id()`](../php/functions.md#oxphp_apm_span_id) would have answered when PHP logged, else the request's own; with it off, always the request's own. A record logged in an [`oxphp_async()`](../php/functions.md#oxphp_async) task carries those of the request that dispatched the task. A record logged outside any request — while a worker boots, or once it has answered its last request — carries none. Its attributes:
+
+| Attribute | Description |
+|-----------|-------------|
+| `code.file.path`, `code.line.number` | Where the error was raised, or the exception thrown. Absent for an `error_log()` message |
+| `php.error.type` | The name of PHP's constant for the error's level, such as `E_USER_WARNING`. Only on an error PHP raised |
+| `exception.type` | The class of an uncaught exception |
+| `exception.stacktrace` | The stack trace of an exception a worker's handler let out |
+| `code.stacktrace` | The stack trace of a fatal error, as PHP 8.5 and later keep it (`fatal_error_backtraces`, on by default). Absent on PHP 8.4 |
+
+Records wait in a queue of their own, `OTEL_BLRP_MAX_QUEUE_SIZE` of them, and go out in batches. What PHP logs before the server is ready, such as while a worker boots, waits in a buffer of the same size until the queue is there, and is exported with the time it was logged. A script that logs faster than the collector takes the records in is not slowed down: a record that finds the queue full is dropped and counted in `oxphp_otel_log_queue_dropped_records_total`. A failed log export is retried and its exporter replaced on the same terms as a span export's — see [Span export errors in the log](#span-export-errors-in-the-log) — and counted in the `oxphp_otel_log_export_*` counters of [OpenTelemetry Export Metrics](../operations/metrics.md#opentelemetry-export-metrics). The records still queued are exported when the server stops, while the last spans are. What PHP logs after that is not exported, such as a worker's code after `oxphp_worker()` returns as the server stops; the first such record is logged at warn level.
+
+`/config` shows the settings under `logs_exporter` (`otlp` or `none`), and when it is `otlp`, under `logs_endpoint`, `logs_protocol` and `blrp_max_queue_size`. When the log exporter cannot be built, the error is logged, spans are still exported, and the plugin reports `"degraded"` on `/health`.
 
 ### Span Events
 
@@ -600,6 +650,8 @@ OxPHP sends spans to the collector in batches. It logs a failed export on its ow
 - `WARN` `OTel export queue is full, spans are dropped; …` — the first span that found the export queue full, logged once; `oxphp_otel_export_queue_dropped_spans_total` counts them all. Field: `queue_size`.
 - `WARN` `OTLP HTTP response broke off after its status line` — over `http/protobuf` only: the collector answered, but its connection closed or failed before the rest of the answer arrived. Fields: `status`, `error`. The export ends as that status says, and is not retried.
 
+An export of [PHP's log records](#php-logs) fails the same ways, on lines of its own: `WARN` `OTLP log export failed, retrying once` and `ERROR` `OTLP log export failed, the batch is dropped`, with `records` in place of `spans`, and over gRPC `WARN` `OTLP log export got no answer within the timeout; the next export opens a new connection` and `ERROR` `OTLP log exporter could not be built anew; the next export goes over the connection that got no answer`. A full log queue is logged once, as `WARN` `OTel log export queue is full, PHP log records are dropped; …`. The OpenTelemetry library's own line for a failed log export is named `BatchLogProcessor.ExportError`.
+
 An export of the [request duration metric](#request-duration-metric) fails the same ways, and the two `OTLP HTTP` lines above come for it too. Its own lines are `WARN` `OTLP metric export failed, retrying once`, `ERROR` `OTLP metric export failed and is not sent again` (fields `retried`, `error`), and over gRPC `WARN` `OTLP metric export got no answer within the timeout; the next export opens a new connection` and `ERROR` `OTLP metric exporter could not be built anew; the next export goes over the connection that got no answer`. The OpenTelemetry library's own line for a failed metric export is named `PeriodicReader.ExportError`.
 
 Every `ERROR` `OTLP span export failed, the batch is dropped` line comes with a second one, written by the OpenTelemetry library, for the same failed export. Its `message` is empty, and the cause is in `error` — over gRPC:
@@ -634,7 +686,7 @@ The sampler decides once per request, when the request arrives. A request it doe
 ## See Also
 
 - [PHP Functions](../php/functions.md#oxphp_apm_start) -- `oxphp_apm_*()` function reference
-- [New Relic](new-relic.md) -- sending traces and the request duration metric to New Relic's OTLP endpoint
+- [New Relic](new-relic.md) -- sending traces, the request duration metric and PHP's log records to New Relic's OTLP endpoint
 - [Decorators](decorators.md) -- attribute-based function interception including `#[Trace]`
 - [Access Logging](access-logging.md) -- structured JSON logs with trace fields
 - [Request IDs](request-ids.md) -- how request IDs interact with trace context

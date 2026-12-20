@@ -419,6 +419,9 @@ extern "C" {
     /// interrupt pending that the engine will end it with at its next opcode
     /// boundary; lets a native blocking wait step aside for it.
     pub fn oxphp_bridge_request_end_pending() -> c_int;
+    /// The `TaskTrace` of the async task running on this thread, which its
+    /// spawn was handed; null when no task fiber runs.
+    pub fn oxphp_bridge_current_task_trace() -> *const c_void;
     /// 1 while a bailout that ended a call into PHP a Shared\* handler made
     /// is held back for the dispatch stub to raise again. A dispatcher that sees
     /// it neither throws nor logs: the request is already over.
@@ -498,6 +501,7 @@ extern "C" {
         args: *mut c_void,
         cancel_cell: *mut c_void,
         code_in_request_memory: c_int,
+        task_trace: *const c_void,
     ) -> i64;
     /// 1 when the tick resumed a fiber whose wait was answered (settled
     /// promise, elapsed await deadline, fired timer, ready descriptor or one

@@ -224,6 +224,16 @@ static STACKTRACE_MAX_BYTES: AtomicUsize = AtomicUsize::new(DEFAULT_STACKTRACE_M
 /// `OTEL_APM_MESSAGE_MAX_BYTES` in `ApmPlugin::init`. `0` disables truncation.
 static MESSAGE_MAX_BYTES: AtomicUsize = AtomicUsize::new(DEFAULT_MESSAGE_MAX_BYTES);
 
+/// Set in `ApmPlugin::init`.
+static ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the APM plugin is on. Off, `oxphp_apm_span_id()` answers "" and the
+/// profiling context holds only the profiler's spans.
+#[cfg(feature = "php")]
+pub(crate) fn enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
+
 /// Slow-query threshold (ms), set from `OTEL_APM_SLOW_QUERY_MS` in
 /// `ApmPlugin::init`. Read by the DB auto-instrumentation hooks
 /// (`hooks::after_callback`) to stamp `oxphp.db.slow=true` on queries whose
@@ -510,6 +520,7 @@ impl Plugin for ApmPlugin {
         self.enabled =
             crate::config::parse_bool_opt("OTEL_APM_ENABLED", enabled_raw.as_deref(), false)
                 .map_err(|e| PluginError::Config(e.to_string()))?;
+        ENABLED.store(self.enabled, Ordering::Relaxed);
         let db_capture_raw = ctx.config("OTEL_APM_DB_CAPTURE_PARAMS_ENABLED");
         let db_capture_params = crate::config::parse_bool_opt(
             "OTEL_APM_DB_CAPTURE_PARAMS_ENABLED",
