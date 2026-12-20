@@ -28,6 +28,7 @@
 #include "Zend/zend_language_scanner.h" /* zend_lex_state: what a compile a bailout leaves is undone to */
 #include "Zend/zend_generators.h" /* zend_generator: a frame a fatal abandons can be one */
 #include "Zend/zend_gc.h"         /* gc_protect: a bailout raises the collector's guard too */
+#include "Zend/zend_inheritance.h" /* the inheritance cache: where the engine asks it, it begins to link a class */
 #include "Zend/zend_observer.h"   /* fcall_end_all: a bailout leaves observed calls open */
 #include "Zend/zend_extensions.h" /* zend_get_resource_handle: a slot in each fiber context */
 #include "Zend/zend_modules.h"    /* module_registry: ext/filter's own RSHUTDOWN resets its input storage */
@@ -36,6 +37,8 @@
 #include "main/php_streams.h" /* php_stream_close: the request body is a stream */
 #include "main/rfc1867.h"     /* destroy_uploaded_files_hash: $_FILES temp files */
 #include "ext/session/php_session.h" /* PS(): session state is per thread, not per request */
+#include "ext/spl/spl_array.h"
+#include "ext/spl/spl_heap.h"
 #include "ext/spl/spl_directory.h" /* spl_filesystem_object: a frame a fatal abandons can be opening one */
 #include "ext/spl/spl_observer.h"
 #include "ext/standard/basic_functions.h"
@@ -1152,8 +1155,7 @@ static void oxphp_compile_withdraw(HashTable *table, uint32_t before, const zend
             }
         } else {
             const zend_class_entry *ce = Z_PTR(entry->val);
-            if (Z_TYPE(entry->val) == IS_ALIAS_PTR || ce->type != ZEND_USER_CLASS ||
-                ce->info.user.filename != file) {
+            if (ce->type != ZEND_USER_CLASS || ce->info.user.filename != file) {
                 continue;
             }
             if (ZSTR_HAS_CE_CACHE(ce->name) && ZSTR_GET_CE_CACHE(ce->name) == ce) {
@@ -1358,10 +1360,243 @@ static zend_op_array *oxphp_compile_file(zend_file_handle *file_handle, int type
     return op_array;
 }
 
+/* ── A file that did not load ──
+ *
+ * What a file declares stays for as long as the worker does, and so does its name among
+ * the files include_once passes by. PHP has both go with the request. So one that does not
+ * load, for an error in it or in a file it loads ahead of its own class, is taken off
+ * again: corrected, or with what it needs there the next time, it loads like any other.
+ * Its functions and classes are not destroyed, as they can be in use. */
+
+/* How much was declared and included ahead of a compile, in a slot of the code it gave: for
+ * what that code declares to be told from what another include of the file did. Zero where
+ * that is not known. */
+#define OXPHP_LOAD_MARK_BITS 21
+
+static int oxphp_code_slot = -1;
+
+static uintptr_t oxphp_load_mark(const zend_compiler_globals *cg, const zend_executor_globals *eg,
+                                 bool counted_first) {
+    const uint32_t functions = zend_hash_num_elements(cg->function_table);
+    const uint32_t classes = zend_hash_num_elements(cg->class_table);
+    const uint32_t included = zend_hash_num_elements(&eg->included_files) - counted_first;
+    if ((functions | classes | included) >> OXPHP_LOAD_MARK_BITS != 0) {
+        return 0;
+    }
+    return functions | (uintptr_t) classes << OXPHP_LOAD_MARK_BITS |
+           (uintptr_t) included << (2 * OXPHP_LOAD_MARK_BITS);
+}
+
+static void oxphp_unload(zend_string *file, uintptr_t mark) {
+    if (mark == 0) {
+        return;
+    }
+    const uint32_t count = (1u << OXPHP_LOAD_MARK_BITS) - 1;
+    oxphp_compile_withdraw(CG(function_table), mark & count, file, false);
+    oxphp_compile_withdraw(CG(class_table), (mark >> OXPHP_LOAD_MARK_BITS) & count, file, false);
+    const zval *included = zend_hash_find(&EG(included_files), file);
+    if (included == NULL) {
+        return;
+    }
+    /* Counted, not told by the place: that moves as the table is packed to grow. */
+    uint32_t ahead = zend_hash_num_elements(&EG(included_files));
+    for (const Bucket *entry = EG(included_files).arData + EG(included_files).nNumUsed - 1;; entry--) {
+        ahead -= !Z_ISUNDEF(entry->val);
+        if (&entry->val == included) {
+            break;
+        }
+    }
+    if (ahead >= mark >> (2 * OXPHP_LOAD_MARK_BITS)) {
+        zend_hash_del(&EG(included_files), file);
+    }
+}
+
+/* The files an exception kept from loading, for the end of the request: until then a
+ * second include_once passes one by, as in PHP. One for which there is no room stays. */
+#define OXPHP_FAILED_LOADS 16
+
+typedef struct {
+    const oxphp_request_fiber *owner;
+    zend_string *file;
+    zend_string *class_name; /* as the table has it, of one it was linking; NULL where it did not compile */
+    uintptr_t mark;
+} oxphp_failed_load;
+
+static __thread oxphp_failed_load oxphp_failed_loads[OXPHP_FAILED_LOADS];
+static __thread uint32_t oxphp_failed_load_count = 0;
+
+static void oxphp_load_failed(zend_string *file, zend_string *class_name, uintptr_t mark) {
+    if (file == NULL || mark == 0 || oxphp_current_fiber == NULL ||
+        oxphp_failed_load_count == OXPHP_FAILED_LOADS) {
+        return;
+    }
+    oxphp_failed_loads[oxphp_failed_load_count++] = (oxphp_failed_load) {
+        .owner = oxphp_current_fiber,
+        .file = zend_string_copy(file),
+        .class_name = class_name != NULL ? zend_string_copy(class_name) : NULL,
+        .mark = mark,
+    };
+}
+
+/* At the end of a request or a task. Where the class is there by now, the file has loaded
+ * since, and would not load again. */
+static void oxphp_unload_failed(const oxphp_request_fiber *fiber) {
+    for (uint32_t i = oxphp_failed_load_count; i > 0; i--) {
+        const oxphp_failed_load failed = oxphp_failed_loads[i - 1];
+        if (failed.owner != fiber) {
+            continue;
+        }
+        oxphp_failed_loads[i - 1] = oxphp_failed_loads[--oxphp_failed_load_count];
+        const zend_class_entry *ce =
+            failed.class_name != NULL ? zend_hash_find_ptr(CG(class_table), failed.class_name) : NULL;
+        if (ce == NULL || !(ce->ce_flags & ZEND_ACC_LINKED)) {
+            oxphp_unload(failed.file, failed.mark);
+        }
+        zend_string_release(failed.file);
+        if (failed.class_name != NULL) {
+            zend_string_release(failed.class_name);
+        }
+    }
+}
+
+/* Around OPcache's own, which serves most files without a compile. */
+static zend_op_array *(*oxphp_next_load_file)(zend_file_handle *, int) = NULL;
+
+static zend_op_array *oxphp_load_file(zend_file_handle *file_handle, int type) {
+    if (oxphp_schedulers_on_thread == 0) {
+        return oxphp_next_load_file(file_handle, type);
+    }
+    /* Looked up once, where EG() does it at every use: each is a call, and a small cached
+     * file is loaded in the time a few dozen of them take. */
+    const zend_executor_globals *const eg = TSRMG_FAST_BULK(executor_globals_offset, zend_executor_globals *);
+    const zend_compiler_globals *const cg = TSRMG_FAST_BULK(compiler_globals_offset, zend_compiler_globals *);
+    const uintptr_t mark = oxphp_load_mark(cg, eg, oxphp_compile_counts_first(eg->current_execute_data));
+    const zend_object *pending = eg->exception;
+    zend_op_array *op_array = oxphp_next_load_file(file_handle, type);
+    if (op_array != NULL) {
+        op_array->reserved[oxphp_code_slot] = (void *) mark;
+    }
+    if (UNEXPECTED(eg->exception != pending)) {
+        oxphp_load_failed(op_array != NULL ? op_array->filename : file_handle->opened_path, NULL, mark);
+    }
+    return op_array;
+}
+
+/* The name that the class the opcode declares goes by in the table; NULL where it declares
+ * none. One that has a name of its own takes that on being linked, and has another, the
+ * constant next to it, until then.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_vm_def.h ZEND_DECLARE_CLASS,
+ *       ZEND_DECLARE_CLASS_DELAYED, ZEND_DECLARE_ANON_CLASS */
+static const zval *oxphp_declared_class(const zend_execute_data *ex) {
+    const zend_op_array *op_array = &ex->func->op_array;
+    const zend_op *opline = ex->opline;
+    if (opline < op_array->opcodes || opline >= op_array->opcodes + op_array->last) {
+        return NULL;
+    }
+    switch (opline->opcode) {
+        case ZEND_DECLARE_CLASS:
+        case ZEND_DECLARE_CLASS_DELAYED:
+        case ZEND_DECLARE_ANON_CLASS:
+            return RT_CONSTANT(opline, opline->op1);
+        default:
+            return NULL;
+    }
+}
+
+static bool oxphp_frame_is_script(const zend_execute_data *ex);
+static inline uint32_t oxphp_in_autoload_count(void);
+
+static bool oxphp_frame_catches(const zend_execute_data *ex) {
+    const zend_op_array *op_array = &ex->func->op_array;
+    const uint32_t at = ex->opline - op_array->opcodes;
+    for (int i = 0; i < op_array->last_try_catch; i++) {
+        if (at >= op_array->try_catch_array[i].try_op && at < op_array->try_catch_array[i].catch_op) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* An exception thrown while a file links a class: by the engine, with what the class needs
+ * not to be had, or by code that loads it. Whether it reaches the file is seen at the end
+ * of the request, see oxphp_unload_failed(). */
+static void (*oxphp_next_throw_hook)(zend_object *) = NULL;
+
+static void oxphp_throw_hook(zend_object *exception) {
+    const zend_execute_data *ex = EG(current_execute_data);
+    if (oxphp_schedulers_on_thread != 0 && ex != NULL &&
+        (oxphp_in_autoload_count() != 0 ||
+         (ex->func != NULL && ZEND_USER_CODE(ex->func->type) && oxphp_declared_class(ex) != NULL))) {
+        for (; ex != NULL; ex = ex->prev_execute_data) {
+            if (!(ZEND_CALL_INFO(ex) & ZEND_CALL_CODE) || ex->func == NULL || oxphp_frame_is_script(ex)) {
+                continue;
+            }
+            const zval *declared = oxphp_declared_class(ex);
+            if (declared != NULL && !oxphp_frame_catches(ex)) {
+                const zend_op_array *code = &ex->func->op_array;
+                oxphp_load_failed(code->filename, Z_STR_P(declared), (uintptr_t) code->reserved[oxphp_code_slot]);
+            }
+        }
+    }
+    if (oxphp_next_throw_hook != NULL) {
+        oxphp_next_throw_hook(exception);
+    }
+}
+
+/* To link a class that OPcache holds, the engine puts a copy of it in the class table and
+ * builds that up. These are the latest the thread began on, for one a fatal leaves half
+ * built to be put back.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_inheritance.c zend_do_link_class(),
+ *       zend_lazy_class_load() */
+#define OXPHP_LINKED_FROM 64
+
+static __thread zend_class_entry *oxphp_linked_from[OXPHP_LINKED_FROM];
+static __thread uint32_t oxphp_linked_from_next = 0;
+
+static zend_class_entry *(*oxphp_next_inheritance_cache_get)(zend_class_entry *, zend_class_entry *,
+                                                             zend_class_entry **) = NULL;
+
+static zend_class_entry *oxphp_inheritance_cache_get(zend_class_entry *ce, zend_class_entry *parent,
+                                                     zend_class_entry **traits_and_interfaces) {
+    zend_class_entry *linked = oxphp_next_inheritance_cache_get(ce, parent, traits_and_interfaces);
+    if (linked == NULL) {
+        oxphp_linked_from[oxphp_linked_from_next++ % OXPHP_LINKED_FROM] = ce;
+    }
+    return linked;
+}
+
+static zend_class_entry *oxphp_class_linked_from(const zend_class_entry *half_built) {
+    for (uint32_t i = 0; i < OXPHP_LINKED_FROM; i++) {
+        zend_class_entry *ce = oxphp_linked_from[i];
+        if (ce != NULL && ce->name == half_built->name && ce->info.user.filename == half_built->info.user.filename &&
+            ce->info.user.line_start == half_built->info.user.line_start) {
+            return ce;
+        }
+    }
+    return NULL;
+}
+
+/* OPcache puts its hooks in as the last thing a module startup does. */
+static void oxphp_fiber_after_startup(void) {
+    if (oxphp_code_slot >= 0) {
+        oxphp_next_load_file = zend_compile_file;
+        zend_compile_file = oxphp_load_file;
+        oxphp_next_throw_hook = zend_throw_exception_hook;
+        zend_throw_exception_hook = oxphp_throw_hook;
+    }
+    if (zend_inheritance_cache_get != NULL) {
+        oxphp_next_inheritance_cache_get = zend_inheritance_cache_get;
+        zend_inheritance_cache_get = oxphp_inheritance_cache_get;
+    }
+}
+
 static zend_op_array *oxphp_compile_string(zend_string *source, const char *filename,
                                            zend_compile_position position) {
     oxphp_compile_mark mark;
     zend_op_array *op_array = NULL;
+    const uintptr_t load_mark =
+        oxphp_load_mark(TSRMG_FAST_BULK(compiler_globals_offset, zend_compiler_globals *),
+                        TSRMG_FAST_BULK(executor_globals_offset, zend_executor_globals *), false);
     oxphp_compile_begin(&mark, source, NULL);
     zend_try {
         op_array = oxphp_next_compile_string(source, filename, position);
@@ -1370,6 +1605,9 @@ static zend_op_array *oxphp_compile_string(zend_string *source, const char *file
         zend_bailout();
     } zend_end_try();
     oxphp_compile_end(&mark);
+    if (op_array != NULL && oxphp_code_slot >= 0) {
+        op_array->reserved[oxphp_code_slot] = (void *) load_mark;
+    }
     return op_array;
 }
 
@@ -1528,6 +1766,7 @@ void oxphp_fiber_minit(void) {
         zend_compile_string = oxphp_compile_string;
     }
 
+    oxphp_bridge_set_after_startup_fn(oxphp_fiber_after_startup);
     oxphp_exec_timer_minit();
     oxphp_object_handlers_minit();
 
@@ -2183,6 +2422,15 @@ static bool oxphp_frame_is_script(const zend_execute_data *ex) {
            !oxphp_frame_run_by(ex, oxphp_frame_code(ex->prev_execute_data), ZEND_INCLUDE_OR_EVAL);
 }
 
+/* The frame the engine makes up for an attribute, to have its constructor called as if from
+ * the place it is written at: of a function with no code and no name that passes for a
+ * trampoline, with nothing of its own.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_attributes.c zend_get_attribute_object() */
+static bool oxphp_frame_is_attribute(const zend_execute_data *ex) {
+    return ex != NULL && ex->func != NULL && ZEND_USER_CODE(ex->func->type) &&
+           (ex->func->common.fn_flags & ZEND_ACC_CALL_VIA_TRAMPOLINE) && ex->func->common.function_name == NULL;
+}
+
 /* The PHP code a frame runs, or NULL for one that has none or whose code may be gone. */
 static const zend_op_array *oxphp_frame_code(const zend_execute_data *ex) {
     return ex != NULL && ex->func != NULL && !oxphp_frame_is_script(ex) && ZEND_USER_CODE(ex->func->type)
@@ -2352,6 +2600,9 @@ typedef struct {
     const zend_execute_data *above;
     bool warned;
     bool destroyed;
+    bool unloaded;       /* the frame is of a file that did not load */
+    bool above_unloaded; /* and so was that one */
+    bool heaps_emptied; /* oxphp_empty_locked_heaps() has run for this walk */
     /* The object that frame was called for, where that was an operand here. */
     const zend_object *served;
     zend_vm_stack stack; /* the one the frames are on */
@@ -3062,8 +3313,9 @@ static bool oxphp_frame_evaluating_defaults(zend_execute_data *ex, zend_execute_
 }
 
 /* Whether `ex` is the constructor of an object a constant expression makes: the
- * default of a parameter, `$d = new Dep()`, or a `const`. The engine holds the object
- * in a C local until the constructor returns, and no frame has that reference.
+ * default of a parameter, `$d = new Dep()`, or a `const`. Or of an attribute, or of an
+ * object among its arguments. The engine holds the object in a C local until the
+ * constructor returns, and no frame has that reference.
  * Asked by the class, since the evaluation can call other code from the same opcode:
  * an autoloader, for that class.
  * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_ast.c ZEND_AST_NEW;
@@ -3076,6 +3328,9 @@ static bool oxphp_frame_constructs_constant(const zend_execute_data *ex) {
     if ((ZEND_CALL_INFO(ex) & flags) != (ZEND_CALL_TOP | ZEND_CALL_HAS_THIS) ||
         !(ex->func->common.fn_flags & ZEND_ACC_CTOR) || op_array == NULL) {
         return false;
+    }
+    if (oxphp_frame_is_attribute(prev)) {
+        return true;
     }
     const zend_op *opline = prev->opline;
     if (opline < op_array->opcodes || opline >= op_array->opcodes + op_array->last ||
@@ -3275,48 +3530,174 @@ static void oxphp_lower_property_guard(const zend_execute_data *ex) {
 /* json_encode(), var_dump(), a comparison and others mark each array and object before
  * they go into it, to tell one that holds itself. Left standing by a fatal in the code
  * they call from there, the marks have a value the worker keeps pass for recursive from
- * then on. All on the way down to that code is marked, so nothing else is gone into, but
- * for the array `through` is given for: one whose elements are compared, or that is gone
- * over by a callback, has no mark itself. A walk of another request over the same value
- * puts its marks back as it comes by again.
+ * then on. A walk of another request over the same value puts its marks back as it comes
+ * by again.
  * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_types.h GC_PROTECT_RECURSION(),
  *       ZEND_GUARD_OR_GC_PROTECT_RECURSION(); Zend/zend_object_handlers.c
  *       zend_get_recursion_guard() */
+#define OXPHP_RECURSION_MARKS (ZEND_GUARD_RECURSION_DEBUG | ZEND_GUARD_RECURSION_EXPORT | ZEND_GUARD_RECURSION_JSON)
+
+static HashTable *oxphp_array_of(zval *value) {
+    if (Z_TYPE_P(value) == IS_INDIRECT) {
+        value = Z_INDIRECT_P(value);
+    }
+    ZVAL_DEREF(value);
+    return Z_TYPE_P(value) == IS_ARRAY ? Z_ARRVAL_P(value) : NULL;
+}
+
+/* ArrayObject is gone into by its array, of which and the object only one is marked, and
+ * two SplObjectStorage are compared by the tables inside them; both stand at the start of
+ * what the object is part of. What else of PHP's own holds values is marked itself.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 ext/spl/spl_array.c spl_array_object,
+ *       spl_array_get_properties_for(), spl_array_compare_objects(); ext/spl/spl_observer.c
+ *       spl_SplObjectStorage, spl_object_storage_compare_objects() */
+static HashTable *oxphp_object_table(zend_object *object) {
+    void *whole = (char *) object - object->handlers->offset;
+    if (instanceof_function(object->ce, spl_ce_SplObjectStorage)) {
+        return whole;
+    }
+    return instanceof_function(object->ce, spl_ce_ArrayObject) || instanceof_function(object->ce, spl_ce_ArrayIterator)
+        ? oxphp_array_of(whole) : NULL;
+}
+
+/* The table or an array in it. */
+static bool oxphp_table_is_marked(HashTable *table) {
+    if (table == NULL || GC_IS_RECURSIVE(table)) {
+        return table != NULL;
+    }
+    zval *element;
+    ZEND_HASH_FOREACH_VAL(table, element) {
+        const HashTable *array = oxphp_array_of(element);
+        if (array != NULL && GC_IS_RECURSIVE(array)) {
+            return true;
+        }
+    } ZEND_HASH_FOREACH_END();
+    return false;
+}
+
+/* The object or an array it holds. array_walk() marks those alone, and has the table of
+ * properties built for it. */
+static bool oxphp_object_is_marked(zend_object *object) {
+    const uint32_t *guard = zend_get_recursion_guard(object);
+    return GC_IS_RECURSIVE(object) || (guard != NULL && (*guard & OXPHP_RECURSION_MARKS)) ||
+        oxphp_table_is_marked(oxphp_object_table(object)) || oxphp_table_is_marked(object->properties);
+}
+
+/* One that threads can share is never marked, holds none that is, and is not written to. */
+static void oxphp_note_table(HashTable *tables, HashTable *table) {
+    if (table != NULL && !(GC_FLAGS(table) & GC_IMMUTABLE)) {
+        zend_hash_index_add_ptr(tables, (zend_ulong) (uintptr_t) table >> 3, table);
+    }
+}
+
+static void oxphp_note_statics(HashTable *tables, HashTable *functions) {
+    zend_function *function;
+    ZEND_HASH_MAP_FOREACH_PTR(functions, function) {
+        if (function->type == ZEND_USER_FUNCTION && ZEND_MAP_PTR(function->op_array.static_variables_ptr)) {
+            oxphp_note_table(tables, ZEND_MAP_PTR_GET(function->op_array.static_variables_ptr));
+        }
+    } ZEND_HASH_FOREACH_END();
+}
+
+/* What an object holds past its properties is told by the collector's handler. Not asked
+ * of a generator or a Fiber, which can be one the fatal has left half released, nor of
+ * ArrayObject, which would make itself a table of properties for it. */
+static void oxphp_lower_object_marks(zend_object *object, HashTable *tables) {
+    uint32_t *guard = zend_get_recursion_guard(object);
+    GC_UNPROTECT_RECURSION(object);
+    if (guard != NULL) {
+        *guard &= ~OXPHP_RECURSION_MARKS;
+    }
+    HashTable *table = oxphp_object_table(object);
+    oxphp_note_table(tables, table);
+    oxphp_note_table(tables, object->properties);
+    for (int i = 0; i < object->ce->default_properties_count; i++) {
+        oxphp_note_table(tables, oxphp_array_of(&object->properties_table[i]));
+    }
+    const bool is_array = table != NULL && table != (void *) ((char *) object - object->handlers->offset);
+    if (!is_array && object->handlers->get_gc != zend_std_get_gc && object->ce != zend_ce_generator &&
+        object->ce != zend_ce_fiber) {
+        zval *held;
+        int count;
+        table = object->handlers->get_gc(object, &held, &count);
+        for (int i = 0; i < count; i++) {
+            oxphp_note_table(tables, oxphp_array_of(&held[i]));
+        }
+        oxphp_note_table(tables, table);
+    }
+}
+
+/* Every mark there is. Where one stands, others can be on what nothing leads to from it:
+ * the array jsonSerialize() returned is gone with the call, and can be part of one kept in
+ * a static variable. */
+static void oxphp_lower_every_mark(zval *value) {
+    /* Grows as it is gone through. Not from the request's memory, which can be used up. */
+    HashTable *const tables = pemalloc(sizeof(HashTable), true);
+    zend_hash_init(tables, 64, NULL, NULL, true);
+    volatile bool bailed_out = false;
+    zend_try {
+        oxphp_note_table(tables, oxphp_array_of(value));
+        for (uint32_t i = 1; i < EG(objects_store).top; i++) {
+            zend_object *object = EG(objects_store).object_buckets[i];
+            if (IS_OBJ_VALID(object) && !(OBJ_FLAGS(object) & IS_OBJ_FREE_CALLED)) {
+                oxphp_lower_object_marks(object, tables);
+            }
+        }
+        oxphp_note_table(tables, &EG(symbol_table));
+        oxphp_note_statics(tables, CG(function_table));
+        zend_class_entry *ce;
+        ZEND_HASH_MAP_FOREACH_PTR(CG(class_table), ce) {
+            zval *statics = ce->default_static_members_count > 0 ? CE_STATIC_MEMBERS(ce) : NULL;
+            for (int i = 0; statics != NULL && i < ce->default_static_members_count; i++) {
+                oxphp_note_table(tables, oxphp_array_of(&statics[i]));
+            }
+            if (ce->type == ZEND_USER_CLASS) {
+                oxphp_note_statics(tables, &ce->function_table);
+            }
+        } ZEND_HASH_FOREACH_END();
+        for (uint32_t i = 0; i < tables->nNumUsed; i++) {
+            HashTable *table = Z_PTR(tables->arData[i].val);
+            GC_UNPROTECT_RECURSION(table);
+            zval *element;
+            ZEND_HASH_FOREACH_VAL(table, element) {
+                oxphp_note_table(tables, oxphp_array_of(element));
+            } ZEND_HASH_FOREACH_END();
+        }
+    } zend_catch {
+        bailed_out = true;
+    } zend_end_try();
+    zend_hash_destroy(tables);
+    pefree(tables, true);
+    if (bailed_out) {
+        zend_bailout();
+    }
+}
+
+/* From what a walk started with or had come to.
+ * `through`: an array whose elements are compared, or that is gone over by a callback, has
+ * no mark itself. */
 static void oxphp_lower_recursion_marks(zval *value, bool through) {
     if (Z_TYPE_P(value) == IS_INDIRECT) {
         value = Z_INDIRECT_P(value);
     }
     ZVAL_DEREF(value);
-    HashTable *table = NULL;
-    if (Z_TYPE_P(value) == IS_ARRAY) {
-        table = Z_ARRVAL_P(value);
-    } else if (Z_TYPE_P(value) == IS_OBJECT && !(OBJ_FLAGS(Z_OBJ_P(value)) & IS_OBJ_FREE_CALLED)) {
-        zend_object *object = Z_OBJ_P(value);
-        uint32_t *guard = zend_get_recursion_guard(object);
-        const uint32_t marks =
-            ZEND_GUARD_RECURSION_DEBUG | ZEND_GUARD_RECURSION_EXPORT | ZEND_GUARD_RECURSION_JSON;
-        through = GC_IS_RECURSIVE(object) || (guard != NULL && (*guard & marks));
-        table = object->properties;
-        if (through) {
-            GC_UNPROTECT_RECURSION(object);
-            if (guard != NULL) {
-                *guard &= ~marks;
+    bool marked = false;
+    if (Z_TYPE_P(value) == IS_OBJECT) {
+        marked = !(OBJ_FLAGS(Z_OBJ_P(value)) & IS_OBJ_FREE_CALLED) && oxphp_object_is_marked(Z_OBJ_P(value));
+    } else if (Z_TYPE_P(value) == IS_ARRAY) {
+        marked = GC_IS_RECURSIVE(Z_ARRVAL_P(value)) || (through && oxphp_table_is_marked(Z_ARRVAL_P(value)));
+        zval *element;
+        ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(value), element) {
+            if (marked || !through) {
+                break;
             }
-            for (int i = 0; table == NULL && i < object->ce->default_properties_count; i++) {
-                oxphp_lower_recursion_marks(&object->properties_table[i], false);
-            }
-        }
+            ZVAL_DEREF(element);
+            marked = Z_TYPE_P(element) == IS_OBJECT && oxphp_object_is_marked(Z_OBJ_P(element));
+        } ZEND_HASH_FOREACH_END();
     }
-    if (table == NULL || !(through || GC_IS_RECURSIVE(table))) {
-        return;
+    if (marked) {
+        oxphp_lower_every_mark(value);
     }
-    if (GC_IS_RECURSIVE(table)) { /* one that is shared between threads never is, and is not written to */
-        GC_UNPROTECT_RECURSION(table);
-    }
-    zval *element;
-    ZEND_HASH_FOREACH_VAL(table, element) {
-        oxphp_lower_recursion_marks(element, false);
-    } ZEND_HASH_FOREACH_END();
 }
 
 /* False once the opcode has given the operand up, and with it those before it. */
@@ -3403,6 +3784,131 @@ static void oxphp_lower_walk_marks(const zend_execute_data *ex, oxphp_frame_kind
     }
 }
 
+/* SplHeap and SplPriorityQueue put an element in its place by moving others one by one,
+ * and call compare() with one of them in two places and one in none. A heap released then,
+ * as the one of a request that ends on a fatal in there is, frees the first twice. So
+ * where the class has a compare() of its own, the heap gets the function below for the
+ * engine's, which ahead of each call puts the element on the move where it would stay: the
+ * heap then has each once, the collector included in those it tells so. The engine goes on
+ * to write over that place.
+ * Nothing of the kind is done for a heap PHP compares by itself, where it would cost more
+ * than the comparison: see oxphp_empty_locked_heaps().
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 ext/spl/spl_heap.c spl_ptr_heap, spl_heap_object,
+ *       spl_ptr_heap_insert(), spl_ptr_heap_delete_top(), spl_ptr_heap_cmp_cb_helper() and
+ *       its callers, spl_heap_object_new_ex() */
+typedef struct {
+    zval *elements;
+    void (*ctor)(void *);
+    void (*dtor)(void *);
+    int (*cmp)(void *, void *, zval *);
+#if PHP_VERSION_ID >= 80500
+    size_t count;
+#else
+    int count;
+#endif
+    int flags;
+    size_t max_size;
+    size_t elem_size;
+} oxphp_heap;
+
+typedef struct { /* up to what is of use here */
+    oxphp_heap *heap;
+    int flags;
+    zend_function *compare; /* NULL where the class has none of its own */
+} oxphp_heap_object;
+
+#define OXPHP_HEAP_CORRUPTED 0x1
+#define OXPHP_HEAP_LOCKED 0x2
+#define OXPHP_HEAP_HAS_ONE_MORE 0x40000000 /* ours: than its count says */
+
+static zend_object *(*oxphp_next_heap_create)(zend_class_entry *) = NULL;
+
+static oxphp_heap_object *oxphp_heap_object_of(const zend_object *object) {
+    return (oxphp_heap_object *) ((char *) object - object->handlers->offset);
+}
+
+static int oxphp_heap_compare(void *x, void *y, zval *object) {
+    if (EG(exception)) {
+        return 0;
+    }
+    const oxphp_heap_object *of = oxphp_heap_object_of(Z_OBJ_P(object));
+    oxphp_heap *heap = of->heap;
+    const size_t size = heap->elem_size;
+    const uint32_t wide = size / sizeof(zval) - 1; /* a queue's element is a value and its priority */
+    const size_t offset_y = (uintptr_t) y - (uintptr_t) heap->elements;
+    const bool inserted = offset_y >= heap->max_size * size;
+    if (inserted) { /* x is the parent of the free place, which is on the way up from the end */
+        const size_t parent = ((zval *) x - heap->elements) >> wide;
+        size_t place = heap->count;
+        while ((place - 1) / 2 != parent) {
+            place = (place - 1) / 2;
+        }
+        memcpy(heap->elements + (place << wide), y, size);
+        heap->flags |= OXPHP_HEAP_HAS_ONE_MORE;
+    } else { /* y is a child of the free place, and the last element, past the end by now, is to go there */
+        const size_t place = ((offset_y / sizeof(zval) >> wide) - 1) / 2;
+        memcpy(heap->elements + (place << wide), heap->elements + ((size_t) heap->count << wide), size);
+    }
+    zval result;
+    zend_long order = 0;
+    zend_call_known_instance_method_with_2_params(of->compare, Z_OBJ_P(object), &result, (zval *) x + wide,
+                                                  (zval *) y + wide);
+    if (EXPECTED(!EG(exception))) {
+        order = zval_get_long(&result);
+        zval_ptr_dtor(&result);
+    }
+    heap->flags &= ~OXPHP_HEAP_HAS_ONE_MORE;
+    return ZEND_NORMALIZE_BOOL(order);
+}
+
+static zend_object *oxphp_heap_create(zend_class_entry *ce) {
+    zend_object *object = oxphp_next_heap_create(ce);
+    const oxphp_heap_object *of = oxphp_heap_object_of(object);
+    if (of->compare != NULL && oxphp_schedulers_on_thread != 0) {
+        of->heap->cmp = oxphp_heap_compare;
+    }
+    return object;
+}
+
+/* Unlocked, and marked as the engine marks one whose compare() threw. */
+static void oxphp_settle_heap(const oxphp_heap_object *of) {
+    if (of->heap->flags & OXPHP_HEAP_LOCKED) {
+        of->heap->count += (of->heap->flags & OXPHP_HEAP_HAS_ONE_MORE) != 0;
+        of->heap->flags = OXPHP_HEAP_CORRUPTED;
+    }
+}
+
+/* The heaps that PHP was comparing in by itself, which calls code of an element or an
+ * error handler. Which element is there twice is not known, so they are emptied, and what
+ * they held stays allocated. No frame tells them: a heap is gone over by more than its own
+ * methods. One that another request waits in is emptied too. */
+static void oxphp_empty_locked_heaps(void) {
+    for (uint32_t i = 1; i < EG(objects_store).top; i++) {
+        const zend_object *object = EG(objects_store).object_buckets[i];
+        if (IS_OBJ_VALID(object) && object->ce->create_object == oxphp_heap_create &&
+            !(OBJ_FLAGS(object) & IS_OBJ_FREE_CALLED)) {
+            const oxphp_heap_object *of = oxphp_heap_object_of(object);
+            if (of->compare == NULL && (of->heap->flags & OXPHP_HEAP_LOCKED)) {
+                of->heap->count = 0;
+                of->heap->flags = OXPHP_HEAP_CORRUPTED;
+            }
+        }
+    }
+}
+
+/* ArrayObject and ArrayIterator are sorted by the function of the method's name. They
+ * refuse to be written to for as long, and a C local has a reference to their array, through
+ * the one the function gets as its argument.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 ext/spl/spl_array.c spl_array_object,
+ *       spl_array_method() */
+typedef struct { /* up to what is of use here */
+    zval array;
+    HashTable *sentinel_array;
+    uint32_t ht_iter;
+    int ar_flags;
+    unsigned char sorts;
+} oxphp_array_object;
+
 #if PHP_VERSION_ID >= 80600
 /* The object zend_call_function() holds a reference to for the length of the call it
  * made: the call's This, which the frame itself has no reference to. Every call made
@@ -3415,7 +3921,7 @@ static zend_object *oxphp_frame_pinned_object(const zend_execute_data *ex) {
 #endif
 
 static oxphp_frame_kind oxphp_frame_kind_of(zend_execute_data *ex) {
-    if (ex->func == NULL) {
+    if (ex->func == NULL || oxphp_frame_is_attribute(ex)) {
         return OXPHP_FRAME_NOTHING;
     }
     const uint32_t info = ZEND_CALL_INFO(ex);
@@ -3437,6 +3943,28 @@ static oxphp_frame_kind oxphp_frame_kind_of(zend_execute_data *ex) {
         return OXPHP_FRAME_INTERNAL;
     }
     return OXPHP_FRAME_FUNCTION;
+}
+
+/* What one of PHP's collections was in the middle of as the frame was abandoned. */
+static void oxphp_settle_collections(volatile oxphp_frame_walk *walk) {
+    const zend_execute_data *ex = walk->ex;
+    if (walk->kind == OXPHP_FRAME_FUNCTION && oxphp_frame_called_from_c(ex)) {
+        if (oxphp_frame_is_method_called_from_c(ex) && Z_OBJCE(ex->This)->create_object == oxphp_heap_create &&
+            ex->func == oxphp_heap_object_of(Z_OBJ(ex->This))->compare) {
+            oxphp_settle_heap(oxphp_heap_object_of(Z_OBJ(ex->This)));
+        } else if (!walk->heaps_emptied) {
+            walk->heaps_emptied = true;
+            oxphp_empty_locked_heaps();
+        }
+    }
+    zend_execute_data *by = ex->prev_execute_data;
+    if (walk->kind == OXPHP_FRAME_INTERNAL && by != NULL && oxphp_frame_kind_of(by) == OXPHP_FRAME_INTERNAL &&
+        (by->func->common.scope == spl_ce_ArrayObject || by->func->common.scope == spl_ce_ArrayIterator) &&
+        zend_string_equals(ex->func->common.function_name, by->func->common.function_name)) {
+        oxphp_array_object *sorted = (oxphp_array_object *) ((char *) Z_OBJ(by->This) - Z_OBJ_HT(by->This)->offset);
+        sorted->sorts--;
+        Z_DELREF_P(ZEND_CALL_ARG(ex, 1)); /* the frame's own goes with its arguments */
+    }
 }
 
 /* A running generator is in the chain, linked to the frame that resumed it, but its
@@ -3471,6 +3999,72 @@ static void oxphp_detach_generator(volatile oxphp_frame_walk *walk) {
     generator->flags &= ~(ZEND_GENERATOR_CURRENTLY_RUNNING | ZEND_GENERATOR_IN_FIBER);
 }
 
+/* Whether the frame, of an include, is of a file that did not get to its end for one that
+ * did not load: the one it was loading itself, or one that a class of its own needs.
+ * With no frame above it, or that of the error handler, the include failed itself. */
+static bool oxphp_frame_did_not_load(const volatile oxphp_frame_walk *walk) {
+    const zend_execute_data *ex = walk->ex;
+    const zend_op_array *op_array = &ex->func->op_array;
+    return oxphp_declared_class(ex) != NULL ||
+           (ex->opline >= op_array->opcodes && ex->opline < op_array->opcodes + op_array->last &&
+            ex->opline->opcode == ZEND_INCLUDE_OR_EVAL &&
+            (walk->above == NULL || walk->warned || walk->above_unloaded));
+}
+
+/* A class declared in a function, whose file has loaded: put back as it was, for the
+ * function to declare it again. The engine would go on with the half it finds, taking the
+ * parent it has for the name of one, and read and write where it must not.
+ *
+ * A name it has already taken is given back only where user code was running, an
+ * autoloader: the opcode fails by itself on a name that is in use too, which can be that of
+ * the same class in a request that waits in one.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_compile.c zend_bind_class_in_slot();
+ *       Zend/zend_inheritance.c zend_do_link_class() */
+static void oxphp_put_class_back(const volatile oxphp_frame_walk *walk) {
+    const zend_execute_data *ex = walk->ex;
+    const zval *declared = oxphp_declared_class(ex);
+    const bool called = walk->above != NULL;
+    const bool named = declared != NULL && ex->opline->opcode != ZEND_DECLARE_ANON_CLASS;
+    if (declared == NULL || (named && !called)) {
+        return;
+    }
+    zval *entry = zend_hash_find(CG(class_table), Z_STR_P(declared));
+    if (entry == NULL) {
+        return;
+    }
+    zend_class_entry *ce = Z_CE_P(entry);
+    if (ce->ce_flags & ZEND_ACC_LINKED) { /* by another request, while this one was in its autoloader */
+        return;
+    }
+    const uint32_t begun = ZEND_ACC_RESOLVED_PARENT | ZEND_ACC_RESOLVED_INTERFACES | ZEND_ACC_NEARLY_LINKED;
+    if (!(ce->ce_flags & ZEND_ACC_IMMUTABLE) && !(called && !(ce->ce_flags & begun))) {
+        zend_class_entry *whole = oxphp_class_linked_from(ce);
+        if (whole == NULL) {
+            /* Compiled for this worker alone, and nobody has it as it was. Until the worker
+             * is replaced, declaring it is an error: its name is taken, and one without a
+             * name asks for a trait that is not there. */
+            if (!named) {
+                zend_class_name *trait = emalloc(sizeof(zend_class_name));
+                trait->name = ZSTR_INIT_LITERAL("OxPHP\\ClassLeftHalfBuiltByAFatal", 0);
+                trait->lc_name = ZSTR_INIT_LITERAL("oxphp\\classlefthalfbuiltbyafatal", 0);
+                ce->trait_names = trait;
+                ce->num_traits = 1;
+                if (ce->ce_flags & ZEND_ACC_RESOLVED_PARENT) {
+                    ce->parent = NULL;
+                }
+            }
+            oxphp_log_server("oxphp: a fatal left a class half built that OPcache has no copy of — this "
+                             "worker is retiring and the pool will replace it");
+            oxphp_bridge_schedule_exit();
+            return;
+        }
+        Z_CE_P(entry) = whole;
+    }
+    if (named) {
+        zend_hash_set_bucket_key(CG(class_table), (Bucket *) entry, Z_STR_P(declared + 1));
+    }
+}
+
 /* Give back what one frame held, and move the walk below it. The move comes before
  * the last release: a closure can free the function the rest is read through. */
 static void oxphp_release_frame(volatile oxphp_frame_walk *walk) {
@@ -3481,6 +4075,16 @@ static void oxphp_release_frame(volatile oxphp_frame_walk *walk) {
             oxphp_lower_property_guard(ex); /* while the frame has its arguments */
         }
         oxphp_lower_walk_marks(ex, walk->kind);
+        oxphp_settle_collections(walk);
+        if (walk->kind == OXPHP_FRAME_INCLUDE && oxphp_frame_did_not_load(walk)) {
+            walk->unloaded = true;
+            const zend_op_array *file = &ex->func->op_array;
+            if (oxphp_code_slot >= 0) {
+                oxphp_unload(file->filename, (uintptr_t) file->reserved[oxphp_code_slot]);
+            }
+        } else if (walk->kind == OXPHP_FRAME_FUNCTION) {
+            oxphp_put_class_back(walk);
+        }
     }
     const oxphp_frame_kind kind = walk->kind;
     const uint32_t info = ZEND_CALL_INFO(ex);
@@ -3604,6 +4208,8 @@ static void oxphp_release_frame(volatile oxphp_frame_walk *walk) {
     walk->destroyed = generator || (from_c && ex->func->common.scope != NULL &&
                                     ex->func == ex->func->common.scope->destructor);
     walk->served = served;
+    walk->above_unloaded = walk->unloaded;
+    walk->unloaded = false;
     walk->above = ex;
     walk->ex = ex->prev_execute_data;
     walk->kind = OXPHP_FRAME_UNREAD;
@@ -3756,6 +4362,12 @@ static void oxphp_object_handlers_minit(void) {
     oxphp_generator_handlers.dtor_obj = oxphp_generator_dtor_obj;
     oxphp_generator_handlers.free_obj = oxphp_generator_free_obj;
     zend_ce_generator->default_object_handlers = &oxphp_generator_handlers;
+
+    oxphp_next_heap_create = spl_ce_SplHeap->create_object;
+    spl_ce_SplHeap->create_object = oxphp_heap_create;
+    spl_ce_SplMinHeap->create_object = oxphp_heap_create;
+    spl_ce_SplMaxHeap->create_object = oxphp_heap_create;
+    spl_ce_SplPriorityQueue->create_object = oxphp_heap_create;
 }
 
 /* The frame the bailout left this mark's context from: the one the fatal was raised in
@@ -5277,9 +5889,10 @@ void oxphp_scheduler_init(oxphp_fiber_scheduler *sched) {
     sched->fiber_stack_size = EG(fiber_stack_size);
     sched->on_thread = true;
     if (oxphp_schedulers_on_thread++ == 0) {
-        /* A script a fatal ended leaves its calls here, and their handlers went
-         * with its heap. */
+        /* What a script a fatal ended leaves here went with its heap. */
         memset(&oxphp_error_handler_calls_of_nobody, 0, sizeof(oxphp_error_handler_calls_of_nobody));
+        oxphp_failed_load_count = 0;
+        memset(oxphp_linked_from, 0, sizeof(oxphp_linked_from));
         oxphp_vm_stack_save(&oxphp_scheduler_mark);
         oxphp_tick_functions_outside_note();
     }
@@ -5603,6 +6216,7 @@ static void oxphp_call_cells_destroy(zend_fiber_context *context) {
  * PHP itself keeps them. */
 static void oxphp_call_cells_minit(void) {
     oxphp_call_cells_slot = zend_get_resource_handle("oxphp");
+    oxphp_code_slot = oxphp_call_cells_slot;
     if (oxphp_call_cells_slot >= 0) {
         zend_observer_fiber_init_register(oxphp_call_cells_init);
         zend_observer_fiber_switch_register(oxphp_call_cells_switch);
@@ -12234,6 +12848,7 @@ void oxphp_scheduler_finalize_fiber(oxphp_fiber_scheduler *sched, oxphp_request_
      * there as this one started or resumed. */
     oxphp_end_request_superglobals();
     oxphp_reset_filter_input_storage();
+    oxphp_unload_failed(fiber);
 
     /* Do NOT release the fiber — its loop is parked at the bottom, keeping the C
      * and VM stacks alive for the next request. oxphp_fiber_release runs only in
@@ -14203,6 +14818,7 @@ static void oxphp_task_recycle_fiber(oxphp_fiber_scheduler *sched,
     oxphp_fiber_free_task_payload(fiber);
     fiber->task_args = NULL;
     fiber->task_argc = 0;
+    oxphp_unload_failed(fiber);
 
     /* Unlink from the active list */
     if (fiber->prev) {

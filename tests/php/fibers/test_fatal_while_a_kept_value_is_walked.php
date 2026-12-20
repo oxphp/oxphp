@@ -41,6 +41,7 @@ $forms = [
     'export' => "'hook' => 5",
     'export_guarded' => "'hook' => 5",
     'walk' => '[1,[2,[3]]]',
+    'yielded' => '[[{"in":null,"hidden":[]}]]',
     'equal' => 'bool(true)',
     'less' => 'bool(false)',
     'order' => 'int(0)',
@@ -50,9 +51,25 @@ $forms = [
     'in_array_loose' => 'bool(true)',
     'sort' => 'bool(true)',
     'handler' => 'bool(true)',
+    'json_collection' => '[{"in":{"in":null,"hidden":[]},"hidden":[]}]',
+    'on_json_array' => '{"0":[{"in":{"in":null,"hidden":[]},"hidden":[]}]}',
+    'on_json_iterator' => '{"0":[{"in":{"in":null,"hidden":[]},"hidden":[]}]}',
+    'on_json_fixed' => '[[{"in":{"in":null,"hidden":[]},"hidden":[]}]]',
+    'on_export_array' => "'hook' => 5",
+    'on_equal_array' => 'bool(true)',
+    'on_equal_iterator' => 'bool(true)',
+    'on_equal_storage' => 'bool(true)',
 ];
+foreach (['static', 'property', 'global', 'function', 'method'] as $where) {
+    $forms["in_{$where}"] = '[[{"in":null,"hidden":[]}]]';
+}
+foreach (['array', 'iterator', 'fixed', 'list', 'heap', 'storage', 'key', 'map', 'map_key', 'closure'] as $held) {
+    $forms["on_dump_{$held}"] = '["in"]=> NULL';
+}
 if (PHP_VERSION_ID >= 80600) {
     $forms['clamp'] = 'bool(true)';
+} else { // which takes no object from there on
+    $forms['walk_object'] = '{"in":[1,[2,[3]]]}';
 }
 foreach ($forms as $form => $expected) {
     $before = $walked($get("fixture_fatal_while_walked.php?form={$form}"));

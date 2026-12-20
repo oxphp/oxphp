@@ -303,6 +303,11 @@ extern "C" {
     /// `php_module_startup`, before any other thread runs PHP.
     pub fn oxphp_opcode_handlers_table_build();
 
+    /// Let the extension put its hooks over those that are installed as late as
+    /// `php_module_startup` ends, as OPcache's are. Once, after it, before any
+    /// other thread runs PHP.
+    pub fn oxphp_bridge_after_startup();
+
     /// Close the calling thread's persistent resources (pooled DB connections,
     /// persistent streams). Must be the last PHP call before `ts_free_thread()`.
     pub fn oxphp_bridge_destroy_persistent_list();
@@ -325,6 +330,7 @@ extern "C" {
     pub fn oxphp_bridge_set_sapi_callbacks(
         ub_write: Option<unsafe extern "C" fn(*const c_char, usize) -> usize>,
         flush: Option<unsafe extern "C" fn(*mut c_void, c_int, *mut c_int) -> c_int>,
+        client_gone: Option<unsafe extern "C" fn() -> c_int>,
     );
 
     // ─── Superglobals configuration ─────────────────────

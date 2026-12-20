@@ -145,9 +145,13 @@ scenario() {
 		|| bad "$kind: the container is gone (exit $(docker inspect -f '{{.State.ExitCode}}' "$name" 2>/dev/null))"
 
 	if [ "$watched" = "watched" ]; then
+		# A decorated call that a fatal ends gets no after().
+		printf '%s' "$logs" | grep -qF "watched-entered" \
+			&& ok "$kind: the fatal came inside the observed function" \
+			|| bad "$kind: the observed function was never entered"
 		printf '%s' "$logs" | grep -qF "watched-after-ran" \
-			&& ok "$kind: the pending end handler was closed" \
-			|| bad "$kind: the end handler was never closed"
+			&& bad "$kind: the call the fatal ended got its after()" \
+			|| ok "$kind: the call the fatal ended got no after()"
 	fi
 
 	# The replacement worker serves. The pool boots it a moment after the

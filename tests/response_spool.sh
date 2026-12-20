@@ -39,6 +39,7 @@
 # thread is not refused with it. A stream whose output before its first flush
 # cannot be spooled gets that 503 as a whole response, and its script, left
 # with nowhere to write, is stopped at that flush, as when its client leaves.
+# So is a shutdown function that streams once the time limit has ended the script.
 #
 # Scenario F (async tasks): output an oxphp_async() task writes has no client
 # and never reaches a spool file.
@@ -288,6 +289,12 @@ if start_container "$SPOOL_E" -e TMPDIR=/nonexistent -e PHP_WORKERS=1; then
 	S=$(in_c "$SPOOL_E" 'cat /tmp/refused-stream 2>/dev/null')
 	[ "$S" = "1 1" ] && ok "E: its script stops at that flush, its connection aborted" \
 		|| bad "E: refused stream's script went on: pass and connection_status ${S}"
+	S=$(in_c "$SPOOL_E" 'curl -s -o /dev/null --max-time 5 -w "%{http_code}" http://127.0.0.1/refused_stream_late.php')
+	[ "$S" = "503" ] && ok "E: so is one a shutdown function starts after the time limit" \
+		|| bad "E: stream refused after the time limit answered ${S}"
+	S=$(in_c "$SPOOL_E" 'for i in $(seq 1 40); do cat /tmp/refused-stream-late 2>/dev/null && break; sleep 0.1; done')
+	[ "$S" = "1 1" ] && ok "E: its shutdown function is told there is no client" \
+		|| bad "E: shutdown function after the time limit: passes and connection_aborted ${S}"
 else
 	bad "E: container failed to start"
 fi

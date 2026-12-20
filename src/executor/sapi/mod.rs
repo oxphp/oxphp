@@ -72,6 +72,7 @@ fn php_startup() {
     // SAFETY: after php_module_startup, and before any other thread runs PHP.
     unsafe {
         bindings::oxphp_opcode_handlers_table_build();
+        bindings::oxphp_bridge_after_startup();
     }
 
     // 6. The limit request parsing shares with PHP.
