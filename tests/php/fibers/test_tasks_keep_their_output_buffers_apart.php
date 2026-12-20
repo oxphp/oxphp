@@ -113,6 +113,25 @@ $t->assertSame(
     ['met', 'left open, this one too', 0]
 );
 
+// Nor does an exception keep that handler from running, thrown as what the task's shutdown
+// functions held goes ahead of the buffers.
+$throws = oxphp_async(static function () use ($load, $base): string {
+    require_once $load;
+    ob_start(static function (string $buffer) use ($base): string {
+        (new TaskTurns($base))->reach('after', $buffer);
+        return '';
+    });
+    echo 'left open as well';
+    $held = new TaskThrowsAsItGoes();
+    register_shutdown_function(static fn () => $held);
+    return 'done';
+});
+$t->assertSame('a task leaves one open, and what throws', oxphp_async_await($throws, 10.0), 'done');
+$next = oxphp_async(static fn (): int => ob_get_level());
+$t->assertSame('no buffer is left for the next task', oxphp_async_await($next, 10.0), 0);
+// The report of the exception can be in there too.
+$t->assertContains('its handler was called', (new TaskTurns($base))->said('after'), 'left open as well');
+
 (new TaskTurns($base))->forget();
 
 $t->done();
