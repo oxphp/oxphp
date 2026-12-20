@@ -7,8 +7,9 @@ name: Docker E2E
 # which checks the sampling decision against what a collector receives, and
 # tests/otel_resource.sh, which checks the resource and the root span's address
 # attributes the same way, tests/otel_route.sh, which checks the root span's
-# name and route, and tests/otel_metrics.sh, which checks the request duration
-# metric a collector receives. None of them runs in
+# name and route, tests/otel_metrics.sh, which checks the request duration
+# metric a collector receives, and tests/otel_logs.sh, which checks PHP's log
+# records a collector receives. None of them runs in
 # pr.yml, and weekly-rebuild.yml only runs a fixed list of suites against the
 # released tags.
 
@@ -56,7 +57,7 @@ jobs:
           fi
 
   otel-exception:
-    name: OTel exception capture, sampling, resource, route and metrics (PHP ${{ matrix.php }})
+    name: OTel exception capture, sampling, resource, route, metrics and logs (PHP ${{ matrix.php }})
     needs: changes
     if: needs.changes.outputs.run == 'true'
     strategy:
@@ -120,6 +121,10 @@ jobs:
       - name: Run tests/otel_metrics.sh
         if: ${{ !cancelled() }}
         run: ./tests/otel_metrics.sh oxphp-e2e:php${{ matrix.php }}
+
+      - name: Run tests/otel_logs.sh
+        if: ${{ !cancelled() }}
+        run: ./tests/otel_logs.sh oxphp-e2e:php${{ matrix.php }}
 
   sweep:
     name: Profile sweep (PHP ${{ matrix.php }})
