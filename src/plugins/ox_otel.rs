@@ -28,6 +28,7 @@ mod metrics;
 mod resource;
 mod settings;
 pub(crate) mod spans;
+mod split;
 
 use export::{ExportStats, RetryingExporter};
 use logs::{LogLimits, LogPipeline, LogSink, OtelLogHandler};

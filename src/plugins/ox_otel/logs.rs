@@ -24,6 +24,7 @@ use opentelemetry_semantic_conventions::attribute::{
 
 use super::export::{Dequeued, ExportQueue, ExportStats, Queued};
 use super::spans::{env_limit, shorten};
+use super::split::Split;
 use super::{strip_nul, truncate_attr};
 use crate::plugin::{
     php_error_type_name, PhpLogEntry, PhpLogSource, PhpLogTrace, PluginPhpThreadHandler,
@@ -84,7 +85,8 @@ pub(super) struct LogPipeline {
 impl LogPipeline {
     /// A pipeline over a batch processor exporting through `exporter`, whose
     /// queue holds `queue_size` records and whose exports carry up to
-    /// `batch_size`, cut to `queue_size`. The processor's other settings come
+    /// `batch_size`, cut to `queue_size`, and fewer where they would be too
+    /// large for a collector to take. The processor's other settings come
     /// from the `OTEL_BLRP_*` variables, as the SDK reads them. A record that
     /// finds the queue full is counted in `stats`.
     pub(super) fn new(
@@ -100,7 +102,8 @@ impl LogPipeline {
             .with_max_queue_size(queue_size)
             .with_max_export_batch_size(batch_size)
             .build();
-        let processor = BatchLogProcessor::builder(Dequeued::new(exporter, Arc::clone(&queue)))
+        let exporter = Dequeued::new(Split::new(exporter), Arc::clone(&queue));
+        let processor = BatchLogProcessor::builder(exporter)
             .with_batch_config(config)
             .build();
         let provider = SdkLoggerProvider::builder()
@@ -424,6 +427,69 @@ mod tests {
 
     fn string(value: &str) -> AnyValue {
         AnyValue::String(value.to_string().into())
+    }
+
+    /// The records of each export, and the bytes of text they carry.
+    #[derive(Debug, Clone, Default)]
+    struct Exports(Arc<Mutex<Vec<(usize, usize)>>>);
+
+    impl LogExporter for Exports {
+        async fn export(&self, batch: LogBatch<'_>) -> OTelSdkResult {
+            let text = |value: &AnyValue| match value {
+                AnyValue::String(text) => text.as_str().len(),
+                _ => 0,
+            };
+            let bytes = batch
+                .iter()
+                .map(|(record, _)| {
+                    record.body().map_or(0, text)
+                        + record
+                            .attributes_iter()
+                            .map(|(_, value)| text(value))
+                            .sum::<usize>()
+                })
+                .sum();
+            let records = batch.iter().count();
+            self.0.lock().unwrap().push((records, bytes));
+            Ok(())
+        }
+    }
+
+    /// Exceptions a worker's handler lets out, each with its stack trace both
+    /// in the body and in an attribute at the cap: a batch of them is over the
+    /// 10^6 bytes a request New Relic takes, and a gRPC collector's 4 MiB.
+    #[test]
+    fn a_burst_of_long_records_goes_out_in_exports_a_collector_takes() {
+        let exports = Exports::default();
+        let pipeline = LogPipeline::new(
+            exports.clone(),
+            2048,
+            512,
+            Resource::builder_empty().build(),
+            Arc::default(),
+            LogLimits::default(),
+        );
+        let long = "x".repeat(MAX_BYTES);
+        for _ in 0..600 {
+            pipeline.emit(&PhpLogEntry {
+                exception_type: Some("Boom"),
+                stacktrace: Some(&long),
+                ..entry(PhpLogSource::UncaughtException, &long)
+            });
+        }
+        pipeline.shutdown().expect("shutdown");
+
+        let exports = exports.0.lock().unwrap();
+        assert_eq!(
+            exports.iter().map(|&(records, _)| records).sum::<usize>(),
+            600
+        );
+        for &(records, bytes) in exports.iter() {
+            assert!(
+                bytes < 1_000_000,
+                "one export of {records} records carries {bytes} bytes of text"
+            );
+        }
     }
 
     #[test]

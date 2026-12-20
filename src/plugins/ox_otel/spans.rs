@@ -27,6 +27,7 @@ use opentelemetry_sdk::trace::{
 use opentelemetry_sdk::Resource;
 
 use super::export::{Dequeued, ExportQueue, ExportStats, Queued};
+use super::split::Split;
 
 /// A span that has ended, of a request the sampler kept.
 pub(crate) struct EndedSpan {
@@ -186,7 +187,8 @@ impl SpanPipeline {
 
     /// A pipeline over a batch processor exporting through `exporter`, whose
     /// queue holds `queue_size` spans and whose exports carry up to
-    /// `batch_size`, cut to `queue_size`. The processor's other settings come
+    /// `batch_size`, cut to `queue_size`, and fewer where they would be too
+    /// large for a collector to take. The processor's other settings come
     /// from the `OTEL_BSP_*` variables, as the SDK reads them. A span that
     /// finds the queue full is counted in `stats`.
     pub(super) fn batched(
@@ -198,7 +200,7 @@ impl SpanPipeline {
         limits: Limits,
     ) -> Self {
         let queue = Arc::new(ExportQueue::new(queue_size, stats, Queued::Spans));
-        let exporter = Dequeued::new(exporter, Arc::clone(&queue));
+        let exporter = Dequeued::new(Split::new(exporter), Arc::clone(&queue));
         let config = BatchConfigBuilder::default()
             .with_max_queue_size(queue_size)
             .with_max_export_batch_size(batch_size)

@@ -14,7 +14,9 @@
 #            A warning raised in an oxphp_async() task carries the trace of the
 #            request that dispatched it; one raised in a profiled request, the
 #            request's span. After a fatal PHP writes no line for, a shutdown
-#            function's error_log() line is exported.
+#            function's error_log() line is exported. 600 records of 8 KB from
+#            one request, more than the collector takes in one request, all
+#            arrive.
 #   WORKER   one worker thread, APM on. A record logged while the worker
 #            boots, before the server is ready, and one logged after its last
 #            request carry no trace. A warning, in the request's span or the
@@ -144,6 +146,7 @@ body "$C?case=uncaught" 13 >/dev/null
 body "$C?case=profiled" 14 "X-OxPHP-Profile: 1" >/dev/null
 body "$C?case=repeated" 15 >/dev/null
 body "$C?case=fatal_shutdown" 18 >/dev/null
+BURST="$(body "$C?case=burst" 19)"
 body "$W?case=warning" 8 >/dev/null
 body "$W?case=fatal" 9 >/dev/null
 AFTER="$(body "$W?case=after" 10)"
@@ -282,6 +285,10 @@ echo "CLASSIC: a fatal with log_errors off, then a shutdown function"
 is "the fatal is exported" "$(count 'fs-18[ )]')" 1
 is "and the shutdown function's error_log() line, which starts as PHP's lines do" \
 	"$(count '^Str\(PHP shutdown-18\)')" 1
+
+echo "CLASSIC: 600 records of 8 KB from one request"
+is "the request is answered" "$BURST" "ok"
+is "every one arrives" "$(count '^Str\(big-19-[0-9]+ ')" 600
 
 echo "CLASSIC: /config"
 case "$CONFIG" in

@@ -57,6 +57,14 @@ switch ($_GET['case'] ?? '') {
         });
         trigger_error("fs-$id", E_USER_ERROR);
         break;
+    case 'burst':
+        // More than a collector takes in one request: a gRPC one, 4 MiB.
+        ini_set('display_errors', '0');
+        $long = str_repeat('x', 8000);
+        for ($i = 0; $i < 600; $i++) {
+            trigger_error("big-$id-$i $long", E_USER_NOTICE);
+        }
+        break;
     case 'flood':
         ini_set('display_errors', '0');
         for ($i = 0; $i < 100000; $i++) {
