@@ -435,6 +435,12 @@ fibers/test_task_fatal_spares_the_output_handler_another_task_waits_in
 fibers/test_task_fatal_spares_the_output_handler_another_task_waits_in >> ?other=ob
 fibers/test_task_can_await_inside_an_output_handler
 
+# A cycle collection while a Fiber waits in an included file, whose variables are those
+# of the function around it, takes what is garbage and nothing else.
+fibers/test_collection_counts_a_fiber_waiting_in_an_include_once
+fibers/test_request_waiting_in_an_include_outlives_a_collection
+fibers/test_collection_spares_the_code_around_a_fiber_that_loads_a_file
+
 # A request ended inside a cURL transfer, by a fatal or its time limit raised in
 # one of the transfer's callbacks, retires the worker; one that fails after the
 # transfer returned does not. Each pair is a trigger and the probe after it.

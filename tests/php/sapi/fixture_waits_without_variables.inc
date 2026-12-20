@@ -1,0 +1,2 @@
+<?php
+Fiber::suspend();
