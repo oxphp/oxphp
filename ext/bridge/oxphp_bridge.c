@@ -8349,7 +8349,9 @@ int oxphp_shared_wrapper_new(zval *out, uint8_t type_tag, const void *entry_ptr)
 /* A bailout ended the helper, which is being held back — see
  * OXPHP_SHARED_RUN_GUARDED. Returned by every helper below that runs under
  * it, the Pool helpers included, so it sits outside the codes any of them
- * uses otherwise. */
+ * uses otherwise. The pool destroy helper also returns it, with nothing held
+ * back and the slot freed, when the thread ran out of memory there: the
+ * engine calls no further $destroy, so its caller stops all the same. */
 #define OXPHP_SHARED_INVOKE_BAILOUT     -4
 
 /* A bailout OXPHP_SHARED_RUN_GUARDED caught and is holding back. Set in its

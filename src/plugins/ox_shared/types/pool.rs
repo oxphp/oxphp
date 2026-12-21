@@ -37,11 +37,15 @@
 //!   `zval_ptr_dtor`+`efree` on the slot — and only while its request is
 //!   open. The C helper calls `$destroy` only with PHP code executing on
 //!   the thread (`EG(current_execute_data) != NULL`): a throw with no frame
-//!   to return to would end as a fatal error. Exceptions thrown inside
-//!   `$destroy` are captured via `oxphp_bridge_capture_fatal` and cleared.
+//!   to return to would end as a fatal error. Nor after the thread ran out
+//!   of memory, when the engine refuses the call. Exceptions thrown inside
+//!   `$destroy` are captured via `oxphp_bridge_capture_fatal` and cleared;
+//!   the exit the engine unwinds with on running out of memory is kept.
 //!   A bailout is held back for the C code that the Rust code letting go
 //!   of the pool returns to, which raises it again; until then no PHP
 //!   runs, so the slots not destroyed yet and the callables are forgotten.
+//!   Running out of memory holds nothing back: the slots not reached are
+//!   freed without `$destroy`.
 //!   The loop of an `oxphp_async()` worker thread has no such C code: a
 //!   task result nobody receives any more, dropped there between tasks,
 //!   can hold the last reference to a pool. `$destroy` is skipped there,

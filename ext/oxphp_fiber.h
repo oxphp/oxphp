@@ -542,7 +542,8 @@ typedef struct {
 typedef struct _oxphp_request_fiber {
     /* The userland Fiber object this fiber runs as — one per HTTP request in
      * worker mode, one per oxphp_async() task. Owned: one reference from
-     * creation until oxphp_scheduler_destroy. Running on a real Fiber object is
+     * creation until oxphp_fiber_release(), at scheduler teardown or when a dead
+     * fiber is taken off the free list. Running on a real Fiber object is
      * what makes \Fiber::getCurrent() inside a request or a task return an
      * object unique to it — and that in turn is what stops libraries keyed on
      * the current fiber (event loops, context storages, fiber-locals) from
