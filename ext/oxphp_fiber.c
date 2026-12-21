@@ -2370,9 +2370,9 @@ oxphp_recovery_kind oxphp_fiber_take_recovery(void) {
     return pending;
 }
 
-/* Fibers this thread has created rather than taken from the free list. A fiber
- * keeps its VM stack, its structure and its Fiber object in the heap until the
- * scheduler is destroyed — a finished one goes back on the free list whole — so
+/* Fibers this thread has created rather than taken from the free list. A
+ * finished fiber goes back on the free list whole, its VM stack and Fiber object
+ * included, and a dead one taken off it gets new ones in place of the old, so
  * this only goes up while a worker serves. Per thread because the heap it is read
  * against is: the serve loop compares it with the memory usage of its own thread.
  * The task scheduler's creation site counts too, but task fibers only exist on
@@ -15229,9 +15229,9 @@ static void oxphp_task_recycle_fiber(oxphp_fiber_scheduler *sched,
     sched->fiber_count--;
 
     /* Recycle: the parked loop keeps the fiber's stacks alive for reuse, so the
-     * Fiber object is kept too — oxphp_fiber_release only runs in
-     * oxphp_scheduler_destroy. Clear the suspension first, so no fiber sits on
-     * the free list still describing a descriptor wait. */
+     * Fiber object is kept too; one whose loop is not, having never run, is
+     * replaced as it is taken off the free list. Clear the suspension first, so
+     * no fiber sits on the free list still describing a descriptor wait. */
     oxphp_fiber_clear_suspend(fiber);
     fiber->next = sched->free_list;
     sched->free_list = fiber;

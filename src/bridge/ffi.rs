@@ -943,5 +943,7 @@ pub const OXPHP_SHARED_INVOKE_BAD_RETURN: c_int = -2;
 /// back so the handler can return normally — giving back what it held on
 /// the way — and the dispatch stub raises it again once the handler is
 /// done. Every out-param is NULL; nothing the callable produced is handed
-/// back.
+/// back. `oxphp_pool_destroy_invoke_guarded` also returns it with nothing
+/// held back, the slot freed, when the thread ran out of memory there: the
+/// engine calls no further `$destroy`, so the caller stops all the same.
 pub const OXPHP_SHARED_INVOKE_BAILOUT: c_int = -4;
