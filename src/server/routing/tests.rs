@@ -1070,8 +1070,33 @@ fn disk_checks(cache: &FileCache) -> usize {
 /// Puts every route that rests on a missing file past its lifetime.
 fn expire_misses(rc: &RouteConfig) {
     for (_, cached) in rc.route_cache.lock().unwrap().iter_mut() {
-        cached.missed_at = cached.missed_at.map(|at| at - MISS_TTL);
+        cached.expires_at = cached.expires_at.map(|at| at - MISS_TTL);
     }
+}
+
+/// A file that stays deleted costs no more disk checks than one that never was.
+#[tokio::test]
+async fn test_route_to_a_deleted_file_is_soon_kept_as_long_as_any_miss() {
+    let dir = setup_test_dir();
+    let rc = make_config(dir.path(), None);
+    let cache = Arc::new(FileCache::new(200));
+    let ttl = |rc: &RouteConfig| {
+        let routes = rc.route_cache.lock().unwrap();
+        let expires_at = routes.peek("/style.css").unwrap().expires_at.unwrap();
+        expires_at.duration_since(Instant::now())
+    };
+    rc.resolve_request("/style.css", &cache).await;
+    let file = dir.path().join("style.css");
+    fs::remove_file(&file).unwrap();
+    rc.forget("/style.css", &file, &cache);
+
+    rc.resolve_request("/style.css", &cache).await;
+    assert!(ttl(&rc) <= GONE_TTL);
+
+    cache.end_put_back_window();
+    expire_misses(&rc);
+    rc.resolve_request("/style.css", &cache).await;
+    assert!(ttl(&rc) > GONE_TTL);
 }
 
 #[tokio::test]

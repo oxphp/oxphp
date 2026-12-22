@@ -123,6 +123,44 @@ async fn test_deleted_static_file_goes_to_the_entry_script() {
     }
 }
 
+/// A deploy that deletes a file and writes it again must not leave its URLs on
+/// the fallback for the seconds an ordinary missing file is remembered.
+#[tokio::test]
+async fn test_file_put_back_soon_after_it_was_deleted_is_served_at_once() {
+    for (entry_file, name, url, first_asked_in_the_gap) in [
+        ("index.html", "index.html", "/", "/about"),
+        ("index.html", "app.js", "/app.js", "//app.js"),
+        ("index.php", "app.js", "/app.js", "//app.js"),
+    ] {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join(entry_file), "entry").unwrap();
+        let file = dir.path().join(name);
+        std::fs::write(&file, uncached_file()).unwrap();
+        let addr = start_server(dir.path(), Some(entry_file)).await;
+        let from_file = (200, "x".repeat(16));
+        assert_eq!(get(addr, url).await, from_file);
+
+        std::fs::remove_file(&file).unwrap();
+        // The second round comes after the first one's route has run out.
+        for _ in 0..2 {
+            assert_ne!(get(addr, url).await, from_file);
+            assert_ne!(get(addr, first_asked_in_the_gap).await, from_file);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        assert_ne!(get(addr, url).await, from_file);
+        assert_ne!(get(addr, first_asked_in_the_gap).await, from_file);
+
+        std::fs::write(&file, uncached_file()).unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(get(addr, url).await, from_file, "{entry_file} {url}");
+        assert_eq!(
+            get(addr, first_asked_in_the_gap).await,
+            from_file,
+            "{entry_file} {first_asked_in_the_gap}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_deleted_directory_index_falls_back_to_the_root_index() {
     let dir = tempfile::TempDir::new().unwrap();

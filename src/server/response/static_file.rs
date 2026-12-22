@@ -55,6 +55,10 @@ fn may_be_half_written(modified: SystemTime) -> bool {
     distance < WRITE_SETTLE
 }
 
+/// How long a deleted file counts as one that may be put back at any moment, as
+/// a deploy does that deletes files and writes them again.
+const PUT_BACK_WINDOW: Duration = Duration::from_secs(10);
+
 /// Cached filesystem entry type.
 #[derive(Debug, Clone, Copy)]
 pub enum FileType {
@@ -210,6 +214,8 @@ pub struct FileCache {
     /// Only paths that exist: a remembered "no such file" would hide a file
     /// created later from every URI that leads to it.
     meta: Mutex<LruCache<String, FileType>>,
+    /// When a file that `meta` knew was found to be gone.
+    gone: Mutex<LruCache<String, Instant>>,
     content: RwLock<ContentCache>,
     canonical: Mutex<LruCache<String, Option<PathBuf>>>,
     /// When `Some(ttl)`, content lookups re-check the file mtime via `stat()` at
@@ -277,6 +283,7 @@ impl FileCache {
         let cap = NonZeroUsize::new(capacity).unwrap_or(NonZeroUsize::new(1).unwrap());
         Self {
             meta: Mutex::new(LruCache::new(cap)),
+            gone: Mutex::new(LruCache::new(cap)),
             content: RwLock::new(ContentCache {
                 entries: LruCache::unbounded(),
                 total_bytes: 0,
@@ -431,9 +438,26 @@ impl FileCache {
         (file_type, false)
     }
 
-    /// Have the next [`check`](Self::check) of `path` ask the disk.
-    pub fn forget_type(&self, path: &str) {
+    /// Record that the file at `path` is gone, so that the next
+    /// [`check`](Self::check) asks the disk.
+    pub fn mark_gone(&self, path: &str) {
         self.meta.lock().pop(path);
+        self.gone.lock().put(path.to_string(), Instant::now());
+    }
+
+    /// Whether the file at `path` was found to be gone a moment ago.
+    pub fn recently_gone(&self, path: &str) -> bool {
+        self.gone
+            .lock()
+            .peek(path)
+            .is_some_and(|at| at.elapsed() < PUT_BACK_WINDOW)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn end_put_back_window(&self) {
+        for (_, at) in self.gone.lock().iter_mut() {
+            *at -= PUT_BACK_WINDOW;
+        }
     }
 
     /// Read-only check whether content is in the cache. No LRU update, no I/O.
