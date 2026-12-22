@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::{ResolveCtx, RouteResult};
+use crate::server::response::static_file::FileType;
 
 /// Traditional routing — `ENTRY_FILE` unset (direct file mapping).
 ///
@@ -77,15 +78,21 @@ impl TraditionalRouter {
 
             let script_part = &sanitized[..end];
             let candidate = ctx.document_root.join(script_part);
-            if ctx.file_cache.is_file(&candidate.to_string_lossy()).await {
-                let path_info = if end < bytes.len() {
-                    Some(sanitized[end..].to_string())
-                } else {
-                    None
-                };
-                return Some(RouteResult::Execute(candidate.into(), path_info, None));
+            match ctx.file_cache.check(&candidate.to_string_lossy()).await.0 {
+                Some(FileType::File) => {
+                    let path_info = if end < bytes.len() {
+                        Some(sanitized[end..].to_string())
+                    } else {
+                        None
+                    };
+                    return Some(RouteResult::Execute(candidate.into(), path_info, None));
+                }
+                Some(FileType::Dir) => i = end,
+                // Every later candidate lies inside this one, so none exists
+                // either. Probing them all would let one long URI hold the
+                // runtime thread: the client chooses how many there are.
+                None => return None,
             }
-            i = end;
         }
         None
     }

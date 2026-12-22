@@ -343,6 +343,36 @@ async fn test_traditional_split_path_info_deep() {
     }
 }
 
+/// One `stat` per `.php` segment would let a single long URI hold a runtime
+/// thread for hundreds of milliseconds.
+#[tokio::test]
+async fn test_traditional_split_path_info_stops_at_a_missing_segment() {
+    let dir = setup_test_dir();
+    let rc = make_config(dir.path(), None);
+    let cache = Arc::new(FileCache::new(200));
+    let route = rc.resolve_request("/a.php/b.php/c", &cache).await;
+    assert!(matches!(&*route, RouteResult::Execute(p, None, None) if p.ends_with("index.php")));
+
+    let probed = |rel: &str| dir.path().join(rel).to_string_lossy().into_owned();
+    assert!(cache.check(&probed("a.php")).await.1);
+    assert!(!cache.check(&probed("a.php/b.php")).await.1);
+}
+
+#[tokio::test]
+async fn test_traditional_split_path_info_goes_through_a_directory_named_php() {
+    let dir = setup_test_dir();
+    fs::create_dir(dir.path().join("dir.php")).unwrap();
+    fs::write(dir.path().join("dir.php/real.php"), "<?php").unwrap();
+    let rc = make_config(dir.path(), None);
+    let cache = Arc::new(FileCache::new(200));
+    let route = rc.resolve_request("/dir.php/real.php/info", &cache).await;
+    assert!(
+        matches!(&*route, RouteResult::Execute(p, Some(info), None)
+            if p.ends_with("dir.php/real.php") && info == "/info"),
+        "{route:?}"
+    );
+}
+
 #[tokio::test]
 async fn test_traditional_split_path_info_missing_script_falls_back() {
     // /missing.php/foo → missing.php doesn't exist → fall through to /index.php
