@@ -187,6 +187,15 @@ async fn measure(case: &Case) -> f64 {
     std::fs::write(dir.path().join("index.php"), "<?php\n").unwrap();
     std::fs::write(dir.path().join("style.css"), "body { color: red }\n").unwrap();
     std::fs::write(dir.path().join("big.bin"), vec![0u8; PAST_THE_FILE_CACHE]).unwrap();
+    // A file written seconds ago is neither cached nor answered with a 304.
+    for name in ["style.css", "big.bin"] {
+        std::fs::File::options()
+            .write(true)
+            .open(dir.path().join(name))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+            .unwrap();
+    }
     let metrics = Arc::new(Metrics::new());
     let dispatcher = default_handlers(&metrics, case.tracing);
     let (addr, _server) = common::start_test_server(

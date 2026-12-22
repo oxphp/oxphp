@@ -122,7 +122,15 @@ async fn a_client_that_accepts_everything_gets_zstd() {
 #[tokio::test]
 async fn a_cached_static_file_hands_over_to_its_brotli_copy() {
     let dir = tempfile::TempDir::new().unwrap();
-    std::fs::write(dir.path().join("app.css"), css_body()).unwrap();
+    let path = dir.path().join("app.css");
+    std::fs::write(&path, css_body()).unwrap();
+    // A file written seconds ago is not cached yet.
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+        .unwrap();
     let addr = start_server(
         dir.path(),
         Levels {

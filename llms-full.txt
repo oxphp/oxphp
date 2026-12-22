@@ -3378,7 +3378,7 @@ Two things sit outside that rule. A dynamic response the server never holds whol
 
 A static file that fits the content cache (1 MiB or less) and is compressible — a listed type, at least 256 bytes — is compressed once rather than on every request.
 
-The first request for such a file is a cache miss: it is read from disk, stored, and compressed for that request like anything else. The next request finds it cached, and if there is no stored copy yet for the coding that request negotiated, the server asks for one to be built on a background thread; the request that triggered the build is served the per-request way, as is every request arriving while it runs. Once the copy lands, later requests that negotiate the same coding are answered from it. There is no hit counter: the trigger is the first cache hit with no stored copy for that coding, so a file that has only ever been served to gzip clients gets its Brotli copy on the first Brotli client that hits it.
+The first request for such a file is a cache miss: it is read from disk, stored, and compressed for that request like anything else. The next request finds it cached, and if there is no stored copy yet for the coding that request negotiated, the server asks for one to be built on a background thread; the request that triggered the build is served the per-request way, as is every request arriving while it runs. Once the copy lands, later requests that negotiate the same coding are answered from it. There is no hit counter: the trigger is the first cache hit with no stored copy for that coding, so a file that has only ever been served to gzip clients gets its Brotli copy on the first Brotli client that hits it. A file modified less than 3 seconds ago is [not stored](static-files.md#files-still-being-written) when it is read, so a new file is compressed per request until then.
 
 Stored copies are built at each coding's maximum level — Brotli 11, Zstandard 19, gzip 9 — regardless of the configured per-request levels, which a stored copy never uses. There is no separate setting for them: the only way to stop one being built is to withdraw the coding entirely. Maximum quality typically produces 8–12% fewer bytes than Brotli's own per-request level.
 
@@ -8345,13 +8345,31 @@ OxPHP uses an in-memory cache to reduce disk I/O for frequently requested files:
 - Files **larger than 1 MiB** are streamed directly from disk instead of being cached. The `Content-Length` header is set from file metadata so the client knows the total size upfront.
 - One exception to the streaming: a compressible file that still fits the [compression](compression.md) window (3 MiB) is read in full for clients that accept a content coding, because a body the server does not hold whole cannot be encoded. It is compressed for that request and, being over the cache limit, compressed again for the next one — put a CDN in front of assets in this range, or keep them under 1 MiB, and the work is done once. Only a bounded number of such files are held at a time; a request arriving over that limit is streamed the file unencoded rather than made to wait for room.
 
-The file cache is populated on the first request to each file and retained across subsequent requests. By default, cache entries persist until evicted by the LRU policy.
+The file cache is populated on the first request to each file, unless the file is [still being written](#files-still-being-written), and retained across subsequent requests. By default, cache entries persist until evicted by the LRU policy.
+
+### Files Still Being Written
+
+A file whose modification time is less than 3 seconds away from the server's clock may be only half written. When such a file is read from disk, the server sends what is there, but does not cache it, and tells the client not to reuse it without asking again: the response has `Cache-Control: no-cache` and no `ETag` or `Last-Modified`, and is never a `304`. Once the modification time is 3 seconds old, the next request is served and cached as usual. This applies to files of every size. A file already in the cache is not read from disk: its cached copy is served until it is evicted or, with `STATIC_REVALIDATE=on`, until the server notices the change. With `STATIC_MAX_AGE=off` there is no `Cache-Control` header here either.
+
+A client that asks during the write still receives an incomplete file, and a write that pauses for more than 3 seconds, or a tool that sets an old modification time before the content is complete, is not recognized. To rule all of that out, write the file under a temporary name in the same directory and rename it when it is complete:
+
+```php
+$tmp = tempnam(dirname($path), '.tmp');
+if (file_put_contents($tmp, $bytes) === false) { // a full disk, for example
+    unlink($tmp);
+    throw new RuntimeException("Cannot write $path");
+}
+chmod($tmp, 0644); // tempnam() creates the file with 0600
+rename($tmp, $path);
+```
+
+The rename is atomic only within one filesystem, which is why the temporary file belongs in the same directory.
 
 ### Content Revalidation
 
 Set `STATIC_REVALIDATE=on` to enable mtime-based revalidation. In this mode the server re-checks a cached file's modification time with a `stat()` syscall **at most once every 3 seconds per file**, not on every request. If the file has changed on disk, the stale entry is evicted and the file is re-read automatically. Within the 3-second window a cached entry is served straight from memory with no syscall, so the cost is amortized rather than paid per request. Changes on disk become visible within 3 seconds. **Enable this in development** — you see file changes without restarting the server. Leave it off in production.
 
-A file that does not exist yet when it is first requested needs no setting: the server looks for it again at most 3 seconds later, whether `STATIC_REVALIDATE` is on or off. This holds for the paths the [routing mode](routing.md) looks up on disk: all of them in Traditional mode, only those with an extension in the others. So a thumbnail your application writes on the first request, or an upload someone asked for too early, is served from disk once it is there.
+A file that does not exist yet when it is first requested needs no setting: the server looks for it again at most 3 seconds later, whether `STATIC_REVALIDATE` is on or off. This holds for the paths the [routing mode](routing.md) looks up on disk: all of them in Traditional mode, only those with an extension in the others. So a thumbnail your application writes on the first request, or an upload someone asked for too early, is served from disk once it is there. Write such files under a temporary name and rename them, as shown in [Files Still Being Written](#files-still-being-written), so that nobody is served a part of one.
 
 In production, leave `STATIC_REVALIDATE` unset (the default `off`) for maximum throughput with zero per-request syscall overhead.
 
@@ -8359,17 +8377,17 @@ In production, leave `STATIC_REVALIDATE` unset (the default `off`) for maximum t
 
 ### Cache-Control
 
-When `STATIC_MAX_AGE` is set (the default is `30d`), every static file response includes a `Cache-Control` header:
+When `STATIC_MAX_AGE` is set (the default is `30d`), static file responses include a `Cache-Control` header:
 
 ```http
 Cache-Control: public, max-age=2592000
 ```
 
-The `max-age` value is the TTL converted to seconds. Set `STATIC_MAX_AGE=off` to omit this header entirely.
+The `max-age` value is the TTL converted to seconds. Set `STATIC_MAX_AGE=off` to omit this header entirely. A file [still being written](#files-still-being-written) gets `no-cache` instead.
 
 ### ETag and Last-Modified
 
-Every static file response includes:
+Static file responses include, unless the file is [still being written](#files-still-being-written) or `STATIC_MAX_AGE=off` is set:
 
 - **ETag** — a strong ETag in the format `"<size>-<mtime_hex>"`, derived from the file size and last modification time. A strong validator also satisfies `If-Range`, so interrupted downloads can resume safely. When a response is served compressed — under any of the codings — the tag is weakened to `W/"…"` — the compressed bytes are a different representation, and a weak tag still revalidates (304) but prevents mixing compressed and uncompressed fragments on resume.
 - **Last-Modified** — an RFC 7231 HTTP date based on the file's modification time
@@ -8382,6 +8400,8 @@ OxPHP evaluates conditional request headers to avoid sending unchanged file cont
 
 - **If-None-Match** — the client sends the ETag it has cached. If it matches the current file, OxPHP returns `304 Not Modified` with no body.
 - **If-Modified-Since** — the client sends a timestamp. If the file has not been modified since that time, OxPHP returns 304.
+
+A file [still being written](#files-still-being-written) is sent in full instead.
 
 `If-None-Match` takes priority over `If-Modified-Since` per RFC 7232. For files already in the in-memory cache, the conditional check runs without any disk I/O.
 

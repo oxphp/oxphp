@@ -43,6 +43,18 @@ struct OffDiskCompression(#[allow(dead_code)] Arc<tokio::sync::OwnedSemaphorePer
 /// stats per request. Changes on disk become visible within this bound.
 const STATIC_REVALIDATE_TTL: Duration = Duration::from_secs(3);
 
+/// How long after its last write a file may still be in the middle of being
+/// written. A writer that pauses for longer than this is taken for finished.
+const WRITE_SETTLE: Duration = Duration::from_secs(3);
+
+/// Whether a file changed at `modified` may still be being written. An mtime
+/// slightly ahead of this clock counts too: a network mount stamps files by
+/// its own.
+fn may_be_half_written(modified: SystemTime) -> bool {
+    let distance = modified.elapsed().unwrap_or_else(|ahead| ahead.duration());
+    distance < WRITE_SETTLE
+}
+
 /// Cached filesystem entry type.
 #[derive(Debug, Clone, Copy)]
 pub enum FileType {
@@ -1045,10 +1057,12 @@ fn respond_bytes(
 
 /// Serve a static file with MIME type detection, content caching, and streaming.
 ///
-/// Files ≤ 1 MiB are cached in memory. A larger file is streamed from disk,
-/// unless it would be served compressed to this client and still fits the
-/// compression window, in which case it is read whole for that request and
-/// not cached.
+/// Files ≤ 1 MiB are cached in memory, once [`WRITE_SETTLE`] has passed since
+/// their last write. A larger file is streamed from disk, unless it would be
+/// served compressed to this client and still fits the compression window, in
+/// which case it is read whole for that request and not cached. A file of any
+/// size still inside that window goes out with `no-cache` in place of
+/// `cache_control`, and without validators.
 /// Single-range `Range` requests (RFC 9110 §14) are honored for GET/HEAD with
 /// 206/416; multi-range requests fall back to the full 200 response.
 /// `coding` is the coding this client negotiated for stored copies: it selects
@@ -1184,6 +1198,10 @@ pub async fn serve(
         Err(e) => return Err(e.into()),
     };
     let metadata = file.metadata().await?;
+    let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+    // Judged next to the fstat: after a slow check below, a size taken in the
+    // middle of a write would pass for a settled one.
+    let settling = may_be_half_written(modified);
 
     // 3. TOCTOU mitigation: check where the opened file actually lives before
     //    a byte of it is read. The routing layer's validation is cached per
@@ -1200,9 +1218,16 @@ pub async fn serve(
     }
 
     let file_size = metadata.len();
-    let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
     let etag_str = generate_etag(file_size, &modified);
     let last_modified_str = httpdate::fmt_http_date(modified);
+
+    // Nothing may keep what could be half a file: not the cache below, not the
+    // client. Such a response has no validators either. Theirs is a resolution
+    // of one second, so the finished file can have the same ones, and a later
+    // 304 would then renew the client's half.
+    let no_cache = (settling && cache_control.is_some())
+        .then(|| (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")));
+    let cache_control = cache_control.filter(|_| !settling);
 
     // Check for 304 before reading file content (no Arc allocation yet)
     if conditional {
@@ -1226,7 +1251,7 @@ pub async fn serve(
     let etag: Arc<str> = etag_str.as_str().into();
 
     // 4. Read the file in full and answer from memory. Files up to the cache
-    //    limit are also kept; a larger one is read only when the alternative
+    //    limit are also kept once settled; a larger one is read only when the alternative
     //    is sending it uncompressed, because the compression layer encodes a
     //    body it holds whole and passes a stream through. Without this a file
     //    between the cache limit and the top of the compression window — a
@@ -1262,25 +1287,29 @@ pub async fn serve(
         // range slicing against an uncertain size, no cache insert. The next
         // request re-fstats and heals.
         if bytes.len() as u64 != file_size {
-            return Ok(Response::builder()
+            let mut response = Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, &*mime_type)
                 .header(header::CONTENT_LENGTH, bytes.len())
-                .body(full_body(bytes))?);
+                .body(full_body(bytes))?;
+            response.headers_mut().extend(no_cache);
+            return Ok(response);
         }
         let headers = ContentHeaders::new(&mime_type, file_size, &etag, &last_modified_str)?;
         // Refused for anything above the cache limit, which is the point:
         // a file read only to be compressed must not evict the small files
         // the cache exists for, nor be re-served from a budget it would fill
         // on its own.
-        cache.insert(
-            cache_key.into_owned(),
-            bytes.clone(),
-            mime_type.clone(),
-            modified,
-            etag.clone(),
-            &headers,
-        );
+        if !settling {
+            cache.insert(
+                cache_key.into_owned(),
+                bytes.clone(),
+                mime_type.clone(),
+                modified,
+                etag.clone(),
+                &headers,
+            );
+        }
 
         let allow_ranges = ranges_allowed(coding.is_some(), levels, &mime_type, file_size);
         let mut response = respond_bytes(
@@ -1295,6 +1324,7 @@ pub async fn serve(
             allow_ranges,
             levels,
         )?;
+        response.headers_mut().extend(no_cache);
         if let Some(permit) = off_disk {
             response.extensions_mut().insert(OffDiskCompression(permit));
         }
@@ -1368,6 +1398,7 @@ pub async fn serve(
         StreamBody::new(stream.map(|result: Result<Bytes, io::Error>| result.map(Frame::data)));
 
     let mut response = builder.body(ResponseBody::boxed(stream_body))?;
+    response.headers_mut().extend(no_cache);
     if let Some(cc) = cache_control {
         add_cache_headers(
             response.headers_mut(),
@@ -1391,6 +1422,16 @@ mod tests {
 
     fn empty_allow() -> SymlinkAllowList {
         SymlinkAllowList::default()
+    }
+
+    /// Writes a file whose last write is long past, so that serving it may cache it.
+    fn write_settled(
+        path: impl AsRef<std::path::Path>,
+        contents: impl AsRef<[u8]>,
+    ) -> io::Result<()> {
+        fs::write(&path, contents)?;
+        age_by(path.as_ref(), 3600);
+        Ok(())
     }
 
     /// The shipped configuration: every coding offered.
@@ -1418,7 +1459,7 @@ mod tests {
     async fn test_file_cache_hit_miss() {
         let dir = TempDir::new().unwrap();
         let file_path = dir.path().join("test.txt");
-        fs::write(&file_path, "hello").unwrap();
+        write_settled(&file_path, "hello").unwrap();
 
         let cache = FileCache::new(10);
 
@@ -1449,9 +1490,9 @@ mod tests {
         let f1 = dir.path().join("a.txt");
         let f2 = dir.path().join("b.txt");
         let f3 = dir.path().join("c.txt");
-        fs::write(&f1, "a").unwrap();
-        fs::write(&f2, "b").unwrap();
-        fs::write(&f3, "c").unwrap();
+        write_settled(&f1, "a").unwrap();
+        write_settled(&f2, "b").unwrap();
+        write_settled(&f3, "c").unwrap();
 
         cache.check(&f1.to_string_lossy()).await;
         cache.check(&f2.to_string_lossy()).await;
@@ -1471,9 +1512,9 @@ mod tests {
         let f1 = dir.path().join("a.txt");
         let f2 = dir.path().join("b.txt");
         let f3 = dir.path().join("c.txt");
-        fs::write(&f1, "a").unwrap();
-        fs::write(&f2, "b").unwrap();
-        fs::write(&f3, "c").unwrap();
+        write_settled(&f1, "a").unwrap();
+        write_settled(&f2, "b").unwrap();
+        write_settled(&f3, "c").unwrap();
 
         // Insert f1, f2
         cache.check(&f1.to_string_lossy()).await;
@@ -1504,7 +1545,7 @@ mod tests {
     async fn test_serve_html_content_type() {
         let dir = TempDir::new().unwrap();
         let file_path = dir.path().join("page.html");
-        fs::write(&file_path, "<html>Hello</html>").unwrap();
+        write_settled(&file_path, "<html>Hello</html>").unwrap();
 
         let cache = FileCache::new(10);
         let response = serve(
@@ -1530,7 +1571,7 @@ mod tests {
     async fn test_serve_css_content_type() {
         let dir = TempDir::new().unwrap();
         let file_path = dir.path().join("style.css");
-        fs::write(&file_path, "body {}").unwrap();
+        write_settled(&file_path, "body {}").unwrap();
 
         let cache = FileCache::new(10);
         let response = serve(
@@ -1557,7 +1598,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let file_path = dir.path().join("data.txt");
         let content = "Hello, World!";
-        fs::write(&file_path, content).unwrap();
+        write_settled(&file_path, content).unwrap();
 
         let cache = FileCache::new(10);
         let response = serve(
@@ -1608,7 +1649,7 @@ mod tests {
     async fn test_file_cache_is_file() {
         let dir = TempDir::new().unwrap();
         let file = dir.path().join("test.txt");
-        fs::write(&file, "x").unwrap();
+        write_settled(&file, "x").unwrap();
 
         let cache = Arc::new(FileCache::new(10));
         let (ft, _) = cache.check(&file.to_string_lossy()).await;
@@ -1744,7 +1785,7 @@ mod tests {
         for i in 0..entries {
             // Tiny on-disk file — only its mtime is read during revalidation.
             let path = dir.path().join(format!("hot_{i}.bin"));
-            fs::write(&path, b"x").unwrap();
+            write_settled(&path, b"x").unwrap();
             let modified = fs::metadata(&path).unwrap().modified().unwrap();
             let key = path.to_string_lossy().to_string();
             insert(&key, modified);
@@ -1756,7 +1797,7 @@ mod tests {
 
         // One more insert pushes over budget, evicting the true LRU entry.
         let overflow = dir.path().join("overflow.bin");
-        fs::write(&overflow, b"x").unwrap();
+        write_settled(&overflow, b"x").unwrap();
         let ov_modified = fs::metadata(&overflow).unwrap().modified().unwrap();
         insert(&overflow.to_string_lossy(), ov_modified);
 
@@ -1812,7 +1853,7 @@ mod tests {
     async fn test_serve_caches_small_file() {
         let dir = TempDir::new().unwrap();
         let file_path = dir.path().join("small.txt");
-        fs::write(&file_path, "cached content").unwrap();
+        write_settled(&file_path, "cached content").unwrap();
 
         let cache = FileCache::new(10);
         let cache_key = file_path.to_string_lossy().to_string();
@@ -1969,7 +2010,7 @@ mod tests {
     async fn test_serve_returns_cache_headers() {
         let dir = TempDir::new().unwrap();
         let file_path = dir.path().join("style.css");
-        fs::write(&file_path, "body {}").unwrap();
+        write_settled(&file_path, "body {}").unwrap();
 
         let cache = FileCache::new(10);
         let response = serve(
@@ -2005,7 +2046,7 @@ mod tests {
     async fn test_serve_no_cache_headers_when_disabled() {
         let dir = TempDir::new().unwrap();
         let file_path = dir.path().join("style.css");
-        fs::write(&file_path, "body {}").unwrap();
+        write_settled(&file_path, "body {}").unwrap();
 
         let cache = FileCache::new(10);
         let response = serve(
@@ -2033,7 +2074,7 @@ mod tests {
     async fn test_serve_304_with_matching_etag() {
         let dir = TempDir::new().unwrap();
         let file_path = dir.path().join("data.txt");
-        fs::write(&file_path, "hello").unwrap();
+        write_settled(&file_path, "hello").unwrap();
 
         let cache = FileCache::new(10);
 
@@ -2084,7 +2125,7 @@ mod tests {
     async fn test_serve_200_with_wrong_etag() {
         let dir = TempDir::new().unwrap();
         let file_path = dir.path().join("data.txt");
-        fs::write(&file_path, "hello").unwrap();
+        write_settled(&file_path, "hello").unwrap();
 
         let cache = FileCache::new(10);
         let mut headers = HeaderMap::new();
@@ -2110,7 +2151,7 @@ mod tests {
     async fn test_serve_304_from_cache_hit() {
         let dir = TempDir::new().unwrap();
         let file_path = dir.path().join("cached.txt");
-        fs::write(&file_path, "content").unwrap();
+        write_settled(&file_path, "content").unwrap();
 
         let cache = FileCache::new(10);
 
@@ -2163,7 +2204,7 @@ mod tests {
     fn test_content_cache_revalidation_detects_mtime_change() {
         let dir = TempDir::new().unwrap();
         let file_path = dir.path().join("revalidate.txt");
-        fs::write(&file_path, "original").unwrap();
+        write_settled(&file_path, "original").unwrap();
 
         // Zero-TTL revalidation stats on every hit, so the change is detected
         // immediately without waiting out a window.
@@ -2185,7 +2226,7 @@ mod tests {
 
         // Modify file on disk (touch with new mtime)
         std::thread::sleep(std::time::Duration::from_millis(50));
-        fs::write(&file_path, "updated").unwrap();
+        write_settled(&file_path, "updated").unwrap();
 
         // Cache should detect mtime change and return None
         assert!(
@@ -2198,7 +2239,7 @@ mod tests {
     fn test_content_cache_revalidation_window_keeps_entry() {
         let dir = TempDir::new().unwrap();
         let file_path = dir.path().join("windowed.txt");
-        fs::write(&file_path, "original").unwrap();
+        write_settled(&file_path, "original").unwrap();
 
         // Default `on` TTL (3s) — a change within the window stays masked until
         // the window elapses, trading bounded staleness for far fewer stats.
@@ -2217,7 +2258,7 @@ mod tests {
 
         // Modify on disk, then read back immediately — still within the window.
         std::thread::sleep(std::time::Duration::from_millis(50));
-        fs::write(&file_path, "updated").unwrap();
+        write_settled(&file_path, "updated").unwrap();
 
         assert!(
             cache.get_content(&key).is_some(),
@@ -2229,7 +2270,7 @@ mod tests {
     fn test_content_cache_no_revalidation_when_disabled() {
         let dir = TempDir::new().unwrap();
         let file_path = dir.path().join("no_revalidate.txt");
-        fs::write(&file_path, "original").unwrap();
+        write_settled(&file_path, "original").unwrap();
 
         let cache = FileCache::new(10); // revalidation off (default)
         let key = file_path.to_string_lossy().to_string();
@@ -2246,7 +2287,7 @@ mod tests {
 
         // Modify file on disk
         std::thread::sleep(std::time::Duration::from_millis(50));
-        fs::write(&file_path, "updated").unwrap();
+        write_settled(&file_path, "updated").unwrap();
 
         // Cache should still return cached content (no revalidation)
         assert!(
@@ -2261,7 +2302,7 @@ mod tests {
 
         let dir = TempDir::new().unwrap();
         let file_path = dir.path().join("check_304.txt");
-        fs::write(&file_path, "hello").unwrap();
+        write_settled(&file_path, "hello").unwrap();
 
         let cache = FileCache::with_revalidation_ttl(10, Some(std::time::Duration::ZERO));
         let key = file_path.to_string_lossy().to_string();
@@ -2284,7 +2325,7 @@ mod tests {
 
         // Modify file
         std::thread::sleep(std::time::Duration::from_millis(50));
-        fs::write(&file_path, "changed").unwrap();
+        write_settled(&file_path, "changed").unwrap();
 
         // After modification: should return None (cache miss)
         assert!(
@@ -2628,7 +2669,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let file_path = dir.path().join("app.css");
         let body = css_body();
-        fs::write(&file_path, &body).unwrap();
+        write_settled(&file_path, &body).unwrap();
         let cache = Arc::new(FileCache::new(10));
         let key = file_path.to_string_lossy().to_string();
 
@@ -2716,7 +2757,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let file_path = dir.path().join("app.css");
         let body = css_body();
-        fs::write(&file_path, &body).unwrap();
+        write_settled(&file_path, &body).unwrap();
         let cache = Arc::new(FileCache::new(10));
 
         serve_as(&file_path, &dir, &cache, Coding::Gzip).await;
@@ -2742,7 +2783,7 @@ mod tests {
     async fn test_one_codings_artifact_is_never_served_to_another() {
         let dir = TempDir::new().unwrap();
         let file_path = dir.path().join("app.css");
-        fs::write(&file_path, css_body()).unwrap();
+        write_settled(&file_path, css_body()).unwrap();
         let cache = Arc::new(FileCache::new(10));
 
         // Give the entry a brotli artifact.
@@ -2775,7 +2816,7 @@ mod tests {
     async fn test_no_artifact_path_without_brotli_support() {
         let dir = TempDir::new().unwrap();
         let file_path = dir.path().join("app.css");
-        fs::write(&file_path, css_body()).unwrap();
+        write_settled(&file_path, css_body()).unwrap();
         let cache = Arc::new(FileCache::new(10));
 
         // Warm the content cache, then hit it as a client that does not accept
@@ -2800,7 +2841,7 @@ mod tests {
     async fn test_no_artifact_for_incompressible_type() {
         let dir = TempDir::new().unwrap();
         let file_path = dir.path().join("photo.png");
-        fs::write(&file_path, vec![0u8; 4096]).unwrap();
+        write_settled(&file_path, vec![0u8; 4096]).unwrap();
         let cache = Arc::new(FileCache::new(10));
 
         serve_br(&file_path, &dir, &cache).await;
@@ -2824,7 +2865,7 @@ mod tests {
                 (state >> 24) as u8
             })
             .collect();
-        fs::write(&file_path, &noise).unwrap();
+        write_settled(&file_path, &noise).unwrap();
         let cache = Arc::new(FileCache::new(10));
         let key = file_path.to_string_lossy().to_string();
 
@@ -3007,6 +3048,116 @@ mod tests {
         response.into_body().collect().await.unwrap().to_bytes()
     }
 
+    /// Moves a file's mtime `secs` into the past, or the future when negative.
+    fn age_by(path: &std::path::Path, secs: i64) {
+        let shift = Duration::from_secs(secs.unsigned_abs());
+        let mtime = if secs < 0 {
+            SystemTime::now() + shift
+        } else {
+            SystemTime::now() - shift
+        };
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+    }
+
+    fn has_validator(response: &Response<ResponseBody>) -> bool {
+        response.headers().contains_key(header::ETAG)
+            || response.headers().contains_key(header::LAST_MODIFIED)
+    }
+
+    #[tokio::test]
+    async fn test_file_read_while_it_is_written_is_not_kept() {
+        for (part, whole) in [
+            (200_000, 900_000),
+            (MAX_CACHE_FILE_SIZE + 1, MAX_CACHE_FILE_SIZE + 4096),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let file = dir.path().join("thumb.jpg");
+            let key = file.to_string_lossy().into_owned();
+            let cache = FileCache::new(10);
+
+            for len in [part, whole] {
+                fs::write(&file, vec![b'x'; len]).unwrap();
+                let response = serve_with(&file, &dir, &cache, HeaderMap::new()).await;
+                assert_eq!(response.headers()[header::CACHE_CONTROL], "no-cache");
+                assert!(!has_validator(&response));
+                assert_eq!(body_bytes(response).await.len(), len);
+                assert!(!cache.content_cached(&key));
+            }
+
+            age_by(&file, 4);
+            let response = serve_with(&file, &dir, &cache, HeaderMap::new()).await;
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "public, max-age=86400"
+            );
+            assert!(has_validator(&response));
+            assert_eq!(body_bytes(response).await.len(), whole);
+            assert_eq!(cache.content_cached(&key), whole <= MAX_CACHE_FILE_SIZE);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_file_being_written_gets_no_cache_headers_when_disabled() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("thumb.jpg");
+        fs::write(&file, "part").unwrap();
+        let response = serve(
+            &file,
+            &FileCache::new(10),
+            &crate::metrics::Metrics::new(),
+            &canonical_root(&dir),
+            &empty_allow(),
+            &http::Method::GET,
+            &HeaderMap::new(),
+            None,
+            None,
+            offered(),
+        )
+        .await
+        .unwrap();
+        assert!(!response.headers().contains_key(header::CACHE_CONTROL));
+        assert!(!has_validator(&response));
+    }
+
+    /// `Last-Modified` can be the same for a half-written file and the
+    /// finished one, so a 304 would renew a client's truncated copy.
+    #[tokio::test]
+    async fn test_file_being_written_answers_a_conditional_request_in_full() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("thumb.jpg");
+        fs::write(&file, "whole").unwrap();
+        let modified = fs::metadata(&file).unwrap().modified().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::IF_MODIFIED_SINCE,
+            httpdate::fmt_http_date(modified).parse().unwrap(),
+        );
+        let response = serve_with(&file, &dir, &FileCache::new(10), headers).await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_mtime_in_the_future_is_fresh_only_within_the_window() {
+        for (ahead, kept) in [(2, false), (3600, true)] {
+            let dir = TempDir::new().unwrap();
+            let file = dir.path().join("skewed.txt");
+            fs::write(&file, "x").unwrap();
+            age_by(&file, -ahead);
+            let cache = FileCache::new(10);
+            serve_with(&file, &dir, &cache, HeaderMap::new()).await;
+            assert_eq!(
+                cache.content_cached(&file.to_string_lossy()),
+                kept,
+                "{ahead}"
+            );
+        }
+    }
+
     fn range_headers(range: &str) -> HeaderMap {
         let mut headers = HeaderMap::new();
         headers.insert(header::RANGE, range.parse().unwrap());
@@ -3036,7 +3187,7 @@ mod tests {
     async fn test_serve_304_weak_inm_echoes_weak_etag() {
         let dir = TempDir::new().unwrap();
         let file_path = dir.path().join("data.txt");
-        fs::write(&file_path, "hello").unwrap();
+        write_settled(&file_path, "hello").unwrap();
 
         let cache = FileCache::new(10);
         let response = serve_with(&file_path, &dir, &cache, HeaderMap::new()).await;
@@ -3065,7 +3216,7 @@ mod tests {
     async fn test_serve_accept_ranges_on_200() {
         let dir = TempDir::new().unwrap();
         let file_path = dir.path().join("plain.txt");
-        fs::write(&file_path, "0123456789").unwrap();
+        write_settled(&file_path, "0123456789").unwrap();
 
         let cache = FileCache::new(10);
         let response = serve_with(&file_path, &dir, &cache, HeaderMap::new()).await;
@@ -3080,7 +3231,7 @@ mod tests {
     async fn test_serve_206_small_file_and_cached() {
         let dir = TempDir::new().unwrap();
         let file_path = dir.path().join("data.txt");
-        fs::write(&file_path, "0123456789").unwrap();
+        write_settled(&file_path, "0123456789").unwrap();
 
         let cache = FileCache::new(10);
 
@@ -3117,7 +3268,7 @@ mod tests {
         for (i, b) in data.iter_mut().enumerate() {
             *b = (i % 251) as u8;
         }
-        fs::write(&file_path, &data).unwrap();
+        write_settled(&file_path, &data).unwrap();
 
         let cache = FileCache::new(10);
         let start = MAX_CACHE_FILE_SIZE as u64 + 10;
@@ -3151,7 +3302,7 @@ mod tests {
     async fn test_serve_416_unsatisfiable() {
         let dir = TempDir::new().unwrap();
         let file_path = dir.path().join("data.txt");
-        fs::write(&file_path, "0123456789").unwrap();
+        write_settled(&file_path, "0123456789").unwrap();
 
         let cache = FileCache::new(10);
         let response = serve_with(&file_path, &dir, &cache, range_headers("bytes=100-")).await;
@@ -3167,7 +3318,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let file_path = dir.path().join("large.bin");
         let size = MAX_CACHE_FILE_SIZE + 1;
-        fs::write(&file_path, vec![0u8; size]).unwrap();
+        write_settled(&file_path, vec![0u8; size]).unwrap();
 
         let cache = FileCache::new(10);
         let response = serve_with(
@@ -3193,7 +3344,7 @@ mod tests {
     async fn test_serve_if_range_mismatch_returns_full() {
         let dir = TempDir::new().unwrap();
         let file_path = dir.path().join("data.txt");
-        fs::write(&file_path, "0123456789").unwrap();
+        write_settled(&file_path, "0123456789").unwrap();
 
         let cache = FileCache::new(10);
         let mut headers = range_headers("bytes=0-4");
@@ -3207,7 +3358,7 @@ mod tests {
     async fn test_serve_if_range_match_returns_partial() {
         let dir = TempDir::new().unwrap();
         let file_path = dir.path().join("data.txt");
-        fs::write(&file_path, "0123456789").unwrap();
+        write_settled(&file_path, "0123456789").unwrap();
 
         let cache = FileCache::new(10);
 
@@ -3232,7 +3383,7 @@ mod tests {
     async fn test_serve_multi_range_falls_back_to_full() {
         let dir = TempDir::new().unwrap();
         let file_path = dir.path().join("data.txt");
-        fs::write(&file_path, "0123456789").unwrap();
+        write_settled(&file_path, "0123456789").unwrap();
 
         let cache = FileCache::new(10);
         let response = serve_with(&file_path, &dir, &cache, range_headers("bytes=0-1,4-5")).await;
@@ -3244,7 +3395,7 @@ mod tests {
     async fn test_serve_head_range_returns_206_headers() {
         let dir = TempDir::new().unwrap();
         let file_path = dir.path().join("data.txt");
-        fs::write(&file_path, "0123456789").unwrap();
+        write_settled(&file_path, "0123456789").unwrap();
 
         let cache = FileCache::new(10);
         let response = serve(
@@ -3273,7 +3424,7 @@ mod tests {
     async fn test_serve_range_ignored_for_post() {
         let dir = TempDir::new().unwrap();
         let file_path = dir.path().join("data.txt");
-        fs::write(&file_path, "0123456789").unwrap();
+        write_settled(&file_path, "0123456789").unwrap();
 
         let cache = FileCache::new(10);
         let response = serve(
@@ -3300,7 +3451,7 @@ mod tests {
         // matching If-None-Match still gets the full 200.
         let dir = TempDir::new().unwrap();
         let file_path = dir.path().join("data.txt");
-        fs::write(&file_path, "hello").unwrap();
+        write_settled(&file_path, "hello").unwrap();
 
         let cache = FileCache::new(10);
         let response = serve_with(&file_path, &dir, &cache, HeaderMap::new()).await;
@@ -3336,7 +3487,7 @@ mod tests {
     async fn test_serve_range_on_empty_file_returns_200() {
         let dir = TempDir::new().unwrap();
         let file_path = dir.path().join("empty.txt");
-        fs::write(&file_path, "").unwrap();
+        write_settled(&file_path, "").unwrap();
 
         let cache = FileCache::new(10);
         let response = serve_with(&file_path, &dir, &cache, range_headers("bytes=0-")).await;
@@ -3354,7 +3505,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let file_path = dir.path().join("app.css");
         let body = "x".repeat(500); // compressible type, within compress window
-        fs::write(&file_path, &body).unwrap();
+        write_settled(&file_path, &body).unwrap();
 
         let cache = FileCache::new(10);
         let response = serve(
@@ -3403,7 +3554,7 @@ mod tests {
         // archives, images).
         let dir = TempDir::new().unwrap();
         let file_path = dir.path().join("data.bin");
-        fs::write(&file_path, vec![7u8; 500]).unwrap();
+        write_settled(&file_path, vec![7u8; 500]).unwrap();
 
         let cache = FileCache::new(10);
         let response = serve(
@@ -3441,7 +3592,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let file_path = dir.path().join("app.js");
         let size = ABOVE_COMPRESSION_WINDOW;
-        fs::write(&file_path, vec![b'x'; size]).unwrap();
+        write_settled(&file_path, vec![b'x'; size]).unwrap();
 
         let cache = FileCache::new(10);
         let response = serve(
@@ -3479,7 +3630,7 @@ mod tests {
         let file_path = dir.path().join(name);
         let body = css_body().repeat(800);
         assert!(body.len() > MAX_CACHE_FILE_SIZE && body.len() < ABOVE_COMPRESSION_WINDOW);
-        fs::write(&file_path, &body).unwrap();
+        write_settled(&file_path, &body).unwrap();
         file_path
     }
 
@@ -3574,7 +3725,7 @@ mod tests {
         // the same for every client and a cache may key on the URL alone.
         let dir = TempDir::new().unwrap();
         let file_path = dir.path().join("huge.css");
-        fs::write(&file_path, vec![b'x'; ABOVE_COMPRESSION_WINDOW]).unwrap();
+        write_settled(&file_path, vec![b'x'; ABOVE_COMPRESSION_WINDOW]).unwrap();
 
         let cache = FileCache::new(10);
         let response = serve_with(&file_path, &dir, &cache, HeaderMap::new()).await;
@@ -3645,7 +3796,7 @@ mod tests {
         // downstream cache over a header that changes nothing.
         let dir = TempDir::new().unwrap();
         let file_path = dir.path().join("app.css");
-        fs::write(&file_path, "x".repeat(500)).unwrap();
+        write_settled(&file_path, "x".repeat(500)).unwrap();
 
         let cache = FileCache::new(10);
         let response = serve_at(&file_path, &dir, &cache, HeaderMap::new(), no_codings()).await;
@@ -3665,7 +3816,7 @@ mod tests {
         // compression, so the coding the client accepts is never applied.
         let dir = TempDir::new().unwrap();
         let file_path = dir.path().join("photo.png");
-        fs::write(&file_path, vec![b'x'; MAX_CACHE_FILE_SIZE + 4096]).unwrap();
+        write_settled(&file_path, vec![b'x'; MAX_CACHE_FILE_SIZE + 4096]).unwrap();
 
         let cache = FileCache::new(10);
         let response = serve_br(&file_path, &dir, &cache).await;
@@ -3685,7 +3836,7 @@ mod tests {
         // shared cache would serve them to brotli clients unkeyed.
         let dir = TempDir::new().unwrap();
         let file_path = dir.path().join("app.css");
-        fs::write(&file_path, "x".repeat(500)).unwrap();
+        write_settled(&file_path, "x".repeat(500)).unwrap();
 
         let cache = FileCache::new(10);
         // serve_with passes supports_brotli = false → identity response
@@ -3717,7 +3868,7 @@ mod tests {
         // RFC 9110 §13.2.2: If-None-Match is evaluated before Range
         let dir = TempDir::new().unwrap();
         let file_path = dir.path().join("data.txt");
-        fs::write(&file_path, "0123456789").unwrap();
+        write_settled(&file_path, "0123456789").unwrap();
 
         let cache = FileCache::new(10);
         let response = serve_with(&file_path, &dir, &cache, HeaderMap::new()).await;
@@ -3781,8 +3932,8 @@ mod tests {
     async fn test_symlink_swapped_after_validation_is_not_served() {
         let dir = TempDir::new().unwrap();
         let outside = TempDir::new().unwrap();
-        fs::write(dir.path().join("inside.txt"), "INSIDE").unwrap();
-        fs::write(outside.path().join("secret.txt"), "OUTSIDE_SECRET").unwrap();
+        write_settled(dir.path().join("inside.txt"), "INSIDE").unwrap();
+        write_settled(outside.path().join("secret.txt"), "OUTSIDE_SECRET").unwrap();
         let link = dir.path().join("link.txt");
         std::os::unix::fs::symlink(dir.path().join("inside.txt"), &link).unwrap();
 
@@ -3803,8 +3954,8 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let outside = TempDir::new().unwrap();
         fs::create_dir(dir.path().join("real")).unwrap();
-        fs::write(dir.path().join("real/f.txt"), "INSIDE").unwrap();
-        fs::write(outside.path().join("f.txt"), "OUTSIDE_SECRET").unwrap();
+        write_settled(dir.path().join("real/f.txt"), "INSIDE").unwrap();
+        write_settled(outside.path().join("f.txt"), "OUTSIDE_SECRET").unwrap();
         let link = dir.path().join("assets");
         std::os::unix::fs::symlink(dir.path().join("real"), &link).unwrap();
         let file_path = link.join("f.txt");
@@ -3826,8 +3977,8 @@ mod tests {
     #[tokio::test]
     async fn test_symlink_swapped_within_root_serves_new_target() {
         let dir = TempDir::new().unwrap();
-        fs::write(dir.path().join("v1.txt"), "VERSION_ONE").unwrap();
-        fs::write(dir.path().join("v2.txt"), "VERSION_TWO").unwrap();
+        write_settled(dir.path().join("v1.txt"), "VERSION_ONE").unwrap();
+        write_settled(dir.path().join("v2.txt"), "VERSION_TWO").unwrap();
         let link = dir.path().join("current.txt");
         std::os::unix::fs::symlink(dir.path().join("v1.txt"), &link).unwrap();
 
@@ -3845,7 +3996,7 @@ mod tests {
         use crate::config::symlink_allow::tests::{non_blacklisted_tempdir, with_env};
         let dir = TempDir::new().unwrap();
         let shared = non_blacklisted_tempdir();
-        fs::write(shared.path().join("asset.txt"), "ALLOWED").unwrap();
+        write_settled(shared.path().join("asset.txt"), "ALLOWED").unwrap();
         let link = dir.path().join("asset.txt");
         std::os::unix::fs::symlink(shared.path().join("asset.txt"), &link).unwrap();
 
@@ -3903,8 +4054,8 @@ mod tests {
         dir: &TempDir,
         outside: &TempDir,
     ) -> (std::path::PathBuf, tokio::fs::File, std::fs::Metadata) {
-        fs::write(dir.path().join("inside.txt"), "INSIDE").unwrap();
-        fs::write(outside.path().join("secret.txt"), "OUTSIDE_SECRET").unwrap();
+        write_settled(dir.path().join("inside.txt"), "INSIDE").unwrap();
+        write_settled(outside.path().join("secret.txt"), "OUTSIDE_SECRET").unwrap();
         let link = dir.path().join("link.txt");
         std::os::unix::fs::symlink(outside.path().join("secret.txt"), &link).unwrap();
         let file = tokio::fs::File::open(&link).await.unwrap();
@@ -3982,7 +4133,7 @@ mod tests {
     #[tokio::test]
     async fn test_root_written_through_firmlink_serves_files() {
         let dir = TempDir::new().unwrap();
-        fs::write(dir.path().join("a.txt"), "INSIDE").unwrap();
+        write_settled(dir.path().join("a.txt"), "INSIDE").unwrap();
         let mut spelled = std::path::PathBuf::from("/System/Volumes/Data");
         spelled.push(canonical_root(&dir).strip_prefix("/").unwrap());
         let root = std::fs::canonicalize(&spelled).unwrap();
@@ -4052,7 +4203,7 @@ mod tests {
     async fn test_open_waits_out_a_write_lease() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("leased.txt");
-        fs::write(&path, "LEASED").unwrap();
+        write_settled(&path, "LEASED").unwrap();
         let holder = hold_write_lease(&path);
         let release = release_lease_after(holder, Duration::from_millis(300));
 
@@ -4078,7 +4229,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let outside = TempDir::new().unwrap();
         let target = dir.path().join("x.txt");
-        fs::write(&target, "INSIDE").unwrap();
+        write_settled(&target, "INSIDE").unwrap();
         let fifo = outside.path().join("pipe");
         let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
