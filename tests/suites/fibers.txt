@@ -52,6 +52,11 @@ fibers/test_a_file_that_failed_to_compile_loads_once_corrected
 # Nor what it had by the time a class in it did not link, or a file it needs did not load.
 fibers/test_a_file_that_failed_to_load_loads_once_corrected
 fibers/test_a_file_that_did_load_stays_loaded
+# Nor a gap where it was, which OPcache's count of what the next compile declared runs into.
+fibers/test_a_file_compiled_after_a_failed_load_is_cached_whole >> ?table=classes
+fibers/test_a_file_compiled_after_a_failed_load_is_cached_whole >> ?table=functions
+# Nor does a request end beside a compile OPcache counts, whose warning's output handler waits.
+fibers/test_a_file_cached_while_its_compile_waits_holds_all_its_functions
 # A class that does not link inside a function is left whole for the next call.
 fibers/test_a_class_in_a_function_that_failed_to_link_keeps_the_server
 # Nor must the compiler be left in the middle of it when the error ends a stream whose
@@ -455,22 +460,65 @@ fibers/test_request_waiting_in_an_include_outlives_a_collection
 fibers/test_collection_spares_the_code_around_a_fiber_that_loads_a_file
 
 # A request ended inside a cURL transfer, by a fatal or its time limit raised in
-# one of the transfer's callbacks, retires the worker; one that fails after the
-# transfer returned does not. Each pair is a trigger and the probe after it.
-fibers/test_curl_bailout_in_a_callback_retires_the_worker | GET | | 500 |
-fibers/test_curl_bailout_in_a_callback_retires_the_worker_probe
-fibers/test_curl_bailout_in_a_callback_retires_the_worker >> ?via=multi | GET | | 500 |
-fibers/test_curl_bailout_in_a_callback_retires_the_worker_probe >> ?via=multi
-fibers/test_curl_bailout_in_a_callback_retires_the_worker >> ?via=pause | GET | | 500 |
-fibers/test_curl_bailout_in_a_callback_retires_the_worker_probe >> ?via=pause
-fibers/test_curl_bailout_in_a_callback_retires_the_worker >> ?via=remove | GET | | 500 |
-fibers/test_curl_bailout_in_a_callback_retires_the_worker_probe >> ?via=remove
-fibers/test_curl_bailout_in_a_callback_retires_the_worker >> ?via=close | GET | | 500 |
-fibers/test_curl_bailout_in_a_callback_retires_the_worker_probe >> ?via=close
-fibers/test_curl_bailout_in_a_callback_retires_the_worker >> ?via=timeout | GET | | 504 |
-fibers/test_curl_bailout_in_a_callback_retires_the_worker_probe >> ?via=timeout
-fibers/test_curl_bailout_in_a_callback_retires_the_worker >> ?via=after | GET | | 500 |
-fibers/test_curl_bailout_in_a_callback_retires_the_worker_probe >> ?via=after
+# one of the transfer's callbacks, leaves the handle usable and the worker in
+# place; so does one ended in the debug callback libcurl calls from inside
+# curl_setopt(). One ended in the debug callback during a transfer, which the
+# callback cannot stop, retires the worker. Each pair is a trigger and the probe
+# after it.
+fibers/test_curl_bailout_in_a_callback_leaves_the_handle_usable | GET | | 500 |
+fibers/test_curl_bailout_in_a_callback_leaves_the_handle_usable_probe
+fibers/test_curl_bailout_in_a_callback_leaves_the_handle_usable >> ?via=multi | GET | | 500 |
+fibers/test_curl_bailout_in_a_callback_leaves_the_handle_usable_probe >> ?via=multi
+fibers/test_curl_bailout_in_a_callback_leaves_the_handle_usable >> ?via=pause | GET | | 500 |
+fibers/test_curl_bailout_in_a_callback_leaves_the_handle_usable_probe >> ?via=pause
+fibers/test_curl_bailout_in_a_callback_leaves_the_handle_usable >> ?via=remove | GET | | 500 |
+fibers/test_curl_bailout_in_a_callback_leaves_the_handle_usable_probe >> ?via=remove
+fibers/test_curl_bailout_in_a_callback_leaves_the_handle_usable >> ?via=close | GET | | 500 |
+fibers/test_curl_bailout_in_a_callback_leaves_the_handle_usable_probe >> ?via=close
+fibers/test_curl_bailout_in_a_callback_leaves_the_handle_usable >> ?via=free | GET | | 500 |
+fibers/test_curl_bailout_in_a_callback_leaves_the_handle_usable_probe >> ?via=free
+fibers/test_curl_bailout_in_a_callback_leaves_the_handle_usable >> ?via=timeout | GET | | 504 |
+fibers/test_curl_bailout_in_a_callback_leaves_the_handle_usable_probe >> ?via=timeout
+fibers/test_curl_bailout_in_a_callback_leaves_the_handle_usable >> ?via=setopt | GET | | 500 |
+fibers/test_curl_bailout_in_a_callback_leaves_the_handle_usable_probe >> ?via=setopt
+fibers/test_curl_bailout_in_a_callback_leaves_the_handle_usable >> ?via=debug | GET | | 500 |
+fibers/test_curl_bailout_in_a_callback_leaves_the_handle_usable_probe >> ?via=debug
+fibers/test_curl_bailout_in_a_callback_leaves_the_handle_usable >> ?via=header | GET | | 500 |
+fibers/test_curl_bailout_in_a_callback_leaves_the_handle_usable_probe >> ?via=header
+fibers/test_curl_bailout_in_a_callback_leaves_the_handle_usable >> ?via=read | GET | | 500 |
+fibers/test_curl_bailout_in_a_callback_leaves_the_handle_usable_probe >> ?via=read
+fibers/test_curl_bailout_in_a_callback_leaves_the_handle_usable >> ?via=progress | GET | | 500 |
+fibers/test_curl_bailout_in_a_callback_leaves_the_handle_usable_probe >> ?via=progress
+fibers/test_curl_bailout_in_a_callback_leaves_the_handle_usable >> ?via=prereq | GET | | 500 |
+fibers/test_curl_bailout_in_a_callback_leaves_the_handle_usable_probe >> ?via=prereq
+fibers/test_curl_bailout_in_a_callback_leaves_the_handle_usable >> ?via=array | GET | | 500 |
+fibers/test_curl_bailout_in_a_callback_leaves_the_handle_usable_probe >> ?via=array
+fibers/test_curl_bailout_in_a_callback_leaves_the_handle_usable >> ?via=after | GET | | 500 |
+fibers/test_curl_bailout_in_a_callback_leaves_the_handle_usable_probe >> ?via=after
+fibers/test_curl_bailout_in_a_callback_leaves_the_handle_usable >> ?via=stream | GET | | 500 |
+fibers/test_curl_bailout_in_a_callback_leaves_the_handle_usable_probe >> ?via=stream
+
+# Neither does such a request leave the connection open: the process holds no
+# more sockets after six of them than before.
+fibers/test_curl_bailout_in_a_callback_closes_its_connection >> ?step=arm | GET | | 200 |
+fibers/test_curl_bailout_in_a_callback_closes_its_connection >> ?via=easy | GET | | 500 |
+fibers/test_curl_bailout_in_a_callback_closes_its_connection >> ?via=easy | GET | | 500 |
+fibers/test_curl_bailout_in_a_callback_closes_its_connection >> ?via=multi | GET | | 500 |
+fibers/test_curl_bailout_in_a_callback_closes_its_connection >> ?via=multi | GET | | 500 |
+fibers/test_curl_bailout_in_a_callback_closes_its_connection >> ?via=timeout | GET | | 504 |
+fibers/test_curl_bailout_in_a_callback_closes_its_connection >> ?via=timeout | GET | | 504 |
+fibers/test_curl_bailout_in_a_callback_closes_its_connection >> ?step=probe
+
+# A fatal held in a debug callback, whose transfer runs on: no other request runs meanwhile.
+fibers/test_a_fatal_held_in_a_curl_debug_callback_runs_no_other_request
+# Nor is the Fiber the transfer runs in suspended meanwhile.
+fibers/test_a_fiber_a_curl_bailout_is_held_in_does_not_suspend
+
+# The same for an oxphp_async() task and the next task on its thread; a task
+# ended in a stream wrapper the transfer writes to has its thread replaced.
+fibers/test_curl_bailout_in_a_task_callback_leaves_the_handle_usable
+fibers/test_curl_bailout_in_a_task_callback_leaves_the_handle_usable >> ?via=debug
+fibers/test_curl_bailout_in_a_task_callback_leaves_the_handle_usable >> ?via=stream
 
 # A worker retired with a request parked inside curl_exec() kills that request
 # once libcurl has ended the transfer and returned, not from inside libcurl's

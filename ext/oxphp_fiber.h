@@ -1024,6 +1024,11 @@ extern __thread uint32_t oxphp_filter_storage_readers;
  * to run a client of its own on userland fibers. */
 extern __thread uint32_t oxphp_park_blocked;
 
+/* Blocks the engine's fiber switch where the PHP that runs next is in a Fiber the
+ * application started, for a window that Fiber, suspended, would leave open. True
+ * where zend_fiber_switch_unblock() is to follow. */
+bool oxphp_fiber_switch_block_inside(void);
+
 /* How many fiber schedulers this thread runs: from oxphp_scheduler_init() until
  * oxphp_scheduler_release_thread(). With one up and no request or task fiber
  * current, the code running is on the scheduler's own frame, between slices —
@@ -1053,6 +1058,33 @@ void oxphp_fiber_minit(void);
  * error preceded. Called immediately before the write path's cancellation
  * bailout. */
 void oxphp_fiber_record_cancel_bailout_frame(void);
+
+/* VM stack pages of their own for the PHP that C code calls in the middle of
+ * work it has to finish: a callback libcurl runs in a transfer. A bailout out
+ * of that PHP can then be caught there and raised again once the C has
+ * returned, with the frames it abandoned left as a bailout leaves them: on the
+ * caller's page, zend_call_function() would hand their memory to the next
+ * call as it returns. */
+typedef struct {
+    zend_vm_stack outer;
+    zend_vm_stack page;
+    zend_execute_data *bottom; /* a frame of no name at the page's base */
+    /* The bailout site recorded before the callback, put back after it. */
+    zend_fiber_context *site_context;
+    zend_execute_data *site_frame;
+} oxphp_callback_stack;
+
+/* Moves the VM stack onto a page of its own, with `below` under its bottom. */
+void oxphp_callback_stack_enter(oxphp_callback_stack *s, zend_execute_data *below);
+/* Back onto the caller's page, with `self` current, after a return. */
+void oxphp_callback_stack_leave(const oxphp_callback_stack *s, zend_execute_data *self);
+/* After a bailout out of the PHP: leaves its frames to what the bailout raised
+ * again from `raiser` reaches — the recovery in a worker, the end of the request
+ * outside one — and goes back as the leave does. False where that cannot take
+ * them, with the frames left on the page and `below` linked again under them:
+ * the bailout then has to go on as it is. */
+bool oxphp_callback_stack_abandon(const oxphp_callback_stack *s, zend_execute_data *self,
+                                  zend_execute_data *raiser);
 
 /* Drop a destructed-flag snapshot that no recovery took back: the request it
  * was taken in is shutting down. Called from the extension's RSHUTDOWN. */

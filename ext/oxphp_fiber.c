@@ -656,6 +656,144 @@ static void oxphp_fiber_hand_on_bailout_frame(zend_fiber_context *destroying) {
     oxphp_bailout_frame.frame = EG(current_execute_data);
 }
 
+/* Small: a callback calls little, and a call that does not fit gets a page of the
+ * engine's own size, linked above this one (zend_vm_stack_extend()). */
+#define OXPHP_CALLBACK_PAGE_SIZE ((size_t) 16 * 1024)
+
+/* Of no name, as the bottom of a Fiber's stack is: a backtrace leaves such a frame
+ * out where the frame below it has no file and line to give, as a call from C has not.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_fibers.c zend_fiber_function;
+ *       Zend/zend_builtin_functions.c zend_fetch_debug_backtrace() */
+static zend_function oxphp_callback_function = { ZEND_INTERNAL_FUNCTION };
+
+/* Entered and neither left nor abandoned yet: on a thread with no serve loop, the
+ * code that runs while one is open runs inside a callback. */
+static __thread uint32_t oxphp_callback_stacks_open = 0;
+
+void oxphp_callback_stack_enter(oxphp_callback_stack *s, zend_execute_data *below) {
+    zend_vm_stack outer = EG(vm_stack);
+    /* As zend_vm_stack_extend() leaves a page it moves past, for the pop back to it. */
+    outer->top = EG(vm_stack_top);
+    zend_vm_stack page = emalloc(OXPHP_CALLBACK_PAGE_SIZE);
+    page->top = ZEND_VM_STACK_ELEMENTS(page);
+    page->end = (zval *) ((char *) page + OXPHP_CALLBACK_PAGE_SIZE);
+    page->prev = outer;
+    zend_execute_data *bottom = (zend_execute_data *) page->top;
+    memset(bottom, 0, sizeof(*bottom));
+    bottom->func = &oxphp_callback_function;
+    bottom->prev_execute_data = below;
+    *s = (oxphp_callback_stack) {
+        .outer = outer,
+        .page = page,
+        .bottom = bottom,
+        .site_context = oxphp_bailout_frame.context,
+        .site_frame = oxphp_bailout_frame.frame,
+    };
+    /* A frame recorded before the callback is no frame of its: a bailout out of it
+     * that records none, as a write to a client that has gone does in a worker
+     * outside a request fiber, would have the abandon below walk from a frame long
+     * gone. */
+    oxphp_bailout_frame = (oxphp_bailout_site) {NULL, NULL};
+    oxphp_callback_stacks_open++;
+    EG(vm_stack) = page;
+    EG(vm_stack_top) = page->top + ZEND_CALL_FRAME_SLOT;
+    EG(vm_stack_end) = page->end;
+    EG(current_execute_data) = bottom;
+}
+
+static void oxphp_callback_stack_back(const oxphp_callback_stack *s, zend_execute_data *self) {
+    EG(vm_stack) = s->outer;
+    EG(vm_stack_top) = s->outer->top;
+    EG(vm_stack_end) = s->outer->end;
+    EG(current_execute_data) = self;
+}
+
+void oxphp_callback_stack_leave(const oxphp_callback_stack *s, zend_execute_data *self) {
+    /* Every call made on the page has returned, and popped any page past it. */
+    ZEND_ASSERT(EG(vm_stack) == s->page);
+    oxphp_callback_stacks_open--;
+    oxphp_callback_stack_back(s, self);
+    efree(s->page);
+    oxphp_bailout_frame = (oxphp_bailout_site) {s->site_context, s->site_frame};
+}
+
+/* The calls observed on the frames from `frame` down to `bottom` get the end the
+ * engine gives an abandoned one (zend_observer_fcall_end_all()): with the chain
+ * empty, which tells the handlers no PHP may run for it. The rest of the chain is
+ * the caller's, and its calls end as they return. */
+static void oxphp_callback_end_observed(const zend_execute_data *frame, const zend_execute_data *bottom) {
+    if (!ZEND_OBSERVER_ENABLED) {
+        return;
+    }
+    zend_execute_data *current = EG(current_execute_data);
+    for (;;) {
+        zend_execute_data *head = EG(current_observed_frame);
+        const zend_execute_data *ex = frame;
+        while (ex != bottom && ex != head) {
+            ex = ex->prev_execute_data;
+        }
+        if (head == NULL || ex == bottom) {
+            break;
+        }
+        EG(current_observed_frame) = NULL;
+        EG(current_execute_data) = head;
+        zend_observer_fcall_end_prechecked(head, NULL);
+    }
+    EG(current_execute_data) = current;
+}
+
+bool oxphp_callback_stack_abandon(const oxphp_callback_stack *s, zend_execute_data *self,
+                                  zend_execute_data *raiser) {
+    oxphp_callback_stacks_open--;
+    zend_fiber_context *context = EG(current_fiber_context);
+    zend_execute_data *frame = oxphp_bailout_frame.context == context ? oxphp_bailout_frame.frame : NULL;
+    /* Outside a worker the frames stay where they are, as a bailout leaves them, for
+     * the heap to go whole at the end of the request. In a worker they go to the
+     * recovery, on the terms oxphp_fiber_keep_frames() keeps a Fiber's on. */
+    const bool worker = oxphp_schedulers_on_thread != 0;
+    bool kept = frame != NULL && (!worker || (oxphp_recovery_depth == 0 && !oxphp_gc_is_running()));
+    for (const zend_execute_data *ex = frame; kept && ex != s->bottom; ex = ex->prev_execute_data) {
+        kept = ex != NULL;
+    }
+    for (zend_vm_stack page = EG(vm_stack); kept && page != s->page; page = page->prev) {
+        kept = page != NULL && page != s->outer;
+    }
+    oxphp_left_fiber *left = NULL;
+    if (kept && worker) {
+        left = malloc(sizeof(*left)); /* the heap may be at its limit */
+        kept = left != NULL;
+    }
+    if (!kept) {
+        /* The bailout goes on below the callback, through the call it was made
+         * in, which holds the callback's arguments. */
+        s->bottom->prev_execute_data = self;
+        return false;
+    }
+
+    oxphp_callback_end_observed(frame, s->bottom);
+    oxphp_hold_generators(frame, s->bottom);
+    oxphp_error_handler_calls_cut_short(oxphp_error_handler_calls_here(), context, frame, s->bottom, true);
+
+    if (left != NULL) {
+        /* The walk reads the frame below each it releases, and stops at the bottom. */
+        s->bottom->prev_execute_data = NULL;
+        s->page->prev = NULL;
+        *left = (oxphp_left_fiber) {.stack = EG(vm_stack), .frame = frame, .bottom = s->bottom};
+        oxphp_left_fiber **last = &oxphp_left_fibers;
+        while (*last != NULL) {
+            last = &(*last)->next;
+        }
+        *last = left;
+    }
+
+    oxphp_callback_stack_back(s, self);
+    oxphp_bailout_frame = (oxphp_bailout_site) {context, raiser};
+    /* Raised again by the bailout that follows; up meanwhile, a switch to another
+     * fiber would take this one's for recovered (oxphp_recover_from_reported_oom()). */
+    CG(unclean_shutdown) = 0;
+    return true;
+}
+
 /* Raised by an error reported while the allocator has memory_limit set aside to
  * report one — "Allowed memory size ... exhausted", or "Out of memory" when the
  * system refuses — and lowered by oxphp_fiber_heap_back_under_limit() once the
@@ -753,7 +891,7 @@ static void oxphp_next_error_cb_in_compile(int type, zend_string *file, const ui
  * True where zend_fiber_switch_unblock() is to follow.
  * SYNC: php-src 8.4.28 / 8.5.13 Zend/zend_gc.c zend_gc_collect_cycles()
  *       (gc_call_destructors_in_fiber) */
-static bool oxphp_fiber_switch_block_inside(void) {
+bool oxphp_fiber_switch_block_inside(void) {
     const zend_fiber *fiber = EG(active_fiber);
     if (fiber == NULL || (oxphp_current_fiber != NULL && fiber == oxphp_current_fiber->zf)) {
         return false;
@@ -933,6 +1071,8 @@ struct oxphp_compile_mark {
     uint32_t classes;
     uint32_t errors_heard;
     bool header_callback;
+    bool counted; /* nothing parks while it is open: see oxphp_compile_begin() */
+    bool switch_blocked; /* nor does the Fiber it runs in switch */
     oxphp_open_compile_note outer_note; /* filled only in the middle of another compile */
 };
 
@@ -1038,6 +1178,18 @@ static void oxphp_compile_begin(oxphp_compile_mark *mark, zend_string *source, z
     mark->classes = zend_hash_num_elements(CG(class_table));
     mark->errors_heard = oxphp_errors_heard;
     mark->header_callback = oxphp_header_callback_is_set();
+    /* OPcache 8.4 counts what a file it caches declares as how far the function and class
+     * tables' used parts grow over the compile, and displays the compile's warnings in the
+     * middle of it, which can run user code. A request run while that code parked, or had
+     * suspended the Fiber the compile runs in, could take a file that failed to load off the
+     * tables and shrink their used parts inside the count: the script cached would lack the
+     * file's first functions or classes, or the count fall below zero and the server abort.
+     * 8.5 records those warnings for after the count.
+     * SYNC: php-src 8.4.29 / 8.5.14 ext/opcache/ZendAccelerator.c opcache_compile_file(),
+     *       persistent_compile_file() */
+    mark->counted = PHP_VERSION_ID < 80500 && (CG(compiler_options) & ZEND_COMPILE_IGNORE_OTHER_FILES);
+    mark->switch_blocked = mark->counted && oxphp_fiber_switch_block_inside();
+    oxphp_park_blocked += mark->counted;
     mark->within = EG(current_fiber_context);
     mark->outer = oxphp_open_compiles;
     oxphp_open_compiles = mark;
@@ -1052,6 +1204,10 @@ static void oxphp_compile_take_off(const oxphp_compile_mark *mark) {
         link = &(*link)->outer;
     }
     *link = mark->outer;
+    oxphp_park_blocked -= mark->counted;
+    if (mark->switch_blocked) {
+        zend_fiber_switch_unblock();
+    }
 }
 
 static void oxphp_compile_end(oxphp_compile_mark *mark) {
@@ -1170,6 +1326,14 @@ static void oxphp_compile_withdraw(HashTable *table, uint32_t before, const zend
         zend_hash_del_bucket(table, entry);
     }
     table->pDestructor = destructor;
+    /* No gap is left. OPcache counts what a compile declared as how far the table's used
+     * part grew, and a compile that grows a table with gaps packs it instead: the count
+     * comes out short, or below zero and the server aborts.
+     * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 ext/opcache/ZendAccelerator.c opcache_compile_file();
+     *       Zend/zend_hash.c zend_hash_do_resize() */
+    if (!HT_IS_WITHOUT_HOLES(table)) {
+        zend_hash_rehash(table);
+    }
 }
 
 /* Close the file, as the caller would have. One caller goes on: opcache_compile_file()
@@ -1662,7 +1826,10 @@ static void oxphp_compiles_leave_fiber(const zend_fiber_context *context, bool u
  * does, and leaves the request the same frames to give back along the same
  * route. */
 void oxphp_fiber_record_cancel_bailout_frame(void) {
-    if (oxphp_current_fiber != NULL) {
+    /* And inside a cURL callback outside a worker, for the abandon that holds the
+     * bailout; nothing else there reads the record a fatal leaves too. */
+    if (oxphp_current_fiber != NULL
+        || (oxphp_schedulers_on_thread == 0 && oxphp_callback_stacks_open != 0)) {
         oxphp_record_bailout_frame();
     }
     if (oxphp_compile_is_open()) {

@@ -90,3 +90,8 @@ prop:OxPHP\Decorator\Context::traceId type -- stub string, runtime mixed -- decl
 # float when $asFloat is true.
 method:OxPHP\Http\Request::startTime return -- stub float|int, runtime mixed -- the extension declares mixed; returns int or float by $asFloat
 method:OxPHP\Http\RequestInterface::startTime return -- stub float|int, runtime mixed -- the extension declares mixed; returns int or float by $asFloat
+
+# The server registers this class only to hand ext/curl a callable in place of
+# each callback curl_setopt() is given. Userland never gets one back, and one it
+# makes itself throws when called, so the stub does not offer it to an IDE.
+class:OxPHP\Internal\CurlCallback missing-in-stub -- in runtime, not in stub -- not for userland: stands in for a cURL callback handed to curl_setopt()

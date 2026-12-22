@@ -310,11 +310,12 @@ breaker/test_breaker_bailout_in_usort >> /tests/fibers/test_bailout_in_usort_ret
 breaker/test_breaker_bailout_in_usort_probe >> /tests/fibers/test_bailout_in_usort_retires_the_worker_probe.php | GET | | 200 |
 log ~oxphp: worker 0 retiring: the heap grew
 
-# And a request ended inside a cURL transfer by a fatal raised in one of its
-# callbacks. The fatal is counted as one in a row, the worker is recycled on its
-# own schedule, which the probe after it reads, and the log line names why.
-breaker/test_breaker_curl_bailout >> /tests/fibers/test_curl_bailout_in_a_callback_retires_the_worker.php | GET | | 500 |
-breaker/test_breaker_curl_bailout_probe >> /tests/fibers/test_curl_bailout_in_a_callback_retires_the_worker_probe.php | GET | | 200 |
+# And a request ended inside a cURL transfer by a fatal raised in a stream
+# wrapper the transfer writes to, which is no callback, so the bailout leaves
+# through libcurl. The fatal is counted as one in a row, the worker is recycled
+# on its own schedule, which the probe after it reads, and the log line names why.
+breaker/test_breaker_curl_bailout >> /tests/fibers/test_curl_bailout_in_a_callback_leaves_the_handle_usable.php?via=stream | GET | | 500 |
+breaker/test_breaker_curl_bailout_probe >> /tests/fibers/test_curl_bailout_in_a_callback_leaves_the_handle_usable_probe.php?via=stream | GET | | 200 |
 log ~oxphp: worker 0 retiring: a request was ended inside a cURL transfer
 
 # And an exception thrown by PHP the worker runs between two slices, then

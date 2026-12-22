@@ -18,3 +18,18 @@ hooks/test_curl_cancel_hooked
 hooks/test_curl_cancel_in_a_callback_ends_the_transfer
 hooks/test_array_multisort_refuses_a_fiber_switch_outside_a_request_fiber
 hooks/test_a_channel_wait_without_a_timeout_waits_outside_a_request_fiber
+
+# A request ended inside a cURL transfer by a fatal, its time limit or a write to
+# a client that has left, raised in one of the transfer's callbacks, lets go of
+# the handle and of its connection outside worker mode too: the process holds no
+# more sockets after eight of them than before.
+fibers/test_curl_bailout_in_a_callback_closes_its_connection >> ?step=arm | GET | | 200 |
+fibers/test_curl_bailout_in_a_callback_closes_its_connection >> ?via=abort | GET | --max-time 0.3 -o /dev/null | 0
+fibers/test_curl_bailout_in_a_callback_closes_its_connection >> ?via=abort | GET | --max-time 0.3 -o /dev/null | 0
+fibers/test_curl_bailout_in_a_callback_closes_its_connection >> ?via=easy | GET | | 500 |
+fibers/test_curl_bailout_in_a_callback_closes_its_connection >> ?via=easy | GET | | 500 |
+fibers/test_curl_bailout_in_a_callback_closes_its_connection >> ?via=multi | GET | | 500 |
+fibers/test_curl_bailout_in_a_callback_closes_its_connection >> ?via=multi | GET | | 500 |
+fibers/test_curl_bailout_in_a_callback_closes_its_connection >> ?via=timeout | GET | | 504 |
+fibers/test_curl_bailout_in_a_callback_closes_its_connection >> ?via=timeout | GET | | 504 |
+fibers/test_curl_bailout_in_a_callback_closes_its_connection >> ?step=probe
