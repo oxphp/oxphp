@@ -21,10 +21,11 @@ declare(strict_types=1);
 // it by the request's time limit instead of a fatal; ?via=setopt fails in the
 // CURLOPT_DEBUGFUNCTION that libcurl calls from inside curl_setopt(), with no
 // transfer running; ?via=debug fails in that callback during the transfer,
-// which no answer of the callback can stop, and the transfer runs to its end;
-// ?via=header, ?via=read, ?via=progress and ?via=prereq fail in the callback of
-// that name, and ?via=array in a write callback set by curl_setopt_array();
-// ?via=after lets the transfer return and fails the request after it.
+// which no answer of the callback can stop, and the transfer ends at its next
+// wait; ?via=header, ?via=read, ?via=progress and ?via=prereq fail in the
+// callback of that name, and ?via=array in a write callback set by
+// curl_setopt_array(); ?via=after lets the transfer return and fails the
+// request after it.
 // ?via=stream fails in a stream wrapper the transfer writes to as CURLOPT_FILE,
 // which is no callback: the bailout then leaves through libcurl, and the worker
 // is retired instead.
