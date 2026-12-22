@@ -6798,11 +6798,15 @@ typedef struct {
     uint32_t interned_used;
 } oxphp_compile_mark;
 
+/* Each CG() and EG() in this library is a call into libphp, and this runs on every
+ * include, most of which OPcache serves without a compile: the globals are looked up
+ * once. */
 static void oxphp_compile_mark_take(oxphp_compile_mark *mark) {
-    mark->map_ptr_last = CG(map_ptr_last);
-    mark->functions_used = CG(function_table)->nNumUsed;
-    mark->classes_used = CG(class_table)->nNumUsed;
-    mark->interned_used = CG(interned_strings).nNumUsed;
+    const zend_compiler_globals *const cg = TSRMG_FAST_BULK(compiler_globals_offset, zend_compiler_globals *);
+    mark->map_ptr_last = cg->map_ptr_last;
+    mark->functions_used = cg->function_table->nNumUsed;
+    mark->classes_used = cg->class_table->nNumUsed;
+    mark->interned_used = cg->interned_strings.nNumUsed;
 }
 
 /* What a compile added: the script's code, and the functions and classes it
@@ -6900,12 +6904,20 @@ static zend_op_array *oxphp_slots_compile_file(zend_file_handle *file_handle, in
     oxphp_compile_mark mark;
     oxphp_compile_mark_take(&mark);
     zend_op_array *volatile op = NULL;
-    zend_try {
+    /* zend_try with EG() looked up once, for the reason oxphp_compile_mark_take() gives.
+     * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend.h zend_try, zend_catch, zend_end_try */
+    zend_executor_globals *const eg = TSRMG_FAST_BULK(executor_globals_offset, zend_executor_globals *);
+    JMP_BUF *const outer_bailout = eg->bailout;
+    JMP_BUF bailout;
+    eg->bailout = &bailout;
+    if (SETJMP(bailout) == 0) {
         op = oxphp_slots_prev_compile_file(file_handle, type);
-    } zend_catch {
+        eg->bailout = outer_bailout;
+    } else {
+        eg->bailout = outer_bailout;
         oxphp_compile_slots_settle(&mark, NULL, true);
         zend_bailout();
-    } zend_end_try();
+    }
     oxphp_compile_slots_settle(&mark, op, false);
     return op;
 }
