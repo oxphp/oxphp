@@ -63,17 +63,52 @@ pub(crate) const LEASE_WAIT: Duration = Duration::from_secs(50);
 pub(crate) type DescriptorPaths = smallvec::SmallVec<[PathBuf; 2]>;
 
 /// Path of the file behind `fd`, as the kernel records it.
+///
+/// The link is read relative to the calling thread's own `fd` directory in
+/// `/proc`, kept open between calls: spelled as `/proc/self/fd/N`, every lookup
+/// on every thread takes references on the same directory entries, and with a
+/// dozen threads that wait outweighs the rest of the call.
 #[cfg(target_os = "linux")]
 pub(crate) fn descriptor_paths(fd: RawFd) -> io::Result<DescriptorPaths> {
+    thread_local! {
+        static FD_DIR: std::cell::RefCell<Option<(u32, File)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    FD_DIR.with_borrow_mut(|dir| {
+        // A forked child inherits the descriptor, and it still lists the
+        // parent's files: the same number there may be a different file.
+        let pid = std::process::id();
+        if !matches!(dir, Some((owner, _)) if *owner == pid) {
+            *dir = File::open("/proc/thread-self/fd").ok().map(|d| (pid, d));
+        }
+        read_descriptor_link(dir.as_ref().map(|(_, dir)| dir), fd)
+    })
+}
+
+/// Read the link for `fd` from `dir`, an open `/proc/<task>/fd`, or by its full
+/// path when there is none (the open failed, say at the descriptor limit).
+#[cfg(target_os = "linux")]
+fn read_descriptor_link(dir: Option<&File>, fd: RawFd) -> io::Result<DescriptorPaths> {
     use std::io::Write;
     use std::os::unix::ffi::OsStrExt;
     let mut link = [0u8; 32];
-    write!(&mut link[..], "/proc/self/fd/{fd}\0")?;
+    let dir_fd = match dir {
+        Some(dir) => {
+            write!(&mut link[..], "{fd}\0")?;
+            dir.as_raw_fd()
+        }
+        None => {
+            write!(&mut link[..], "/proc/self/fd/{fd}\0")?;
+            libc::AT_FDCWD
+        }
+    };
     let mut buf = [0u8; libc::PATH_MAX as usize];
     // SAFETY: `link` is NUL-terminated, being longer than the path written to
-    // it, and readlink stores at most `buf.len()` bytes into `buf`.
+    // it, `dir_fd` is AT_FDCWD or borrowed from `dir`, and readlinkat stores at
+    // most `buf.len()` bytes into `buf`.
     let len = unsafe {
-        libc::readlink(
+        libc::readlinkat(
+            dir_fd,
             link.as_ptr() as *const libc::c_char,
             buf.as_mut_ptr() as *mut libc::c_char,
             buf.len(),
@@ -440,6 +475,55 @@ mod tests {
                 PathPolicy::new(l.root.clone(), SymlinkAllowList::from_env(&l.root).unwrap());
             assert!(escapes(open_script_verified(&link, &other)));
         });
+    }
+
+    /// The child's own file has to be named, not the parent's under the same
+    /// number: the parent has already looked a descriptor up on this thread.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_forked_child_reads_its_own_descriptors() {
+        let l = layout();
+        let parents = l.root.join("parents.php");
+        let childs = l.root.join("childs.php");
+        std::fs::write(&parents, "a").unwrap();
+        std::fs::write(&childs, "b").unwrap();
+        let file = File::open(&parents).unwrap();
+        let other = File::open(&childs).unwrap();
+        assert_eq!(descriptor_paths(file.as_raw_fd()).unwrap()[0], parents);
+
+        // SAFETY: the child only replaces a descriptor, looks it up and leaves
+        // with _exit, running no destructor of the parent's.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            // The alarm ends a child stuck on a lock another thread held at
+            // the fork, so the wait below cannot hang.
+            // SAFETY: both descriptors are open in the child.
+            unsafe {
+                libc::alarm(10);
+                libc::dup2(other.as_raw_fd(), file.as_raw_fd());
+            }
+            let own = descriptor_paths(file.as_raw_fd()).is_ok_and(|p| p[0] == childs);
+            // SAFETY: ends the child without unwinding into the test harness.
+            unsafe { libc::_exit(if own { 0 } else { 1 }) };
+        }
+        let mut status = 0;
+        // SAFETY: `pid` is a child of this process, `status` a valid int.
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert_eq!(status, 0, "the child was given the parent's file");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_descriptor_is_named_without_the_kept_directory_too() {
+        let l = layout();
+        let path = l.root.join("a.php");
+        std::fs::write(&path, "a").unwrap();
+        let file = File::open(&path).unwrap();
+        assert_eq!(
+            read_descriptor_link(None, file.as_raw_fd()).unwrap()[0],
+            path
+        );
     }
 
     #[test]
