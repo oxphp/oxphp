@@ -53,6 +53,8 @@ The file cache is populated on the first request to each file and retained acros
 
 Set `STATIC_REVALIDATE=on` to enable mtime-based revalidation. In this mode the server re-checks a cached file's modification time with a `stat()` syscall **at most once every 3 seconds per file**, not on every request. If the file has changed on disk, the stale entry is evicted and the file is re-read automatically. Within the 3-second window a cached entry is served straight from memory with no syscall, so the cost is amortized rather than paid per request. Changes on disk become visible within 3 seconds. **Enable this in development** — you see file changes without restarting the server. Leave it off in production.
 
+A file that does not exist yet when it is first requested needs no setting: the server looks for it again at most 3 seconds later, whether `STATIC_REVALIDATE` is on or off. This holds for the paths the [routing mode](routing.md) looks up on disk: all of them in Traditional mode, only those with an extension in the others. So a thumbnail your application writes on the first request, or an upload someone asked for too early, is served from disk once it is there.
+
 In production, leave `STATIC_REVALIDATE` unset (the default `off`) for maximum throughput with zero per-request syscall overhead.
 
 ## HTTP Caching

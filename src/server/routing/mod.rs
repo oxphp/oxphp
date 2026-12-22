@@ -1,7 +1,9 @@
 use std::borrow::Cow;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use lru::LruCache;
 use percent_encoding::percent_decode_str;
@@ -9,7 +11,7 @@ use percent_encoding::percent_decode_str;
 use crate::config::{
     DeniedMeta, DenyAction, DenyFallback, DenyFile, DenySource, RoutingModeKind, ServerConfig,
 };
-use crate::server::response::static_file::FileCache;
+use crate::server::response::static_file::{FileCache, FileType};
 
 mod framework;
 mod spa;
@@ -66,6 +68,19 @@ impl Mode {
 
 const ROUTE_CACHE_CAPACITY: usize = 10_000;
 
+/// How long a route that rests on a missing file is reused before the disk is
+/// asked again: the longest a file created after the first request for it stays
+/// unseen. Not zero, because in Traditional mode most application URLs are such
+/// routes, and on a slow mount each request would then pay for the lookup.
+const MISS_TTL: Duration = Duration::from_secs(3);
+
+struct CachedRoute {
+    route: Arc<RouteResult>,
+    /// Set when a path the route was chosen over did not exist: the moment
+    /// before the disk was asked.
+    missed_at: Option<Instant>,
+}
+
 /// Result of route resolution.
 #[derive(Debug, Clone)]
 pub enum RouteResult {
@@ -110,9 +125,27 @@ pub(crate) enum UriKind {
 /// Context passed to every mode router on dispatch.
 pub(crate) struct ResolveCtx<'a> {
     pub document_root: &'a Path,
-    pub file_cache: &'a Arc<FileCache>,
+    /// Read through [`file_type`](Self::file_type), which records misses.
+    file_cache: &'a Arc<FileCache>,
     /// Worker entry dispatch target — consumed by `WorkerRouter` only.
     pub worker_route: Option<&'a RouteResult>,
+    /// Whether a lookup found nothing. Atomic only because the context is
+    /// borrowed across `.await` in a `Send` future.
+    missed: AtomicBool,
+}
+
+impl ResolveCtx<'_> {
+    pub async fn file_type(&self, path: &str) -> Option<FileType> {
+        let file_type = self.file_cache.check(path).await.0;
+        if file_type.is_none() {
+            self.missed.store(true, Ordering::Relaxed);
+        }
+        file_type
+    }
+
+    pub async fn is_file(&self, path: &str) -> bool {
+        matches!(self.file_type(path).await, Some(FileType::File))
+    }
 }
 
 /// Routing configuration with mode dispatch and caching layers.
@@ -137,9 +170,9 @@ pub struct RouteConfig {
     /// use `peek()` to skip LRU promotion so lock hold time stays O(1)
     /// with no linked-list splice. LRU ordering is only updated on
     /// insert; popular entries stay resident because they are re-inserted
-    /// after any eviction. Values are `Arc<RouteResult>` so hits are a
+    /// after any eviction. The route is behind an `Arc` so hits are a
     /// single atomic increment rather than a `PathBuf::clone()`.
-    route_cache: Mutex<LruCache<String, Arc<RouteResult>>>,
+    route_cache: Mutex<LruCache<String, CachedRoute>>,
     /// The route every request takes when `DOCUMENT_ROOT` is switched off,
     /// ahead of every pipeline step. `policy` and `document_root` still apply:
     /// the entry is opened and served against them.
@@ -402,8 +435,10 @@ impl RouteConfig {
         // `peek()` keeps the critical section O(1) (no LRU promotion).
         {
             let cache = self.route_cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(result) = cache.peek(uri_path) {
-                return Arc::clone(result);
+            if let Some(cached) = cache.peek(uri_path) {
+                if cached.missed_at.is_none_or(|at| at.elapsed() < MISS_TTL) {
+                    return Arc::clone(&cached.route);
+                }
             }
         }
 
@@ -477,7 +512,7 @@ impl RouteConfig {
         // Defense-in-depth: never execute PHP inside `.well-known/`
         if has_php && sanitized.starts_with(".well-known/") {
             let arc = Arc::new(RouteResult::NotFound);
-            self.cache_put(uri_path, &arc);
+            self.cache_put(uri_path, &arc, None);
             return arc;
         }
 
@@ -486,7 +521,9 @@ impl RouteConfig {
             document_root: &self.document_root,
             file_cache,
             worker_route: self.worker_route.as_ref(),
+            missed: AtomicBool::new(false),
         };
+        let asked_at = Instant::now();
 
         let result = if to_entry {
             // A `>` rule: the branch Framework and Worker take for a missing
@@ -507,7 +544,7 @@ impl RouteConfig {
                     // Common disk check for non-.php extensions — done once here,
                     // shared across all modes via file_cache.
                     let candidate = self.document_root.join(sanitized);
-                    if file_cache.is_file(&candidate.to_string_lossy()).await {
+                    if ctx.is_file(&candidate.to_string_lossy()).await {
                         RouteResult::Serve(candidate)
                     } else {
                         self.mode.resolve_static_miss(sanitized, &ctx).await
@@ -573,21 +610,27 @@ impl RouteConfig {
         // produced from attacker-controlled URIs with effectively unbounded
         // cardinality — caching them would let an attacker spraying random
         // `/uploads/{nonce}.php` evict hot legitimate entries from the LRU.
-        // Re-running `resolve_php` on a repeat denial costs only the
-        // `globset` byte scan; no disk I/O, no syscall.
+        // Re-running the resolution on a repeat denial costs the `globset` byte
+        // scan and, where only the resolved script matched, a `stat` for each
+        // missing path on the way to it.
         let should_cache = !matches!(
             &*arc,
             RouteResult::Denied { .. } | RouteResult::Execute(_, _, Some(_))
         );
         if should_cache {
-            self.cache_put(uri_path, &arc);
+            let missed_at = ctx.missed.load(Ordering::Relaxed).then_some(asked_at);
+            self.cache_put(uri_path, &arc, missed_at);
         }
         arc
     }
 
-    fn cache_put(&self, uri_path: &str, result: &Arc<RouteResult>) {
+    fn cache_put(&self, uri_path: &str, result: &Arc<RouteResult>, missed_at: Option<Instant>) {
+        let cached = CachedRoute {
+            route: Arc::clone(result),
+            missed_at,
+        };
         let mut cache = self.route_cache.lock().unwrap_or_else(|e| e.into_inner());
-        cache.put(uri_path.to_string(), Arc::clone(result));
+        cache.put(uri_path.to_string(), cached);
     }
 
     /// Check that a resolved path stays within the canonical document root

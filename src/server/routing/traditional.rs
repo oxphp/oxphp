@@ -42,10 +42,10 @@ impl TraditionalRouter {
 
     /// Shared fallback chain: root `/index.php` → `/index.html` → NotFound.
     async fn root_fallback(&self, ctx: &ResolveCtx<'_>) -> RouteResult {
-        if ctx.file_cache.is_file(&self.root_index_php_key).await {
+        if ctx.is_file(&self.root_index_php_key).await {
             return RouteResult::Execute(self.root_index_php.clone(), None, None);
         }
-        if ctx.file_cache.is_file(&self.root_index_html_key).await {
+        if ctx.is_file(&self.root_index_html_key).await {
             return RouteResult::Serve(self.root_index_html.clone());
         }
         RouteResult::NotFound
@@ -78,7 +78,7 @@ impl TraditionalRouter {
 
             let script_part = &sanitized[..end];
             let candidate = ctx.document_root.join(script_part);
-            match ctx.file_cache.check(&candidate.to_string_lossy()).await.0 {
+            match ctx.file_type(&candidate.to_string_lossy()).await {
                 Some(FileType::File) => {
                     let path_info = if end < bytes.len() {
                         Some(sanitized[end..].to_string())
@@ -115,22 +115,22 @@ impl TraditionalRouter {
         // the hot path. Only non-UTF-8 paths pay for an owned allocation.
         let file_key = file_path.to_string_lossy();
 
-        // 1. `$uri` — exact file (no-extension file like `README`)
-        if ctx.file_cache.is_file(&file_key).await {
-            return RouteResult::Serve(file_path);
-        }
-
-        // 2. `$uri/` — directory → look for index.php, then index.html
-        if ctx.file_cache.is_dir(&file_key).await {
-            let php_idx = file_path.join("index.php");
-            if ctx.file_cache.is_file(&php_idx.to_string_lossy()).await {
-                return RouteResult::Execute(php_idx.into(), None, None);
+        match ctx.file_type(&file_key).await {
+            // 1. `$uri` — exact file (no-extension file like `README`)
+            Some(FileType::File) => return RouteResult::Serve(file_path),
+            // 2. `$uri/` — directory → look for index.php, then index.html
+            Some(FileType::Dir) => {
+                let php_idx = file_path.join("index.php");
+                if ctx.is_file(&php_idx.to_string_lossy()).await {
+                    return RouteResult::Execute(php_idx.into(), None, None);
+                }
+                let html_idx = file_path.join("index.html");
+                if ctx.is_file(&html_idx.to_string_lossy()).await {
+                    return RouteResult::Serve(html_idx);
+                }
+                // Directory exists but has no index — fall through to root fallback.
             }
-            let html_idx = file_path.join("index.html");
-            if ctx.file_cache.is_file(&html_idx.to_string_lossy()).await {
-                return RouteResult::Serve(html_idx);
-            }
-            // Directory exists but has no index — fall through to root fallback.
+            None => {}
         }
 
         // 3-6. Root fallback chain.
@@ -144,7 +144,7 @@ impl TraditionalRouter {
         let file_key = file_path.to_string_lossy();
 
         // Exact `.php` file on disk
-        if ctx.file_cache.is_file(&file_key).await {
+        if ctx.is_file(&file_key).await {
             return RouteResult::Execute(file_path.into(), None, None);
         }
 

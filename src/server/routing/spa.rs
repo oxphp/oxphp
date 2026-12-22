@@ -35,7 +35,7 @@ impl SpaRouter {
     pub(crate) async fn resolve_no_extension(&self, ctx: &ResolveCtx<'_>) -> RouteResult {
         // No-extension URIs always resolve to the SPA index; the common
         // layer never probes disk for `$uri` in this branch.
-        if ctx.file_cache.is_file(&self.index_file_key).await {
+        if ctx.is_file(&self.index_file_key).await {
             return RouteResult::Serve(self.index_file_path.clone());
         }
         RouteResult::NotFound
@@ -45,7 +45,7 @@ impl SpaRouter {
         // Execute the PHP script only if it exists exactly as addressed.
         // No PATH_INFO split, no fallback to index.html — hard 404.
         let file_path = ctx.document_root.join(sanitized);
-        if ctx.file_cache.is_file(&file_path.to_string_lossy()).await {
+        if ctx.is_file(&file_path.to_string_lossy()).await {
             return RouteResult::Execute(file_path.into(), None, None);
         }
         RouteResult::NotFound

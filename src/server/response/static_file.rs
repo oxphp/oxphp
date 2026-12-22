@@ -178,8 +178,8 @@ struct ContentCache {
 /// with an optional content cache for small files.
 ///
 /// Three independent locks rather than one big `RwLock<Inner>`:
-/// - `meta`/`canonical` are updated on every routing miss and held very
-///   briefly; `parking_lot::Mutex` has the lowest uncontended cost.
+/// - `meta`/`canonical` are locked when a routing miss asks about a path and
+///   held very briefly; `parking_lot::Mutex` has the lowest uncontended cost.
 /// - `content` is read-heavy after warmup and genuinely benefits from
 ///   reader parallelism under static-file load; `parking_lot::RwLock`
 ///   pays a lower read-lock tax than `std::sync::RwLock` (pthread) and
@@ -189,7 +189,9 @@ struct ContentCache {
 /// touches `meta`/`canonical`) and static serving (which touches
 /// `content`).
 pub struct FileCache {
-    meta: Mutex<LruCache<String, Option<FileType>>>,
+    /// Only paths that exist: a remembered "no such file" would hide a file
+    /// created later from every URI that leads to it.
+    meta: Mutex<LruCache<String, FileType>>,
     content: RwLock<ContentCache>,
     canonical: Mutex<LruCache<String, Option<PathBuf>>>,
     /// When `Some(ttl)`, content lookups re-check the file mtime via `stat()` at
@@ -205,6 +207,9 @@ pub struct FileCache {
     /// streams the file uncompressed — what it would have been served before
     /// this path existed — rather than queueing behind the memory it wanted.
     off_disk_compression: Arc<tokio::sync::Semaphore>,
+    /// How many times [`check`](Self::check) went to disk.
+    #[cfg(test)]
+    pub(crate) disk_checks: std::sync::atomic::AtomicUsize,
 }
 
 /// Holds a single-flight claim on one key's artifact for as long as the job
@@ -262,6 +267,8 @@ impl FileCache {
             revalidate_ttl,
             artifacts_in_flight: Mutex::new(std::collections::HashSet::new()),
             off_disk_compression: Arc::new(tokio::sync::Semaphore::new(MAX_OFF_DISK_COMPRESSIONS)),
+            #[cfg(test)]
+            disk_checks: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -381,9 +388,13 @@ impl FileCache {
         {
             let guard = self.meta.lock();
             if let Some(&file_type) = guard.peek(path) {
-                return (file_type, true);
+                return (Some(file_type), true);
             }
         }
+
+        #[cfg(test)]
+        self.disk_checks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
         // A synchronous stat, with the lock released: on a local FS it costs a
         // few µs, and the two thread switches of `tokio::fs` cost several times
@@ -395,21 +406,11 @@ impl FileCache {
             _ => None,
         };
 
-        // Insert into cache (LruCache handles O(1) eviction automatically)
-        self.meta.lock().put(path.to_string(), file_type);
+        if let Some(file_type) = file_type {
+            self.meta.lock().put(path.to_string(), file_type);
+        }
 
         (file_type, false)
-    }
-
-    /// Returns true if path is a regular file.
-    pub async fn is_file(&self, path: &str) -> bool {
-        matches!(self.check(path).await.0, Some(FileType::File))
-    }
-
-    /// Returns true if path is a directory.
-    #[allow(dead_code)]
-    pub async fn is_dir(&self, path: &str) -> bool {
-        matches!(self.check(path).await.0, Some(FileType::Dir))
     }
 
     /// Read-only check whether content is in the cache. No LRU update, no I/O.
@@ -1495,8 +1496,8 @@ mod tests {
         fs::create_dir(&sub).unwrap();
 
         let cache = FileCache::new(10);
-        assert!(cache.is_dir(&sub.to_string_lossy()).await);
-        assert!(!cache.is_file(&sub.to_string_lossy()).await);
+        let (ft, _) = cache.check(&sub.to_string_lossy()).await;
+        assert!(matches!(ft, Some(FileType::Dir)));
     }
 
     #[tokio::test]
@@ -1604,14 +1605,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_is_file_and_is_dir() {
+    async fn test_file_cache_is_file() {
         let dir = TempDir::new().unwrap();
         let file = dir.path().join("test.txt");
         fs::write(&file, "x").unwrap();
 
         let cache = Arc::new(FileCache::new(10));
-        assert!(cache.is_file(&file.to_string_lossy()).await);
-        assert!(!cache.is_dir(&file.to_string_lossy()).await);
+        let (ft, _) = cache.check(&file.to_string_lossy()).await;
+        assert!(matches!(ft, Some(FileType::File)));
     }
 
     // --- Content cache tests ---
