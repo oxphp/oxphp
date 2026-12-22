@@ -7602,6 +7602,12 @@ This is expected for application routes. Framework mode follows CGI semantics: `
 
 Symlinks that point outside the document root are blocked by design. Move the target content inside the document root, or mount it as a directory at the correct path.
 
+### The whole server stalls when a network document root stops answering
+
+A path missing from the server's caches is looked up on disk before it is routed: in Traditional mode any path but `/`, in SPA mode one with a file extension, `.php` included, and in Framework and Worker modes one with an extension other than `.php`. The lookup runs on one of the `TOKIO_WORKERS` threads, because on a local disk it takes a few microseconds and handing it to another thread costs several times more. With `DOCUMENT_ROOT` on NFS, sshfs or another network file system, a mount that stops answering holds that thread until it answers. Once every such thread is held, no request is served, and neither are the [internal server](internal-server.md)'s health endpoints.
+
+Copy the application onto a local disk or into the image. If only uploads or generated files live on the network mount, serve them from another server or from object storage.
+
 ## Docker Example
 
 ```yaml

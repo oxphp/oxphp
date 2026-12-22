@@ -385,8 +385,11 @@ impl FileCache {
             }
         }
 
-        // Cache miss — async filesystem check
-        let file_type = match tokio::fs::metadata(path).await {
+        // A synchronous stat, with the lock released: on a local FS it costs a
+        // few µs, and the two thread switches of `tokio::fs` cost several times
+        // that. The price: on a network root that stops answering, it holds this
+        // Tokio worker until the stat returns.
+        let file_type = match std::fs::metadata(path) {
             Ok(meta) if meta.is_file() => Some(FileType::File),
             Ok(meta) if meta.is_dir() => Some(FileType::Dir),
             _ => None,

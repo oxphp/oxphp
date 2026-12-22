@@ -199,6 +199,54 @@ async fn test_traditional_direct_php_file() {
     }
 }
 
+/// The one blocking-pool thread is held for the whole measurement, so a route
+/// lookup that needs the pool times out.
+#[test]
+fn test_new_path_resolves_without_the_blocking_pool() {
+    let dir = setup_test_dir();
+    let rc = make_config(dir.path(), None);
+    let cache = Arc::new(FileCache::new(200));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_time()
+        .build()
+        .unwrap();
+
+    let resolved = rt.block_on(async {
+        // Resolving a script's real path does use the pool, once per script:
+        // cache it for `index.php` first.
+        rc.resolve_request("/", &cache).await;
+
+        let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = tokio::task::spawn_blocking(move || {
+            held_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        held_rx.await.unwrap();
+
+        let mut resolved = Vec::new();
+        for uri in ["/users/42", "/users/42.json", "/missing.php/x"] {
+            let lookup = rc.resolve_request(uri, &cache);
+            let route = tokio::time::timeout(std::time::Duration::from_secs(2), lookup).await;
+            resolved.push((uri, route));
+        }
+
+        // Before any assertion: dropping the runtime waits for the holder.
+        drop(release_tx);
+        holder.await.unwrap();
+        resolved
+    });
+
+    for (uri, route) in resolved {
+        let route = route.unwrap_or_else(|_| panic!("{uri} waited for the blocking pool"));
+        assert!(
+            matches!(&*route, RouteResult::Execute(path, _, None) if path.ends_with("index.php")),
+            "{uri}: {route:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_traditional_root_prefers_index_php() {
     let dir = setup_test_dir();
