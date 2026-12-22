@@ -51,7 +51,7 @@ impl FrameworkRouter {
     /// same `index.php` is resolved on every request, so the entry stays
     /// pinned in the meta cache.
     async fn rewrite(&self, sanitized: &str, ctx: &ResolveCtx<'_>) -> RouteResult {
-        if !ctx.file_cache.is_file(&self.index_file_key).await {
+        if !ctx.is_file(&self.index_file_key).await {
             return RouteResult::NotFound;
         }
 

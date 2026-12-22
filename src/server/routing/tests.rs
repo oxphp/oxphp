@@ -352,10 +352,12 @@ async fn test_traditional_split_path_info_stops_at_a_missing_segment() {
     let cache = Arc::new(FileCache::new(200));
     let route = rc.resolve_request("/a.php/b.php/c", &cache).await;
     assert!(matches!(&*route, RouteResult::Execute(p, None, None) if p.ends_with("index.php")));
+    // The whole path, `a.php`, and the root `index.php`, but not `a.php/b.php`.
+    assert_eq!(disk_checks(&cache), 3);
 
-    let probed = |rel: &str| dir.path().join(rel).to_string_lossy().into_owned();
-    assert!(cache.check(&probed("a.php")).await.1);
-    assert!(!cache.check(&probed("a.php/b.php")).await.1);
+    // A path that is neither a file nor a directory is asked about once.
+    rc.resolve_request("/users/42", &cache).await;
+    assert_eq!(disk_checks(&cache), 4);
 }
 
 #[tokio::test]
@@ -1060,6 +1062,98 @@ async fn test_symlink_to_allowed_path_resolves() {
 }
 
 // --- Route cache tests ---
+
+fn disk_checks(cache: &FileCache) -> usize {
+    cache.disk_checks.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Puts every route that rests on a missing file past its lifetime.
+fn expire_misses(rc: &RouteConfig) {
+    for (_, cached) in rc.route_cache.lock().unwrap().iter_mut() {
+        cached.missed_at = cached.missed_at.map(|at| at - MISS_TTL);
+    }
+}
+
+#[tokio::test]
+async fn test_file_created_after_a_miss_is_served_once_the_miss_expires() {
+    for mode in ["traditional", "index.php", "index.html", "worker"] {
+        let dir = setup_test_dir();
+        let rc = match mode {
+            "traditional" => make_config(dir.path(), None),
+            "worker" => make_worker_config(dir.path(), "index.php"),
+            entry => make_config(dir.path(), Some(entry)),
+        };
+        let cache = Arc::new(FileCache::with_revalidation(200, true));
+        let before = rc.resolve_request("/late.json", &cache).await;
+        assert!(!matches!(&*before, RouteResult::Serve(_)), "{mode}");
+        fs::write(dir.path().join("late.json"), "{}").unwrap();
+
+        // Until then the answer stands, and repeating the request is free.
+        let checks = disk_checks(&cache);
+        let repeat = rc.resolve_request("/late.json", &cache).await;
+        assert!(Arc::ptr_eq(&before, &repeat), "{mode}");
+        assert_eq!(disk_checks(&cache), checks, "{mode}");
+
+        expire_misses(&rc);
+        let after = rc.resolve_request("/late.json", &cache).await;
+        assert!(
+            matches!(&*after, RouteResult::Serve(p) if p.ends_with("late.json")),
+            "{mode}: {after:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_script_and_directory_created_after_a_miss_are_found() {
+    let dir = setup_test_dir();
+    let rc = make_config(dir.path(), None);
+    let cache = Arc::new(FileCache::new(200));
+    for uri in ["/late.php/x", "/late", "/dir.php/x"] {
+        let route = rc.resolve_request(uri, &cache).await;
+        assert!(matches!(&*route, RouteResult::Execute(p, _, _) if p.ends_with("index.php")));
+    }
+    fs::write(dir.path().join("late.php"), "<?php").unwrap();
+    for sub in ["late", "dir.php"] {
+        fs::create_dir(dir.path().join(sub)).unwrap();
+    }
+    fs::write(dir.path().join("late/index.html"), "late").unwrap();
+    fs::write(dir.path().join("dir.php/real.php"), "<?php").unwrap();
+
+    // A URI not asked for before does not inherit the miss of another one.
+    for (uri, script) in [
+        ("/late.php/y", "late.php"),
+        ("/dir.php/real.php/y", "dir.php/real.php"),
+    ] {
+        let route = rc.resolve_request(uri, &cache).await;
+        assert!(
+            matches!(&*route, RouteResult::Execute(p, Some(info), None)
+                if p.ends_with(script) && info == "/y"),
+            "{uri}: {route:?}"
+        );
+    }
+
+    expire_misses(&rc);
+    let route = rc.resolve_request("/late.php/x", &cache).await;
+    assert!(matches!(&*route, RouteResult::Execute(p, Some(_), None) if p.ends_with("late.php")));
+    let route = rc.resolve_request("/late", &cache).await;
+    assert!(matches!(&*route, RouteResult::Serve(p) if p.ends_with("late/index.html")));
+}
+
+/// A route that found everything it looked for is not looked up again.
+#[tokio::test]
+async fn test_route_without_a_miss_outlives_the_miss_lifetime() {
+    let dir = setup_test_dir();
+    fs::create_dir(dir.path().join("blog")).unwrap();
+    fs::write(dir.path().join("blog/index.php"), "<?php").unwrap();
+    let rc = make_config(dir.path(), None);
+    let cache = Arc::new(FileCache::new(200));
+    for uri in ["/", "/style.css", "/about.php", "/blog"] {
+        let before = rc.resolve_request(uri, &cache).await;
+        expire_misses(&rc);
+        let after = rc.resolve_request(uri, &cache).await;
+        assert!(Arc::ptr_eq(&before, &after), "{uri}");
+    }
+}
 
 #[tokio::test]
 async fn test_route_cache_capacity_cap() {
