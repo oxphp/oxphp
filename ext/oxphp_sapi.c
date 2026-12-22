@@ -9701,42 +9701,59 @@ static void oxphp_define_hook_restore(void)
     oxphp_orig_define = NULL;
 }
 
-/* ─── cURL transfers a bailout went through ──────────────
+/* ─── cURL callbacks a bailout goes out of ────────────────
  * libcurl calls the PHP callbacks of a transfer — CURLOPT_WRITEFUNCTION and the
  * rest — from inside the call that runs it, and ext/curl calls them with no
- * zend_try in between. Anything that ends the request from inside one — a
- * fatal, a time limit, output written in a streamed response to a client that
- * has left — longjmps out through libcurl in the middle of the transfer, past
- * the code that records the callback's and the call's end. The handle keeps
- * ext/curl's in-callback mark, so curl_reset() and curl_close() throw, and
- * libcurl keeps both on its own call stack, so it refuses every later transfer
- * on the handle with CURLE_RECURSIVE_API_CALL, and every later curl_multi_exec()
- * on a multi handle with CURLM_RECURSIVE_API_CALL (libcurl 8.23.0 lib/api.c
- * Curl_eapi_enter(), Curl_mapi_enter()). Neither offers a way to undo that, and
- * a handle can outlive the request in the worker's state, so the worker is
- * retired instead, at the next moment it has no request in flight.
+ * zend_try in between. A bailout out of one — a fatal, a time limit, output
+ * written to a client that has left — would longjmp out through libcurl in the
+ * middle of the transfer, past the code that records the callback's and the
+ * call's end. The handle would keep ext/curl's in-callback mark, so curl_reset()
+ * and curl_close() throw, and libcurl would keep both on its own call stack, so
+ * it refuses every later transfer on the handle with CURLE_RECURSIVE_API_CALL,
+ * every later curl_multi_exec() on a multi handle with CURLM_RECURSIVE_API_CALL,
+ * and the cleanup that closes the handle's connection (libcurl 8.23.0 lib/api.c
+ * Curl_eapi_enter(), Curl_mapi_enter()).
  *
- * The functions below are the calls that run a transfer or end it: running or
- * unpausing it, and ending one that has connected but not finished, as removing
- * its handle from a multi handle does — libcurl then reports the transfer's
- * progress once more (lib/multi.c multi_done(), Curl_pgrsDone()). A callback
- * libcurl runs outside them is not covered: the destruction of a handle also
- * ends what it has not finished, and with CURLOPT_VERBOSE on, curl_setopt()
- * can pass a message to CURLOPT_DEBUGFUNCTION (lib/setopt.c curl_easy_setopt(),
- * lib/curl_trc.c trc_write()). A time limit that expires after one of these
- * has returned leaves nothing behind and retires nothing.
- * SYNC: php-src/ext/curl/interface.c php_curl_call_callback(),
- *       PHP_FUNCTION(curl_exec), PHP_FUNCTION(curl_pause);
- *       php-src/ext/curl/multi.c PHP_FUNCTION(curl_multi_exec),
- *       PHP_FUNCTION(curl_multi_remove_handle), PHP_FUNCTION(curl_multi_close) */
+ * So curl_setopt(), curl_setopt_array() and curl_multi_setopt() hand ext/curl
+ * an OxPHP\Internal\CurlCallback in place of each callback, which runs it on a
+ * VM stack page of its own, under a zend_try. A bailout out of it is held: the
+ * frames it left stay as it left them (oxphp_callback_stack_abandon()), libcurl
+ * is given the answer that ends the transfer (from a push callback, that refuses
+ * the pushed stream), later callbacks of the same call give it again without
+ * running PHP, and the call of ours the transfer runs in raises the bailout
+ * again once libcurl has returned; nothing parks until then. A debug callback
+ * cannot end a transfer, which then runs to its end, or to the next callback
+ * that can.
+ *
+ * The calls of ours are those libcurl can run a callback from: running a
+ * transfer or unpausing it, ending one that has connected but not finished, as
+ * removing its handle from a multi handle does (lib/multi.c multi_done(),
+ * Curl_pgrsDone()) and as destroying either handle does, and curl_setopt(),
+ * curl_setopt_array() and curl_upkeep(), from which libcurl can pass a message
+ * to CURLOPT_DEBUGFUNCTION (lib/setopt.c curl_easy_setopt(); lib/conncache.c
+ * conn_upkeep(), for a handle no multi handle has run, on a connection it
+ * shares; lib/curl_trc.c trc_write()). A bailout that is not held
+ * goes through libcurl as before — one during a recovery, or while the cycle
+ * collector runs in a worker, or out of a call that runs a transfer from code
+ * that is no callback — and the thread is retired: a worker at the next moment
+ * it has no request in flight, a pool thread at its loop's next idle moment.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 ext/curl/interface.c
+ *       php_curl_call_callback() and the callbacks after it, curl_free_obj(),
+ *       php_curl_set_callable_handler(); ext/curl/multi.c
+ *       _php_server_push_callback(), curl_multi_free_obj() */
 static zif_handler oxphp_orig_curl_exec = NULL;
 static zif_handler oxphp_orig_curl_multi_exec = NULL;
 static zif_handler oxphp_orig_curl_pause = NULL;
 static zif_handler oxphp_orig_curl_multi_remove_handle = NULL;
 static zif_handler oxphp_orig_curl_multi_close = NULL;
+static zif_handler oxphp_orig_curl_setopt = NULL;
+static zif_handler oxphp_orig_curl_setopt_array = NULL;
+static zif_handler oxphp_orig_curl_multi_setopt = NULL;
+static zif_handler oxphp_orig_curl_upkeep = NULL;
 
-/* Raised by a bailout out of one of those calls; read and lowered by the serve
- * loop. On a thread that runs no serve loop it is raised for nobody to read. */
+/* Raised by a bailout that went through libcurl on a worker; read and lowered by
+ * the serve loop. On a thread that runs neither a serve loop nor the pool's it
+ * is raised for nobody to read. */
 static __thread bool oxphp_curl_bailout_pending = false;
 
 static bool oxphp_curl_take_bailout(void)
@@ -9746,48 +9763,542 @@ static bool oxphp_curl_take_bailout(void)
     return pending;
 }
 
-/* A callback can park the request while the zend_try below is current: the
- * engine saves and restores EG(bailout) with every fiber switch.
- * SYNC: php-src/Zend/zend_fibers.c zend_fiber_capture_vm_state() */
-static void oxphp_curl_transfer(zif_handler orig, INTERNAL_FUNCTION_PARAMETERS)
+/* The pool's loop does not read the flag, and it takes a scheduled exit only
+ * once no task is in flight, as the serve loop takes the flag. */
+static void oxphp_curl_bailout_through_libcurl(void)
 {
+    if (!oxphp_bridge_is_async_worker()) {
+        oxphp_curl_bailout_pending = true;
+        return;
+    }
+    if (!oxphp_bridge_is_exit_scheduled()) {
+        oxphp_log_server("oxphp: async worker retiring: a task was ended inside a cURL "
+                         "transfer, after which libcurl refuses another transfer on that "
+                         "handle");
+        oxphp_bridge_schedule_exit();
+    }
+}
+
+/* The calls of ours under way, each by the frame current as it began and the
+ * fiber context it began in: a callback run from C with that frame current is
+ * one of the call's. Within a context they nest as calls do, and contexts
+ * interleave as fibers switch. Each call drops its own as it returns or bails
+ * out, and a context's go as the engine destroys the context: a Fiber freed
+ * while it waits at a suspend without being resumed to unwind, as one a fatal
+ * error has flagged as destructed is, loses its C stack with the calls on it.
+ * Off the request's heap, which can be at its limit.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_fibers.c
+ *       zend_fiber_object_destroy() */
+typedef struct {
+    const zend_execute_data *frame;
+    const zend_fiber_context *context;
+    bool held; /* a callback of the call held a bailout */
+    bool switch_blocked; /* while held */
+} oxphp_curl_scope;
+
+static __thread oxphp_curl_scope *oxphp_curl_scopes = NULL;
+static __thread uint32_t oxphp_curl_scope_count = 0;
+static __thread uint32_t oxphp_curl_scope_cap = 0;
+
+static oxphp_curl_scope *oxphp_curl_scope_innermost(void)
+{
+    const zend_fiber_context *context = EG(current_fiber_context);
+    for (uint32_t i = oxphp_curl_scope_count; i-- > 0;) {
+        if (oxphp_curl_scopes[i].context == context) {
+            return &oxphp_curl_scopes[i];
+        }
+    }
+    return NULL;
+}
+
+/* False where there is no room: the call then holds nothing, as before. */
+static bool oxphp_curl_scope_enter(void)
+{
+    if (oxphp_curl_scope_count == oxphp_curl_scope_cap) {
+        const uint32_t cap = oxphp_curl_scope_cap != 0 ? oxphp_curl_scope_cap * 2 : 8;
+        oxphp_curl_scope *grown = realloc(oxphp_curl_scopes, cap * sizeof(*grown));
+        if (grown == NULL) {
+            return false;
+        }
+        oxphp_curl_scopes = grown;
+        oxphp_curl_scope_cap = cap;
+    }
+    oxphp_curl_scopes[oxphp_curl_scope_count++] = (oxphp_curl_scope) {
+        .frame = EG(current_execute_data),
+        .context = EG(current_fiber_context),
+        .held = false,
+        .switch_blocked = false,
+    };
+    return true;
+}
+
+/* Nothing parks until the call raises the bailout again: what the fatal left is
+ * the thread's — every object on it flagged as destructed, the frames recovery
+ * starts from on record — and another request run meanwhile would find it.
+ * libcurl waits on the thread instead. Nor is the Fiber the call runs in
+ * suspended, from a stream the transfer writes to: the call would not return
+ * for as long as it waits, and nothing would park meanwhile. */
+static void oxphp_curl_scope_hold(oxphp_curl_scope *scope)
+{
+    scope->held = true;
+    scope->switch_blocked = oxphp_fiber_switch_block_inside();
+    oxphp_park_blocked++;
+}
+
+static void oxphp_curl_scope_unhold(const oxphp_curl_scope *scope)
+{
+    if (scope->held) {
+        oxphp_park_blocked--;
+        if (scope->switch_blocked) {
+            zend_fiber_switch_unblock();
+        }
+    }
+}
+
+/* Drops the caller's own, the innermost of its context, and says whether a
+ * callback held a bailout in it. */
+static bool oxphp_curl_scope_leave(void)
+{
+    oxphp_curl_scope *scope = oxphp_curl_scope_innermost();
+    ZEND_ASSERT(scope != NULL);
+    const bool held = scope->held;
+    oxphp_curl_scope_unhold(scope);
+    const uint32_t i = (uint32_t) (scope - oxphp_curl_scopes);
+    memmove(scope, scope + 1, (oxphp_curl_scope_count - i - 1) * sizeof(*scope));
+    oxphp_curl_scope_count--;
+    return held;
+}
+
+static void oxphp_curl_scopes_forget(zend_fiber_context *destroying)
+{
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < oxphp_curl_scope_count; i++) {
+        if (oxphp_curl_scopes[i].context != destroying) {
+            oxphp_curl_scopes[kept++] = oxphp_curl_scopes[i];
+        } else {
+            oxphp_curl_scope_unhold(&oxphp_curl_scopes[i]);
+        }
+    }
+    oxphp_curl_scope_count = kept;
+}
+
+/* At the end of the request: every call has returned or bailed out by then. */
+static void oxphp_curl_scopes_free(void)
+{
+    free(oxphp_curl_scopes);
+    oxphp_curl_scopes = NULL;
+    oxphp_curl_scope_count = 0;
+    oxphp_curl_scope_cap = 0;
+}
+
+/* Runs `orig` as a call of ours. `transfer` for a call that runs a transfer: any
+ * bailout out of it then retires the thread, as one can reach PHP that is no
+ * callback of ours, a stream the transfer writes to. A callback that cannot
+ * hold one retires it from any call. A callback can park the request while the
+ * zend_try is current: the engine saves and restores EG(bailout) with every
+ * fiber switch.
+ * SYNC: php-src/Zend/zend_fibers.c zend_fiber_capture_vm_state() */
+static void oxphp_curl_call(zif_handler orig, bool transfer, INTERNAL_FUNCTION_PARAMETERS)
+{
+    const bool entered = oxphp_curl_scope_enter();
     zend_try {
         orig(INTERNAL_FUNCTION_PARAM_PASSTHRU);
     } zend_catch {
-        oxphp_curl_bailout_pending = true;
+        if (entered) {
+            (void) oxphp_curl_scope_leave();
+        }
+        if (transfer) {
+            oxphp_curl_bailout_through_libcurl();
+        }
         zend_bailout();
     } zend_end_try();
+    if (entered && oxphp_curl_scope_leave()) {
+        zend_bailout();
+    }
+}
+
+/* The same for the destruction of a handle. Not inside a call of ours on the
+ * same frame — curl_multi_remove_handle() lets go of the handle it takes out —
+ * which holds for it, nor once no frame is current, at the end of the request,
+ * which holds nothing: the bailout would be raised again from where nothing
+ * catches it. */
+static void oxphp_curl_free(void (*orig)(zend_object *), zend_object *object)
+{
+    const oxphp_curl_scope *around = oxphp_curl_scope_innermost();
+    if (EG(current_execute_data) == NULL || (around != NULL && around->frame == EG(current_execute_data))) {
+        orig(object);
+        return;
+    }
+    const bool entered = oxphp_curl_scope_enter();
+    zend_try {
+        orig(object);
+    } zend_catch {
+        if (entered) {
+            (void) oxphp_curl_scope_leave();
+        }
+        zend_bailout();
+    } zend_end_try();
+    if (entered && oxphp_curl_scope_leave()) {
+        zend_bailout();
+    }
+}
+
+/* ─── OxPHP\Internal\CurlCallback ────────────────────────
+ * What ext/curl is given in place of the application's callback. */
+typedef struct {
+    zend_fcall_info_cache fcc;
+    zend_long refusal; /* what tells libcurl to end the transfer */
+    bool debug;        /* counted in oxphp_curl_debug_callbacks */
+    zend_object std;
+} oxphp_curl_callback;
+
+/* The CURLOPT_DEBUGFUNCTION wrappers alive on the thread. Off a transfer, the
+ * debug callback is the only one libcurl runs: while there is none, a call that
+ * runs no transfer runs no PHP inside libcurl, and needs no scope.
+ * SYNC: libcurl 8.23.0 lib/setopt.c (infof(), failf()), lib/conncache.c
+ *       conn_upkeep(), lib/curl_trc.c */
+static __thread uint32_t oxphp_curl_debug_callbacks = 0;
+
+static zend_class_entry *oxphp_curl_callback_ce = NULL;
+static zend_object_handlers oxphp_curl_callback_handlers;
+
+static inline oxphp_curl_callback *oxphp_curl_callback_of(zend_object *obj)
+{
+    return (oxphp_curl_callback *) ((char *) obj - offsetof(oxphp_curl_callback, std));
+}
+
+static zend_object *oxphp_curl_callback_create(zend_class_entry *ce)
+{
+    oxphp_curl_callback *cb = zend_object_alloc(sizeof(oxphp_curl_callback), ce);
+    zend_object_std_init(&cb->std, ce);
+    cb->fcc = empty_fcall_info_cache;
+    return &cb->std;
+}
+
+static void oxphp_curl_callback_free(zend_object *obj)
+{
+    oxphp_curl_callback *cb = oxphp_curl_callback_of(obj);
+    if (ZEND_FCC_INITIALIZED(cb->fcc)) {
+        zend_fcc_dtor(&cb->fcc);
+    }
+    if (cb->debug) {
+        oxphp_curl_debug_callbacks--;
+    }
+    zend_object_std_dtor(obj);
+}
+
+static HashTable *oxphp_curl_callback_get_gc(zend_object *obj, zval **table, int *n)
+{
+    zend_get_gc_buffer *buf = zend_get_gc_buffer_create();
+    zend_fcall_info_cache *fcc = &oxphp_curl_callback_of(obj)->fcc;
+    if (ZEND_FCC_INITIALIZED(*fcc)) { /* not in one made with `new` */
+        zend_get_gc_buffer_add_fcc(buf, fcc);
+    }
+    zend_get_gc_buffer_use(buf, table, n);
+    return NULL;
+}
+
+/* Outside a call of ours. The callback is run with the call it was made in
+ * current, as on a page of its own, so that no backtrace shows this one. */
+static void oxphp_curl_callback_run(oxphp_curl_callback *cb, zend_execute_data *execute_data,
+                                    zend_execute_data *caller, zval *return_value)
+{
+    EG(current_execute_data) = caller;
+    zend_try {
+        zend_call_known_fcc(&cb->fcc, return_value, ZEND_CALL_NUM_ARGS(execute_data),
+                            ZEND_CALL_ARG(execute_data, 1), NULL);
+    } zend_catch {
+        oxphp_curl_bailout_through_libcurl();
+        zend_bailout();
+    } zend_end_try();
+    EG(current_execute_data) = execute_data;
+}
+
+static ZEND_NAMED_FUNCTION(oxphp_curl_callback_invoke)
+{
+    zend_object *self = Z_OBJ_P(ZEND_THIS);
+    oxphp_curl_callback *cb = oxphp_curl_callback_of(self);
+    if (UNEXPECTED(!ZEND_FCC_INITIALIZED(cb->fcc))) {
+        zend_throw_error(NULL, "%s is not for userland", ZSTR_VAL(oxphp_curl_callback_ce->name));
+        RETURN_THROWS();
+    }
+    zend_execute_data *caller = execute_data->prev_execute_data;
+    const oxphp_curl_scope *scope = oxphp_curl_scope_innermost();
+    if (scope == NULL || scope->frame != caller) {
+        oxphp_curl_callback_run(cb, execute_data, caller, return_value);
+        return;
+    }
+    if (scope->held) {
+        RETURN_LONG(cb->refusal);
+    }
+
+    /* The callback can set its option again, which lets go of this object, and
+     * not every caller in ext/curl holds it for the call. */
+    GC_ADDREF(self);
+    const zend_long refusal = cb->refusal;
+    oxphp_callback_stack stack;
+    oxphp_callback_stack_enter(&stack, caller);
+    volatile bool held = false;
+    zend_try {
+        zend_call_known_fcc(&cb->fcc, return_value, ZEND_CALL_NUM_ARGS(execute_data),
+                            ZEND_CALL_ARG(execute_data, 1), NULL);
+    } zend_catch {
+        /* Found again: the calls the callback made can have moved the table. */
+        oxphp_curl_scope *ours = oxphp_curl_scope_innermost();
+        ZEND_ASSERT(ours != NULL && ours->frame == caller);
+        held = oxphp_callback_stack_abandon(&stack, execute_data, caller);
+        if (!held) {
+            oxphp_curl_bailout_through_libcurl();
+            zend_bailout();
+        }
+        oxphp_curl_scope_hold(ours);
+    } zend_end_try();
+    if (held) {
+        /* Let go of unless it is the last reference, whose release would run
+         * the callable's destructors with the bailout held. */
+        if (GC_REFCOUNT(self) > 1) {
+            GC_DELREF(self);
+        }
+        RETURN_LONG(refusal);
+    }
+    oxphp_callback_stack_leave(&stack, execute_data);
+    OBJ_RELEASE(self);
+}
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_oxphp_curl_callback_invoke, 0, 0, IS_MIXED, 0)
+    ZEND_ARG_VARIADIC_TYPE_INFO(0, args, IS_MIXED, 0)
+ZEND_END_ARG_INFO()
+
+static const zend_function_entry oxphp_curl_callback_methods[] = {
+    ZEND_RAW_FENTRY("__invoke", oxphp_curl_callback_invoke, arginfo_oxphp_curl_callback_invoke, ZEND_ACC_PUBLIC, NULL, NULL)
+    ZEND_FE_END
+};
+
+static void oxphp_curl_callback_register(void)
+{
+    zend_class_entry tmp_ce;
+    INIT_NS_CLASS_ENTRY(tmp_ce, "OxPHP\\Internal", "CurlCallback", oxphp_curl_callback_methods);
+    oxphp_curl_callback_ce = zend_register_internal_class(&tmp_ce);
+    oxphp_curl_callback_ce->ce_flags |= ZEND_ACC_FINAL | ZEND_ACC_NOT_SERIALIZABLE | ZEND_ACC_NO_DYNAMIC_PROPERTIES;
+    oxphp_curl_callback_ce->create_object = oxphp_curl_callback_create;
+    memcpy(&oxphp_curl_callback_handlers, &std_object_handlers, sizeof(zend_object_handlers));
+    oxphp_curl_callback_handlers.offset = offsetof(oxphp_curl_callback, std);
+    oxphp_curl_callback_handlers.free_obj = oxphp_curl_callback_free;
+    oxphp_curl_callback_handlers.get_gc = oxphp_curl_callback_get_gc;
+    oxphp_curl_callback_handlers.clone_obj = NULL;
+    oxphp_curl_callback_ce->default_object_handlers = &oxphp_curl_callback_handlers;
+}
+
+/* The callback options, by the constant ext/curl registers for each, and what
+ * ends the transfer from each: ext/curl hands libcurl the callback's return,
+ * cast for the write callbacks and for the progress callbacks made 1 if not 0.
+ * Only the options this build of ext/curl registers are wrapped.
+ * SYNC: libcurl 8.23.0 include/curl/curl.h, include/curl/multi.h */
+static const struct {
+    const char *name;
+    zend_long refusal;
+    bool multi;
+    bool debug;
+} oxphp_curl_callback_option_names[] = {
+    {"CURLOPT_WRITEFUNCTION", 0xFFFFFFFF /* CURL_WRITEFUNC_ERROR */, false},
+    {"CURLOPT_HEADERFUNCTION", 0xFFFFFFFF /* CURL_WRITEFUNC_ERROR */, false},
+    {"CURLOPT_READFUNCTION", 0x10000000 /* CURL_READFUNC_ABORT */, false},
+    {"CURLOPT_PROGRESSFUNCTION", 1, false},
+    {"CURLOPT_XFERINFOFUNCTION", 1, false},
+    {"CURLOPT_DEBUGFUNCTION", 0 /* its return is not read */, false, .debug = true},
+    {"CURLOPT_FNMATCH_FUNCTION", 2 /* CURL_FNMATCHFUNC_FAIL */, false},
+    {"CURLOPT_PREREQFUNCTION", 1 /* CURL_PREREQFUNC_ABORT */, false},
+    {"CURLOPT_SSH_HOSTKEYFUNCTION", 1 /* CURLKHMATCH_MISMATCH */, false},
+    {"CURLOPT_SEEKFUNCTION", 1 /* CURL_SEEKFUNC_FAIL */, false},
+    {"CURLMOPT_PUSHFUNCTION", 1 /* CURL_PUSH_DENY */, true},
+};
+
+#define OXPHP_CURL_CALLBACK_OPTIONS \
+    (sizeof(oxphp_curl_callback_option_names) / sizeof(oxphp_curl_callback_option_names[0]))
+
+/* Resolved once, on the startup thread. -1 for an option ext/curl lacks. */
+static zend_long oxphp_curl_callback_options[OXPHP_CURL_CALLBACK_OPTIONS];
+
+/* Whether `option` of an easy or a multi handle takes a callback, and its entry
+ * in the table. */
+static bool oxphp_curl_callback_option(zend_long option, bool multi, size_t *kind)
+{
+    for (size_t i = 0; i < OXPHP_CURL_CALLBACK_OPTIONS; i++) {
+        if (oxphp_curl_callback_options[i] == option && oxphp_curl_callback_option_names[i].multi == multi) {
+            *kind = i;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Puts a callable `value` in a CurlCallback, or leaves what ext/curl reports an
+ * error for, or clears the option with, as it is. Resolved as ext/curl resolves
+ * it, in the frame of the same call, for a callable that names a private method
+ * or `self`, and with the deprecations that brings. */
+static void oxphp_curl_callback_wrap(size_t kind, zval *value)
+{
+    zend_fcall_info_cache fcc;
+    if (Z_TYPE_P(value) == IS_NULL ||
+        (Z_TYPE_P(value) == IS_OBJECT && Z_OBJCE_P(value) == oxphp_curl_callback_ce) ||
+        !zend_is_callable_ex(value, NULL, 0, NULL, &fcc, NULL)) {
+        return;
+    }
+    zval wrapper;
+    object_init_ex(&wrapper, oxphp_curl_callback_ce);
+    oxphp_curl_callback *cb = oxphp_curl_callback_of(Z_OBJ(wrapper));
+    zend_fcc_dup(&cb->fcc, &fcc);
+    cb->refusal = oxphp_curl_callback_option_names[kind].refusal;
+    if (oxphp_curl_callback_option_names[kind].debug) {
+        cb->debug = true;
+        oxphp_curl_debug_callbacks++;
+    }
+    zval_ptr_dtor(value);
+    ZVAL_COPY_VALUE(value, &wrapper);
+}
+
+/* The option and value of a call (handle, option, value), wrapped in the call's
+ * own arguments. An option ext/curl would take from another type is left as it is. */
+static void oxphp_curl_wrap_arg(zend_execute_data *execute_data, bool multi)
+{
+    size_t kind;
+    if (ZEND_CALL_NUM_ARGS(execute_data) == 3 && Z_TYPE_P(ZEND_CALL_ARG(execute_data, 2)) == IS_LONG &&
+        oxphp_curl_callback_option(Z_LVAL_P(ZEND_CALL_ARG(execute_data, 2)), multi, &kind)) {
+        oxphp_curl_callback_wrap(kind, ZEND_CALL_ARG(execute_data, 3));
+    }
+}
+
+/* A call that runs no transfer, from which libcurl can run the debug callback
+ * alone. */
+static void oxphp_curl_call_off_transfer(zif_handler orig, INTERNAL_FUNCTION_PARAMETERS)
+{
+    if (EXPECTED(oxphp_curl_debug_callbacks == 0)) {
+        orig(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+        return;
+    }
+    oxphp_curl_call(orig, false, INTERNAL_FUNCTION_PARAM_PASSTHRU);
+}
+
+static ZEND_NAMED_FUNCTION(oxphp_curl_setopt_hook)
+{
+    oxphp_curl_wrap_arg(execute_data, false);
+    oxphp_curl_call_off_transfer(oxphp_orig_curl_setopt, INTERNAL_FUNCTION_PARAM_PASSTHRU);
+}
+
+static bool oxphp_curl_options_take_callback(const HashTable *options)
+{
+    zend_ulong option;
+    zend_string *key;
+    size_t kind;
+    ZEND_HASH_FOREACH_KEY(options, option, key) {
+        if (key == NULL && oxphp_curl_callback_option((zend_long) option, false, &kind)) {
+            return true;
+        }
+    } ZEND_HASH_FOREACH_END();
+    return false;
+}
+
+/* The array is the call's own once separated, and a slot that holds a reference
+ * is given the wrapper in its place: the application's array and variables stay
+ * as they were. */
+static ZEND_NAMED_FUNCTION(oxphp_curl_setopt_array_hook)
+{
+    zval *options = ZEND_CALL_NUM_ARGS(execute_data) == 2 ? ZEND_CALL_ARG(execute_data, 2) : NULL;
+    if (options != NULL && Z_TYPE_P(options) == IS_ARRAY && oxphp_curl_options_take_callback(Z_ARRVAL_P(options))) {
+        SEPARATE_ARRAY(options);
+        zend_ulong option;
+        zend_string *key;
+        zval *slot;
+        size_t kind;
+        ZEND_HASH_FOREACH_KEY_VAL(Z_ARRVAL_P(options), option, key, slot) {
+            if (key != NULL || !oxphp_curl_callback_option((zend_long) option, false, &kind)) {
+                continue;
+            }
+            zval wrapped;
+            ZVAL_COPY_DEREF(&wrapped, slot);
+            oxphp_curl_callback_wrap(kind, &wrapped);
+            zval_ptr_dtor(slot);
+            ZVAL_COPY_VALUE(slot, &wrapped);
+        } ZEND_HASH_FOREACH_END();
+    }
+    oxphp_curl_call_off_transfer(oxphp_orig_curl_setopt_array, INTERNAL_FUNCTION_PARAM_PASSTHRU);
+}
+
+static ZEND_NAMED_FUNCTION(oxphp_curl_multi_setopt_hook)
+{
+    oxphp_curl_wrap_arg(execute_data, true);
+    oxphp_orig_curl_multi_setopt(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+}
+
+static ZEND_NAMED_FUNCTION(oxphp_curl_upkeep_hook)
+{
+    oxphp_curl_call_off_transfer(oxphp_orig_curl_upkeep, INTERNAL_FUNCTION_PARAM_PASSTHRU);
 }
 
 static ZEND_NAMED_FUNCTION(oxphp_curl_exec_hook)
 {
-    oxphp_curl_transfer(oxphp_orig_curl_exec, INTERNAL_FUNCTION_PARAM_PASSTHRU);
+    oxphp_curl_call(oxphp_orig_curl_exec, true, INTERNAL_FUNCTION_PARAM_PASSTHRU);
 }
 
 static ZEND_NAMED_FUNCTION(oxphp_curl_multi_exec_hook)
 {
-    oxphp_curl_transfer(oxphp_orig_curl_multi_exec, INTERNAL_FUNCTION_PARAM_PASSTHRU);
+    oxphp_curl_call(oxphp_orig_curl_multi_exec, true, INTERNAL_FUNCTION_PARAM_PASSTHRU);
 }
 
 static ZEND_NAMED_FUNCTION(oxphp_curl_pause_hook)
 {
-    oxphp_curl_transfer(oxphp_orig_curl_pause, INTERNAL_FUNCTION_PARAM_PASSTHRU);
+    oxphp_curl_call(oxphp_orig_curl_pause, true, INTERNAL_FUNCTION_PARAM_PASSTHRU);
 }
 
 static ZEND_NAMED_FUNCTION(oxphp_curl_multi_remove_handle_hook)
 {
-    oxphp_curl_transfer(oxphp_orig_curl_multi_remove_handle, INTERNAL_FUNCTION_PARAM_PASSTHRU);
+    oxphp_curl_call(oxphp_orig_curl_multi_remove_handle, true, INTERNAL_FUNCTION_PARAM_PASSTHRU);
 }
 
 static ZEND_NAMED_FUNCTION(oxphp_curl_multi_close_hook)
 {
-    oxphp_curl_transfer(oxphp_orig_curl_multi_close, INTERNAL_FUNCTION_PARAM_PASSTHRU);
+    oxphp_curl_call(oxphp_orig_curl_multi_close, true, INTERNAL_FUNCTION_PARAM_PASSTHRU);
+}
+
+/* CurlHandle and CurlMultiHandle, with the destruction of each made a call of ours. */
+typedef struct {
+    const char *class_lc;
+    size_t class_lc_len;
+    zend_class_entry *ce;
+    const zend_object_handlers *orig;
+    zend_object_handlers ours;
+} oxphp_curl_handle_class;
+
+static oxphp_curl_handle_class oxphp_curl_handle_classes[2] = {
+    {"curlhandle", sizeof("curlhandle") - 1, NULL, NULL, {0}},
+    {"curlmultihandle", sizeof("curlmultihandle") - 1, NULL, NULL, {0}},
+};
+
+static void oxphp_curl_handle_free(zend_object *object)
+{
+    oxphp_curl_free(oxphp_curl_handle_classes[0].orig->free_obj, object);
+}
+
+static void oxphp_curl_multi_handle_free(zend_object *object)
+{
+    oxphp_curl_free(oxphp_curl_handle_classes[1].orig->free_obj, object);
 }
 
 /* Swapped on the startup thread, as the session gate is. A build without
  * ext/curl has none of these functions, and nothing is installed. */
 static void oxphp_curl_hooks_install(void)
 {
+    if (zend_hash_str_find_ptr(CG(function_table), "curl_exec", sizeof("curl_exec") - 1) == NULL) {
+        return;
+    }
+    for (size_t i = 0; i < OXPHP_CURL_CALLBACK_OPTIONS; i++) {
+        const char *name = oxphp_curl_callback_option_names[i].name;
+        const zval *option = zend_get_constant_str(name, strlen(name));
+        oxphp_curl_callback_options[i] = option != NULL && Z_TYPE_P(option) == IS_LONG ? Z_LVAL_P(option) : -1;
+    }
+    oxphp_curl_callback_register();
+    zend_observer_fiber_destroy_register(oxphp_curl_scopes_forget);
+
     oxphp_hook_swap("curl_exec", sizeof("curl_exec") - 1,
                     oxphp_curl_exec_hook, &oxphp_orig_curl_exec);
     oxphp_hook_swap("curl_multi_exec", sizeof("curl_multi_exec") - 1,
@@ -9799,6 +10310,28 @@ static void oxphp_curl_hooks_install(void)
                     &oxphp_orig_curl_multi_remove_handle);
     oxphp_hook_swap("curl_multi_close", sizeof("curl_multi_close") - 1,
                     oxphp_curl_multi_close_hook, &oxphp_orig_curl_multi_close);
+    oxphp_hook_swap("curl_setopt", sizeof("curl_setopt") - 1,
+                    oxphp_curl_setopt_hook, &oxphp_orig_curl_setopt);
+    oxphp_hook_swap("curl_setopt_array", sizeof("curl_setopt_array") - 1,
+                    oxphp_curl_setopt_array_hook, &oxphp_orig_curl_setopt_array);
+    oxphp_hook_swap("curl_multi_setopt", sizeof("curl_multi_setopt") - 1,
+                    oxphp_curl_multi_setopt_hook, &oxphp_orig_curl_multi_setopt);
+    oxphp_hook_swap("curl_upkeep", sizeof("curl_upkeep") - 1,
+                    oxphp_curl_upkeep_hook, &oxphp_orig_curl_upkeep);
+
+    void (*const frees[2])(zend_object *) = {oxphp_curl_handle_free, oxphp_curl_multi_handle_free};
+    for (size_t i = 0; i < 2; i++) {
+        oxphp_curl_handle_class *c = &oxphp_curl_handle_classes[i];
+        zend_class_entry *ce = zend_hash_str_find_ptr(CG(class_table), c->class_lc, c->class_lc_len);
+        if (ce == NULL || ce->default_object_handlers == NULL) {
+            continue;
+        }
+        c->ce = ce;
+        c->orig = ce->default_object_handlers;
+        memcpy(&c->ours, c->orig, sizeof(zend_object_handlers));
+        c->ours.free_obj = frees[i];
+        ce->default_object_handlers = &c->ours;
+    }
 }
 
 static void oxphp_curl_hooks_restore(void)
@@ -9811,11 +10344,28 @@ static void oxphp_curl_hooks_restore(void)
                        oxphp_orig_curl_multi_remove_handle);
     oxphp_hook_restore("curl_multi_close", sizeof("curl_multi_close") - 1,
                        oxphp_orig_curl_multi_close);
+    oxphp_hook_restore("curl_setopt", sizeof("curl_setopt") - 1, oxphp_orig_curl_setopt);
+    oxphp_hook_restore("curl_setopt_array", sizeof("curl_setopt_array") - 1,
+                       oxphp_orig_curl_setopt_array);
+    oxphp_hook_restore("curl_multi_setopt", sizeof("curl_multi_setopt") - 1,
+                       oxphp_orig_curl_multi_setopt);
+    oxphp_hook_restore("curl_upkeep", sizeof("curl_upkeep") - 1, oxphp_orig_curl_upkeep);
     oxphp_orig_curl_exec = NULL;
     oxphp_orig_curl_multi_exec = NULL;
     oxphp_orig_curl_pause = NULL;
     oxphp_orig_curl_multi_remove_handle = NULL;
     oxphp_orig_curl_multi_close = NULL;
+    oxphp_orig_curl_setopt = NULL;
+    oxphp_orig_curl_setopt_array = NULL;
+    oxphp_orig_curl_multi_setopt = NULL;
+    oxphp_orig_curl_upkeep = NULL;
+    for (size_t i = 0; i < 2; i++) {
+        oxphp_curl_handle_class *c = &oxphp_curl_handle_classes[i];
+        if (c->ce != NULL) {
+            c->ce->default_object_handlers = c->orig;
+            c->ce = NULL;
+        }
+    }
 }
 
 /* ─── cURL waits and the handles they run on (category "curl") ──
@@ -11783,9 +12333,8 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
                 if (oxphp_curl_take_bailout() && !oxphp_bridge_is_draining()) {
                     snprintf(msg, sizeof(msg),
                              "oxphp: worker %d retiring: a request was ended inside a "
-                             "cURL transfer, from one of the transfer's callbacks, "
-                             "after which libcurl refuses another transfer on that "
-                             "handle",
+                             "cURL transfer, after which libcurl refuses another "
+                             "transfer on that handle",
                              oxphp_bridge_get_worker_id());
                     if (sapi_module.log_message != NULL) {
                         sapi_module.log_message(msg, OXPHP_LOG_SERVER);
@@ -15382,6 +15931,8 @@ PHP_RINIT_FUNCTION(oxphp_sapi)
 /* {{{ RSHUTDOWN — cleanup outstanding async promises */
 PHP_RSHUTDOWN_FUNCTION(oxphp_sapi)
 {
+    oxphp_curl_scopes_free();
+
     /* Tear down this thread's async task scheduler (if any). The async worker
      * runs a single long-lived request, so this fires once at thread exit while
      * the heap is still live — freeing fiber C stacks and task payload that
