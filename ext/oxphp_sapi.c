@@ -9733,10 +9733,10 @@ static void oxphp_define_hook_restore(void)
  * curl_setopt_array() and curl_upkeep(), from which libcurl can pass a message
  * to CURLOPT_DEBUGFUNCTION (lib/setopt.c curl_easy_setopt(); lib/conncache.c
  * conn_upkeep(), for a handle no multi handle has run, on a connection it
- * shares; lib/curl_trc.c trc_write()). A bailout that is not held
- * goes through libcurl as before — one during a recovery, or while the cycle
- * collector runs in a worker, or out of a call that runs a transfer from code
- * that is no callback — and the thread is retired: a worker at the next moment
+ * shares; lib/curl_trc.c trc_write()). A bailout that is not held goes through
+ * libcurl — one during a recovery, or while the cycle collector runs in a
+ * worker, or out of a call that runs a transfer from code that is no callback —
+ * and the thread is retired: a worker at the next moment
  * it has no request in flight, a pool thread at its loop's next idle moment.
  * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 ext/curl/interface.c
  *       php_curl_call_callback() and the callbacks after it, curl_free_obj(),
@@ -9812,7 +9812,7 @@ static oxphp_curl_scope *oxphp_curl_scope_innermost(void)
     return NULL;
 }
 
-/* False where there is no room: the call then holds nothing, as before. */
+/* False where there is no room: the call then holds nothing. */
 static bool oxphp_curl_scope_enter(void)
 {
     if (oxphp_curl_scope_count == oxphp_curl_scope_cap) {
@@ -9838,9 +9838,8 @@ static bool oxphp_curl_scope_enter(void)
  * starts from on record — and another request run meanwhile would find it.
  * A wait libcurl makes meanwhile fails where the "curl" category hands it to
  * oxphp_curl_park(), and is made on the thread elsewhere. Nor is the Fiber the
- * call runs in
- * suspended, from a stream the transfer writes to: the call would not return
- * for as long as it waits, and nothing would park meanwhile. */
+ * call runs in suspended, from a stream the transfer writes to: the call would
+ * not return for as long as it waits, and nothing would park meanwhile. */
 static void oxphp_curl_scope_hold(oxphp_curl_scope *scope)
 {
     scope->held = true;
