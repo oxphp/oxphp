@@ -86,6 +86,160 @@ async fn test_css_content_type() {
     assert!(ct.contains("text/css"));
 }
 
+/// Status and body, with the body cut to what tells the answers apart.
+async fn get(addr: SocketAddr, path: &str) -> (u16, String) {
+    let resp = reqwest::get(format!("http://{addr}{path}")).await.unwrap();
+    let status = resp.status().as_u16();
+    let body = resp.bytes().await.unwrap();
+    let head = &body[..body.len().min(16)];
+    (status, String::from_utf8_lossy(head).into_owned())
+}
+
+/// Too large for the content cache, which would go on answering for a deleted
+/// file.
+fn uncached_file() -> Vec<u8> {
+    vec![b'x'; 1024 * 1024 + 1]
+}
+
+#[tokio::test]
+async fn test_deleted_static_file_goes_to_the_entry_script() {
+    for entry_file in [None, Some("index.php")] {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("index.php"), "<?php").unwrap();
+        let file = dir.path().join("thumb.jpg");
+        std::fs::write(&file, uncached_file()).unwrap();
+        let addr = start_server(dir.path(), entry_file).await;
+        let from_file = (200, "x".repeat(16));
+        let from_script = (200, "OK".to_string());
+        assert_eq!(get(addr, "/thumb.jpg").await, from_file);
+
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(get(addr, "/thumb.jpg").await, from_script, "{entry_file:?}");
+        assert_eq!(get(addr, "/thumb.jpg").await, from_script, "{entry_file:?}");
+
+        std::fs::write(&file, uncached_file()).unwrap();
+        tokio::time::sleep(Duration::from_millis(3100)).await;
+        assert_eq!(get(addr, "/thumb.jpg").await, from_file, "{entry_file:?}");
+    }
+}
+
+#[tokio::test]
+async fn test_deleted_directory_index_falls_back_to_the_root_index() {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(dir.path().join("index.html"), "root").unwrap();
+    std::fs::create_dir(dir.path().join("d")).unwrap();
+    let index = dir.path().join("d/index.html");
+    std::fs::write(&index, uncached_file()).unwrap();
+    let addr = start_server(dir.path(), None).await;
+    assert_eq!(get(addr, "/d/").await, (200, "x".repeat(16)));
+
+    std::fs::remove_file(&index).unwrap();
+    assert_eq!(get(addr, "/d/").await, (200, "root".to_string()));
+}
+
+#[tokio::test]
+async fn test_deleted_static_file_stays_a_404_in_spa_mode() {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(dir.path().join("index.html"), "app").unwrap();
+    let file = dir.path().join("thumb.jpg");
+    std::fs::write(&file, uncached_file()).unwrap();
+    let addr = start_server(dir.path(), Some("index.html")).await;
+    assert_eq!(get(addr, "/thumb.jpg").await.0, 200);
+
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(get(addr, "/thumb.jpg").await.0, 404);
+}
+
+/// The static cache counters are about files sent, and none was.
+#[tokio::test]
+async fn test_deleted_static_file_is_not_counted_as_a_cache_miss() {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(dir.path().join("index.php"), "<?php").unwrap();
+    let file = dir.path().join("thumb.jpg");
+    std::fs::write(&file, uncached_file()).unwrap();
+    let metrics = Arc::new(oxphp::metrics::Metrics::new());
+    let (addr, _server) = common::start_test_server(
+        dir.path(),
+        &oxphp::config::H2Config::default(),
+        Some("index.php"),
+        Arc::clone(&metrics),
+        EventDispatcher::new(),
+    )
+    .await;
+    get(addr, "/thumb.jpg").await;
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(get(addr, "/thumb.jpg").await.1, "OK");
+
+    let output = metrics.to_prometheus();
+    assert!(output.contains("oxphp_static_cache_misses_total 1\n"));
+    assert!(output.contains("oxphp_static_cache_hits_total 0\n"));
+}
+
+/// Without a document root every request has the same route, so choosing again
+/// gives the deleted file once more.
+#[tokio::test]
+async fn test_deleted_entry_file_without_a_document_root_is_a_404() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let entry = dir.path().join("page.html");
+    std::fs::write(&entry, uncached_file()).unwrap();
+    let mut config =
+        oxphp::config::ServerConfig::new("127.0.0.1:0".to_string(), dir.path().to_path_buf());
+    config.entry_only = true;
+    let mut dispatcher = EventDispatcher::new();
+    dispatcher.freeze();
+    let server = Arc::new(oxphp::server::Server::new(
+        &config,
+        &oxphp::config::H2Config::default(),
+        Arc::new(oxphp::executor::stub::StubExecutor::new()),
+        Arc::new(oxphp::metrics::Metrics::new()),
+        Arc::new(dispatcher),
+        None,
+        oxphp::server::compression::Levels::default(),
+        512 * 1024,
+        Some(entry.clone()),
+        false,
+        None,
+        false,
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, peer)) = listener.accept().await {
+            let server = Arc::clone(&server);
+            tokio::spawn(async move {
+                let _ = server.handle_connection(stream, peer).await;
+            });
+        }
+    });
+    assert_eq!(get(addr, "/any").await.0, 200);
+
+    std::fs::remove_file(&entry).unwrap();
+    let answer = tokio::time::timeout(Duration::from_secs(5), get(addr, "/any")).await;
+    assert_eq!(answer.expect("the request never ends").0, 404);
+}
+
+/// The request's body is still unread when its file turns out to be gone.
+#[tokio::test]
+async fn test_post_to_a_deleted_static_file_reaches_the_entry_script() {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(dir.path().join("index.php"), "<?php").unwrap();
+    let file = dir.path().join("form.bin");
+    std::fs::write(&file, uncached_file()).unwrap();
+    let addr = start_server(dir.path(), Some("index.php")).await;
+    assert_eq!(get(addr, "/form.bin").await.0, 200);
+
+    std::fs::remove_file(&file).unwrap();
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/form.bin"))
+        .body("a=1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text().await.unwrap(), "OK");
+}
+
 #[tokio::test]
 async fn test_not_found() {
     let dir = tempfile::TempDir::new().unwrap();

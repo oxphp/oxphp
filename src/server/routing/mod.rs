@@ -624,6 +624,16 @@ impl RouteConfig {
         arc
     }
 
+    /// Drop the cached route of `uri_path`, whose file turned out to be gone,
+    /// so that the next [`resolve_request`](Self::resolve_request) looks at the
+    /// disk. Without a document root there is nothing to drop: the route is
+    /// fixed.
+    pub fn forget(&self, uri_path: &str, gone: &Path, file_cache: &FileCache) {
+        file_cache.forget_type(&gone.to_string_lossy());
+        let mut cache = self.route_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.pop(uri_path);
+    }
+
     fn cache_put(&self, uri_path: &str, result: &Arc<RouteResult>, missed_at: Option<Instant>) {
         let cached = CachedRoute {
             route: Arc::clone(result),

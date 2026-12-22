@@ -179,6 +179,12 @@ pub struct ArtifactWanted {
     pub modified: SystemTime,
 }
 
+/// Marks the 404 for a file that was not there when it was opened, so the caller
+/// can tell it from the 404 for one outside the document root: only the first
+/// means that the route is out of date.
+#[derive(Clone)]
+pub struct FileGone;
+
 /// Content cache with its own byte budget. Kept as a single struct so the
 /// LRU and the running total stay consistent under one lock.
 struct ContentCache {
@@ -423,6 +429,11 @@ impl FileCache {
         }
 
         (file_type, false)
+    }
+
+    /// Have the next [`check`](Self::check) of `path` ask the disk.
+    pub fn forget_type(&self, path: &str) {
+        self.meta.lock().pop(path);
     }
 
     /// Read-only check whether content is in the cache. No LRU update, no I/O.
@@ -1061,8 +1072,8 @@ fn respond_bytes(
 /// their last write. A larger file is streamed from disk, unless it would be
 /// served compressed to this client and still fits the compression window, in
 /// which case it is read whole for that request and not cached. A file of any
-/// size still inside that window goes out with `no-cache` in place of
-/// `cache_control`, and without validators.
+/// size read before its [`WRITE_SETTLE`] has passed goes out with `no-cache` in
+/// place of `cache_control`, and without validators.
 /// Single-range `Range` requests (RFC 9110 §14) are honored for GET/HEAD with
 /// 206/416; multi-range requests fall back to the full 200 response.
 /// `coding` is the coding this client negotiated for stored copies: it selects
@@ -1193,6 +1204,7 @@ pub async fn serve(
             return Ok(Response::builder()
                 .status(StatusCode::NOT_FOUND)
                 .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                .extension(FileGone)
                 .body(full_body(Bytes::from_static(b"404 Not Found")))?);
         }
         Err(e) => return Err(e.into()),

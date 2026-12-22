@@ -73,6 +73,8 @@ Set `STATIC_REVALIDATE=on` to enable mtime-based revalidation. In this mode the 
 
 A file that does not exist yet when it is first requested needs no setting: the server looks for it again at most 3 seconds later, whether `STATIC_REVALIDATE` is on or off. This holds for the paths the [routing mode](routing.md) looks up on disk: all of them in Traditional mode, only those with an extension in the others. So a thumbnail your application writes on the first request, or an upload someone asked for too early, is served from disk once it is there. Write such files under a temporary name and rename them, as shown in [Files Still Being Written](#files-still-being-written), so that nobody is served a part of one.
 
+The same goes for a file that is deleted: once the server goes to disk for it and finds it gone, the request is routed as if the file had never existed, to the entry script in Framework and Worker modes. A copy still in the file cache is served until it is evicted or, with `STATIC_REVALIDATE=on`, until the next check of the modification time.
+
 In production, leave `STATIC_REVALIDATE` unset (the default `off`) for maximum throughput with zero per-request syscall overhead.
 
 ## HTTP Caching

@@ -853,6 +853,48 @@ fn refusal(
     response.body(full_body(Bytes::from_static(reason)))
 }
 
+fn file_gone(response: &Response<ResponseBody>) -> bool {
+    response
+        .extensions()
+        .get::<static_file::FileGone>()
+        .is_some()
+}
+
+async fn serve_static(
+    server: &Server,
+    parts: &http::request::Parts,
+    file_path: &std::path::Path,
+    coding: Option<compression::Coding>,
+) -> Result<Response<ResponseBody>, crate::types::BoxError> {
+    // Read-only cache check: read lock, no LRU update, no stat() syscall
+    let cache_key = file_path.to_string_lossy();
+    let was_cached = server.file_cache.content_cached(&cache_key);
+
+    let response = static_file::serve(
+        file_path,
+        &server.file_cache,
+        &server.metrics,
+        server.route_config.canonical_root(),
+        server.route_config.symlink_allow(),
+        &parts.method,
+        &parts.headers,
+        server.static_cache_control.as_ref(),
+        coding,
+        server.compression,
+    )
+    .await?;
+
+    if file_gone(&response) {
+        return Ok(response);
+    }
+    if was_cached {
+        server.metrics.static_cache_hit();
+    } else {
+        server.metrics.static_cache_miss();
+    }
+    Ok(response)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_request(
     mut parts: http::request::Parts,
@@ -913,41 +955,35 @@ async fn dispatch_request(
     }
 
     let uri_path = parts.uri.path();
-    let route_result = server
-        .route_config
-        .resolve_request(uri_path, &server.file_cache)
-        .await;
+    let mut retried = false;
+    let (route_result, served) = loop {
+        let route = server
+            .route_config
+            .resolve_request(uri_path, &server.file_cache)
+            .await;
+        let RouteResult::Serve(file_path) = &*route else {
+            break (route, None);
+        };
+        let response = serve_static(server, &parts, file_path, coding).await?;
+        // A cached route outlives its file. Choose again, as for a URL never
+        // asked for, but once: without a document root the route is always the
+        // entry file, whether it exists or not.
+        if retried || !file_gone(&response) {
+            break (route, Some(response));
+        }
+        server
+            .route_config
+            .forget(uri_path, file_path, &server.file_cache);
+        retried = true;
+    };
 
     let mut request_body_size = 0usize;
 
     let (response, exec_data) = match &*route_result {
-        RouteResult::Serve(file_path) => {
-            // Read-only cache check: read lock, no LRU update, no stat() syscall
-            let cache_key = file_path.to_string_lossy();
-            let was_cached = server.file_cache.content_cached(&cache_key);
-
-            let response = static_file::serve(
-                file_path,
-                &server.file_cache,
-                &server.metrics,
-                server.route_config.canonical_root(),
-                server.route_config.symlink_allow(),
-                &parts.method,
-                &parts.headers,
-                server.static_cache_control.as_ref(),
-                coding,
-                server.compression,
-            )
-            .await?;
-
-            if was_cached {
-                server.metrics.static_cache_hit();
-            } else {
-                server.metrics.static_cache_miss();
-            }
-
-            (response, PhpExecData::default())
-        }
+        RouteResult::Serve(_) => (
+            served.expect("the loop above serves every Serve route"),
+            PhpExecData::default(),
+        ),
         RouteResult::Execute(script_path, path_info, denied_meta) => {
             let script_path = script_path.clone();
             let path_info = path_info.clone();
