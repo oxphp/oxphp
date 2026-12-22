@@ -74,11 +74,16 @@ const ROUTE_CACHE_CAPACITY: usize = 10_000;
 /// routes, and on a slow mount each request would then pay for the lookup.
 const MISS_TTL: Duration = Duration::from_secs(3);
 
+/// The same for a route that rests on a file deleted a moment ago. Much shorter,
+/// because a deploy that deletes files and writes them again would otherwise
+/// leave their URLs on the fallback for seconds after they are back.
+const GONE_TTL: Duration = Duration::from_millis(200);
+
 struct CachedRoute {
     route: Arc<RouteResult>,
-    /// Set when a path the route was chosen over did not exist: the moment
-    /// before the disk was asked.
-    missed_at: Option<Instant>,
+    /// Set when a path the route was chosen over did not exist. Counted from the
+    /// moment before the disk was asked.
+    expires_at: Option<Instant>,
 }
 
 /// Result of route resolution.
@@ -132,6 +137,8 @@ pub(crate) struct ResolveCtx<'a> {
     /// Whether a lookup found nothing. Atomic only because the context is
     /// borrowed across `.await` in a `Send` future.
     missed: AtomicBool,
+    /// Whether one of those paths was a file until a moment ago.
+    gone: AtomicBool,
 }
 
 impl ResolveCtx<'_> {
@@ -139,6 +146,9 @@ impl ResolveCtx<'_> {
         let file_type = self.file_cache.check(path).await.0;
         if file_type.is_none() {
             self.missed.store(true, Ordering::Relaxed);
+            if self.file_cache.recently_gone(path) {
+                self.gone.store(true, Ordering::Relaxed);
+            }
         }
         file_type
     }
@@ -436,7 +446,7 @@ impl RouteConfig {
         {
             let cache = self.route_cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(cached) = cache.peek(uri_path) {
-                if cached.missed_at.is_none_or(|at| at.elapsed() < MISS_TTL) {
+                if cached.expires_at.is_none_or(|at| Instant::now() < at) {
                     return Arc::clone(&cached.route);
                 }
             }
@@ -522,6 +532,7 @@ impl RouteConfig {
             file_cache,
             worker_route: self.worker_route.as_ref(),
             missed: AtomicBool::new(false),
+            gone: AtomicBool::new(false),
         };
         let asked_at = Instant::now();
 
@@ -618,8 +629,13 @@ impl RouteConfig {
             RouteResult::Denied { .. } | RouteResult::Execute(_, _, Some(_))
         );
         if should_cache {
-            let missed_at = ctx.missed.load(Ordering::Relaxed).then_some(asked_at);
-            self.cache_put(uri_path, &arc, missed_at);
+            let ttl = if ctx.gone.load(Ordering::Relaxed) {
+                GONE_TTL
+            } else {
+                MISS_TTL
+            };
+            let expires_at = ctx.missed.load(Ordering::Relaxed).then(|| asked_at + ttl);
+            self.cache_put(uri_path, &arc, expires_at);
         }
         arc
     }
@@ -629,18 +645,22 @@ impl RouteConfig {
     /// disk. Without a document root there is nothing to drop: the route is
     /// fixed.
     pub fn forget(&self, uri_path: &str, gone: &Path, file_cache: &FileCache) {
-        file_cache.forget_type(&gone.to_string_lossy());
+        file_cache.mark_gone(&gone.to_string_lossy());
         let mut cache = self.route_cache.lock().unwrap_or_else(|e| e.into_inner());
         cache.pop(uri_path);
     }
 
-    fn cache_put(&self, uri_path: &str, result: &Arc<RouteResult>, missed_at: Option<Instant>) {
+    fn cache_put(&self, uri_path: &str, result: &Arc<RouteResult>, expires_at: Option<Instant>) {
         let cached = CachedRoute {
             route: Arc::clone(result),
-            missed_at,
+            expires_at,
         };
         let mut cache = self.route_cache.lock().unwrap_or_else(|e| e.into_inner());
-        cache.put(uri_path.to_string(), cached);
+        if let Some(expired) = cache.get_mut(uri_path) {
+            *expired = cached;
+        } else {
+            cache.put(uri_path.to_string(), cached);
+        }
     }
 
     /// Check that a resolved path stays within the canonical document root
