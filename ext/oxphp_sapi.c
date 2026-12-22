@@ -9722,8 +9722,9 @@ static void oxphp_define_hook_restore(void)
  * the pushed stream), later callbacks of the same call give it again without
  * running PHP, and the call of ours the transfer runs in raises the bailout
  * again once libcurl has returned; nothing parks until then. A debug callback
- * cannot end a transfer, which then runs to its end, or to the next callback
- * that can.
+ * cannot end a transfer: its next wait fails instead where the "curl" category
+ * hands it to oxphp_curl_park(), and elsewhere the transfer runs to its end, or
+ * to the next callback that can end it.
  *
  * The calls of ours are those libcurl can run a callback from: running a
  * transfer or unpausing it, ending one that has connected but not finished, as
@@ -9835,7 +9836,9 @@ static bool oxphp_curl_scope_enter(void)
 /* Nothing parks until the call raises the bailout again: what the fatal left is
  * the thread's — every object on it flagged as destructed, the frames recovery
  * starts from on record — and another request run meanwhile would find it.
- * libcurl waits on the thread instead. Nor is the Fiber the call runs in
+ * A wait libcurl makes meanwhile fails where the "curl" category hands it to
+ * oxphp_curl_park(), and is made on the thread elsewhere. Nor is the Fiber the
+ * call runs in
  * suspended, from a stream the transfer writes to: the call would not return
  * for as long as it waits, and nothing would park meanwhile. */
 static void oxphp_curl_scope_hold(oxphp_curl_scope *scope)
@@ -10401,9 +10404,15 @@ static void oxphp_curl_hooks_restore(void)
  * wait of a callback the transfer runs is on a deeper frame than the call's, and
  * one made outside every call in the table — a handle destroyed there — has no
  * call around it; both are left on the thread. A handle destroyed inside one of
- * them waits on that call's frame and is parked with it. */
+ * them waits on that call's frame and is parked with it. A wait of a call a
+ * callback held a bailout in fails, which ends the transfer: the request is over,
+ * nothing else runs on the thread until the call returns, and a transfer a debug
+ * callback failed in would otherwise run for as long as the server sends. */
 static int oxphp_curl_park(struct pollfd *fds, unsigned long nfds, int timeout_ms)
 {
+    const oxphp_curl_scope *scope = oxphp_curl_scope_innermost();
+    if (scope != NULL && scope->held) return OXPHP_NET_PARK_CANCELLED;
+
     oxphp_request_fiber *self = oxphp_current_fiber;
     if (self == NULL || self->curl_op.frame == NULL
         || EG(current_execute_data) != self->curl_op.frame) {

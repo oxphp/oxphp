@@ -5,9 +5,10 @@ declare(strict_types=1);
 // Inner requests for fibers/test_a_fiber_a_curl_bailout_is_held_in_does_not_suspend.
 //
 // Runs a transfer in a Fiber the worker keeps. Its debug callback fails at the
-// first response header, and the stream wrapper the body is written to then
-// suspends the Fiber; what that throws while the bailout is held goes to
-// /tmp/oxphp_curl_held_fiber_refused, and the write fails.
+// first bytes of the body, and the stream wrapper libcurl writes them to next,
+// before it waits again, then suspends the Fiber; what that throws while the
+// bailout is held goes to /tmp/oxphp_curl_held_fiber_refused, and the write
+// fails.
 // ?step=stamp answers with the time it ran.
 
 if (($_GET['step'] ?? '') === 'stamp') {
@@ -52,7 +53,7 @@ $fiber = new Fiber(static function (): void {
         CURLOPT_FILE => fopen('oxphpcurlsuspend://body', 'w'),
         CURLOPT_VERBOSE => true,
         CURLOPT_DEBUGFUNCTION => static function ($h, int $type): void {
-            if ($type === CURLINFO_HEADER_IN) {
+            if ($type === CURLINFO_DATA_IN) {
                 oxphp_destruct_probe_fatal();
             }
         },

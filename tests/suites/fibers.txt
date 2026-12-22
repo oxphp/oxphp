@@ -461,10 +461,10 @@ fibers/test_collection_spares_the_code_around_a_fiber_that_loads_a_file
 
 # A request ended inside a cURL transfer, by a fatal or its time limit raised in
 # one of the transfer's callbacks, leaves the handle usable and the worker in
-# place; so does one ended in the debug callback libcurl calls from inside
-# curl_setopt(). One ended in the debug callback during a transfer, which the
-# callback cannot stop, retires the worker. Each pair is a trigger and the probe
-# after it.
+# place; so does one ended in the debug callback, whose transfer then ends at
+# its next wait, or in the one libcurl calls from inside curl_setopt(). One
+# ended in a stream wrapper the transfer writes to, which is no callback,
+# retires the worker. Each pair is a trigger and the probe after it.
 fibers/test_curl_bailout_in_a_callback_leaves_the_handle_usable | GET | | 500 |
 fibers/test_curl_bailout_in_a_callback_leaves_the_handle_usable_probe
 fibers/test_curl_bailout_in_a_callback_leaves_the_handle_usable >> ?via=multi | GET | | 500 |
@@ -509,8 +509,8 @@ fibers/test_curl_bailout_in_a_callback_closes_its_connection >> ?via=timeout | G
 fibers/test_curl_bailout_in_a_callback_closes_its_connection >> ?via=timeout | GET | | 504 |
 fibers/test_curl_bailout_in_a_callback_closes_its_connection >> ?step=probe
 
-# A fatal held in a debug callback, whose transfer runs on: no other request runs meanwhile.
-fibers/test_a_fatal_held_in_a_curl_debug_callback_runs_no_other_request
+# A fatal held in a debug callback ends its transfer at the next wait; no other request runs meanwhile.
+fibers/test_a_curl_transfer_a_debug_callback_failed_in_ends_at_its_next_wait
 # Nor is the Fiber the transfer runs in suspended meanwhile.
 fibers/test_a_fiber_a_curl_bailout_is_held_in_does_not_suspend
 

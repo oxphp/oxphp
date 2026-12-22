@@ -8,10 +8,10 @@ declare(strict_types=1);
 // task leaves on its thread does: here in a static variable.
 //
 // ?via=debug fails in CURLOPT_DEBUGFUNCTION instead, which no answer of the
-// callback can stop, and the transfer runs to its end. ?via=stream fails in a
-// stream wrapper the transfer writes to as CURLOPT_FILE, which is no callback:
-// the bailout then leaves through libcurl, and the thread is replaced before the
-// next task, which finds a new handle.
+// callback can stop, and the transfer ends at its next wait. ?via=stream fails
+// in a stream wrapper the transfer writes to as CURLOPT_FILE, which is no
+// callback: the bailout then leaves through libcurl, and the thread is replaced
+// before the next task, which finds a new handle.
 
 require_once __DIR__ . '/../test_helper.php';
 
