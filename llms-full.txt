@@ -666,7 +666,7 @@ The `/health` endpoint returns `200` when the server is healthy and `503` when d
 
 # Installation
 
-OxPHP is distributed as a Docker image — the fastest and recommended way to start serving PHP applications. The image bundles the server binary, PHP 8.4, 8.5 or 8.6 ZTS, the OxPHP extension, and all runtime dependencies on Alpine Linux. The default `:0.18.0` and `:latest` tags ship PHP 8.5; pull PHP 8.4 with the `:0.18.0-php8.4`, `:php8.4`, or any `*-php8.4*` tag variant, and, from 0.16.0 on, PHP 8.6 with `:php8.6` or any `*-php8.6*` tag variant. The latest release's tags that name no Alpine version (`:latest`, `:0.18.0`, `:php8.4`, `:0.18-php8.5`) are built on Alpine 3.24; each release is also published on Alpine 3.23 as `:0.18.0-php8.5-alpine3.23`, `:0.18.0-php8.4-alpine3.23` and the matching patch-pinned tags.
+OxPHP is distributed as a Docker image — the fastest and recommended way to start serving PHP applications. The image bundles the server binary, PHP 8.4, 8.5 or 8.6 ZTS, the OxPHP extension, and all runtime dependencies on Alpine Linux. The default `:0.18.0` and `:latest` tags ship PHP 8.5; pull PHP 8.4 with the `:0.18.0-php8.4`, `:php8.4`, or any `*-php8.4*` tag variant, and, from 0.16.0 on, PHP 8.6 with `:php8.6` or any `*-php8.6*` tag variant. The latest release's tags that name no Alpine version (`:latest`, `:0.18.0`, `:php8.4`, `:0.18-php8.5`) are built on Alpine 3.24. Releases up to 0.17.0 were also published on Alpine 3.23; their `-alpine3.23` tags stay available but are no longer rebuilt, as the official PHP images have left Alpine 3.23, so they stay on PHP 8.4.28, 8.5.13 and 8.6.0 without the security fixes made since.
 
 ## Docker (Recommended)
 
@@ -765,7 +765,7 @@ The `oxphp` binary links to `libphp.so` and `liboxphp_bridge.so`. The PHP extens
 
 ### Minimal Dockerfile
 
-The base image `php:8.4-zts-alpine3.24` (or `php:8.5-zts-alpine3.24`) already contains `libphp.so` and all its dependencies. Match the PHP minor in your `FROM` to the OxPHP tag you copy from, and the C library too: artifacts from a `-trixie` tag go onto `php:<minor>-zts-trixie`, not onto an Alpine base, and artifacts from a tag of the latest release that names no Alpine version, such as `:0.18.0-php8.4`, go onto Alpine 3.24, the ones from an `-alpine3.23` tag onto `php:<minor>-zts-alpine3.23`. For PHP 8.6 drop `-zts` from these names: every official 8.6 image is ZTS (`php:8.6-alpine3.24`, `php:8.6-trixie`). You only need to copy the three OxPHP artifacts:
+The base image `php:8.4-zts-alpine3.24` (or `php:8.5-zts-alpine3.24`) already contains `libphp.so` and all its dependencies. Match the PHP minor in your `FROM` to the OxPHP tag you copy from, and the C library too: artifacts from a `-trixie` tag go onto `php:<minor>-zts-trixie`, not onto an Alpine base, and artifacts from a tag of the latest release that names no Alpine version, such as `:0.18.0-php8.4`, go onto Alpine 3.24, the ones from an `-alpine3.23` tag (0.17.0 and earlier) onto `php:<minor>-zts-alpine3.23`. For PHP 8.6 drop `-zts` from these names: every official 8.6 image is ZTS (`php:8.6-alpine3.24`, `php:8.6-trixie`). You only need to copy the three OxPHP artifacts:
 
 ```dockerfile
 FROM php:8.4-zts-alpine3.24
@@ -1328,7 +1328,7 @@ Drupal 11 uses `web/index.php` as a front controller with clean URLs (every non-
 
 ## Stack at a glance
 
-- **OxPHP image:** `ghcr.io/oxphp/oxphp:0.18.0-php8.4-alpine3.23` (PHP 8.4)
+- **OxPHP image:** `ghcr.io/oxphp/oxphp:0.18.0-php8.4-alpine3.24` (PHP 8.4)
 - **Routing mode:** Framework (`ENTRY_FILE=index.php`; `DOCUMENT_ROOT=/var/www/html/web` overrides the default `…/public`)
 - **Extensions added:** `gd`, `pdo_mysql`, `zip`, `mbstring`
 - **Services:** OxPHP + MySQL
@@ -1358,7 +1358,7 @@ docker run --rm -e COMPOSER_ALLOW_SUPERUSER=1 \
 ```dockerfile
 ARG OXPHP_VERSION=0.18.0
 ARG PHP_VERSION=8.4
-ARG ALPINE_VERSION=3.23
+ARG ALPINE_VERSION=3.24
 
 # ── PHP base: Drupal runtime extensions ───────────────────────
 FROM php:${PHP_VERSION}-zts-alpine${ALPINE_VERSION} AS php-base
@@ -1678,7 +1678,7 @@ Magento is the heaviest recipe here: it mandates a search engine (OpenSearch), a
 
 ## Stack at a glance
 
-- **OxPHP image:** `ghcr.io/oxphp/oxphp:0.18.0-php8.4-alpine3.23` (PHP 8.4)
+- **OxPHP image:** `ghcr.io/oxphp/oxphp:0.18.0-php8.4-alpine3.24` (PHP 8.4)
 - **Routing mode:** Framework (`ENTRY_FILE=index.php`; `DOCUMENT_ROOT=/var/www/html/pub` overrides the default `…/public`)
 - **Extensions added:** `bcmath`, `gd`, `intl`, `pdo_mysql`, `soap`, `xsl`, `zip`, `mbstring`, `ftp`, `pcntl`, `sockets`
 - **Services:** OxPHP + MySQL 8.0 + OpenSearch 2.x
@@ -1706,7 +1706,7 @@ docker compose run --rm --no-deps -e COMPOSER_MEMORY_LIMIT=-1 app \
 ```dockerfile
 ARG OXPHP_VERSION=0.18.0
 ARG PHP_VERSION=8.4
-ARG ALPINE_VERSION=3.23
+ARG ALPINE_VERSION=3.24
 
 # ── PHP base: Magento runtime extensions ──────────────────────
 FROM php:${PHP_VERSION}-zts-alpine${ALPINE_VERSION} AS php-base
@@ -1906,7 +1906,7 @@ This is the recipe that exercises OxPHP's [`SYMLINK_ALLOW_PATHS`](../../security
 
 ## Stack at a glance
 
-- **OxPHP image:** `ghcr.io/oxphp/oxphp:0.18.0-php8.4-alpine3.23` (PHP 8.4)
+- **OxPHP image:** `ghcr.io/oxphp/oxphp:0.18.0-php8.4-alpine3.24` (PHP 8.4)
 - **Routing mode:** Framework (`ENTRY_FILE=index.php`; `DOCUMENT_ROOT` left at the default `/var/www/html/public`)
 - **Extensions added:** `gd`, `pdo_mysql`, `mbstring`, `zip`
 - **Services:** OxPHP + MySQL
@@ -1932,7 +1932,7 @@ Then point `src/.env` at the database service (`DB_HOST=db`, `DB_DATABASE=octobe
 ```dockerfile
 ARG OXPHP_VERSION=0.18.0
 ARG PHP_VERSION=8.4
-ARG ALPINE_VERSION=3.23
+ARG ALPINE_VERSION=3.24
 
 # ── PHP base: October runtime extensions ──────────────────────
 FROM php:${PHP_VERSION}-zts-alpine${ALPINE_VERSION} AS php-base
@@ -2096,7 +2096,7 @@ OpenCart is a **traditional-mode** application with two physical front controlle
 
 ## Stack at a glance
 
-- **OxPHP image:** `ghcr.io/oxphp/oxphp:0.18.0-php8.4-alpine3.23` (PHP 8.4)
+- **OxPHP image:** `ghcr.io/oxphp/oxphp:0.18.0-php8.4-alpine3.24` (PHP 8.4)
 - **Routing mode:** Traditional (no `ENTRY_FILE`; `DOCUMENT_ROOT` = project root, overrides the default `…/public`)
 - **Extensions added:** `gd`, `mysqli`, `zip`, `mbstring`
 - **Services:** OxPHP + MySQL
@@ -2125,7 +2125,7 @@ cp -a /tmp/oc/upload/. opencart-oxphp/src/
 ```dockerfile
 ARG OXPHP_VERSION=0.18.0
 ARG PHP_VERSION=8.4
-ARG ALPINE_VERSION=3.23
+ARG ALPINE_VERSION=3.24
 
 # ── PHP base: OpenCart runtime extensions ─────────────────────
 FROM php:${PHP_VERSION}-zts-alpine${ALPINE_VERSION} AS php-base

@@ -29,12 +29,11 @@ jobs:
       matrix:
         php: ["8.4", "8.5", "8.6"]
         arch: [amd64, arm64]
-        distro: [alpine3.24, alpine3.23, trixie]
+        distro: [alpine3.24, trixie]
         include:
           - { arch: amd64, runner: ubuntu-24.04 }
           - { arch: arm64, runner: ubuntu-24.04-arm }
           - { distro: alpine3.24, dockerfile: docker/release/alpine/Dockerfile }
-          - { distro: alpine3.23, dockerfile: docker/release/alpine/Dockerfile }
           - { distro: trixie, dockerfile: docker/release/debian/Dockerfile }
     runs-on: ${{ matrix.runner }}
     steps:
@@ -186,7 +185,7 @@ jobs:
       fail-fast: false
       matrix:
         php: ["8.4", "8.5", "8.6"]
-        distro: [alpine3.24, alpine3.23, trixie]
+        distro: [alpine3.24, trixie]
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout

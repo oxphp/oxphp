@@ -25,7 +25,7 @@
 # startup. Override any of them with --build-arg at build time.
 ARG OXPHP_VERSION=0.18.0
 ARG PHP_VERSION=8.4
-ARG ALPINE_VERSION=3.23
+ARG ALPINE_VERSION=3.24
 # PHP 8.6 needs more than PHP_VERSION=8.6:
 #   - OXPHP_VERSION 0.16.0 or later; earlier releases have no -php8.6 image.
 #   - The php-base FROM without -zts: every official 8.6 image is ZTS and its
@@ -77,7 +77,7 @@ FROM composer:2 AS composer
 # The tag is derived from the ARGs above, so its Alpine/PHP versions match the
 # php-base stage by construction. For production hardening, pin by digest
 # instead of tag (tags are mutable, digests are not):
-#   FROM ghcr.io/oxphp/oxphp:0.18.0-php8.4-alpine3.23@sha256:<digest> AS oxphp
+#   FROM ghcr.io/oxphp/oxphp:0.18.0-php8.4-alpine3.24@sha256:<digest> AS oxphp
 # The same applies to php:*-zts-alpine*, ghcr.io/php/pie:1-bin and composer:2 above.
 # ══════════════════════════════════════════════════════════════
 FROM ghcr.io/oxphp/oxphp:${OXPHP_VERSION}-php${PHP_VERSION}-alpine${ALPINE_VERSION} AS oxphp

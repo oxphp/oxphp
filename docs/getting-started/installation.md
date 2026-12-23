@@ -5,7 +5,7 @@ description: Install OxPHP via Docker image or build from source. Covers prerequ
 
 # Installation
 
-OxPHP is distributed as a Docker image — the fastest and recommended way to start serving PHP applications. The image bundles the server binary, PHP 8.4, 8.5 or 8.6 ZTS, the OxPHP extension, and all runtime dependencies on Alpine Linux. The default `:0.18.0` and `:latest` tags ship PHP 8.5; pull PHP 8.4 with the `:0.18.0-php8.4`, `:php8.4`, or any `*-php8.4*` tag variant, and, from 0.16.0 on, PHP 8.6 with `:php8.6` or any `*-php8.6*` tag variant. The latest release's tags that name no Alpine version (`:latest`, `:0.18.0`, `:php8.4`, `:0.18-php8.5`) are built on Alpine 3.24; each release is also published on Alpine 3.23 as `:0.18.0-php8.5-alpine3.23`, `:0.18.0-php8.4-alpine3.23` and the matching patch-pinned tags.
+OxPHP is distributed as a Docker image — the fastest and recommended way to start serving PHP applications. The image bundles the server binary, PHP 8.4, 8.5 or 8.6 ZTS, the OxPHP extension, and all runtime dependencies on Alpine Linux. The default `:0.18.0` and `:latest` tags ship PHP 8.5; pull PHP 8.4 with the `:0.18.0-php8.4`, `:php8.4`, or any `*-php8.4*` tag variant, and, from 0.16.0 on, PHP 8.6 with `:php8.6` or any `*-php8.6*` tag variant. The latest release's tags that name no Alpine version (`:latest`, `:0.18.0`, `:php8.4`, `:0.18-php8.5`) are built on Alpine 3.24. Releases up to 0.17.0 were also published on Alpine 3.23; their `-alpine3.23` tags stay available but are no longer rebuilt, as the official PHP images have left Alpine 3.23, so they stay on PHP 8.4.28, 8.5.13 and 8.6.0 without the security fixes made since.
 
 ## Docker (Recommended)
 
@@ -104,7 +104,7 @@ The `oxphp` binary links to `libphp.so` and `liboxphp_bridge.so`. The PHP extens
 
 ### Minimal Dockerfile
 
-The base image `php:8.4-zts-alpine3.24` (or `php:8.5-zts-alpine3.24`) already contains `libphp.so` and all its dependencies. Match the PHP minor in your `FROM` to the OxPHP tag you copy from, and the C library too: artifacts from a `-trixie` tag go onto `php:<minor>-zts-trixie`, not onto an Alpine base, and artifacts from a tag of the latest release that names no Alpine version, such as `:0.18.0-php8.4`, go onto Alpine 3.24, the ones from an `-alpine3.23` tag onto `php:<minor>-zts-alpine3.23`. For PHP 8.6 drop `-zts` from these names: every official 8.6 image is ZTS (`php:8.6-alpine3.24`, `php:8.6-trixie`). You only need to copy the three OxPHP artifacts:
+The base image `php:8.4-zts-alpine3.24` (or `php:8.5-zts-alpine3.24`) already contains `libphp.so` and all its dependencies. Match the PHP minor in your `FROM` to the OxPHP tag you copy from, and the C library too: artifacts from a `-trixie` tag go onto `php:<minor>-zts-trixie`, not onto an Alpine base, and artifacts from a tag of the latest release that names no Alpine version, such as `:0.18.0-php8.4`, go onto Alpine 3.24, the ones from an `-alpine3.23` tag (0.17.0 and earlier) onto `php:<minor>-zts-alpine3.23`. For PHP 8.6 drop `-zts` from these names: every official 8.6 image is ZTS (`php:8.6-alpine3.24`, `php:8.6-trixie`). You only need to copy the three OxPHP artifacts:
 
 ```dockerfile
 FROM php:8.4-zts-alpine3.24
