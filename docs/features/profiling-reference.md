@@ -179,7 +179,7 @@ Extension: `.xhprof.json`
   "leaked_count": 0,
   "truncated": false,                 // true — exceeded PROFILER_MAX_SPANS
   "depth_dropped": 0,                 // calls nested too deep to record
-  "oxphp_version": "0.17.0",
+  "oxphp_version": "0.18.0",
   "formats": ["xhprof.json", "collapsed"]
 }
 ```
