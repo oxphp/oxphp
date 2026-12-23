@@ -15,7 +15,7 @@
  * SPDX-License-Identifier: MIT
  *
  * @package OxPHP
- * @version 0.17.0
+ * @version 0.18.0
  * @link https://github.com/oxphp/oxphp
  */
 
@@ -121,7 +121,7 @@ function oxphp_worker_id(): int {}
  *
  * @example
  * $info = oxphp_server_info();
- * // ["version" => "0.17.0", "worker_id" => 3, "request_time" => 1740000000.123, "worker_mode" => false, "document_root" => "/var/www/html/public", "runtime_hooks" => []]
+ * // ["version" => "0.18.0", "worker_id" => 3, "request_time" => 1740000000.123, "worker_mode" => false, "document_root" => "/var/www/html/public", "runtime_hooks" => []]
  */
 function oxphp_server_info(): array {}
 

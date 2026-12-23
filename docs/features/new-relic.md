@@ -12,7 +12,7 @@ OxPHP's [OpenTelemetry export](distributed-tracing.md#opentelemetry-integration)
 ```yaml
 services:
   app:
-    image: ghcr.io/oxphp/oxphp:0.17.0
+    image: ghcr.io/oxphp/oxphp:0.18.0
     environment:
       - OTEL_ENABLED=true
       - OTEL_SERVICE_NAME=my-app

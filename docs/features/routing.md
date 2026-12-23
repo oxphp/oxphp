@@ -200,7 +200,7 @@ The server refuses to start when `ENTRY_FILE` is unset, relative, or not a regul
 ```yaml
 services:
   api:
-    image: ghcr.io/oxphp/oxphp:0.17.0
+    image: ghcr.io/oxphp/oxphp:0.18.0
     ports:
       - "8080:80"
     volumes:
@@ -274,7 +274,7 @@ Copy the application onto a local disk or into the image. If only uploads or gen
 ```yaml
 services:
   app:
-    image: ghcr.io/oxphp/oxphp:0.17.0
+    image: ghcr.io/oxphp/oxphp:0.18.0
     ports:
       - "8080:80"
     volumes:

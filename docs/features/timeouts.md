@@ -148,7 +148,7 @@ OPcache recompilation adds latency on the first request after a file change. Thi
 ```yaml
 services:
   app:
-    image: ghcr.io/oxphp/oxphp:0.17.0
+    image: ghcr.io/oxphp/oxphp:0.18.0
     ports:
       - "8080:8080"
     environment:
