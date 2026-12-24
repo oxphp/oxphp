@@ -393,11 +393,11 @@ static uint64_t oxphp_dec_now_ns(void)
 }
 
 /* Exceptions that a bailout out of after() left set aside in a record. A record
- * is dropped where releasing one could run a destructor with no bailout address
- * under it (the engine's walk of abandoned calls in the request's shutdown), so
- * they wait here: the recovery of a worker releases them, a request that ends
- * leaves them to the end of its heap. The list is outside the request heap,
- * which can be past its limit when a record is dropped. */
+ * can be dropped where no destructor may run: ahead of a recovery's release of
+ * the frames, or after the executor's shutdown. So they wait here: the recovery
+ * of a worker releases them, a request that ends leaves them to the end of its
+ * heap. The list is outside the request heap, which can be past its limit when a
+ * record is dropped. */
 static __thread zend_object **oxphp_dec_orphans;
 static __thread uint32_t oxphp_dec_orphan_count;
 static __thread uint32_t oxphp_dec_orphan_cap;
@@ -452,8 +452,9 @@ static void oxphp_dec_stacks_end(void)
     }
 }
 
-/* For a request or a recovery that a bailout came to: no call on this context's
- * stack returns. */
+/* For a request or a recovery that a bailout came to. A call of the worker's
+ * script around oxphp_worker() can still return after the recovery; its record
+ * is gone by then, and it ends with no after(). */
 void oxphp_decorator_frames_abandon(void)
 {
     oxphp_dec_stack *stack = oxphp_dec_stack_current(OXPHP_DEC_EG(), false);
@@ -12726,7 +12727,7 @@ ZEND_METHOD(OxPHP_Decorator_Context, getParams) {
 
     /* The frame is read only while its call is recorded on the running context
      * or on one that resumed it, which waits in that resume until this one
-     * suspends (zend_fiber_resume(), 8.4.28, 8.5.13): a Fiber before() starts
+     * suspends (zend_fiber_resume(), 8.4.29, 8.5.14, 8.6.1): a Fiber before() starts
      * finds the call. Anywhere else — another thread, a Context kept past its
      * call — the frame can be gone. */
     const oxphp_dec_ctx_object *ctx = oxphp_dec_ctx_from(Z_OBJ_P(ZEND_THIS));
@@ -13144,12 +13145,13 @@ static zval *oxphp_get_cached_decorator(const char *class_name, uintptr_t fn_id,
  * telling the registry about when it is freed. */
 static zend_atomic_bool oxphp_dec_any_resolved;
 
-/* The id of the function's decorators, 0 when it has none. */
-static uintptr_t oxphp_dec_resolve(zend_function *func)
+/* The id of the function's decorators, 0 when it has none. `own` leaves out those
+ * of its class. */
+static uintptr_t oxphp_dec_resolve(zend_function *func, bool own)
 {
     /* Not the top-level code of a file or of eval(), which has no name: the
      * engine gives it the scope of the method that includes it
-     * (ZEND_INCLUDE_OR_EVAL, 8.4.28, 8.5.13), and that class's decorators are
+     * (ZEND_INCLUDE_OR_EVAL, 8.4.29, 8.5.14, 8.6.1), and that class's decorators are
      * for its methods. */
     if (!func->common.function_name) {
         return 0;
@@ -13181,9 +13183,10 @@ static uintptr_t oxphp_dec_resolve(zend_function *func)
     /* Class attributes (for TARGET_CLASS) */
     const char *class_attr_names[64];
     uint32_t class_attr_count = 0;
-    if (func->common.scope && func->common.scope->attributes) {
+    HashTable *class_attributes = !own && func->common.scope ? func->common.scope->attributes : NULL;
+    if (class_attributes) {
         zend_attribute *attr;
-        ZEND_HASH_FOREACH_PTR(func->common.scope->attributes, attr) {
+        ZEND_HASH_FOREACH_PTR(class_attributes, attr) {
             if (class_attr_count < 64) {
                 class_attr_names[class_attr_count++] = ZSTR_VAL(attr->name);
             }
@@ -13200,7 +13203,7 @@ static uintptr_t oxphp_dec_resolve(zend_function *func)
     ox_attr_resolver_ctx_t actx = {
         .scope       = func->common.scope,
         .fn_attrs    = func->common.attributes,
-        .class_attrs = func->common.scope ? func->common.scope->attributes : NULL,
+        .class_attrs = class_attributes,
     };
 
     uintptr_t fn_id = resolve((uintptr_t)func->op_array.opcodes, (uintptr_t)func->common.scope,
@@ -13222,12 +13225,12 @@ static uintptr_t oxphp_dec_resolve(zend_function *func)
  * shifted past that bit. */
 static int oxphp_dec_op_array_slot = -1;
 
-static zend_always_inline uintptr_t oxphp_dec_fn_id(zend_function *func)
+static zend_always_inline uintptr_t oxphp_dec_fn_id(zend_function *func, bool own)
 {
     uintptr_t *slot = (uintptr_t *)&ZEND_OP_ARRAY_EXTENSION(&func->op_array, oxphp_dec_op_array_slot);
     uintptr_t known = __atomic_load_n(slot, __ATOMIC_RELAXED);
     if (UNEXPECTED(known == 0)) {
-        known = (oxphp_dec_resolve(func) << 1) | 1;
+        known = (oxphp_dec_resolve(func, own) << 1) | 1;
         __atomic_store_n(slot, known, __ATOMIC_RELAXED);
     }
     return known >> 1;
@@ -13502,8 +13505,9 @@ static void oxphp_dec_end(zend_execute_data *frame, zval *retval)
  * every way out of the body: ahead of each return, when an exception, an exit()
  * or a destroyed fiber unwinds the frame. Freeing the guard ends the call. As
  * the first thing in the function, outside any try of BODY, enter() refuses the
- * call by throwing. All of them do nothing in a function with no decorators, or
- * called from a script by name. */
+ * call by throwing. All of them do nothing in a function with no decorators. A
+ * script that calls one by name in a decorated function acts on that function's
+ * own call: another before(), or an after() too early. */
 
 static zend_object_handlers oxphp_dec_guard_handlers;
 
@@ -13515,7 +13519,11 @@ typedef struct {
 /* The value the frame is about to return. A return frees the subjects of the
  * switches around it once its value is computed and checked, right before the
  * RETURN (zend_compile_return(), 8.4.29, 8.5.14, 8.6.1); a function that
- * returns by reference checks the type again in between. */
+ * returns by reference checks the type again in between. The JIT can keep a
+ * temporary in a register for a RETURN and leave its slot in the frame stale:
+ * oxphp_dec_rewrite() makes the value the result of a call, which is written
+ * there. A RETURN_BY_REF takes none from a register
+ * (zend_jit_opline_supports_reg(), 8.4.29, 8.5.14, 8.6.1). */
 static zval *oxphp_dec_pending_return(const zend_execute_data *frame, zval *null_zv)
 {
     const zend_op_array *op_array = &frame->func->op_array;
@@ -13524,6 +13532,10 @@ static zval *oxphp_dec_pending_return(const zend_execute_data *frame, zval *null
         return NULL;
     }
     op++;
+    /* Where a debugger asked for it, ahead of the return a body ends with. */
+    if (op->opcode == ZEND_EXT_STMT) {
+        op++;
+    }
     if (op->opcode == ZEND_VERIFY_RETURN_TYPE && op->op1_type != IS_UNUSED) {
         op++;
     }
@@ -13561,16 +13573,17 @@ static void oxphp_dec_guard_free(zend_object *obj)
     zend_object_std_dtor(obj);
 }
 
-/* The id of the decorators of the function `frame` is a call of, or 0. */
-static zend_always_inline uintptr_t oxphp_dec_decorated(const zend_execute_data *frame)
+/* The id of the decorators of the function `frame` is a call of, or 0. `own`
+ * matters to the first lookup only, which is enter()'s. */
+static zend_always_inline uintptr_t oxphp_dec_decorated(const zend_execute_data *frame, bool own)
 {
     return EXPECTED(frame != NULL && frame->func != NULL && ZEND_USER_CODE(frame->func->type))
-        ? oxphp_dec_fn_id(frame->func) : 0;
+        ? oxphp_dec_fn_id(frame->func, own) : 0;
 }
 
-static zend_always_inline void oxphp_dec_enter(zend_execute_data *frame, zval *return_value)
+static zend_always_inline void oxphp_dec_enter(zend_execute_data *frame, bool own, zval *return_value)
 {
-    uintptr_t fn_id = oxphp_dec_decorated(frame);
+    uintptr_t fn_id = oxphp_dec_decorated(frame, own);
     if (EXPECTED(fn_id == 0)) {
         return;
     }
@@ -13601,7 +13614,7 @@ static zend_always_inline void oxphp_dec_leave(zend_execute_data *frame, zval *g
 {
     oxphp_dec_guard_done(guard);
     ZVAL_COPY_DEREF(return_value, value);
-    if (UNEXPECTED(oxphp_dec_decorated(frame) != 0)) {
+    if (UNEXPECTED(oxphp_dec_decorated(frame, false) != 0)) {
         oxphp_dec_end(frame, return_value);
     }
 }
@@ -13610,20 +13623,26 @@ static zend_always_inline void oxphp_dec_leave(zend_execute_data *frame, zval *g
  * `\oxphp_decorator_resume(yield \oxphp_decorator_suspend(VALUE))`: suspend()
  * ends the call with the value as its result, resume() begins the next one, and
  * refuses it by throwing where the generator is paused. A `yield from` has no
- * result of its own. Generator::throw() reaches neither: it resumes the body
- * with an exception, and there is nothing to run before() for or to refuse. */
+ * result of its own. Generator::throw() reaches neither: the exception leaves
+ * the yield before resume() is called, and what the body then runs, up to its
+ * next yield, is part of no call. */
 static zend_always_inline void oxphp_dec_suspend(zend_execute_data *frame, zval *value, zval *return_value)
 {
     ZVAL_COPY_DEREF(return_value, value);
-    if (UNEXPECTED(oxphp_dec_decorated(frame) != 0)) {
-        oxphp_dec_end(frame, (frame->opline + 1)->opcode == ZEND_YIELD_FROM ? NULL : return_value);
+    if (UNEXPECTED(oxphp_dec_decorated(frame, false) != 0)) {
+        const zend_op *next = frame->opline + 1;
+        /* After an ordinary call, where a debugger asked for it. */
+        if (next->opcode == ZEND_EXT_FCALL_END) {
+            next++;
+        }
+        oxphp_dec_end(frame, next->opcode == ZEND_YIELD_FROM ? NULL : return_value);
     }
 }
 
 static zend_always_inline void oxphp_dec_resume(zend_execute_data *frame, zval *value, zval *return_value)
 {
     ZVAL_COPY_DEREF(return_value, value);
-    uintptr_t fn_id = oxphp_dec_decorated(frame);
+    uintptr_t fn_id = oxphp_dec_decorated(frame, false);
     if (UNEXPECTED(fn_id != 0)) {
         oxphp_dec_begin(frame, fn_id);
     }
@@ -13635,7 +13654,14 @@ static zend_always_inline void oxphp_dec_resume(zend_execute_data *frame, zval *
  * (find_frameless_function_info(), 8.4.29, 8.5.14, 8.6.1). */
 ZEND_FRAMELESS_FUNCTION(oxphp_decorator_enter, 0)
 {
-    oxphp_dec_enter(EG(current_execute_data), return_value);
+    oxphp_dec_enter(EG(current_execute_data), false, return_value);
+}
+
+/* For a closure not declared in a class that decorates its methods: bound to
+ * such a class, it does not become one of them. */
+ZEND_FRAMELESS_FUNCTION(oxphp_decorator_enter_own, 0)
+{
+    oxphp_dec_enter(EG(current_execute_data), true, return_value);
 }
 
 ZEND_FRAMELESS_FUNCTION(oxphp_decorator_leave, 2)
@@ -13643,9 +13669,10 @@ ZEND_FRAMELESS_FUNCTION(oxphp_decorator_leave, 2)
     oxphp_dec_leave(EG(current_execute_data), arg1, arg2, return_value);
 }
 
-/* `return $x` becomes `return \oxphp_decorator_copy($x)`: after() runs before
- * the RETURN reads its operand, and can change what a reference holds. The
- * compiler does the same ahead of a finally (zend_compile_return()). */
+/* `return EXPR` becomes `return \oxphp_decorator_copy(EXPR)`: after() runs before
+ * the RETURN reads its operand, and can change what a reference holds (the
+ * compiler does the same ahead of a finally, zend_compile_return()); and see
+ * oxphp_dec_pending_return(). */
 ZEND_FRAMELESS_FUNCTION(oxphp_decorator_copy, 1)
 {
     ZVAL_COPY_DEREF(return_value, arg1);
@@ -13654,11 +13681,6 @@ ZEND_FRAMELESS_FUNCTION(oxphp_decorator_copy, 1)
 ZEND_FRAMELESS_FUNCTION(oxphp_decorator_suspend, 1)
 {
     oxphp_dec_suspend(EG(current_execute_data), arg1, return_value);
-}
-
-ZEND_FRAMELESS_FUNCTION(oxphp_decorator_resume, 1)
-{
-    oxphp_dec_resume(EG(current_execute_data), arg1, return_value);
 }
 
 /* No return type: OPcache infers the type of a call's result from it. */
@@ -13687,7 +13709,13 @@ ZEND_END_ARG_INFO()
 PHP_FUNCTION(oxphp_decorator_enter)
 {
     ZEND_PARSE_PARAMETERS_NONE();
-    oxphp_dec_enter(EX(prev_execute_data), return_value);
+    oxphp_dec_enter(EX(prev_execute_data), false, return_value);
+}
+
+PHP_FUNCTION(oxphp_decorator_enter_own)
+{
+    ZEND_PARSE_PARAMETERS_NONE();
+    oxphp_dec_enter(EX(prev_execute_data), true, return_value);
 }
 
 PHP_FUNCTION(oxphp_decorator_leave)
@@ -13718,6 +13746,9 @@ PHP_FUNCTION(oxphp_decorator_suspend)
     oxphp_dec_suspend(EX(prev_execute_data), value, return_value);
 }
 
+/* Never frameless: that would make the result a temporary, and an argument
+ * `f(yield)` for a by-reference parameter an Error where a yield, as any call,
+ * gets a notice (zend_compile_args(), 8.4.29, 8.5.14, 8.6.1). */
 PHP_FUNCTION(oxphp_decorator_resume)
 {
     zval *value;
@@ -13732,7 +13763,7 @@ PHP_FUNCTION(oxphp_decorator_resume)
 static void oxphp_dec_end_by_ref(zend_execute_data *frame, zval *value, zval *return_value)
 {
     ZVAL_COPY(return_value, value);
-    if (oxphp_dec_decorated(frame) != 0) {
+    if (oxphp_dec_decorated(frame, false) != 0) {
         zval *result = value;
         ZVAL_DEREF(result);
         oxphp_dec_end(frame, result);
@@ -13772,6 +13803,9 @@ PHP_FUNCTION(oxphp_decorator_suspend_ref)
 static const zend_frameless_function_info oxphp_dec_flf_enter[] = {
     { ZEND_FRAMELESS_FUNCTION_NAME(oxphp_decorator_enter, 0), 0 }, { 0 }
 };
+static const zend_frameless_function_info oxphp_dec_flf_enter_own[] = {
+    { ZEND_FRAMELESS_FUNCTION_NAME(oxphp_decorator_enter_own, 0), 0 }, { 0 }
+};
 static const zend_frameless_function_info oxphp_dec_flf_leave[] = {
     { ZEND_FRAMELESS_FUNCTION_NAME(oxphp_decorator_leave, 2), 2 }, { 0 }
 };
@@ -13780,9 +13814,6 @@ static const zend_frameless_function_info oxphp_dec_flf_copy[] = {
 };
 static const zend_frameless_function_info oxphp_dec_flf_suspend[] = {
     { ZEND_FRAMELESS_FUNCTION_NAME(oxphp_decorator_suspend, 1), 1 }, { 0 }
-};
-static const zend_frameless_function_info oxphp_dec_flf_resume[] = {
-    { ZEND_FRAMELESS_FUNCTION_NAME(oxphp_decorator_resume, 1), 1 }, { 0 }
 };
 
 static zend_ast_process_t oxphp_dec_prev_ast_process = NULL;
@@ -13793,6 +13824,8 @@ typedef struct {
     bool in_decorated_class;
     /* The property whose hooks are being visited. */
     zend_string *property;
+    /* The statements of the file. */
+    zend_ast *file;
 } oxphp_dec_scope;
 
 static zend_ast *oxphp_dec_str_ast(const char *str, zend_ast_attr attr)
@@ -13810,15 +13843,85 @@ static zend_ast *oxphp_dec_call_ast(const char *name, zend_ast *arg1, zend_ast *
     return zend_ast_create(ZEND_AST_CALL, oxphp_dec_str_ast(name, ZEND_NAME_FQ), args);
 }
 
-/* Whether an attribute list names anything but the engine's own attributes. The
- * names are not resolved yet, and `Override` can be a class of the file's
- * namespace: only a fully qualified one is known for the engine's. */
-static bool oxphp_dec_attributes_candidate(zend_ast *attributes)
+/* What the namespaces and the imports of a file make of one unqualified name. */
+typedef struct {
+    zend_string *name;
+    uint32_t namespaces;
+    bool namespaced;
+    bool imported;
+    bool taken;
+} oxphp_dec_import;
+
+static void oxphp_dec_find_import(zend_ast *statements, oxphp_dec_import *import)
+{
+    if (statements == NULL || statements->kind != ZEND_AST_STMT_LIST) {
+        return;
+    }
+    const zend_ast_list *list = zend_ast_get_list(statements);
+    for (uint32_t i = 0; i < list->children; i++) {
+        zend_ast *ast = list->child[i];
+        if (ast == NULL) {
+            continue;
+        }
+        if (ast->kind == ZEND_AST_NAMESPACE) {
+            import->namespaces++;
+            import->namespaced |= ast->child[0] != NULL;
+            oxphp_dec_find_import(ast->child[1], import);
+            continue;
+        }
+        const bool group = ast->kind == ZEND_AST_GROUP_USE;
+        if (!group && ast->kind != ZEND_AST_USE) {
+            continue;
+        }
+        const zend_ast_list *uses = zend_ast_get_list(group ? ast->child[1] : ast);
+        for (uint32_t u = 0; u < uses->children; u++) {
+            const zend_ast *use = uses->child[u];
+            const zend_ast_attr type = ast->attr ? ast->attr : use->attr;
+            if (type != ZEND_SYMBOL_CLASS) {
+                continue;
+            }
+            const zend_string *full = zend_ast_get_str(use->child[0]);
+            const char *alias = ZSTR_VAL(use->child[1] ? zend_ast_get_str(use->child[1]) : full);
+            const char *separator = strrchr(alias, '\\');
+            if (strcasecmp(separator ? separator + 1 : alias, ZSTR_VAL(import->name)) != 0) {
+                continue;
+            }
+            if (!group && zend_string_equals_ci(full, import->name)) {
+                import->imported = true;
+            } else {
+                import->taken = true;
+            }
+        }
+    }
+}
+
+/* Whether an attribute's name is one of the engine's own. Names are not resolved
+ * yet: an unqualified `Override` is the engine's when the file imports it, or
+ * has no namespace. One the file could mean something else by is not. */
+static bool oxphp_dec_is_engine_attribute(zend_ast *name, zend_ast *file)
 {
     static const char *const engine[] = {
         "Attribute", "Override", "Deprecated", "ReturnTypeWillChange", "AllowDynamicProperties",
         "SensitiveParameter", "NoDiscard", "DelayedTargetValidation",
     };
+    bool known = false;
+    for (size_t e = 0; !known && e < sizeof(engine) / sizeof(*engine); e++) {
+        known = strcasecmp(ZSTR_VAL(zend_ast_get_str(name)), engine[e]) == 0;
+    }
+    if (!known || name->attr == ZEND_NAME_FQ) {
+        return known;
+    }
+    if (name->attr != ZEND_NAME_NOT_FQ) {
+        return false;
+    }
+    oxphp_dec_import import = { .name = zend_ast_get_str(name) };
+    oxphp_dec_find_import(file, &import);
+    return !import.taken && import.namespaces <= 1 && (import.imported || !import.namespaced);
+}
+
+/* Whether an attribute list names anything but the engine's own attributes. */
+static bool oxphp_dec_attributes_candidate(zend_ast *attributes, zend_ast *file)
+{
     if (attributes == NULL) {
         return false;
     }
@@ -13826,12 +13929,7 @@ static bool oxphp_dec_attributes_candidate(zend_ast *attributes)
     for (uint32_t g = 0; g < groups->children; g++) {
         const zend_ast_list *group = zend_ast_get_list(groups->child[g]);
         for (uint32_t i = 0; i < group->children; i++) {
-            zend_ast *name = group->child[i]->child[0];
-            bool known = false;
-            for (size_t e = 0; name->attr == ZEND_NAME_FQ && !known && e < sizeof(engine) / sizeof(*engine); e++) {
-                known = strcasecmp(ZSTR_VAL(zend_ast_get_str(name)), engine[e]) == 0;
-            }
-            if (!known) {
+            if (!oxphp_dec_is_engine_attribute(group->child[i]->child[0], file)) {
                 return true;
             }
         }
@@ -13839,27 +13937,19 @@ static bool oxphp_dec_attributes_candidate(zend_ast *attributes)
     return false;
 }
 
-/* Whether what `ast` compiles to can still be a reference when a RETURN or a
- * YIELD reads it: a variable itself, the result of a call or of an assignment
- * by reference. Any other expression leaves a value of its own. */
-static bool oxphp_dec_may_be_reference(const zend_ast *ast)
+/* Whether a returned value or a yielded key is a literal, which after() cannot
+ * change and the compiler keeps out of the frame. */
+static bool oxphp_dec_is_literal(const zend_ast *ast)
 {
-    if (ast == NULL) {
+    if (ast->kind == ZEND_AST_ZVAL) {
+        return true;
+    }
+    if (ast->kind != ZEND_AST_CONST) {
         return false;
     }
-    switch (ast->kind) {
-        case ZEND_AST_VAR:
-            return ast->child[0]->kind == ZEND_AST_ZVAL
-                && !zend_string_equals_literal(zend_ast_get_str(ast->child[0]), "this");
-        case ZEND_AST_CALL:
-        case ZEND_AST_METHOD_CALL:
-        case ZEND_AST_NULLSAFE_METHOD_CALL:
-        case ZEND_AST_STATIC_CALL:
-        case ZEND_AST_ASSIGN_REF:
-            return true;
-        default:
-            return false;
-    }
+    zend_string *name = zend_ast_get_str(ast->child[0]);
+    return zend_string_equals_literal_ci(name, "null") || zend_string_equals_literal_ci(name, "true")
+        || zend_string_equals_literal_ci(name, "false");
 }
 
 /* Rewrites the yields and the returns of a body, not those of functions declared
@@ -13886,7 +13976,7 @@ static void oxphp_dec_rewrite(zend_ast **ast_ptr, bool by_ref)
     }
     zend_ast **copied = ast->kind == ZEND_AST_RETURN ? &ast->child[0]
         : ast->kind == ZEND_AST_YIELD ? &ast->child[1] : NULL;
-    const bool copy = copied != NULL && oxphp_dec_may_be_reference(*copied);
+    const bool copy = copied != NULL && *copied != NULL && !oxphp_dec_is_literal(*copied);
     uint32_t children = zend_ast_get_num_children(ast);
     for (uint32_t i = 0; i < children; i++) {
         oxphp_dec_rewrite(&ast->child[i], by_ref);
@@ -13921,7 +14011,9 @@ static void oxphp_dec_wrap(zend_ast_decl *decl, const oxphp_dec_scope *scope)
     const bool generator = decl->flags & ZEND_ACC_GENERATOR;
 
     CG(zend_lineno) = decl->start_lineno;
-    zend_ast *enter = oxphp_dec_call_ast("oxphp_decorator_enter", NULL, NULL);
+    const bool closure = decl->kind == ZEND_AST_CLOSURE || decl->kind == ZEND_AST_ARROW_FUNC;
+    zend_ast *enter = oxphp_dec_call_ast(closure && !scope->in_decorated_class
+        ? "oxphp_decorator_enter_own" : "oxphp_decorator_enter", NULL, NULL);
 
     if (decl->kind == ZEND_AST_ARROW_FUNC) {
         oxphp_dec_rewrite(&body, by_ref);
@@ -13960,6 +14052,15 @@ static void oxphp_dec_wrap(zend_ast_decl *decl, const oxphp_dec_scope *scope)
         body = zend_ast_create(ZEND_AST_TRY, body, zend_ast_create_list(0, ZEND_AST_CATCH_LIST),
                                zend_ast_create_list(0, ZEND_AST_STMT_LIST));
     }
+    if (zend_execute_internal) {
+        /* An ordinary call then, not a frameless one. OPcache lets go of its
+         * result at once where the FREE is in the same block of a body that has
+         * no branch (zend_optimize_block(), 8.4.29, 8.5.14, 8.6.1), and after()
+         * would run ahead of BODY: `?? null` puts a branch between them. */
+        zval null_zv;
+        ZVAL_NULL(&null_zv);
+        enter = zend_ast_create(ZEND_AST_COALESCE, enter, zend_ast_create_zval(&null_zv));
+    }
     decl->child[2] = zend_ast_create_list(1, ZEND_AST_STMT_LIST,
         zend_ast_create(ZEND_AST_SWITCH, enter,
             zend_ast_create_list(1, ZEND_AST_SWITCH_LIST,
@@ -13978,7 +14079,7 @@ static void oxphp_dec_walk(zend_ast *ast, oxphp_dec_scope scope)
             /* A trait's methods are compiled once, before it is known which
              * classes use them, and are decorated through those. */
             scope.in_decorated_class = (decl->flags & ZEND_ACC_TRAIT)
-                || oxphp_dec_attributes_candidate(decl->child[3]);
+                || oxphp_dec_attributes_candidate(decl->child[3], scope.file);
             oxphp_dec_walk(decl->child[2], scope);
             oxphp_dec_walk(decl->child[3], scope);
             return;
@@ -13995,7 +14096,7 @@ static void oxphp_dec_walk(zend_ast *ast, oxphp_dec_scope scope)
             oxphp_dec_walk(decl->child[0], scope);
             oxphp_dec_walk(decl->child[2], scope);
             oxphp_dec_walk(decl->child[4], scope);
-            if (scope.in_decorated_class || oxphp_dec_attributes_candidate(decl->child[4])) {
+            if (scope.in_decorated_class || oxphp_dec_attributes_candidate(decl->child[4], scope.file)) {
                 oxphp_dec_wrap(decl, &scope);
             }
             return;
@@ -14034,7 +14135,7 @@ static void oxphp_dec_walk(zend_ast *ast, oxphp_dec_scope scope)
 
 static void oxphp_dec_ast_process(zend_ast *ast)
 {
-    oxphp_dec_walk(ast, (oxphp_dec_scope){0});
+    oxphp_dec_walk(ast, (oxphp_dec_scope){ .file = ast });
     if (oxphp_dec_prev_ast_process) {
         oxphp_dec_prev_ast_process(ast);
     }
@@ -14804,10 +14905,11 @@ static const zend_function_entry oxphp_sapi_functions[] = {
     PHP_FE(oxphp_worker,            arginfo_oxphp_worker)
     PHP_FE(oxphp_register_decorator,     arginfo_oxphp_register_decorator)
     ZEND_FRAMELESS_FE(oxphp_decorator_enter, arginfo_oxphp_decorator_enter, 0, oxphp_dec_flf_enter, NULL)
+    ZEND_FRAMELESS_FE(oxphp_decorator_enter_own, arginfo_oxphp_decorator_enter, 0, oxphp_dec_flf_enter_own, NULL)
     ZEND_FRAMELESS_FE(oxphp_decorator_leave, arginfo_oxphp_decorator_leave, 0, oxphp_dec_flf_leave, NULL)
     ZEND_FRAMELESS_FE(oxphp_decorator_copy, arginfo_oxphp_decorator_value, 0, oxphp_dec_flf_copy, NULL)
     ZEND_FRAMELESS_FE(oxphp_decorator_suspend, arginfo_oxphp_decorator_value, 0, oxphp_dec_flf_suspend, NULL)
-    ZEND_FRAMELESS_FE(oxphp_decorator_resume, arginfo_oxphp_decorator_value, 0, oxphp_dec_flf_resume, NULL)
+    PHP_FE(oxphp_decorator_resume,       arginfo_oxphp_decorator_value)
     PHP_FE(oxphp_decorator_leave_ref,    arginfo_oxphp_decorator_leave_ref)
     PHP_FE(oxphp_decorator_suspend_ref,  arginfo_oxphp_decorator_suspend_ref)
     PHP_FE_END

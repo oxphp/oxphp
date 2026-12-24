@@ -78,6 +78,20 @@ function result_of_a_call()
 $run('result of a function that returns by reference', result_of_a_call(...), 1);
 
 #[ResultProbe]
+function result_of_a_silenced_call()
+{
+    return @result_reference();
+}
+$run('silenced call', result_of_a_silenced_call(...), 1);
+
+if (PHP_VERSION_ID >= 80500) {
+    eval('function &result_reference_of(int $_) { return result_reference(); }
+        #[ResultProbe]
+        function result_of_a_pipe() { return 0 |> result_reference_of(...); }');
+    $run('pipe', result_of_a_pipe(...), 1);
+}
+
+#[ResultProbe]
 function result_of_a_reference_assignment()
 {
     return $n = &$GLOBALS['result_probe_n'];

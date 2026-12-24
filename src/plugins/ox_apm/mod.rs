@@ -150,9 +150,10 @@ impl crate::decorator::Decorator for TraceDecorator {
         let name = args
             .str_named("name")
             .or_else(|| args.str(0))
-            .filter(|name| !name.is_empty())
-            .map(Arc::from);
-        Some(Arc::new(Self { name }))
+            .filter(|name| !name.is_empty())?;
+        Some(Arc::new(Self {
+            name: Some(Arc::from(name)),
+        }))
     }
 }
 
@@ -1449,9 +1450,8 @@ mod tests {
                     true,
                 )
             });
-            let decorator = TraceDecorator { name: None }
-                .configure(&args)
-                .expect("an instance of its own");
+            let template: Arc<dyn Decorator> = Arc::new(TraceDecorator { name: None });
+            let decorator = template.configure(&args).unwrap_or(template);
             decorator.on_begin(&make_call_context("App\\Cart::pay"), &mut 0);
             PROFILING_CONTEXT.with(|s| {
                 assert_eq!(s.borrow().current().unwrap().name.as_ref(), want);
