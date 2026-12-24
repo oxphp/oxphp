@@ -13,7 +13,7 @@ use opentelemetry::trace::{SpanId, SpanKind, Status, TraceId};
 use opentelemetry::{InstrumentationScope, KeyValue};
 
 use crate::decorator::types::{
-    AttributeTargets, DecoratorAction, DecoratorCallContext, DecoratorCallResult,
+    AttrArgs, AttributeTargets, DecoratorAction, DecoratorCallContext, DecoratorCallResult,
 };
 use crate::events::Priority;
 use crate::plugin::handler::{
@@ -90,7 +90,10 @@ impl PluginPhpThreadHandler for ApmThreadHooks {
 /// When a PHP developer annotates a function or method with this attribute,
 /// the decorator automatically creates a span on entry and closes it on exit,
 /// recording any exception as an error event.
-struct TraceDecorator;
+struct TraceDecorator {
+    /// The attribute's `name`; without one the span is named after the call.
+    name: Option<Arc<str>>,
+}
 
 impl crate::decorator::Decorator for TraceDecorator {
     fn attribute_name(&self) -> &str {
@@ -106,7 +109,8 @@ impl crate::decorator::Decorator for TraceDecorator {
     fn on_begin(&self, ctx: &DecoratorCallContext, call: &mut u64) -> DecoratorAction {
         PROFILING_CONTEXT.with(|stack| {
             let mut stack = stack.borrow_mut();
-            let local_id = stack.push(Arc::from(ctx.target.as_ref()), vec![]);
+            let name = self.name.as_ref().unwrap_or(&ctx.target);
+            let local_id = stack.push(Arc::clone(name), vec![]);
             *call = stack.span_token(local_id);
         });
 
@@ -140,6 +144,15 @@ impl crate::decorator::Decorator for TraceDecorator {
             // Close the span (moves it from open to finished).
             stack.pop(local_id);
         });
+    }
+
+    fn configure(&self, args: &AttrArgs) -> Option<Arc<dyn crate::decorator::Decorator>> {
+        let name = args
+            .str_named("name")
+            .or_else(|| args.str(0))
+            .filter(|name| !name.is_empty())
+            .map(Arc::from);
+        Some(Arc::new(Self { name }))
     }
 }
 
@@ -612,7 +625,7 @@ impl Plugin for ApmPlugin {
 
         ctx.on_request(ApmRequestHandler);
         ctx.on_complete(ApmCompleteHandler { spans });
-        ctx.register_decorator(TraceDecorator);
+        ctx.register_decorator(TraceDecorator { name: None });
         ctx.on_php_thread(ApmThreadHooks);
 
         // Register internal PHP function hooks for automatic span creation.
@@ -693,7 +706,7 @@ mod tests {
                 true,
             )
         });
-        let trace = TraceDecorator;
+        let trace = TraceDecorator { name: None };
 
         let (mut a, mut b) = (0, 0);
         trace.on_begin(&trace_ctx("a"), &mut a);
@@ -733,7 +746,7 @@ mod tests {
                 )
             })
         };
-        let trace = TraceDecorator;
+        let trace = TraceDecorator { name: None };
         let (mut kept, mut own) = (0, 0);
 
         next_request();
@@ -1399,17 +1412,51 @@ mod tests {
 
     #[test]
     fn test_trace_decorator_attribute_name() {
-        let decorator = TraceDecorator;
+        let decorator = TraceDecorator { name: None };
         assert_eq!(decorator.attribute_name(), "OxPHP\\Apm\\Trace");
     }
 
     #[test]
     fn test_trace_decorator_targets() {
-        let decorator = TraceDecorator;
+        let decorator = TraceDecorator { name: None };
         let targets = decorator.targets();
         assert!(targets.contains(AttributeTargets::FUNCTION));
         assert!(targets.contains(AttributeTargets::METHOD));
         assert!(!targets.contains(AttributeTargets::CLASS));
+    }
+
+    /// The attribute's `name`, given either way, names the span.
+    #[test]
+    fn trace_decorator_names_the_span_after_its_argument() {
+        use crate::decorator::types::AttrArg;
+
+        let string = |s: &str| AttrArg::Str(Arc::from(s));
+        for (args, want) in [
+            (AttrArgs::positional(vec![string("checkout")]), "checkout"),
+            (
+                AttrArgs::from_pairs(vec![(Some(Arc::from("name")), string("checkout"))]),
+                "checkout",
+            ),
+            (AttrArgs::positional(vec![string("")]), "App\\Cart::pay"),
+            (AttrArgs::positional(vec![AttrArg::Null]), "App\\Cart::pay"),
+            (AttrArgs::default(), "App\\Cart::pay"),
+        ] {
+            PROFILING_CONTEXT.with(|s| {
+                s.borrow_mut().reset(
+                    crate::profiling::ProfilingMode::ApmOnly,
+                    "trace-1".into(),
+                    "root-1".into(),
+                    true,
+                )
+            });
+            let decorator = TraceDecorator { name: None }
+                .configure(&args)
+                .expect("an instance of its own");
+            decorator.on_begin(&make_call_context("App\\Cart::pay"), &mut 0);
+            PROFILING_CONTEXT.with(|s| {
+                assert_eq!(s.borrow().current().unwrap().name.as_ref(), want);
+            });
+        }
     }
 
     #[test]
@@ -1424,7 +1471,7 @@ mod tests {
             )
         });
 
-        let decorator = TraceDecorator;
+        let decorator = TraceDecorator { name: None };
         let ctx = make_call_context("App\\Service::findById");
 
         let mut call = 0;
@@ -1459,7 +1506,7 @@ mod tests {
             )
         });
 
-        let decorator = TraceDecorator;
+        let decorator = TraceDecorator { name: None };
         let ctx = make_call_context("my_function");
 
         // Begin
@@ -1508,7 +1555,7 @@ mod tests {
             )
         });
 
-        let decorator = TraceDecorator;
+        let decorator = TraceDecorator { name: None };
         let ctx = make_call_context("App\\PaymentService::charge");
 
         // Begin

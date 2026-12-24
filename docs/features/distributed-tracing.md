@@ -392,6 +392,13 @@ class PaymentService
         // Span named "PaymentService::charge"
         return true;
     }
+
+    #[Trace(name: 'payment.refund')]
+    public function refund(float $amount): bool
+    {
+        // Span named "payment.refund"
+        return true;
+    }
 }
 ```
 
