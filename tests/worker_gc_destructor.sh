@@ -68,12 +68,14 @@ trap cleanup EXIT
 
 start_container() {
 	# start_container <name>
+	# The profiler is the observer: it wraps every function of the script.
 	docker run -d --name "$1" \
 		-e WORKER_MODE_ENABLED=true \
 		-e ENTRY_FILE=/var/www/html/worker.php \
 		-e DOCUMENT_ROOT=/var/www/html \
 		-e PHP_WORKERS=1 \
 		-e ASYNC_WORKERS=2 \
+		-e PROFILER_ENABLED=true \
 		-e QUEUE_WAIT_TIMEOUT_MS=20000 \
 		-e LOG_LEVEL=info \
 		-p ${PORT}:80 \

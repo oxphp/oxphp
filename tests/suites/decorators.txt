@@ -31,6 +31,10 @@ decorators/test_class_mismatch_copies_the_class_name
 decorators/test_exit_in_the_destructor_of_a_dropped_instance
 decorators/test_exit_in_the_destructor_of_what_after_left_in_the_context
 decorators/test_context_params_from_a_fiber
+decorators/test_context_params_extra_and_unset
+decorators/test_every_kind_of_function
+decorators/test_parameter_attribute_is_not_the_functions
+decorators/test_one_instance_per_function
 
 # The first two lines leave decorated calls to the end of their requests, the
 # third reads how they ended.
@@ -45,3 +49,4 @@ decorators/test_constructor_failure_keeps_after_pairing
 decorators/test_uninstantiable_decorator
 decorators/test_decorator_class_autoload_register
 decorators/test_decorator_class_autoloaded_by_a_decorated_call
+decorators/test_after_does_not_reach_the_result

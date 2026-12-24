@@ -28,7 +28,8 @@ services:
       LOG_LEVEL: error
       INTERNAL_ADDR: 0.0.0.0:9090
       PHP_WORKERS: "1"
-      PROFILER_ENABLED: "true"
+      # Not "true": every spelling of a boolean must turn the recording on.
+      PROFILER_ENABLED: " Yes "
       PROFILER_AUTH_TOKEN: "test-token"
       PROFILER_OUTPUT_DIR: "/tmp/oxphp-profiles"
       PROFILER_OUTPUT_FORMATS: "collapsed"

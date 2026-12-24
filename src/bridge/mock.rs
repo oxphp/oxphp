@@ -172,8 +172,6 @@ pub unsafe fn oxphp_bridge_set_decorator_resolve(
 ) {
 }
 
-pub unsafe fn oxphp_bridge_set_decorator_fn_id(_f: Option<extern "C" fn(usize, usize) -> usize>) {}
-
 pub unsafe fn oxphp_bridge_set_decorator_begin(
     _f: Option<
         unsafe extern "C" fn(

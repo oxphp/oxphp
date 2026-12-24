@@ -72,15 +72,14 @@ out="$(docker run --rm -v "$FIX:/cli:ro" -v "$FIX/argc_off.ini:/usr/local/etc/ph
 [ "$out" = "$(printf '2\n/cli/argv.php|a')" ] \
 	&& ok "\$argv with php.ini register_argc_argv=Off" || bad "argv under ini Off (got '$out')"
 
-# 5e. A php.ini does not override the run defaults, except display_errors and
-#     opcache.optimization_level, which are defaults it replaces, as under php;
-#     -d overrides all of them.
+# 5e. A php.ini does not override the run defaults, except display_errors, which
+#     is a default it replaces, as under php; -d overrides all of them.
 out="$(run runini.php)"
-[ "$out" = "0|stderr|0x7FFE3FFF" ] && ok "run defaults without php.ini" || bad "run defaults (got '$out')"
+[ "$out" = "0|stderr" ] && ok "run defaults without php.ini" || bad "run defaults (got '$out')"
 out="$(docker run --rm -v "$FIX:/cli:ro" -v "$FIX/runini.ini:/usr/local/etc/php/conf.d/zz-runini.ini:ro" "$IMAGE" oxphp run /cli/runini.php)"
-[ "$out" = "0||0x7FFEBFFF" ] && ok "php.ini sets display_errors and the optimization level, not max_execution_time" || bad "php.ini over run defaults (got '$out')"
-out="$(docker run --rm -v "$FIX:/cli:ro" -v "$FIX/runini.ini:/usr/local/etc/php/conf.d/zz-runini.ini:ro" "$IMAGE" oxphp run -d display_errors=stderr -d max_execution_time=5 -d opcache.optimization_level=0x1 /cli/runini.php)"
-[ "$out" = "5|stderr|0x1" ] && ok "-d over php.ini and run defaults" || bad "-d over php.ini (got '$out')"
+[ "$out" = "0|" ] && ok "php.ini sets display_errors, not max_execution_time" || bad "php.ini over run defaults (got '$out')"
+out="$(docker run --rm -v "$FIX:/cli:ro" -v "$FIX/runini.ini:/usr/local/etc/php/conf.d/zz-runini.ini:ro" "$IMAGE" oxphp run -d display_errors=stderr -d max_execution_time=5 /cli/runini.php)"
+[ "$out" = "5|stderr" ] && ok "-d over php.ini and run defaults" || bad "-d over php.ini (got '$out')"
 
 # 5f. No HTTP request under `oxphp run`: the factory throws, and so does a method
 #     of a Request built with `new` rather than answering with empty values.
@@ -371,6 +370,18 @@ out="$(docker run --rm -e ASYNC_WORKERS=1 "$IMAGE" sh -c '
 #     serves no document root.
 out="$(docker run --rm "$IMAGE" oxphp run -r 'var_export(array_key_exists("document_root", $i = oxphp_server_info()) ? $i["document_root"] : "missing");')"
 [ "$out" = "NULL" ] && ok "oxphp_server_info()['document_root'] is null" || bad "document_root under oxphp run (got '$out')"
+
+# 8t. No observer of PHP calls unless something needs one: with one, PHP runs
+#     every call and return through slower handlers and compiles one more
+#     temporary into each function, which is what shows here.
+observed() {
+	docker run --rm -v "$FIX:/cli:ro" "$@" "$IMAGE" oxphp run -d opcache.enable_cli=1 \
+		-d opcache.opt_debug_level=0x10000 /cli/hello.php 2>&1 | grep -B2 '; /cli/hello.php:' | grep -o 'tmps=[0-9]*'
+}
+out="$(observed)"
+[ "$out" = "tmps=0" ] && ok "no observer of calls by default" || bad "calls are observed by default (got '$out')"
+out="$(observed -e ASYNC_WORKERS=1)"
+[ "$out" = "tmps=1" ] && ok "premise: an observer shows as a temporary" || bad "premise (got '$out')"
 
 # 9. regression: HTTP serve role still boots and answers, and still runs a
 #    script in the script's own directory, as PHP-FPM does.

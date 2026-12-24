@@ -95,3 +95,12 @@ method:OxPHP\Http\RequestInterface::startTime return -- stub float|int, runtime 
 # each callback curl_setopt() is given. Userland never gets one back, and one it
 # makes itself throws when called, so the stub does not offer it to an IDE.
 class:OxPHP\Internal\CurlCallback missing-in-stub -- in runtime, not in stub -- not for userland: stands in for a cURL callback handed to curl_setopt()
+
+# Calls the compiler puts into the body of a function that can be decorated.
+fn:oxphp_decorator_copy missing-in-stub -- in runtime, not in stub -- not for userland: does nothing but return its argument
+fn:oxphp_decorator_enter missing-in-stub -- in runtime, not in stub -- not for userland: does nothing when a script calls it by name
+fn:oxphp_decorator_leave missing-in-stub -- in runtime, not in stub -- not for userland: does nothing when a script calls it by name
+fn:oxphp_decorator_leave_ref missing-in-stub -- in runtime, not in stub -- not for userland: does nothing when a script calls it by name
+fn:oxphp_decorator_resume missing-in-stub -- in runtime, not in stub -- not for userland: does nothing when a script calls it by name
+fn:oxphp_decorator_suspend missing-in-stub -- in runtime, not in stub -- not for userland: does nothing when a script calls it by name
+fn:oxphp_decorator_suspend_ref missing-in-stub -- in runtime, not in stub -- not for userland: does nothing when a script calls it by name

@@ -14,6 +14,8 @@ require_once __DIR__ . '/../test_helper.php';
 //
 // The script's own top-level frame takes no entry: its begin fires before
 // start() raises the mode.
+//
+// None of these functions is empty: OPcache removes the call of an empty one.
 
 $t = new TestCase('truncated_fiber_cut', 'profiler');
 
@@ -24,14 +26,20 @@ function _fc_hold(): void
 
 function _fc_leaf(): void
 {
+    static $calls = 0;
+    ++$calls;
 }
 
 function _fc_after(): void
 {
+    static $calls = 0;
+    ++$calls;
 }
 
 function _fc_in_fiber(): void
 {
+    static $calls = 0;
+    ++$calls;
 }
 
 function _fc_rec(int $n, Fiber $g): void

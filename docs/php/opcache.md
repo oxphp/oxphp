@@ -50,12 +50,6 @@ opcache.jit=tracing
 | `revalidate_freq` | `0` | Seconds between filesystem checks. Has no effect when `validate_timestamps=0`. |
 | `file_update_protection` | `0` | Seconds after file modification before the file is eligible for caching. Set to `0` to cache immediately at startup. |
 
-### Optimization Level
-
-OxPHP's default `opcache.optimization_level` is `0x7FFE3FFF`: PHP's own default, `0x7FFEBFFF`, without bit `0x8000`. That bit lets the optimizer replace a call to a function whose body is a single `return` of a constant, or empty, with the value, and a replaced call never reaches a [decorator](../features/decorators.md#limitations). PHP does this only where it knows at compile time which function a call reaches — a function or a static method declared in the same file as the call or preloaded, and a private or final method, or a method of a final class, called through `$this` — and never for a function with a typed parameter, so leaving the bit out costs one function call in those places.
-
-The default is set before `php.ini` is read: an `opcache.optimization_level` in `php.ini` or `conf.d` replaces it. Keep bit `0x8000` clear in your own level if you use decorators. A script already compiled into an `opcache.file_cache` directory keeps the calls it had inlined until that directory is cleared: the file cache does not record the level a script was compiled at.
-
 ### File Checks Answered From the Cache
 
 With `opcache.enable_file_override=1`, `file_exists()`, `is_file()` and `is_readable()` on a script OPcache already holds answer from the cache, without asking the filesystem; for any other path they work as usual. A framework's autoloader probes for class files exactly this way. On a Yii3 page in classic mode it removed 239 of the 366 system calls per request and cut the CPU per request from 2.1 to 1.67 ms (measured under Docker Desktop, where file checks on a bind-mounted directory cost more than on a local disk).

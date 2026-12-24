@@ -6,6 +6,9 @@ require_once __DIR__ . '/helper.php';
 
 function asyncdecl_builtin_static_helper(): void
 {
+    // Not empty: OPcache removes the call of an empty function.
+    static $calls = 0;
+    ++$calls;
 }
 
 // A built-in static method called on a class of the script can create an

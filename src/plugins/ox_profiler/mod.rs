@@ -503,6 +503,14 @@ impl Plugin for ProfilerPlugin {
         ctx.expose_config("auth_token_configured", self.config.auth_token.is_some());
         ctx.expose_config("exclude_paths", self.config.exclude_patterns.clone());
 
+        // The observer is registered as PHP starts, after this, and only when
+        // the plugin is on by its own reading of PROFILER_ENABLED.
+        #[cfg(feature = "php")]
+        // SAFETY: a plain value setter, called at init on the startup thread.
+        unsafe {
+            crate::php::bindings::oxphp_bridge_set_profiler_enabled(true);
+        }
+
         // Apply the per-request span cap to the C observer. Runs
         // only when the profiler is enabled — otherwise no spans are
         // ever captured and the cap is moot. 0 → unlimited (mapped
