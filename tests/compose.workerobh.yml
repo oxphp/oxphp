@@ -1,0 +1,37 @@
+# Worker mode with output_handler set in php.ini, which PHP applies at the start of every request.
+#
+# A profile of its own because the directive comes from php.ini (workerobh.ini), and
+# that applies to every test in the profile. One PHP worker with runtime hooks,
+# so a test can put a request on the worker next to itself.
+services:
+  oxphp-workerobh:
+    build:
+      context: ..
+      dockerfile: docker/dev/Dockerfile
+      args:
+        PHP_VERSION:
+        BASE_IMAGE:
+    ports:
+      - "80"
+    networks: [test-net]
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9090/health"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+      start_period: 5s
+    environment:
+      LOG_LEVEL: warn
+      INTERNAL_ADDR: 0.0.0.0:9090
+      WORKER_MODE_ENABLED: "true"
+      ENTRY_FILE: /var/www/html/worker/worker_entry.php
+      PHP_WORKERS: "1"
+      ASYNC_WORKERS: 1
+      RUNTIME_HOOKS: "1"
+      QUEUE_WAIT_TIMEOUT_MS: "10000"
+    volumes:
+      - ../www:/var/www/html
+      - ./php:/var/www/html/public/tests
+      - ./fixtures/worker:/var/www/html/worker
+      - ./workerobh.ini:/usr/local/etc/php/conf.d/zz-workerobh.ini:ro

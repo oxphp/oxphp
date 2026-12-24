@@ -6551,6 +6551,111 @@ static void oxphp_fiber_release_header_callback(void) {
     oxphp_header_callback_drop(&held);
 }
 
+/* zlib's globals, private to it. compression_coding is the coding the client of
+ * the request accepts, read from its Accept-Encoding the first time a zlib
+ * handler asks and kept until zlib's request startup clears it; ob_gzhandler is
+ * the stream ob_gzhandler() called as a function compresses into, freed by
+ * zlib's request shutdown.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 ext/zlib/php_zlib.h, zlib.c */
+typedef struct {
+    zend_long output_compression;
+    zend_long output_compression_level;
+    char *output_handler;
+    void *ob_gzhandler;
+    zend_long output_compression_default;
+    bool handler_registered;
+    int compression_coding;
+} oxphp_zlib_globals;
+
+/* NULL without the extension, or with globals of another size. Looked up once
+ * per thread: a park and a resume ask too. */
+static const zend_module_entry *oxphp_zlib_module(void) {
+    static __thread const zend_module_entry *zlib;
+    static __thread bool looked_up;
+
+    if (!looked_up) {
+        looked_up = true;
+        zlib = zend_hash_str_find_ptr(&module_registry, ZEND_STRL("zlib"));
+        if (zlib != NULL && (zlib->globals_size != sizeof(oxphp_zlib_globals)
+                || zlib->request_startup_func == NULL || zlib->request_shutdown_func == NULL)) {
+            zlib = NULL;
+        }
+    }
+    return zlib;
+}
+
+static oxphp_zlib_globals *oxphp_zlib_globals_of(const zend_module_entry *zlib) {
+    return TSRMG_BULK(*zlib->globals_id_ptr, oxphp_zlib_globals *);
+}
+
+/* Free a stream of ob_gzhandler()'s that is not the thread's, through zlib's
+ * request shutdown, the only code that knows how. That shutdown also forgets
+ * whether a zlib handler was started, which is put back. */
+static void oxphp_zlib_free_stream(const zend_module_entry *zlib, void *stream) {
+    oxphp_zlib_globals *globals = oxphp_zlib_globals_of(zlib);
+    void *standing = globals->ob_gzhandler;
+    bool registered = globals->handler_registered;
+
+    globals->ob_gzhandler = stream;
+    zlib->request_shutdown_func(zlib->type, zlib->module_number);
+    globals->ob_gzhandler = standing;
+    globals->handler_registered = registered;
+}
+
+/* Run zlib's request startup for the request starting on this thread, which the
+ * engine runs once per request and a worker once, at boot: it forgets the coding
+ * the last client accepted, and starts the compression zlib.output_compression
+ * asks for when this client accepts it. After the request's $_SERVER is in
+ * place, which it reads Accept-Encoding from. */
+static void oxphp_fiber_start_request_zlib(void) {
+    const zend_module_entry *zlib = oxphp_zlib_module();
+    if (zlib != NULL) {
+        zlib->request_startup_func(zlib->type, zlib->module_number);
+    }
+}
+
+static void oxphp_fiber_park_zlib(oxphp_request_fiber *fiber) {
+    const zend_module_entry *zlib = oxphp_zlib_module();
+    if (zlib == NULL) {
+        return;
+    }
+    oxphp_zlib_globals *globals = oxphp_zlib_globals_of(zlib);
+    fiber->php_state.zlib_coding = globals->compression_coding;
+    fiber->php_state.zlib_output_compression = globals->output_compression;
+    fiber->php_state.zlib_ob_gzhandler = globals->ob_gzhandler;
+    globals->compression_coding = 0;
+    globals->ob_gzhandler = NULL;
+}
+
+/* A stream standing on the thread is a finished request's: one parked or
+ * running would have taken its own along. */
+static void oxphp_fiber_unpark_zlib(oxphp_request_fiber *fiber) {
+    const zend_module_entry *zlib = oxphp_zlib_module();
+    if (zlib == NULL) {
+        return;
+    }
+    oxphp_zlib_globals *globals = oxphp_zlib_globals_of(zlib);
+    void *finished = globals->ob_gzhandler;
+    globals->ob_gzhandler = NULL;
+    if (finished != NULL) {
+        oxphp_zlib_free_stream(zlib, finished);
+    }
+    globals->compression_coding = fiber->php_state.zlib_coding;
+    globals->output_compression = fiber->php_state.zlib_output_compression;
+    globals->ob_gzhandler = fiber->php_state.zlib_ob_gzhandler;
+    fiber->php_state.zlib_ob_gzhandler = NULL;
+}
+
+static void oxphp_fiber_drop_zlib(oxphp_request_fiber *fiber) {
+    void *parked = fiber->php_state.zlib_ob_gzhandler;
+    const zend_module_entry *zlib;
+
+    fiber->php_state.zlib_ob_gzhandler = NULL;
+    if (parked != NULL && (zlib = oxphp_zlib_module()) != NULL) {
+        oxphp_zlib_free_stream(zlib, parked);
+    }
+}
+
 /* The bits of OG(flags) that belong to a request rather than the thread, which
  * upstream's php_output_activate() clears for every request: ob_implicit_flush(),
  * and whether output has been written and sent. zlib reads the last and refuses
@@ -6576,9 +6681,9 @@ void oxphp_reset_request_cells(void) {
         OG(output_start_filename) = NULL;
     }
     OG(output_start_lineno) = 0;
-    /* All off, as the fast path's php_output_activate() leaves them; implicit
-     * flush too, rather than set from the implicit_flush directive: the engine
-     * applies that one in the request startup a worker runs once, at boot. */
+    /* All off, as the fast path's php_output_activate() leaves them. The
+     * implicit_flush directive turns implicit flush back on as the request
+     * starts, in oxphp_fiber_start_request_output(). */
     OG(flags) &= ~OXPHP_OUTPUT_REQUEST_FLAGS;
     /* What stat() and lstat() last looked up, which the engine's request
      * shutdown empties (RSHUTDOWN(filestat)), so that a request reads a file as
@@ -6587,6 +6692,49 @@ void oxphp_reset_request_cells(void) {
      * request did. The realpath cache stays, as the engine keeps it from one
      * request to the next. */
     php_clear_stat_cache(0, NULL, 0);
+    /* And what zlib keeps for the request before, through zlib's request
+     * shutdown, which the engine runs as a request ends: the stream
+     * ob_gzhandler() as a function compressed into, and whether a zlib handler
+     * was started, which its request startup reads. A parked request has taken
+     * its stream along. The coding too: zlib's request startup clears it only
+     * once $_SERVER is in place, and a bailout before then sends the error page
+     * through the output_handler buffer already open, which would compress it
+     * for the client before. */
+    const zend_module_entry *zlib = oxphp_zlib_module();
+    if (zlib != NULL) {
+        zlib->request_shutdown_func(zlib->type, zlib->module_number);
+        oxphp_zlib_globals_of(zlib)->compression_coding = 0;
+    }
+}
+
+/* Open a request's output as php_request_startup() does, which a worker runs
+ * once, at boot: a buffer with the handler output_handler names, or else a
+ * default buffer of output_buffering bytes, or else unbuffered output that
+ * implicit_flush flushes on every write. Called inside the request's fiber,
+ * above the level its end ends down to, so the end flushes the buffer into the
+ * response.
+ *
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 main/main.c php_request_startup() */
+static void oxphp_fiber_start_request_output(void) {
+#if PHP_VERSION_ID >= 80600
+    if (PG(output_handler)) {
+        zval oh;
+
+        ZVAL_STR(&oh, zend_string_dup(PG(output_handler), false));
+#else
+    if (PG(output_handler) && PG(output_handler)[0]) {
+        zval oh;
+
+        ZVAL_STRING(&oh, PG(output_handler));
+#endif
+        php_output_start_user(&oh, 0, PHP_OUTPUT_HANDLER_STDFLAGS);
+        zval_ptr_dtor(&oh);
+    } else if (PG(output_buffering)) {
+        php_output_start_user(NULL, PG(output_buffering) > 1 ? PG(output_buffering) : 0,
+                              PHP_OUTPUT_HANDLER_STDFLAGS);
+    } else if (PG(implicit_flush)) {
+        php_output_set_implicit_flush(1);
+    }
 }
 
 /* Take the class names a request or task is autoloading off the thread as it
@@ -8364,6 +8512,7 @@ static void oxphp_fiber_free_task_payload(oxphp_request_fiber *fiber) {
         fiber->php_state.strtok_string = NULL;
         fiber->php_state.strtok_last = NULL;
     }
+    oxphp_fiber_drop_zlib(fiber);
     /* And the class names it parked, for lookups that will not finish. */
     oxphp_fiber_drop_autoloading(fiber);
     oxphp_error_handler_calls_release(fiber);
@@ -10229,11 +10378,16 @@ static ZEND_NAMED_FUNCTION(oxphp_fiber_loop_handler) {
              * part of the request: the arms below own the fatal, the branch
              * below owns the exception, and everything it reads is its own.
              *
-             * The order is the point. The SAPI post state of whoever ran last
-             * goes first, so that nothing of theirs is still registered when the
-             * auto-globals fire; then the context — $_SERVER above all, which is
-             * what a Sentry-style handler reports the request by; then the body
-             * and the arrays it produces.
+             * The order is the point. The output php.ini opens goes first, as
+             * php_request_startup() opens it before php_hash_environment(); a
+             * warning about the handler output_handler names therefore reaches
+             * an error handler before this request's $_SERVER is in place, as a
+             * warning from building $_GET or $_COOKIE does. Then the SAPI post
+             * state of whoever ran last, so that nothing of theirs is still
+             * registered when the auto-globals fire; then the context — $_SERVER
+             * above all, which is what a Sentry-style handler reports the
+             * request by; then zlib's request startup, which reads the client's
+             * Accept-Encoding from it; then the body and the arrays it produces.
              *
              * Switching is held down for the length of it, because the userland
              * this runs is the one thing here that could ask to park. Some of
@@ -10255,8 +10409,15 @@ static ZEND_NAMED_FUNCTION(oxphp_fiber_loop_handler) {
             zend_fiber_switch_block();
             input_switch_blocked = true;
 
+            /* First, so that a warning the input build below displays is
+             * buffered with the rest of the request's output. In the blocked
+             * window, since opening it can run userland: a handler php.ini names
+             * that PHP cannot call is a warning, and a method's name can
+             * autoload. */
+            oxphp_fiber_start_request_output();
             oxphp_reset_request_post_state();
             oxphp_reset_request_context_globals();
+            oxphp_fiber_start_request_zlib();
             oxphp_reset_request_body_globals();
 
             input_switch_blocked = false;
@@ -11175,6 +11336,8 @@ void oxphp_fiber_save_php_state(oxphp_request_fiber *fiber) {
     BG(strtok_string) = NULL;
     BG(strtok_last) = NULL;
     BG(strtok_len) = 0;
+    /* And what zlib decided for it. */
+    oxphp_fiber_park_zlib(fiber);
 
     /* Step 1e: and the ini directives it changed. Ahead of step 2, so that
      * anything a handler reports on the way is logged against this request. */
@@ -11553,6 +11716,7 @@ void oxphp_fiber_restore_php_state(oxphp_request_fiber *fiber) {
     fiber->php_state.strtok_string = NULL;
     fiber->php_state.strtok_last = NULL;
     fiber->php_state.strtok_len = 0;
+    oxphp_fiber_unpark_zlib(fiber);
 
     oxphp_stream_errors_unpark(fiber);
 }

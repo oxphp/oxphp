@@ -598,6 +598,13 @@ fibers/test_last_http_headers_and_strtok_stay_with_their_request >> ?action=chec
 fibers/test_stat_cache_starts_empty_for_each_request
 fibers/test_stat_cache_starts_empty_for_each_request >> ?action=trigger
 fibers/test_stat_cache_starts_empty_for_each_request >> ?action=check
+# Nor the coding the last client's Accept-Encoding chose for ob_gzhandler.
+fibers/test_gzip_coding_is_chosen_per_request
+fibers/test_gzip_coding_is_chosen_per_request >> ?action=prime | GET | --compressed | |
+fibers/test_gzip_coding_is_chosen_per_request >> ?action=check
+# With no output directive in php.ini: the control for the profiles that set one
+# (workerflush, workerob, workerobh).
+worker/test_output_startup_follows_the_ini
 fibers/test_output_start_stays_with_its_request
 fibers/test_output_sent_stays_with_its_request
 fibers/test_implicit_flush_stays_with_its_request

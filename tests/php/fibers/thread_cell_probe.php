@@ -13,11 +13,11 @@ declare(strict_types=1);
 /**
  * Sends a request over a fresh connection and hands back the socket unread, so
  * a test can put more than one request on the worker at a time. Reading it is
- * what parks the caller.
+ * what parks the caller. $headers are header lines, each ending in CRLF.
  *
  * @return resource
  */
-function thread_cell_send(string $path, float $timeout = 8.0)
+function thread_cell_send(string $path, float $timeout = 8.0, string $headers = '')
 {
     $sock = stream_socket_client('tcp://127.0.0.1:80', $errno, $errstr, $timeout);
     if ($sock === false) {
@@ -25,7 +25,7 @@ function thread_cell_send(string $path, float $timeout = 8.0)
     }
 
     stream_set_timeout($sock, (int) ceil($timeout));
-    fwrite($sock, "GET $path HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    fwrite($sock, "GET $path HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n{$headers}\r\n");
 
     return $sock;
 }
