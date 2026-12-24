@@ -182,6 +182,15 @@ typedef zend_fcall_info_cache oxphp_header_callback;
 typedef zval oxphp_header_callback;
 #endif
 
+/* Entries unlinked from BG(user_tick_functions), still in the list's own
+ * allocation: put back by linking them in again, let go of through the list's
+ * destructor. */
+typedef struct {
+    zend_llist_element *head;
+    zend_llist_element *tail;
+    size_t count;
+} oxphp_tick_chain;
+
 /* Written on suspend only (oxphp_fiber_save_php_state) and read only while that
  * fiber is suspended — see oxphp_scheduler_start_fiber for why handing a fiber a
  * NEW request restores none of it. Holds no Zend VM state: zend_fiber_switch_context
@@ -404,6 +413,11 @@ typedef struct {
      * Owned while parked; NULL when the request registered none, which is what
      * the engine's own empty state is. */
     HashTable *shutdown_functions;
+
+    /* The declare(ticks) functions it registered. The list they sit in is
+     * thread-wide, so left there they would be called on the ticks of the
+     * request the worker serves in the window. Owned while parked. */
+    oxphp_tick_chain tick_functions;
 
     /* The header callback it registered, which the engine keeps on the thread
      * until its headers go out: left standing, it would run in the headers of
@@ -1003,6 +1017,12 @@ typedef struct _oxphp_fiber_scheduler {
     HashTable putenv_owner;
 #endif
 
+    /* The shutdown functions the worker script registered before its loop,
+     * kept off the thread while the loop serves, so that they run as the script
+     * ends rather than as its first request does. NULL if it registered none.
+     * Taken by oxphp_scheduler_own_registrations(). */
+    HashTable *boot_shutdown_functions;
+
     /* Readiness backend for descriptor waits: one epoll instance per scheduler,
      * which is one per thread since both schedulers are thread-local, plus a
      * one-shot timer registered inside it so an idle wait can be bounded
@@ -1222,6 +1242,19 @@ void oxphp_scheduler_own_putenv(oxphp_fiber_scheduler *sched);
 /* Give it back as the serve loop ends, with what requests still had set in it
  * put back first. */
 void oxphp_scheduler_release_putenv(oxphp_fiber_scheduler *sched);
+/* What the worker script registered before its loop stays the script's: its
+ * shutdown functions are taken off the thread, to run as the script ends rather
+ * than as the first request does, and its declare(ticks) functions are the
+ * ones every request is called on the ticks of; any other belongs to the
+ * request that registered it, or to none. Called once, before the first
+ * request. */
+void oxphp_scheduler_own_registrations(oxphp_fiber_scheduler *sched);
+/* Give the shutdown functions back as the serve loop ends, ahead of any left on
+ * the thread, for the script's own end to run. */
+void oxphp_scheduler_release_registrations(oxphp_fiber_scheduler *sched);
+/* unregister_tick_function() has just returned, whether or not it took an
+ * entry off the list. */
+void oxphp_fiber_note_tick_function_unregistered(void);
 /* putenv() has just answered `set` for `setting`: record the request the name
  * now belongs to, whose end puts it back. */
 void oxphp_fiber_note_putenv(const char *setting, size_t setting_len, bool set);

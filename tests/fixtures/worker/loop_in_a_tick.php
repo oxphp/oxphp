@@ -6,7 +6,7 @@ declare(ticks=1);
 // which PHP blocks fiber switching, and leaves what starting a Fiber says once
 // that function has returned. It does not guard itself against being entered again:
 // PHP does, by the mark of a running call. And registers a shutdown function ahead
-// of the loop, which PHP runs as the first request ends.
+// of the loop, which runs as the script ends.
 
 register_shutdown_function(static function (): void {
     touch(sys_get_temp_dir() . '/oxphp-entry-loop-in-a-tick.boot');

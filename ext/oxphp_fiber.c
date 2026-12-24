@@ -2537,6 +2537,219 @@ static void oxphp_tick_functions_abandoned(void) {
     }
 }
 
+/* The declare(ticks) functions on the list as the thread's serve loop began:
+ * the worker script's, which every request is called on the ticks of. Any other
+ * entry was registered by a request, or by PHP the worker ran between two, and
+ * is let go of with it, as the engine destroys the list as a request ends
+ * (RSHUTDOWN(basic)). Kept by the entries' addresses, which hold while they are
+ * on the list; one that a request unregisters is struck off as it goes, before
+ * its address can be handed to another entry.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 ext/standard/basic_functions.c
+ *       PHP_RSHUTDOWN_FUNCTION(basic), PHP_FUNCTION(register_tick_function) */
+static __thread struct {
+    const oxphp_tick_function **items;
+    uint32_t count;
+} oxphp_tick_functions_boot;
+
+static void oxphp_tick_functions_boot_forget(void) {
+    pefree(oxphp_tick_functions_boot.items, 1);
+    oxphp_tick_functions_boot.items = NULL;
+    oxphp_tick_functions_boot.count = 0;
+}
+
+static void oxphp_tick_functions_boot_note(void) {
+    oxphp_tick_functions_boot_forget();
+    zend_llist *functions = oxphp_tick_functions_here();
+    if (functions == NULL || zend_llist_count(functions) == 0) {
+        return;
+    }
+    oxphp_tick_functions_boot.items =
+        pemalloc(zend_llist_count(functions) * sizeof(*oxphp_tick_functions_boot.items), 1);
+    for (zend_llist_element *el = functions->head; el != NULL; el = el->next) {
+        oxphp_tick_functions_boot.items[oxphp_tick_functions_boot.count++] =
+            (const oxphp_tick_function *) el->data;
+    }
+}
+
+static bool oxphp_tick_function_is_boot(const oxphp_tick_function *function) {
+    for (uint32_t i = 0; i < oxphp_tick_functions_boot.count; i++) {
+        if (oxphp_tick_functions_boot.items[i] == function) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void oxphp_fiber_note_tick_function_unregistered(void) {
+    zend_llist *functions = oxphp_tick_functions_here();
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < oxphp_tick_functions_boot.count; i++) {
+        bool listed = false;
+        for (zend_llist_element *el = functions != NULL ? functions->head : NULL;
+             el != NULL && !listed; el = el->next) {
+            listed = (const oxphp_tick_function *) el->data == oxphp_tick_functions_boot.items[i];
+        }
+        if (listed) {
+            oxphp_tick_functions_boot.items[kept++] = oxphp_tick_functions_boot.items[i];
+        }
+    }
+    oxphp_tick_functions_boot.count = kept;
+}
+
+/* Unlink every entry that is not the worker script's onto the end of `chain`.
+ * Lets go of nothing, so runs no PHP. A walk of the list the engine has under
+ * way here can only be the one the serve loop was entered from, out of one of
+ * the script's tick functions — fiber switching is blocked inside any other, so
+ * no request parks or ends in it. That walk stands on the script's entry, which
+ * stays, and goes on through links this keeps whole. */
+static void oxphp_tick_functions_take(oxphp_tick_chain *chain) {
+    zend_llist *functions = oxphp_tick_functions_here();
+    if (functions == NULL) {
+        return;
+    }
+    zend_llist_element *el = functions->head;
+    while (el != NULL) {
+        zend_llist_element *next = el->next;
+        if (!oxphp_tick_function_is_boot((const oxphp_tick_function *) el->data)) {
+            if (el->prev != NULL) {
+                el->prev->next = el->next;
+            } else {
+                functions->head = el->next;
+            }
+            if (el->next != NULL) {
+                el->next->prev = el->prev;
+            } else {
+                functions->tail = el->prev;
+            }
+            functions->count--;
+            el->prev = chain->tail;
+            el->next = NULL;
+            if (chain->tail != NULL) {
+                chain->tail->next = el;
+            } else {
+                chain->head = el;
+            }
+            chain->tail = el;
+            chain->count++;
+        }
+        el = next;
+    }
+}
+
+/* Link `chain` back in at the end of the list it was taken off, which stands
+ * for the thread's life once anything has been registered. */
+static void oxphp_tick_functions_put(oxphp_tick_chain *chain) {
+    zend_llist *functions = oxphp_tick_functions_here();
+    if (chain->head == NULL || functions == NULL) {
+        return;
+    }
+    chain->head->prev = functions->tail;
+    if (functions->tail != NULL) {
+        functions->tail->next = chain->head;
+    } else {
+        functions->head = chain->head;
+    }
+    functions->tail = chain->tail;
+    functions->count += chain->count;
+    memset(chain, 0, sizeof(*chain));
+}
+
+/* Let go of the entries on `chain` through the list's destructor, which
+ * releases the callable and its arguments and so can run a destructor: one
+ * that registers another puts it on the list, not on the chain. Each entry
+ * comes off the chain first, so after a bailout in one the rest are still on
+ * it for the next call. */
+static void oxphp_tick_functions_drop(oxphp_tick_chain *chain) {
+    zend_llist *functions = oxphp_tick_functions_here();
+    if (functions == NULL) {
+        return;
+    }
+    while (chain->head != NULL) {
+        zend_llist_element *el = chain->head;
+        chain->head = el->next;
+        if (chain->head != NULL) {
+            chain->head->prev = NULL;
+        } else {
+            chain->tail = NULL;
+        }
+        chain->count--;
+        if (functions->dtor != NULL) {
+            functions->dtor(el->data);
+        }
+        pefree(el, functions->persistent);
+    }
+}
+
+/* What PHP the worker ran with no request current, or a request's end left
+ * behind, registered: nobody's. Kept here between the take and the drop so a
+ * release run again after a bailout goes on with the rest. */
+static __thread oxphp_tick_chain oxphp_tick_functions_unowned;
+
+static void oxphp_tick_functions_release_unowned(void) {
+    oxphp_tick_functions_take(&oxphp_tick_functions_unowned);
+    oxphp_tick_functions_drop(&oxphp_tick_functions_unowned);
+}
+
+static bool oxphp_tick_functions_unowned_stand(void) {
+    zend_llist *functions = oxphp_tick_functions_here();
+    if (oxphp_tick_functions_unowned.head != NULL || functions == NULL) {
+        return oxphp_tick_functions_unowned.head != NULL;
+    }
+    for (zend_llist_element *el = functions->head; el != NULL; el = el->next) {
+        if (!oxphp_tick_function_is_boot((const oxphp_tick_function *) el->data)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The shutdown functions come off the thread because what stands in the
+ * registry while the loop serves is a request's or nobody's: left there, the
+ * script's would be let go of before its first request, and not run as the
+ * script ends. */
+void oxphp_scheduler_own_registrations(oxphp_fiber_scheduler *sched) {
+    sched->boot_shutdown_functions = BG(user_shutdown_function_names);
+    BG(user_shutdown_function_names) = NULL;
+    oxphp_tick_functions_boot_note();
+}
+
+/* What still stands in the registry goes after the script's, as registered
+ * later: moved over by the pointer the registry keeps each entry behind, one
+ * registered under a name replacing the script's of that name as a later
+ * registration does, and the emptied registry freed without its destructor.
+ * Every tick function stays the script's from here, as the engine's own
+ * request shutdown goes on to treat them all.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 ext/standard/basic_functions.c
+ *       register_user_shutdown_function(), append_user_shutdown_function(),
+ *       user_shutdown_function_dtor() */
+void oxphp_scheduler_release_registrations(oxphp_fiber_scheduler *sched) {
+    HashTable *boot = sched->boot_shutdown_functions;
+    sched->boot_shutdown_functions = NULL;
+    oxphp_tick_functions_boot_forget();
+    /* Whatever release rounds that all bailed out left nobody's goes back on the
+     * list the script's end destroys, so the chain points into no heap after it. */
+    oxphp_tick_functions_put(&oxphp_tick_functions_unowned);
+    if (boot == NULL) {
+        return;
+    }
+    HashTable *standing = BG(user_shutdown_function_names);
+    BG(user_shutdown_function_names) = boot;
+    if (standing != NULL) {
+        zend_string *name;
+        zval *entry;
+        ZEND_HASH_FOREACH_STR_KEY_VAL(standing, name, entry) {
+            if (name != NULL) {
+                zend_hash_update(boot, name, entry);
+            } else {
+                zend_hash_next_index_insert_new(boot, entry);
+            }
+        } ZEND_HASH_FOREACH_END();
+        standing->pDestructor = NULL;
+        zend_hash_destroy(standing);
+        FREE_HASHTABLE(standing);
+    }
+}
+
 /* Lift the blocks on fiber switching a bailout left above `depth`. The engine
  * blocks it around a declare(ticks) handler and pcntl's signal dispatch with no
  * catch of its own, and lifts the block only as that call returns; after a
@@ -5913,12 +6126,11 @@ static bool oxphp_serve_loop_free_shutdown_functions(oxphp_vm_stack_mark *mark) 
  * collector's window looks for it. False then.
  *
  * What that userland opens for a request is opened for none. Ahead of the
- * worker's first request the output buffers and the shutdown functions on the
- * thread are the boot script's, which that request takes over, and one the step
- * left among them would go with them: the buffer into its response, the function
- * run as it ends. So the step gets an output stack and a shutdown list of its
- * own, and whatever it leaves on either is given up without being run. What the
- * worker had on them before is put back as it was. */
+ * worker's first request the output buffers on the thread are the boot script's,
+ * which that request takes over, and one the step left among them would go with
+ * them into its response. So the step gets an output stack and a shutdown list
+ * of its own, and whatever it leaves on either is given up without being run.
+ * What the worker had on them before is put back as it was. */
 static bool oxphp_serve_loop_window(void (*step)(void)) {
     oxphp_vm_stack_mark mark;
     bool completed = true;
@@ -6482,6 +6694,7 @@ void oxphp_scheduler_init(oxphp_fiber_scheduler *sched) {
         memset(&oxphp_error_handler_calls_of_nobody, 0, sizeof(oxphp_error_handler_calls_of_nobody));
         oxphp_failed_load_count = 0;
         memset(oxphp_linked_from, 0, sizeof(oxphp_linked_from));
+        memset(&oxphp_tick_functions_unowned, 0, sizeof(oxphp_tick_functions_unowned));
         oxphp_vm_stack_save(&oxphp_scheduler_mark);
         oxphp_tick_functions_outside_note();
     }
@@ -8630,6 +8843,8 @@ static void oxphp_fiber_free_task_payload(oxphp_request_fiber *fiber) {
         FREE_HASHTABLE(fiber->php_state.shutdown_functions);
         fiber->php_state.shutdown_functions = NULL;
     }
+    /* And its tick functions, the same way. */
+    oxphp_tick_functions_drop(&fiber->php_state.tick_functions);
     /* And the ini values it parked. Nothing to put back: parking already put
      * every entry back, so only the kept values are left to release. */
     if (fiber->php_state.ini_parked) {
@@ -10113,6 +10328,13 @@ static void oxphp_release_request_superglobals(oxphp_request_fiber *fiber) {
     oxphp_end_request_superglobals();
 }
 
+/* Off the list onto the fiber first, so that what a bailout in one entry's
+ * destructor leaves is still on the fiber for the caller to hand back. */
+static void oxphp_release_request_tick_functions(oxphp_request_fiber *fiber) {
+    oxphp_tick_functions_take(&fiber->php_state.tick_functions);
+    oxphp_tick_functions_drop(&fiber->php_state.tick_functions);
+}
+
 /* A step of a request's end that lets go of what the request left behind — the
  * closures of the async tasks it dispatched, what its superglobals hold — and
  * runs userland only through the destructors that lets run. In the request's
@@ -10943,6 +11165,17 @@ static ZEND_NAMED_FUNCTION(oxphp_fiber_loop_handler) {
                                  "bailout releasing the request's async tasks");
         oxphp_fiber_late_release(fiber, &mark, oxphp_release_request_superglobals,
                                  "bailout releasing the request's superglobals");
+        /* And the declare(ticks) functions it registered, where the engine's
+         * request shutdown destroys the list (RSHUTDOWN(basic)). Called until
+         * then on its ticks, the session write's included, which the engine
+         * runs after php_deactivate_ticks(), as on 8.4 it runs the shutdown
+         * functions and the destructors too (php_request_shutdown(),
+         * 8.4.29 / 8.5.14 / 8.6.1 main/main.c). What a bailout left on the
+         * fiber goes back on the thread, which lets go of it as nobody's before
+         * the next request. */
+        oxphp_fiber_late_release(fiber, &mark, oxphp_release_request_tick_functions,
+                                 "bailout releasing the request's tick functions");
+        oxphp_tick_functions_put(&fiber->php_state.tick_functions);
         oxphp_fiber_late_release(fiber, &mark, oxphp_error_handler_calls_release,
                                  "bailout releasing the request's error handler calls");
 
@@ -11473,6 +11706,9 @@ void oxphp_fiber_save_php_state(oxphp_request_fiber *fiber) {
      * this one back is unaffected. */
     fiber->php_state.shutdown_functions = BG(user_shutdown_function_names);
     BG(user_shutdown_function_names) = NULL;
+    /* And its declare(ticks) functions, which the ticks of the request served
+     * in the window would call. */
+    oxphp_tick_functions_take(&fiber->php_state.tick_functions);
 
     /* Step 1f: and the header callback it registered, by the same move. */
     oxphp_header_callback_take(&fiber->php_state.header_callback);
@@ -11807,9 +12043,10 @@ void oxphp_fiber_restore_php_state(oxphp_request_fiber *fiber) {
     oxphp_error_mode_unpark(fiber);
     oxphp_error_handler_take_back(fiber);
 
-    /* And the shutdown functions it registered. */
+    /* And the shutdown functions it registered, and its tick functions. */
     BG(user_shutdown_function_names) = fiber->php_state.shutdown_functions;
     fiber->php_state.shutdown_functions = NULL;
+    oxphp_tick_functions_put(&fiber->php_state.tick_functions);
 
     /* The bridge's per-request ctx fields are thread-global, reset by every new
      * multiplexed request's prep (oxphp_bridge_reset_request_ctx) and not part
@@ -13304,6 +13541,16 @@ void oxphp_scheduler_start_fiber(oxphp_fiber_scheduler *sched, oxphp_request_fib
     oxphp_fiber_save_php_state(fiber);
 }
 
+/* Off the thread first; oxphp_serve_loop_free_shutdown_functions() says why. */
+static void oxphp_fiber_release_shutdown_functions(void) {
+    HashTable *shutdown_functions = BG(user_shutdown_function_names);
+    if (shutdown_functions != NULL) {
+        BG(user_shutdown_function_names) = NULL;
+        zend_hash_destroy(shutdown_functions);
+        FREE_HASHTABLE(shutdown_functions);
+    }
+}
+
 /* Let go of what stands on the thread before the state of a request is put on
  * it, be it a new one or one a resume brings back. What stands belongs to no
  * request that is still running — one that parked took its own with it — but
@@ -13325,14 +13572,8 @@ static void oxphp_fiber_release_what_stands(void) {
 #if PHP_VERSION_ID >= 80500
     oxphp_fatal_backtrace_release();
 #endif
-    HashTable *shutdown_functions = BG(user_shutdown_function_names);
-    if (shutdown_functions != NULL) {
-        /* Off the thread first; oxphp_serve_loop_free_shutdown_functions()
-         * says why. */
-        BG(user_shutdown_function_names) = NULL;
-        zend_hash_destroy(shutdown_functions);
-        FREE_HASHTABLE(shutdown_functions);
-    }
+    oxphp_tick_functions_release_unowned();
+    oxphp_fiber_release_shutdown_functions();
 }
 
 /* Drops what stands in EG(exception) before the scheduler admits or resumes a
@@ -13387,15 +13628,19 @@ void oxphp_fiber_release_unowned(void (*release)(void)) {
     }
 }
 
-/* What stands ahead of a worker's first request, short of its superglobals, its
- * output buffers and its shutdown functions: those are the boot script's, which
- * the first request takes over. */
+/* What stands ahead of a worker's first request, short of its superglobals and
+ * its output buffers: those are the boot script's, which the first request takes
+ * over. The script's shutdown functions and tick functions are off the thread or
+ * kept apart by then (oxphp_scheduler_own_registrations()), so any that stand
+ * were registered since, by PHP the worker ran with no request current. */
 static void oxphp_fiber_release_beside_boot(void) {
     oxphp_fiber_release_header_callback();
     oxphp_release_foreign_input();
 #if PHP_VERSION_ID >= 80500
     oxphp_fatal_backtrace_release();
 #endif
+    oxphp_tick_functions_release_unowned();
+    oxphp_fiber_release_shutdown_functions();
 }
 
 static bool oxphp_request_symbols_stand(void) {
@@ -13411,8 +13656,8 @@ static bool oxphp_request_symbols_stand(void) {
 /* Does anything stand that the releases let go of? One of them can run a
  * destructor that leaves it where they have already been: an error of the fatal
  * class leaves a backtrace even when an error handler takes it over.
- * `boot_stands`: the boot script's superglobals, output buffers and shutdown
- * functions do, and are not theirs. */
+ * `boot_stands`: the boot script's superglobals and output buffers do, and are
+ * not theirs. */
 static bool oxphp_fiber_unowned_stands(bool boot_stands) {
     if (oxphp_session_state_present()) {
         return true;
@@ -13431,10 +13676,13 @@ static bool oxphp_fiber_unowned_stands(bool boot_stands) {
         return true;
     }
 #endif
+    if (BG(user_shutdown_function_names) != NULL || oxphp_tick_functions_unowned_stand()) {
+        return true;
+    }
     if (boot_stands) {
         return false;
     }
-    if (OG(active) != NULL || BG(user_shutdown_function_names) != NULL) {
+    if (OG(active) != NULL) {
         return true;
     }
     return oxphp_request_symbols_stand();

@@ -58,8 +58,8 @@ if ($step === 'arm') {
     $t->assertSame('fiber switching is blocked all through the loop', $error, 'Cannot switch fibers in current execution context');
     $t->assertTrue('the worker let go of what the request before it left', OxphpDestructProbe::destructed('left_destructed'));
     $t->assertTrue('and PHP caught the fatal in it', OxphpDestructProbe::destructed('compile-failed'));
-    $t->assertTrue(
-        'a shutdown function the entry script registered ran as the request before it ended',
+    $t->assertFalse(
+        'a shutdown function the entry script registered has not run with a request',
         is_file("$entry.boot")
     );
     OxPHP\Server\Worker::current()->scheduleExit();
@@ -75,6 +75,12 @@ if ($step === 'arm') {
         }
     }
     $t->assertSame('a Fiber starts once the tick function has returned', $said, 'started');
+    // Later than that: shutdown functions run as the script ends.
+    while (!is_file("$entry.boot") && microtime(true) < $deadline) {
+        usleep(10_000);
+        clearstatcache();
+    }
+    $t->assertTrue('and the entry script\'s shutdown function ran as the script ended', is_file("$entry.boot"));
     foreach (["$entry.said", "$entry.boot", sys_get_temp_dir() . '/oxphp-left-'] as $file) {
         if (is_file($file)) {
             unlink($file);

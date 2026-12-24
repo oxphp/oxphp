@@ -96,6 +96,15 @@ if ($umaskBoot !== false && $umaskBoot !== '') {
     umask(octdec($umaskBoot));
 }
 
+// For fibers/test_boot_registrations_belong_to_the_worker: a shutdown function and
+// a declare(ticks) function registered at boot. Only once that test has armed it,
+// so no other worker in the suite has them.
+$bootRegistrationsArmed = sys_get_temp_dir() . '/oxphp-entry-boot-registrations.armed';
+if (is_file($bootRegistrationsArmed)) {
+    unlink($bootRegistrationsArmed);
+    include __DIR__ . '/boot_registrations.php';
+}
+
 $serve = function () use (&$requestCount, &$previousHeaders, &$sharedState, $bootInfo, $iniBoot, $pharReadonlyPhpIni) {
     $requestCount++;
 
