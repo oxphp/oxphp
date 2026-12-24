@@ -4,6 +4,10 @@ All notable changes to OxPHP are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **In Worker mode, a request no longer reads a file's size, time or type as an earlier request on the same worker found it.** PHP keeps the last `stat()` and `lstat()` lookup per thread and empties it as a request ends, which a worker never did, so `filesize()`, `filemtime()`, `is_file()` and the like answered for a file that had changed since from what a request before had looked up, until something cleared the cache. Each request now starts with it empty.
+
 ## [0.18.0] - 2026-12-23
 
 ### Migration from 0.17.0
