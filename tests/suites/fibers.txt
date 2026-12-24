@@ -601,6 +601,10 @@ fibers/test_stat_cache_starts_empty_for_each_request >> ?action=check
 fibers/test_output_start_stays_with_its_request
 fibers/test_output_sent_stays_with_its_request
 fibers/test_implicit_flush_stays_with_its_request
+# A buffer the request cannot remove still ends with it.
+fibers/test_non_removable_buffer_ends_with_its_request
+fibers/test_non_removable_buffer_ends_with_its_request >> ?action=leave
+fibers/test_non_removable_buffer_ends_with_its_request >> ?action=check
 fibers/test_unserialize_state_after_a_fatal
 fibers/test_unserialize_state_after_a_fatal >> ?action=trigger
 fibers/test_unserialize_state_after_a_fatal >> ?action=check

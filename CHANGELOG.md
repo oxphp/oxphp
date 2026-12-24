@@ -6,6 +6,7 @@ All notable changes to OxPHP are documented in this file.
 
 ### Fixed
 
+- **In Worker mode, an output buffer a script cannot remove ends with its request.** A buffer opened without `PHP_OUTPUT_HANDLER_REMOVABLE`, and a zlib handler — `ob_gzhandler` or `zlib.output_compression` — once it had begun compressing, which a flush or more output than its chunk size makes it do, stayed open past the end of its request: the response lost what the buffer held, and a compressed one was cut off before the end of its gzip stream. Every buffer a request still has open as it ends is now ended with it, as PHP-FPM ends it.
 - **In Worker mode, a request no longer reads a file's size, time or type as an earlier request on the same worker found it.** PHP keeps the last `stat()` and `lstat()` lookup per thread and empties it as a request ends, which a worker never did, so `filesize()`, `filemtime()`, `is_file()` and the like answered for a file that had changed since from what a request before had looked up, until something cleared the cache. Each request now starts with it empty.
 
 ## [0.18.0] - 2026-12-23
