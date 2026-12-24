@@ -9890,12 +9890,18 @@ static void oxphp_fiber_end_output(const oxphp_request_fiber *fiber, int level, 
             if (fiber->task_mode) {
                 php_output_end_all();
             } else {
-                /* php_output_end() only pops a handler that can be removed, and
-                 * answers FAILURE for one that cannot — zlib's output compression
-                 * is the common case. Such a handler stays: looping on it would
-                 * not end. */
-                while (php_output_get_level() > level && php_output_end() == SUCCESS) {
-                    /* ended one layer */
+                /* Every layer, as php_request_shutdown() ends them with
+                 * php_output_end_all(), whose forced pop has no counterpart that
+                 * stops at a level: php_output_end() refuses a handler that is
+                 * not removable, so each is made removable first. A zlib
+                 * handler that has started compressing is not (it locks
+                 * itself), nor is a buffer opened without the flag; left on the
+                 * stack, either keeps the rest of its request's output.
+                 * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 main/output.c
+                 * php_output_stack_pop(), php_output_end_all() */
+                while (php_output_get_level() > level && OG(active) != NULL) {
+                    OG(active)->flags |= PHP_OUTPUT_HANDLER_REMOVABLE;
+                    php_output_end();
                 }
                 sapi_send_headers();
             }
@@ -9903,8 +9909,9 @@ static void oxphp_fiber_end_output(const oxphp_request_fiber *fiber, int level, 
             oxphp_recover_from_bailout(mark);
             /* The layers below are still to be ended, and left standing they
              * would take the output of what runs next. The recovery disabled
-             * the handler that bailed out, so the next turn gets past it; a
-             * second bailout at one level is over a layer that stays. */
+             * the handler that bailed out, so the next turn pops it without
+             * running it. A second bailout at one level ends the loop, as one
+             * ends php_output_end_all() in php_request_shutdown(). */
             if (php_output_get_level() > level && php_output_get_level() != bailed_at) {
                 bailed_at = php_output_get_level();
                 ended = false;
@@ -11022,15 +11029,15 @@ static void oxphp_url_rewriter_drop(oxphp_request_fiber *fiber) {
  * that has started no session.
  *
  * Unless a rewriter's output handler is still on the stack: left under a buffer
- * the end of the request could not take off, or started after it. That handler
- * can still run, and freeing would pull what it reads from under it, so the
- * variables are emptied in place instead, as output_reset_rewrite_vars()
- * empties them, and the handler passes what it is given through unchanged. The
- * rest is freed once the handler has gone: by a resume, or by
- * oxphp_url_rewriter_reset(). Both rewriters' handlers go by one name, so this
- * cannot tell whose is left and keeps both: if only the other's is, the one
- * whose handler has gone still counts as running until then, and a request
- * taken in the meantime gets no rewriting from it.
+ * the end of the request gave up on after a second bailout at its level, or
+ * started after it. That handler can still run, and freeing would pull what it
+ * reads from under it, so the variables are emptied in place instead, as
+ * output_reset_rewrite_vars() empties them, and the handler passes what it is
+ * given through unchanged. The rest is freed once the handler has gone: by a
+ * resume, or by oxphp_url_rewriter_reset(). Both rewriters' handlers go by one
+ * name, so this cannot tell whose is left and keeps both: if only the other's
+ * is, the one whose handler has gone still counts as running until then, and a
+ * request taken in the meantime gets no rewriting from it.
  * SYNC: php-src/ext/standard/url_scanner_ex.re php_url_scanner_add_var_impl() */
 static void oxphp_url_rewriter_release(void) {
     if (php_output_handler_started(ZEND_STRL("URL-Rewriter"))) {
@@ -12987,9 +12994,9 @@ void oxphp_scheduler_start_fiber(oxphp_fiber_scheduler *sched, oxphp_request_fib
 /* Let go of what stands on the thread before the state of a request is put on
  * it, be it a new one or one a resume brings back. What stands belongs to no
  * request that is still running — one that parked took its own with it — but
- * ending a request does not always empty a slot: php_output_end() answers
- * FAILURE for a handler that cannot be removed, and the loop that ends a request
- * stops on the first of those.
+ * ending a request does not always empty a slot: PHP the request runs after its
+ * output buffers are ended, its session write and the destructors after it, can
+ * open a buffer again.
  *
  * Every step can run a destructor. Run here, with nothing of that request
  * installed, what one writes or sends lands in no request's response; run during
