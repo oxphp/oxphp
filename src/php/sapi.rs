@@ -3630,6 +3630,7 @@ fn worker_recv_blocking() -> WorkerWait {
 /// with WORKER_RX set.
 unsafe extern "C" fn worker_wait_callback() -> std::os::raw::c_int {
     crate::php::opcache_restart::thread_ready(crate::php::opcache_restart::ThreadKind::Worker);
+    mark_worker_serving();
     loop {
         let retiring = retire_for_opcache_restart();
         if retiring != 0 {
@@ -3692,6 +3693,18 @@ fn retire_for_opcache_restart() -> std::os::raw::c_int {
 /// serve loop.
 unsafe extern "C" fn worker_idle_callback() {
     crate::plugin::php_thread::installed().thread_idle();
+}
+
+/// Worker loop-end callback — called from the C serve loop once it has left
+/// its loop: the supervisor and a dynamic pool stop counting the worker as
+/// one that takes requests.
+///
+/// # Safety
+/// Called from C code via function pointer, on a worker thread.
+unsafe extern "C" fn worker_loop_end_callback() {
+    // SAFETY: on a worker thread, whose bridge context this reads.
+    let id = unsafe { bindings::oxphp_bridge_get_worker_id() } as usize;
+    crate::php::worker_registry::stop_serving(id);
 }
 
 /// Answer a request whose queue budget ran out before this worker reached it.
@@ -3929,8 +3942,11 @@ unsafe fn worker_request_teardown() {
     // whichever request runs next on this thread.
     bindings::oxphp_bridge_clear_unhandled();
     bindings::oxphp_bridge_set_cancel_ptr(std::ptr::null());
-    WORKER_CANCEL_STATE.with(|slot| slot.borrow_mut().take());
-    crate::php::worker_registry::end_request(bindings::oxphp_bridge_get_worker_id() as usize);
+    let state = WORKER_CANCEL_STATE.with(|slot| slot.borrow_mut().take());
+    crate::php::worker_registry::end_request(
+        bindings::oxphp_bridge_get_worker_id() as usize,
+        state.as_ref(),
+    );
     bindings::oxphp_bridge_set_request_time(0.0);
 }
 
@@ -3986,6 +4002,12 @@ pub fn get_worker_idle_callback() -> Option<unsafe extern "C" fn()> {
     Some(worker_idle_callback)
 }
 
+/// Get the worker loop-end callback function pointer for registering with the
+/// bridge.
+pub fn get_worker_loop_end_callback() -> Option<unsafe extern "C" fn()> {
+    Some(worker_loop_end_callback)
+}
+
 // ─── Non-Blocking Try-Recv for Fiber Scheduler ──────────────
 
 /// Result of a non-blocking channel receive attempt.
@@ -4031,6 +4053,16 @@ fn try_recv_inner() -> TryRecvResult {
             },
         }
     })
+}
+
+/// Record that this worker has finished its bootstrap and takes requests, for
+/// the supervisor and a dynamic pool. Called from the loop's blocking wait alone,
+/// off the event loop's hot path: a worker's loop starts with no fibers, so it
+/// waits there before it takes its first request.
+fn mark_worker_serving() {
+    // SAFETY: on a worker thread, whose bridge context this reads.
+    let id = unsafe { bindings::oxphp_bridge_get_worker_id() } as usize;
+    crate::php::worker_registry::mark_serving(id);
 }
 
 /// Non-blocking try-recv callback for the fiber scheduler.

@@ -177,7 +177,8 @@ fn refuse_script(path: &Path, error: ScriptOpenError) -> ScriptResponse {
 
 /// Serve requests until the thread has to stop. `Recycled` when the thread
 /// retires itself after a request (see [`retire_after_request`]); `Ended` for
-/// every other way out, of which the pool's scan only ever sees a panic.
+/// every other way out, which the pool's scan counts as a death only for a
+/// panic: a retired worker it counts as retired, and a shutdown it never scans.
 fn worker_thread(
     worker_id: usize,
     request_rx: crate::executor::handoff::Receiver<WorkerRequest>,
@@ -359,10 +360,11 @@ fn retire_after_request(thread_name: &str, startup_failed: bool) -> bool {
     true
 }
 
-/// RAII guard that clears SAPI request data on drop (even on panic).
-struct RequestDataGuard;
+/// RAII guard that clears SAPI request data on drop (even on panic). Holds
+/// the request's cancellation state, which names it in the worker registry.
+struct RequestDataGuard<'a>(&'a std::sync::Arc<crate::bridge::cancel::CancellationState>);
 
-impl Drop for RequestDataGuard {
+impl Drop for RequestDataGuard<'_> {
     fn drop(&mut self) {
         sapi::clear_request_data();
         // Match worker_send_callback semantics: ctx.request_time is 0.0
@@ -370,13 +372,16 @@ impl Drop for RequestDataGuard {
         // bindings::oxphp_bridge_set_request_time(now) before
         // php_request_startup. Drop runs after php_request_shutdown so
         // RSHUTDOWN handlers still see a real timestamp.
+        // SAFETY: dropped on the PHP worker thread that ran the request, whose
+        // bridge context these calls read and write.
         unsafe {
             bindings::oxphp_bridge_set_cancel_ptr(std::ptr::null());
             // Clear our request's registry entry so a stale cancel_request()
             // walking the registry can't accidentally match a finished
             // request, and the drain kick's in-flight count stays balanced.
             crate::php::worker_registry::end_request(
-                bindings::oxphp_bridge_get_worker_id() as usize
+                bindings::oxphp_bridge_get_worker_id() as usize,
+                Some(self.0),
             );
             bindings::oxphp_bridge_set_request_time(0.0);
         }
@@ -406,6 +411,17 @@ fn execute_request(
         return Ok(None);
     }
 
+    // Register the request in the worker registry (Weak back-ref for targeted
+    // cancel_request(), in-flight count for the drain kick, busy heartbeat)
+    // immediately before the cleanup guard exists: end_request runs in the
+    // guard's Drop, and any gap between the two is a window where a panic
+    // leaks the count. Before the open below, which can wait on a file lease
+    // for most of a minute: the worker is busy for that long, not idle.
+    // SAFETY: on a PHP worker thread, whose bridge context this reads.
+    let worker_id = unsafe { bindings::oxphp_bridge_get_worker_id() } as usize;
+    crate::php::worker_registry::begin_request(worker_id, &request.cancel_state);
+    let _guard = RequestDataGuard(&request.cancel_state);
+
     // Open the script and check where the opened file lives before any PHP
     // state exists, so a refusal costs no request startup. PHP is then handed
     // this very file rather than the path: the route was validated when it was
@@ -419,6 +435,15 @@ fn execute_request(
                 return Ok(None);
             }
         };
+
+    // A client that left while the open waited is answered here: the kick its
+    // cancellation sent landed on no PHP request, and the request startup
+    // below clears it.
+    if request.cancel_state.get() != crate::bridge::cancel::CancelReason::None {
+        note_if_abandoned(request);
+        let _ = response_tx.send(crate::types::ScriptResponse::client_closed());
+        return Ok(None);
+    }
 
     unsafe {
         // Bump the per-thread counter at request START so that
@@ -440,7 +465,6 @@ fn execute_request(
     // One-shot capture per traditional worker thread: publish
     // EG(vm_interrupt)'s address into WORKERS[id] so cross-thread
     // cancellation can interrupt this thread's PHP execution.
-    let worker_id = unsafe { bindings::oxphp_bridge_get_worker_id() } as usize;
     VM_INTERRUPT_CAPTURED.with(|c| {
         if !c.get() {
             unsafe {
@@ -513,14 +537,6 @@ fn execute_request(
     }
     // Streaming channel is created lazily in send_streaming_headers() — no alloc
     // for the vast majority of non-streaming requests.
-
-    // Register the request in the worker registry (Weak back-ref for targeted
-    // cancel_request(), in-flight count for the drain kick, busy heartbeat)
-    // immediately before the cleanup guard exists: end_request runs in the
-    // guard's Drop, and any gap between the two is a window where a panic
-    // leaks the count.
-    crate::php::worker_registry::begin_request(worker_id, &request.cancel_state);
-    let _guard = RequestDataGuard;
 
     // Set request_time BEFORE php_request_startup() — OPcache reads it during RINIT.
     let now = std::time::SystemTime::now()

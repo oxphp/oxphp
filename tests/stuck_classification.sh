@@ -9,6 +9,9 @@
 #   sleep  blocked in sleep()                        → io only
 #   ccall  one internal call burning CPU (bcrypt)    → c_call, never cpu
 #   worker the call-free loop from a worker-mode fiber → cpu,  never c_call
+#   neighbours a worker-mode request parked in oxphp_sleep() while short
+#          requests start and end beside it on the same worker → past the
+#          threshold all the same (kind is the thread's, so not checked)
 #
 # And two shapes for what the supervisor's interrupt must leave alone:
 #
@@ -34,7 +37,7 @@ set -u
 IMAGE="${1:-oxphp-oxphp:latest}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 FIX="$ROOT/tests/fixtures/stuck"
-SHAPES="loop sleep ccall worker cleanup parked timeout"
+SHAPES="loop sleep ccall worker neighbours cleanup parked timeout"
 PASS=0
 FAIL=0
 TMP="$(mktemp -d)"
@@ -47,6 +50,7 @@ free_port() {
 }
 
 cleanup() {
+	[ -n "${neighbours_pid:-}" ] && kill "$neighbours_pid" 2>/dev/null
 	for shape in $SHAPES; do
 		docker rm -f "stuck_${shape}_$$" >/dev/null 2>&1
 	done
@@ -67,6 +71,9 @@ start_container() {
 	# the two seconds the process gives it.
 	if [ "$1" = cleanup ]; then
 		mode=(-e DRAIN_TIMEOUT_SECONDS=1)
+	fi
+	if [ "$1" = neighbours ]; then
+		mode=(-e WORKER_MODE_ENABLED=true -e ENTRY_FILE=/var/www/html/worker-neighbours.php)
 	fi
 	if [ "$1" = parked ]; then
 		mode=(-e WORKER_MODE_ENABLED=true -e ENTRY_FILE=/var/www/html/worker-cleanup.php -e DRAIN_TIMEOUT_SECONDS=1)
@@ -165,18 +172,25 @@ for shape in $SHAPES; do
 	fi
 done
 
-# A request that begins before the supervisor's first scan (a second after
-# start) is stamped with a start time of 0, which the supervisor reads as an
-# idle worker, and it is never classified. Start the requests after that scan.
-sleep 2
-
 # Fire every shape at once so the whole run waits out one threshold.
 for shape in $SHAPES; do
 	read -r http _ < "$TMP/$shape.ports"
 	path="/?kind=$shape"
 	[ "$shape" = worker ] || [ "$shape" = parked ] && path="/"
+	[ "$shape" = neighbours ] && path="/?kind=park"
 	curl -s --max-time 200 "http://localhost:${http}${path}" > /dev/null 2>&1 &
 done
+
+# The parked request's neighbours: each starts and ends on worker 0 while it
+# waits, until the run has read its metrics.
+read -r neighbours_http _ < "$TMP/neighbours.ports"
+(
+	while [ -e "$TMP/neighbours.ports" ]; do
+		curl -s --max-time 5 "http://localhost:${neighbours_http}/" > /dev/null 2>&1
+		sleep 0.5
+	done
+) &
+neighbours_pid=$!
 
 # Threshold 60 s, then a few classifying scans a second apart. Wait for them
 # rather than for a fixed time: a worker thread that is slow to boot picks its
@@ -224,6 +238,14 @@ for shape in $SHAPES; do
 			[ "${c_call:-0}" -ge 3 ] && [ "${cpu:-1}" -eq 0 ] \
 				&& ok "$shape: one long internal call reads as c_call ($seen)" \
 				|| bad "$shape: one long internal call should read as c_call, never cpu ($seen)" ;;
+		neighbours)
+			# Past the threshold with requests ending beside it the whole
+			# time — each one ending used to read the worker idle. The
+			# premise is the neighbours: about two a second over the minute.
+			handled=$(awk '$1 == "oxphp_worker_requests_handled_total" { print $2 }' "$TMP/$shape.metrics")
+			[ "${handled:-0}" -ge 60 ] 2>/dev/null \
+				&& ok "$shape: a parked request keeps its age while others end beside it ($handled ended)" \
+				|| bad "$shape: too few requests ended beside the parked one (${handled:-?})" ;;
 		cleanup | parked)
 			drain_cleanup "$shape" ;;
 	esac

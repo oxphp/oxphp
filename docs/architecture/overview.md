@@ -40,7 +40,7 @@ Workers scale up and down based on demand. Specify a minimum and maximum count s
 PHP_WORKERS=2:16    # start with 2, scale up to 16 under load
 ```
 
-When all current workers are busy, OxPHP spawns new workers up to the maximum, until a [graceful shutdown](../operations/graceful-shutdown.md) begins. When a worker has been idle for longer than `PHP_WORKERS_IDLE_SECONDS` (default: 30 seconds), it is retired back down toward the minimum. Because the worker that finished last takes the next request, light load stays on a few workers and the rest reach that limit.
+When all current workers are busy and requests are waiting in the queue, OxPHP spawns new workers up to the maximum, until a [graceful shutdown](../operations/graceful-shutdown.md) begins. When a worker has been idle for longer than `PHP_WORKERS_IDLE_SECONDS` (default: 30 seconds), it is retired back down toward the minimum. Because the worker that finished last takes the next request, light load stays on a few workers and the rest reach that limit.
 
 Retirement is taken at a moment when the worker has nothing in flight, so a request it is still serving always runs to its own response. The same rule sets the boundary: a worker holding a request that never ends — an open stream, a read from a peer that stops answering — never reaches such a moment, and so is not retired while it holds it.
 

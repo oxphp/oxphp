@@ -39,15 +39,19 @@ impl Default for WorkerHeartbeat {
     }
 }
 
-/// Microseconds since process start. Single source of truth for
-/// timestamps on heartbeat fields and supervisor scans.
+/// Microseconds since this clock's first call, plus one: a stamp of 0 means an
+/// idle slot, and that first call can be a request's.
+/// Single source of truth for timestamps on heartbeat fields and supervisor
+/// scans.
 pub fn monotonic_us() -> u64 {
     use std::sync::OnceLock;
     static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
     let epoch = EPOCH.get_or_init(std::time::Instant::now);
-    std::time::Instant::now()
-        .saturating_duration_since(*epoch)
-        .as_micros() as u64
+    micros_since(*epoch, std::time::Instant::now())
+}
+
+fn micros_since(epoch: std::time::Instant, now: std::time::Instant) -> u64 {
+    (now.saturating_duration_since(epoch).as_micros() as u64).saturating_add(1)
 }
 
 /// Linux `gettid` / Darwin `pthread_threadid_np`. 0 if unsupported.
@@ -90,6 +94,15 @@ mod tests {
         assert_eq!(h.ticks.load(Ordering::Relaxed), 0);
         assert_eq!(h.last_ticks.load(Ordering::Relaxed), 0);
         assert_eq!(h.tid.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn the_clock_never_reads_zero() {
+        // A stamp of 0 is what an idle slot holds, and the clock starts at the
+        // first call in the process: a request stamped by that call would be
+        // read as no request at all, for as long as it ran.
+        let epoch = std::time::Instant::now();
+        assert_ne!(micros_since(epoch, epoch), 0);
     }
 
     #[test]

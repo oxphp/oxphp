@@ -680,10 +680,10 @@ impl Metrics {
     /// this instance serving PHP right now", and that question is asked by a
     /// readiness probe, which has one reading to go on and no window to take a
     /// rate over. The watch it comes from already debounces, and the
-    /// supervisor waits past its first warning before writing here — a worker
-    /// re-running the application's bootstrap wears the same shape for a scan
-    /// or two — so what arrives is a decision about a state that has held for
-    /// a minute, not a sample.
+    /// supervisor waits past its first warning before writing here — the rule
+    /// reads counters, and a misreading would cost the instance its place in
+    /// rotation — so what arrives is a decision about a state that has held
+    /// for a minute, not a sample.
     pub fn set_pool_stalled(&self, stalled: bool) {
         self.pool_stalled
             .store(usize::from(stalled), Ordering::Relaxed);
@@ -1127,7 +1127,7 @@ impl Metrics {
         if self.pool_stall_watched() {
             let _ = writeln!(
                 out,
-                "# HELP oxphp_pool_stalled Set to 1 while requests are waiting for workers that are idle and getting nothing done — a pool that has stopped taking work off its queue. Set once that has held for a minute, so a worker re-loading the application after a recycle does not raise it, and cleared either by a worker getting a request through or by a minute in which the pool has not looked wedged — the second exit matters because the readiness 503 this drives is itself what stops requests arriving. Needs both the queue and the count of requests the workers get through, so it is exported in worker mode only."
+                "# HELP oxphp_pool_stalled Set to 1 while requests are waiting for workers that are idle and getting nothing done — a pool that has stopped taking work off its queue. Set once that has held for a minute, because the rule reads counters rather than the workers, and cleared either by a worker getting a request through or by a minute in which the pool has not looked wedged — the second exit matters because the readiness 503 this drives is itself what stops requests arriving. Needs both the queue and the count of requests the workers get through, so it is exported in worker mode only."
             );
             let _ = writeln!(out, "# TYPE oxphp_pool_stalled gauge");
             let _ = writeln!(

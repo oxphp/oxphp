@@ -4,13 +4,24 @@
 //! to its CancellationState so cross-thread cancellation can
 //! find the right worker.
 
-use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, Weak};
 
 use crate::bridge::cancel::CancellationState;
 // Re-exported so the binary crate's shutdown path can name the reason when
 // calling `hard_cancel_all` (the `bridge` module itself is crate-private).
 pub use crate::bridge::cancel::CancelReason;
+
+/// [`WorkerSlot`]'s serve state for a worker waiting on the queue.
+const SERVING: u64 = u64::MAX;
+
+/// How long a worker-mode thread may be unable to take requests — booting the
+/// application, or ending after its serve loop — before it counts as stuck
+/// there. A framework boots in seconds; one still booting a minute later, on a
+/// connect with no timeout say, is not about to serve, and a pool whose
+/// workers are all stuck that way serves nothing. Past this the supervisor
+/// counts such a worker idle and a dynamic pool stops counting it as room.
+pub const NOT_SERVING_GRACE_US: u64 = 60 * 1_000_000;
 
 pub struct WorkerSlot {
     pub cancel_state: Mutex<Option<Weak<CancellationState>>>,
@@ -19,10 +30,10 @@ pub struct WorkerSlot {
     /// hold many at once, and `cancel_state` only ever names the most
     /// recently prepared one — this counter is what `cancel_all` gates the
     /// broadcast vm_interrupt kick on. The gate is an optimization (don't
-    /// interrupt an idle worker), not a liveness proof: a worker can die with
-    /// the counter still positive — an abnormal exit tears down its scheduler
-    /// without running each fiber's terminal cleanup — and `clear_worker_slot`
-    /// only zeroes it once the health monitor observes the dead thread. What
+    /// interrupt an idle worker), not a liveness proof: a serve loop can end
+    /// with the counter still positive — an abnormal exit tears down its
+    /// scheduler without running each fiber's terminal cleanup — and it reads
+    /// so until `end_worker_script` zeroes it as the worker script returns. What
     /// keeps the raw write to `interrupt_flag_ptr` sound is `kick` and
     /// `retire_interrupt`: the address points into the worker's TSRM
     /// interpreter block, which the worker releases with `ts_free_thread()`
@@ -40,6 +51,11 @@ pub struct WorkerSlot {
     /// Weigh all three readers before changing how this counter is maintained.
     pub active_requests: AtomicUsize,
     pub heartbeat: crate::php::heartbeat::WorkerHeartbeat,
+    /// [`SERVING`] once the worker-mode thread in this slot has reached its
+    /// wait for a request; otherwise the `monotonic_us` stamp, never 0, of
+    /// when it last stopped taking them — its thread's start, or its serve loop's end — or 0
+    /// for no worker-mode thread at all.
+    serve_state: AtomicU64,
     /// Kicks between loading `interrupt_flag_ptr` and finishing the write
     /// through it. `retire_interrupt` waits for this to reach zero before the
     /// worker frees the memory the pointer names.
@@ -53,8 +69,58 @@ impl WorkerSlot {
             interrupt_flag_ptr: AtomicPtr::new(std::ptr::null_mut()),
             active_requests: AtomicUsize::new(0),
             heartbeat: crate::php::heartbeat::WorkerHeartbeat::new(),
+            serve_state: AtomicU64::new(0),
             kicks_in_progress: AtomicUsize::new(0),
         }
+    }
+
+    /// Record that the worker-mode thread in this slot started at `now_us`
+    /// and is booting the application.
+    pub fn begin_boot_at(&self, now_us: u64) {
+        self.serve_state.store(now_us, Ordering::Relaxed);
+    }
+
+    /// Record that the worker in this slot has reached its wait for a request.
+    pub fn mark_serving(&self) {
+        if self.serve_state.load(Ordering::Relaxed) != SERVING {
+            self.serve_state.store(SERVING, Ordering::Relaxed);
+        }
+    }
+
+    /// Record that the worker in this slot stopped taking requests at
+    /// `now_us`. A stamp already there stays: the worker has been unable to
+    /// take any since the earlier one.
+    pub fn stop_serving_at(&self, now_us: u64) {
+        if self.serve_state.load(Ordering::Relaxed) == SERVING {
+            self.serve_state.store(now_us, Ordering::Relaxed);
+        }
+    }
+
+    pub fn is_serving(&self) -> bool {
+        self.serve_state.load(Ordering::Relaxed) == SERVING
+    }
+
+    /// Since when the worker-mode thread in this slot has been unable to take
+    /// requests, booting or ending; `None` while it serves, or with no such
+    /// thread in the slot.
+    pub fn not_serving_since(&self) -> Option<u64> {
+        match self.serve_state.load(Ordering::Relaxed) {
+            0 | SERVING => None,
+            since => Some(since),
+        }
+    }
+
+    /// Whether the worker-mode thread in this slot has been unable to take
+    /// requests for longer than [`NOT_SERVING_GRACE_US`] at `now_us`.
+    pub fn stuck_at(&self, now_us: u64) -> bool {
+        self.not_serving_since()
+            .is_some_and(|since| now_us.saturating_sub(since) > NOT_SERVING_GRACE_US)
+    }
+
+    /// Forget the slot's worker: the next one spawned into it records its own
+    /// boot.
+    pub fn clear_serving(&self) {
+        self.serve_state.store(0, Ordering::Relaxed);
     }
 
     /// Raise vm_interrupt on this slot's worker, if it has published an
@@ -149,10 +215,14 @@ pub fn cancel_request(state: &std::sync::Arc<CancellationState>, reason: CancelR
     if !state.set(reason) {
         return;
     }
-    let workers = match WORKERS.get() {
-        Some(w) => w,
-        None => return,
-    };
+    if let Some(workers) = WORKERS.get() {
+        cancel_request_in(workers, state);
+    }
+}
+
+/// Raise vm_interrupt on the worker in `workers` holding `state`. Returns
+/// whether one did.
+fn cancel_request_in(workers: &[WorkerSlot], state: &std::sync::Arc<CancellationState>) -> bool {
     for slot in workers.iter() {
         // Resolve the target's interrupt-flag pointer under the lock,
         // then DROP the guard before writing across threads. Holding
@@ -160,8 +230,12 @@ pub fn cancel_request(state: &std::sync::Arc<CancellationState>, reason: CancelR
         // disconnect path if the worker panics and poisons it; the
         // Mutex's job is only to keep the Weak<>→Arc<> upgrade
         // race-free, not to serialise the interrupt write itself.
+        // A poisoned slot is skipped: this runs in a connection's drop
+        // guard, where a panic during another's unwind aborts the process.
         let matches = {
-            let guard = slot.cancel_state.lock().unwrap();
+            let Ok(guard) = slot.cancel_state.lock() else {
+                continue;
+            };
             matches!(
                 guard.as_ref().and_then(Weak::upgrade),
                 Some(active) if std::sync::Arc::ptr_eq(&active, state)
@@ -172,7 +246,32 @@ pub fn cancel_request(state: &std::sync::Arc<CancellationState>, reason: CancelR
             continue;
         }
         slot.kick();
-        return;
+        return true;
+    }
+    false
+}
+
+/// Record that the worker-mode thread `worker_id` has started and is booting
+/// the application; called by the thread itself, first thing.
+pub fn begin_boot(worker_id: usize) {
+    if let Some(slot) = WORKERS.get().and_then(|w| w.get(worker_id)) {
+        slot.begin_boot_at(crate::php::heartbeat::monotonic_us());
+    }
+}
+
+/// Record that worker `worker_id`'s serve loop has ended: it takes no request
+/// while its script runs on, until the script enters a serve loop again.
+pub fn stop_serving(worker_id: usize) {
+    if let Some(slot) = WORKERS.get().and_then(|w| w.get(worker_id)) {
+        slot.stop_serving_at(crate::php::heartbeat::monotonic_us());
+    }
+}
+
+/// Record that worker `worker_id` has finished booting: see
+/// [`WorkerSlot::mark_serving`].
+pub fn mark_serving(worker_id: usize) {
+    if let Some(slot) = WORKERS.get().and_then(|w| w.get(worker_id)) {
+        slot.mark_serving();
     }
 }
 
@@ -183,9 +282,25 @@ pub fn cancel_request(state: &std::sync::Arc<CancellationState>, reason: CancelR
 /// cleanup — keep the two adjacent to any panic-capable code so the counter
 /// cannot leak.
 pub fn begin_request(worker_id: usize, state: &std::sync::Arc<CancellationState>) {
-    let Some(slot) = WORKERS.get().and_then(|w| w.get(worker_id)) else {
-        return;
-    };
+    if let Some(slot) = WORKERS.get().and_then(|w| w.get(worker_id)) {
+        begin_on(slot, state);
+    }
+}
+
+thread_local! {
+    /// The requests in flight on this worker thread, oldest first: each one's
+    /// start stamp, keyed by its cancellation state. Worker mode runs many at
+    /// once on one thread, and the slot's stamp names the oldest of them —
+    /// the one the supervisor has to see age, however many start and end
+    /// beside it.
+    static LIVE: std::cell::RefCell<Vec<(usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn request_key(state: &std::sync::Arc<CancellationState>) -> usize {
+    std::sync::Arc::as_ptr(state) as usize
+}
+
+fn begin_on(slot: &WorkerSlot, state: &std::sync::Arc<CancellationState>) {
     // Poison-tolerant, like every other slot-lock site: a worker that panicked
     // under its own slot lock must not turn every subsequent request on the
     // recycled slot into a second panic. Losing the Weak only costs targeted
@@ -194,9 +309,15 @@ pub fn begin_request(worker_id: usize, state: &std::sync::Arc<CancellationState>
         *guard = Some(std::sync::Arc::downgrade(state));
     }
     slot.active_requests.fetch_add(1, Ordering::AcqRel);
+    let started = crate::php::heartbeat::monotonic_us();
+    let oldest = LIVE.with(|live| {
+        let mut live = live.borrow_mut();
+        live.push((request_key(state), started));
+        live[0].1
+    });
     slot.heartbeat
         .request_start_us
-        .store(crate::php::heartbeat::monotonic_us(), Ordering::Relaxed);
+        .store(oldest, Ordering::Relaxed);
     if slot.heartbeat.tid.load(Ordering::Relaxed) == 0 {
         let tid = crate::php::heartbeat::current_tid();
         if tid != 0 {
@@ -205,24 +326,66 @@ pub fn begin_request(worker_id: usize, state: &std::sync::Arc<CancellationState>
     }
 }
 
-/// Terminal cleanup for one request on `worker_id`: drop the slot's Weak (so
-/// a stale `cancel_request()` walking the registry can't match a finished
-/// request), decrement the in-flight counter, and zero the busy heartbeat.
-pub fn end_request(worker_id: usize) {
-    let Some(slot) = WORKERS.get().and_then(|w| w.get(worker_id)) else {
-        return;
-    };
+/// Terminal cleanup for one request on `worker_id`, the one `state` names:
+/// drop the slot's Weak (so a stale `cancel_request()` walking the registry
+/// can't match a finished request), decrement the in-flight counter, and move
+/// the busy heartbeat to the oldest request still in flight, or to idle.
+pub fn end_request(worker_id: usize, state: Option<&std::sync::Arc<CancellationState>>) {
+    if let Some(slot) = WORKERS.get().and_then(|w| w.get(worker_id)) {
+        end_on(slot, state);
+    }
+}
+
+fn end_on(slot: &WorkerSlot, state: Option<&std::sync::Arc<CancellationState>>) {
     if let Ok(mut guard) = slot.cancel_state.lock() {
         *guard = None;
     }
-    // Saturating decrement: if this worker was declared dead and recycled
-    // (clear_worker_slot zeroed the counter) before the original thread's
-    // late terminal cleanup ran, an unchecked fetch_sub would wrap to
-    // usize::MAX and mark the slot busy forever.
+    // Saturating decrement: `end_worker_script` zeroes the counter as the
+    // worker script returns, and a request its serve loop left behind can
+    // still end after that; an unchecked fetch_sub would wrap to usize::MAX
+    // and mark the slot busy forever.
     let _ = slot
         .active_requests
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+    // Without its state the ending request cannot be named; the newest is
+    // dropped instead, which keeps the list as long as the count.
+    let oldest = LIVE.with(|live| {
+        let mut live = live.borrow_mut();
+        let ending = state
+            .and_then(|st| live.iter().position(|&(key, _)| key == request_key(st)))
+            .or_else(|| live.len().checked_sub(1));
+        if let Some(pos) = ending {
+            live.remove(pos);
+        }
+        live.first().map_or(0, |&(_, started)| started)
+    });
+    slot.heartbeat
+        .request_start_us
+        .store(oldest, Ordering::Relaxed);
+}
+
+/// Called by worker `worker_id`'s own thread once its worker script has
+/// returned, for any exit: no request is left on it, and it takes no more —
+/// stamped here if the serve loop left by a bailout, which skips the loop's
+/// own end.
+/// A serve loop that ends without ending its fibers one by one would
+/// otherwise leave the slot counted busy, and the supervisor reading it,
+/// through the worker's whole teardown — shutdown functions and destructors
+/// included.
+pub fn end_worker_script(worker_id: usize) {
+    if let Some(slot) = WORKERS.get().and_then(|w| w.get(worker_id)) {
+        end_script_on(slot);
+    }
+}
+
+fn end_script_on(slot: &WorkerSlot) {
+    LIVE.with(|live| live.borrow_mut().clear());
+    if let Ok(mut guard) = slot.cancel_state.lock() {
+        *guard = None;
+    }
+    slot.active_requests.store(0, Ordering::Release);
     slot.heartbeat.request_start_us.store(0, Ordering::Relaxed);
+    slot.stop_serving_at(crate::php::heartbeat::monotonic_us());
 }
 
 /// Worker threads with at least one request in flight — the live source for
@@ -241,10 +404,10 @@ pub fn end_request(worker_id: usize) {
 /// thread, so summing `active_requests` would again exceed the thread count.
 /// Deriving it at read time also means there is no decrement to miss.
 ///
-/// One inaccuracy is inherited from the counter: a worker that dies abnormally
-/// leaves `active_requests` positive until the health monitor recycles its
-/// slot, so the gauge can read one high for that window. Bounded by the
-/// monitor's interval and self-healing, unlike a missed decrement.
+/// One inaccuracy is inherited from the counter: a serve loop that ends
+/// abnormally leaves `active_requests` positive until its worker script
+/// returns, so the gauge can read one high for that window. Bounded and
+/// self-healing, unlike a missed decrement.
 pub fn busy_workers() -> usize {
     WORKERS.get().map_or(0, |workers| {
         workers
@@ -449,6 +612,129 @@ mod tests {
         // Must not panic, and must still cancel the healthy request.
         cancel_all_in(&workers, CancelReason::Shutdown);
         assert_eq!(state.get(), CancelReason::Shutdown);
+    }
+
+    #[test]
+    fn cancel_request_passes_over_a_poisoned_slot() {
+        // The only caller is a connection's drop guard, which can run while
+        // another panic unwinds: a second panic there aborts the process.
+        let workers: Vec<WorkerSlot> = (0..3).map(|_| WorkerSlot::new()).collect();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = workers[0].cancel_state.lock().unwrap();
+            panic!("simulate worker panic under the slot lock");
+        }));
+        assert!(workers[0].cancel_state.lock().is_err());
+
+        let state = Arc::new(CancellationState::new());
+        *workers[2].cancel_state.lock().unwrap() = Some(Arc::downgrade(&state));
+
+        assert!(
+            cancel_request_in(&workers, &state),
+            "the worker past the poisoned slot holds the request and is kicked"
+        );
+    }
+
+    #[test]
+    fn the_slot_s_stamp_is_its_oldest_request_in_flight() {
+        // Worker mode multiplexes requests on one thread. A request parked for
+        // an hour must keep its age while others start and end beside it, or
+        // the supervisor never sees it pass the stuck threshold.
+        let slot = WorkerSlot::new();
+        let stamp = || slot.heartbeat.request_start_us.load(Ordering::Relaxed);
+        let (a, b, c) = (
+            Arc::new(CancellationState::new()),
+            Arc::new(CancellationState::new()),
+            Arc::new(CancellationState::new()),
+        );
+
+        begin_on(&slot, &a);
+        let a_started = stamp();
+        assert_ne!(a_started, 0);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        begin_on(&slot, &b);
+        assert_eq!(
+            stamp(),
+            a_started,
+            "a newer request does not make the slot younger"
+        );
+        end_on(&slot, Some(&b));
+        assert_eq!(
+            stamp(),
+            a_started,
+            "nor does one ending while the old one runs"
+        );
+
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        begin_on(&slot, &c);
+        end_on(&slot, Some(&a));
+        assert!(
+            stamp() > a_started,
+            "with the oldest gone the slot reads its next oldest"
+        );
+        end_on(&slot, Some(&c));
+        assert_eq!(stamp(), 0, "and idle once the last has ended");
+        assert_eq!(slot.active_requests.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_worker_is_not_serving_since_its_serve_loop_ended() {
+        // Application teardown placed after `oxphp_worker()` runs once the
+        // loop has ended and before the script returns; the worker takes no
+        // requests through it, and the grace runs from the loop's end.
+        let slot = WorkerSlot::new();
+        slot.begin_boot_at(10);
+        slot.mark_serving();
+        slot.stop_serving_at(20);
+        slot.stop_serving_at(30);
+        assert_eq!(
+            slot.not_serving_since(),
+            Some(20),
+            "the loop's end, not the script's"
+        );
+        assert!(!slot.stuck_at(20 + NOT_SERVING_GRACE_US));
+        assert!(slot.stuck_at(21 + NOT_SERVING_GRACE_US));
+
+        let never_served = WorkerSlot::new();
+        never_served.begin_boot_at(10);
+        never_served.stop_serving_at(30);
+        assert_eq!(
+            never_served.not_serving_since(),
+            Some(10),
+            "a script that returns without serving has been unable to since its boot"
+        );
+    }
+
+    #[test]
+    fn a_worker_whose_script_returned_is_neither_busy_nor_idle() {
+        let slot = WorkerSlot::new();
+        slot.mark_serving();
+        let (a, b) = (
+            Arc::new(CancellationState::new()),
+            Arc::new(CancellationState::new()),
+        );
+        begin_on(&slot, &a);
+        begin_on(&slot, &b);
+
+        end_script_on(&slot);
+        assert_eq!(slot.active_requests.load(Ordering::Relaxed), 0);
+        assert_eq!(slot.heartbeat.request_start_us.load(Ordering::Relaxed), 0);
+        assert!(!slot.is_serving(), "it takes no more requests");
+        assert!(
+            slot.not_serving_since().is_some(),
+            "and since when is recorded, for the supervisor's grace"
+        );
+        assert!(slot.cancel_state.lock().unwrap().is_none());
+
+        // A request the loop left behind and that ends late finds nothing to
+        // undo, and the next request on the thread is the oldest again.
+        end_on(&slot, Some(&a));
+        assert_eq!(slot.active_requests.load(Ordering::Relaxed), 0);
+        let c = Arc::new(CancellationState::new());
+        begin_on(&slot, &c);
+        let started = slot.heartbeat.request_start_us.load(Ordering::Relaxed);
+        end_on(&slot, Some(&c));
+        assert_ne!(started, 0);
+        assert_eq!(slot.heartbeat.request_start_us.load(Ordering::Relaxed), 0);
     }
 
     #[test]

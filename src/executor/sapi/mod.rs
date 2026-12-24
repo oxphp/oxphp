@@ -107,11 +107,15 @@ fn build_spawn_strategy(config: &Config, metrics: &Arc<Metrics>) -> SpawnStrateg
             max_memory_mib: config.worker_max_memory_mib,
         });
 
+        // SAFETY: before any worker thread starts, so nothing reads the
+        // bridge's callback pointers while they are written; each is an
+        // `extern "C"` fn of the signature the bridge declares for it.
         unsafe {
             bindings::oxphp_bridge_set_worker_callbacks(
                 sapi::get_worker_wait_callback(),
                 sapi::get_worker_send_callback(),
                 sapi::get_worker_idle_callback(),
+                sapi::get_worker_loop_end_callback(),
             );
         }
 
@@ -802,10 +806,10 @@ impl Drop for SapiExecutor {
         if crate::executor::thread_exit::left_behind() > 0 {
             return;
         }
-        // SAFETY: this pool's workers were joined above, and those it retired
-        // and the async pool's by the time the runtime was dropped, none left
-        // behind; and `main` drops the executor on the thread that started the
-        // engine.
+        // SAFETY: this pool's workers, retiring ones included, were joined
+        // above, and the async pool's by the time the runtime was dropped, none
+        // left behind; and `main` drops the executor on the thread that started
+        // the engine.
         unsafe {
             bindings::php_module_shutdown();
             bindings::sapi_shutdown();
@@ -1082,6 +1086,7 @@ mod tests {
             shutdown,
             last_active: Arc::new(crate::executor::idle_clock::LastActive::now()),
             exit: pool::ExitSignal::new(&Arc::new(tokio::sync::Notify::new())),
+            retiring: false,
         }
     }
 
@@ -1179,6 +1184,7 @@ mod tests {
             shutdown: Arc::new(AtomicBool::new(false)),
             last_active: Arc::new(crate::executor::idle_clock::LastActive::now()),
             exit: pool::ExitSignal::new(&Arc::new(tokio::sync::Notify::new())),
+            retiring: false,
         }
     }
 
@@ -1212,7 +1218,8 @@ mod tests {
             reaped,
             pool::Reaped {
                 dead: 2,
-                recycled: 1
+                recycled: 1,
+                retired: 0
             },
             "one recycle, and two deaths: the breaker-or-crash exit and the panic"
         );

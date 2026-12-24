@@ -85,6 +85,7 @@ fn worker_mode_thread(
     let _opcache_restart_waker =
         crate::plugin::PhpThreadWaker::current().map(crate::php::opcache_restart::register_waker);
     let _php_thread = unsafe { crate::php::thread::PhpThread::enter(worker_id) };
+    crate::php::worker_registry::begin_boot(worker_id);
 
     // 2. Set worker mode TLS flags
     unsafe {
@@ -222,6 +223,8 @@ fn worker_mode_thread(
         }
     }
 
+    crate::php::worker_registry::end_worker_script(worker_id);
+
     // Read exit reason and record recycle metrics
     let exit_reason = unsafe { bindings::oxphp_bridge_get_exit_reason() };
     if exit_reason > 0 {
@@ -312,9 +315,9 @@ mod tests {
     fn only_a_chosen_exit_is_a_recycle() {
         // 1 is a scheduled exit and 2 the memory ceiling: both the worker's own
         // choice. 3 is the consecutive-error breaker. 0 is a thread that ended
-        // with no reason set: a shutdown or a retirement, which the pool's scan
-        // never sees, or a worker script that returned without serving, which
-        // it does.
+        // with no reason set: a shutdown, which the pool's scan never sees, a
+        // retirement, which it counts as one, or a worker script that returned
+        // without serving, which it counts as a death.
         assert!(matches!(worker_exit_for(1), WorkerExit::Recycled));
         assert!(matches!(worker_exit_for(2), WorkerExit::Recycled));
         assert!(matches!(worker_exit_for(3), WorkerExit::Ended));

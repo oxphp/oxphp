@@ -1374,10 +1374,15 @@ typedef int (*oxphp_worker_send_fn_t)(void);
  * oxphp_bridge_take_deferred_bailout). */
 typedef void (*oxphp_worker_idle_fn_t)(void);
 
+/** Rust callback: the serve loop has ended and takes no more requests. Runs
+ * no PHP. */
+typedef void (*oxphp_worker_loop_end_fn_t)(void);
+
 /** Register Rust worker callbacks (called once at init). */
 void oxphp_bridge_set_worker_callbacks(oxphp_worker_wait_fn_t wait_fn,
                                        oxphp_worker_send_fn_t send_fn,
-                                       oxphp_worker_idle_fn_t idle_fn);
+                                       oxphp_worker_idle_fn_t idle_fn,
+                                       oxphp_worker_loop_end_fn_t loop_end_fn);
 
 /** Set worker mode TLS flags for this thread. */
 void oxphp_bridge_set_worker_mode(uint64_t max_memory_mib);
@@ -1401,6 +1406,10 @@ int oxphp_bridge_worker_wait(void);
 /** Call Rust worker_idle callback, from the serve loop with no request in
  * flight, after oxphp_bridge_worker_wait returned 1 or 2. */
 void oxphp_bridge_thread_idle(void);
+
+/** Call Rust worker_loop_end callback, once the serve loop has left its loop
+ * and before it ends the requests still parked on it. */
+void oxphp_bridge_worker_loop_ended(void);
 
 /** Call Rust worker_send callback. Returns 0 on success. */
 int oxphp_bridge_worker_send_response(void);

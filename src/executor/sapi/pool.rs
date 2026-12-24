@@ -14,6 +14,7 @@ use crate::config::WorkerMode;
 use crate::executor::idle_clock::{now_millis, LastActive};
 use crate::metrics::{Metrics, WorkerMetrics};
 use crate::php::sapi::WorkerIncomingRequest;
+use crate::php::worker_registry::WorkerSlot;
 
 use super::traditional::{spawn_worker, WorkerLoopMode};
 use super::worker_mode::{spawn_worker_mode, WorkerModeConfig, WorkerModeMetrics};
@@ -33,11 +34,11 @@ pub(super) enum WorkerExit {
     /// `Worker::scheduleExit()` or by the runtime itself; a traditional thread
     /// retired itself after a request. Reported as a recycle, not a death.
     Recycled,
-    /// Every other end. The scan never sees an end it asked for — a retired
-    /// worker leaves the list before it finishes, and shutdown ends workers
-    /// only after the scan has stopped — so this is a worker that died: the
-    /// consecutive-error breaker, a panic, a failed startup, a worker script
-    /// that returned without serving.
+    /// Every other end. The scan counts an end it asked for by the request,
+    /// not by this — a retired worker is marked `retiring`, and shutdown ends
+    /// workers only after the scan has stopped — so this is a worker that
+    /// died: the consecutive-error breaker, a panic, a failed startup, a
+    /// worker script that returned without serving.
     Ended,
 }
 
@@ -50,6 +51,28 @@ pub(super) struct ManagedWorker {
     pub shutdown: Arc<AtomicBool>,
     pub last_active: Arc<LastActive>,
     pub exit: ExitSignal,
+    /// Scale-down has raised `shutdown` and the thread has not ended yet. The
+    /// worker stays in the list, holding its slot id, until [`reap_finished`]
+    /// finds it ended: the thread still writes its registry and metrics slots
+    /// until then, and a replacement handed the same id would share them.
+    pub retiring: bool,
+}
+
+/// The lock on the pool's list, taken through poison: the list is intact
+/// whatever panicked while holding it, and a scan that panicked on it would
+/// leave the pool without its monitor for the rest of the process.
+pub(super) fn lock_workers(
+    workers: &Mutex<Vec<ManagedWorker>>,
+) -> std::sync::MutexGuard<'_, Vec<ManagedWorker>> {
+    workers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Workers in the list that the pool counts as its own: every one but those
+/// scale-down is waiting on.
+pub(super) fn serving_count(workers: &[ManagedWorker]) -> usize {
+    workers.iter().filter(|w| !w.retiring).count()
 }
 
 /// Raised by a worker thread at the end of its body, once its PHP thread has
@@ -83,17 +106,15 @@ impl ExitSignal {
     }
 }
 
-/// Whether this worker's registry slot has requests in flight.
+/// Whether the worker in `slot` must not be retired.
 ///
-/// A busy worker is not a scale-down candidate. What the pool needs to know is
-/// whether the thread will act on the flag it is about to raise, and one with
-/// work on it will not: the flag is read only while waiting for the next
-/// request, which in worker mode means only once the last fiber is gone.
-/// Retiring such a worker changes the pool's accounting long before the thread
-/// acts on it — the published count drops, the slot id goes back to the free
-/// list for the next spawn, and the join sits on the blocking pool that
-/// shutdown waits for — while the thread keeps taking requests off the shared
-/// queue.
+/// What scale-down needs to know is whether the thread will act on the flag it
+/// is about to raise, and one with work on it will not: the flag is read only
+/// while waiting for the next request, which in worker mode means only once
+/// the last fiber is gone. Retiring such a worker changes the pool's
+/// accounting long before the thread acts on it — the published count drops,
+/// and its slot id stays out of reach — while the thread keeps taking requests
+/// off the shared queue.
 ///
 /// The counter is a proxy for that question, not an answer to it. It returns
 /// to zero when a handler returns, whereas the serve loop stays in the branch
@@ -104,13 +125,28 @@ impl ExitSignal {
 /// ordinary — a worker plainly in the middle of its work being offered up
 /// because its last arrival is older than the threshold.
 ///
-/// An absent registry reads as "not busy", which is how the pool behaved
-/// before this check existed.
-fn worker_busy(id: usize) -> bool {
+/// A worker-mode thread booting or ending is passed over too: one ending has
+/// not raised its exit yet while its script and request shutdown run, and
+/// retired then, its own exit would be counted as the retirement; one booting
+/// reads the flag only at its first wait, after a whole bootstrap for nothing.
+fn must_not_retire(slot: &WorkerSlot) -> bool {
+    slot.active_requests.load(Ordering::Relaxed) > 0 || slot.not_serving_since().is_some()
+}
+
+/// Whether the worker in `slot` is no room for a request waiting in the queue:
+/// it has one in flight, or it has been booting or ending for longer than
+/// [`NOT_SERVING_GRACE_US`](crate::php::worker_registry::NOT_SERVING_GRACE_US). One booting within that is about to take work.
+fn has_no_room(slot: &WorkerSlot, now_us: u64) -> bool {
+    slot.active_requests.load(Ordering::Relaxed) > 0 || slot.stuck_at(now_us)
+}
+
+/// Ask `check` of worker `id`'s registry slot. An absent registry answers
+/// `false`, which is how the pool behaved before it asked.
+fn slot_is(id: usize, check: impl Fn(&WorkerSlot) -> bool) -> bool {
     crate::php::worker_registry::WORKERS
         .get()
         .and_then(|workers| workers.get(id))
-        .is_some_and(|slot| slot.active_requests.load(Ordering::Relaxed) > 0)
+        .is_some_and(check)
 }
 
 /// Last step of every PHP worker thread, taken by [`ReleaseWorkerThread`] once
@@ -192,6 +228,7 @@ fn clear_worker_slot(id: usize) {
             slot.active_requests.store(0, Ordering::Release);
             slot.heartbeat.request_start_us.store(0, Ordering::Relaxed);
             slot.heartbeat.tid.store(0, Ordering::Relaxed);
+            slot.clear_serving();
         }
     }
 }
@@ -203,6 +240,9 @@ pub(super) struct Reaped {
     pub dead: usize,
     /// Workers that recycled on purpose — logged as information.
     pub recycled: usize,
+    /// Workers scale-down retired: the pool asked them to go, and has already
+    /// counted them out. One whose thread panicked is counted dead as well.
+    pub retired: usize,
 }
 
 /// Take every finished worker out of `workers`, return its slot id to
@@ -222,16 +262,105 @@ pub(super) fn reap_finished(
     let mut reaped = Reaped {
         dead: 0,
         recycled: 0,
+        retired: 0,
     };
     for w in workers.extract_if(.., |w| w.exit.is_raised() || w.handle.is_finished()) {
         free_ids.push_back(w.id);
         clear_worker_slot(w.id);
-        match w.handle.join() {
+        let exit = w.handle.join();
+        if w.retiring {
+            reaped.retired += 1;
+            if exit.is_err() {
+                reaped.dead += 1;
+            }
+            tracing::info!(
+                retired_id = w.id,
+                "Scale-down: retired worker thread stopped"
+            );
+            continue;
+        }
+        match exit {
             Ok(WorkerExit::Recycled) => reaped.recycled += 1,
             Ok(WorkerExit::Ended) | Err(_) => reaped.dead += 1,
         }
     }
     reaped
+}
+
+/// Spawn up to `count` workers into ids taken from `free_ids`, and return
+/// them for the caller to add to the list. Called without the list's lock:
+/// `pthread_create` must not run under it.
+///
+/// Every worker in the list holds one id until it is reaped, so `free_ids`
+/// has one for each worker the pool is short of its slot table. A shortfall
+/// means that accounting is wrong; it is logged and the spawn stops short
+/// rather than panicking, which would take the pool's monitor down with it.
+fn spawn_workers(
+    count: usize,
+    free_ids: &mut VecDeque<usize>,
+    strategy: &SpawnStrategy,
+    request_rx: &crate::executor::handoff::Receiver<WorkerRequest>,
+    worker_exit: &Arc<Notify>,
+    metrics: &Metrics,
+) -> Vec<ManagedWorker> {
+    let mut new = Vec::with_capacity(count);
+    for _ in 0..count {
+        let Some(id) = free_ids.pop_front() else {
+            tracing::error!(
+                wanted = count,
+                spawned = new.len(),
+                "No free worker slot to spawn into; the pool stays short"
+            );
+            break;
+        };
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let last_active = Arc::new(LastActive::now());
+        let exit = ExitSignal::new(worker_exit);
+        let handle = strategy.spawn(SpawnArgs {
+            id,
+            rx: request_rx.clone(),
+            shutdown: Arc::clone(&shutdown),
+            last_active: Arc::clone(&last_active),
+            exit: exit.clone(),
+        });
+        new.push(ManagedWorker {
+            id,
+            handle,
+            shutdown,
+            last_active,
+            exit,
+            retiring: false,
+        });
+        metrics.worker_spawned();
+    }
+    new
+}
+
+/// The worker scale-down retires: idle past the threshold, holding nothing,
+/// and still running. One that has ended already is left for
+/// [`reap_finished`] to count as what it was, and one already retiring is not
+/// asked twice.
+fn scale_down_candidate(
+    workers: &[ManagedWorker],
+    now: u64,
+    idle_timeout_ms: u64,
+    busy: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    workers.iter().position(|w| {
+        !w.retiring
+            && !w.exit.is_raised()
+            && !w.handle.is_finished()
+            && w.last_active.idle_ms(now) > idle_timeout_ms
+            && !busy(w.id)
+    })
+}
+
+/// Whether the pool is saturated: every worker it counts has a request in
+/// flight and requests are waiting in the queue. Busy alone is not enough — a
+/// worker-mode worker multiplexes, and one client that keeps a single worker
+/// busy back to back has no second request for another worker to take.
+fn saturated(workers: &[ManagedWorker], queued: usize, busy: impl Fn(usize) -> bool) -> bool {
+    queued > 0 && workers.iter().filter(|w| !w.retiring).all(|w| busy(w.id))
 }
 
 /// How many of the `short` missing workers a pass spawns. A pass woken by an
@@ -348,6 +477,7 @@ pub(super) fn spawn_initial(
             shutdown,
             last_active,
             exit,
+            retiring: false,
         });
     }
     managed
@@ -395,13 +525,13 @@ pub(super) async fn run_worker_monitor(
             _ = worker_exit.notified() => true,
         };
 
-        let mut guard = workers.lock().unwrap();
+        let mut guard = lock_workers(&workers);
         // Under the lock: a stop sets the flag before it empties the list, and
         // a pass that found the list emptied would boot a worker into it.
         if global_shutdown.load(Ordering::Relaxed) {
             break;
         }
-        let Reaped { dead, recycled } = reap_finished(&mut guard, &mut free_ids);
+        let Reaped { dead, recycled, .. } = reap_finished(&mut guard, &mut free_ids);
 
         if dead > 0 {
             tracing::warn!(
@@ -431,35 +561,18 @@ pub(super) async fn run_worker_monitor(
         );
         drop(guard);
 
-        let mut new = Vec::with_capacity(to_spawn);
-        for _ in 0..to_spawn {
-            let shutdown = Arc::new(AtomicBool::new(false));
-            let last_active = Arc::new(LastActive::now());
-            // Free-list invariant: the initial pool occupies 0..target and
-            // every worker that ended gave its id back, so free_ids holds one
-            // id for each worker the pool is short of `target`.
-            let id = free_ids
-                .pop_front()
-                .expect("free-id underflow: spawning more workers than have ended");
-            let exit = ExitSignal::new(&worker_exit);
-            let handle = strategy.spawn(SpawnArgs {
-                id,
-                rx: request_rx.clone(),
-                shutdown: Arc::clone(&shutdown),
-                last_active: Arc::clone(&last_active),
-                exit: exit.clone(),
-            });
-            new.push(ManagedWorker {
-                id,
-                handle,
-                shutdown,
-                last_active,
-                exit,
-            });
-            metrics.worker_spawned();
-        }
+        // The initial pool occupies 0..target and every worker that ended gave
+        // its id back, so free_ids holds one id for each worker short.
+        let new = spawn_workers(
+            to_spawn,
+            &mut free_ids,
+            &strategy,
+            &request_rx,
+            &worker_exit,
+            &metrics,
+        );
 
-        let mut guard = workers.lock().unwrap();
+        let mut guard = lock_workers(&workers);
         guard.extend(new);
         metrics.set_workers_current(guard.len());
     }
@@ -484,28 +597,30 @@ pub(super) async fn run_scale_manager(
     let idle_timeout_ms = idle_timeout_seconds * 1000;
     // Free-list of slot IDs in `0..max`. Initial pool occupied 0..min,
     // so the headroom IDs `min..max` are immediately available for
-    // scale-up; respawn / scale-down feed ended workers' IDs to the back.
+    // scale-up; every worker that ends, retired ones included, gives its ID
+    // back to the end as it is reaped.
     // Bounded to max workers ⇒ slot tables (WORKERS / metrics) always
     // index into a real slot.
     let mut free_ids: VecDeque<usize> = (min..max).collect();
 
     loop {
-        // A retired worker wakes this too; the early pass finds nothing to
-        // reap, and scaling keeps its own pace.
+        // A retired worker wakes this too; the pass reaps it, and scaling
+        // keeps its own pace.
         let woke_on_exit = tokio::select! {
             _ = interval.tick() => false,
             _ = worker_exit.notified() => true,
         };
 
-        let mut workers_guard = workers.lock().unwrap();
+        let mut workers_guard = lock_workers(&workers);
         // Under the lock, as in `run_worker_monitor`.
         if global_shutdown.load(Ordering::Relaxed) {
             break;
         }
         let now = now_millis();
+        let now_us = crate::php::heartbeat::monotonic_us();
 
-        let Reaped { dead, recycled } = reap_finished(&mut workers_guard, &mut free_ids);
-        let total = workers_guard.len();
+        let Reaped { dead, recycled, .. } = reap_finished(&mut workers_guard, &mut free_ids);
+        let total = serving_count(&workers_guard);
 
         if dead > 0 {
             tracing::warn!(dead, remaining = total, "Dead workers detected, respawning");
@@ -518,122 +633,73 @@ pub(super) async fn run_scale_manager(
         // Compute the count, drop the Mutex, spawn OS threads outside the lock,
         // then re-acquire — pthread_create must not run under `workers`.
         let to_spawn_min = to_respawn(
-            min.saturating_sub(workers_guard.len()),
+            min.saturating_sub(total),
             recycled,
             woke_on_exit,
-            workers_guard.len(),
+            total,
             draining.load(Ordering::Relaxed),
         );
         drop(workers_guard);
 
-        let mut new = Vec::with_capacity(to_spawn_min);
-        for _ in 0..to_spawn_min {
-            let shutdown = Arc::new(AtomicBool::new(false));
-            let last_active = Arc::new(LastActive::now());
-            let id = free_ids
-                .pop_front()
-                .expect("free-id underflow in scale-manager respawn");
-            let exit = ExitSignal::new(&worker_exit);
-            let handle = strategy.spawn(SpawnArgs {
-                id,
-                rx: request_rx.clone(),
-                shutdown: Arc::clone(&shutdown),
-                last_active: Arc::clone(&last_active),
-                exit: exit.clone(),
-            });
-            new.push(ManagedWorker {
-                id,
-                handle,
-                shutdown,
-                last_active,
-                exit,
-            });
-            metrics.worker_spawned();
-        }
+        let new = spawn_workers(
+            to_spawn_min,
+            &mut free_ids,
+            &strategy,
+            &request_rx,
+            &worker_exit,
+            &metrics,
+        );
 
-        let mut workers_guard = workers.lock().unwrap();
+        let mut workers_guard = lock_workers(&workers);
         workers_guard.extend(new);
-        let mut total = workers_guard.len();
-
-        // Count idle workers (last_active > 200ms ago).
-        let idle_count = workers_guard
-            .iter()
-            .filter(|w| w.last_active.idle_ms(now) > 200)
-            .count();
+        let mut total = serving_count(&workers_guard);
 
         // Not once draining, by the rule a replacement follows (`to_respawn`):
         // the pool still has workers, and one booted now is one more for the
-        // stop to wait on.
-        let needs_scale_up = idle_count == 0
-            && total < max
+        // stop to wait on. A retiring worker keeps its id until it ends, so
+        // the slot table, not `max` alone, bounds a scale-up.
+        let needs_scale_up = total < max
+            && !free_ids.is_empty()
+            && saturated(&workers_guard, request_rx.len(), |id| {
+                slot_is(id, |slot| has_no_room(slot, now_us))
+            })
             && last_scale_up.elapsed() >= Duration::from_millis(500)
             && !draining.load(Ordering::Relaxed);
 
         if needs_scale_up {
-            // Prepare Arcs inside the lock, then drop it before spawning the OS thread —
-            // pthread_create must not run under `workers`.
-            let shutdown = Arc::new(AtomicBool::new(false));
-            let last_active = Arc::new(LastActive::now());
-            // total<max plus the invariant `len(alive)+len(free_ids)==max`
-            // guarantees free_ids has at least one entry here.
-            let spawn_id = free_ids.pop_front().expect("free-id underflow in scale-up");
             drop(workers_guard);
-
-            let exit = ExitSignal::new(&worker_exit);
-            let handle = strategy.spawn(SpawnArgs {
-                id: spawn_id,
-                rx: request_rx.clone(),
-                shutdown: Arc::clone(&shutdown),
-                last_active: Arc::clone(&last_active),
-                exit: exit.clone(),
-            });
-
-            let mut g = workers.lock().unwrap();
-            g.push(ManagedWorker {
-                id: spawn_id,
-                handle,
-                shutdown,
-                last_active,
-                exit,
-            });
-            total = g.len();
+            let spawned = spawn_workers(
+                1,
+                &mut free_ids,
+                &strategy,
+                &request_rx,
+                &worker_exit,
+                &metrics,
+            );
+            let mut g = lock_workers(&workers);
+            for w in spawned {
+                let id = w.id;
+                g.push(w);
+                tracing::info!(id, total = serving_count(&g), "Scale-up: spawned worker");
+            }
+            total = serving_count(&g);
             last_scale_up = Instant::now();
-            metrics.worker_spawned();
-            tracing::info!(id = spawn_id, total, "Scale-up: spawned worker");
         } else if total > min && last_scale_down.elapsed() >= Duration::from_secs(5) {
             // Scale-down: retire one worker idle longer than the threshold and
             // holding nothing — an idle stamp says when work last arrived, not
             // whether it has finished, so on its own it would offer up a worker
             // still serving a request that outlasts the threshold.
-            if let Some(pos) = workers_guard
-                .iter()
-                .position(|w| w.last_active.idle_ms(now) > idle_timeout_ms && !worker_busy(w.id))
-            {
-                let worker = workers_guard.remove(pos);
-                let retired_id = worker.id;
+            if let Some(pos) = scale_down_candidate(&workers_guard, now, idle_timeout_ms, |id| {
+                slot_is(id, must_not_retire)
+            }) {
+                let worker = &mut workers_guard[pos];
                 worker.shutdown.store(true, Ordering::Relaxed);
-                // Recycle the slot before the thread has finished joining;
-                // the slot's per-thread state is re-published the next time
-                // a worker spawns into it, so an early reuse is safe.
-                free_ids.push_back(retired_id);
-                // Join on Tokio's blocking pool so the async runtime isn't blocked
-                // and we don't pay pthread_create latency per scale-down event.
-                // The log line on the far side is the only trace a retirement
-                // that never completes leaves behind: the join itself is silent,
-                // and a thread that outlives its retirement keeps taking work
-                // off the shared queue as if nothing had happened.
-                // `retired_id` names the slot this worker held when it was
-                // retired, not one it still owns: the id went back to the free
-                // list above, so by the time this prints a replacement may
-                // already be serving under it.
-                // Bounded once the server stops: the runtime's shutdown waits
-                // for this task, and a retired thread still serving a request
-                // would otherwise hold the exit for as long as it runs.
-                tokio::task::spawn_blocking(move || {
-                    if crate::executor::thread_exit::join(worker.handle, None) {
-                        tracing::info!(retired_id, "Scale-down: retired worker thread stopped");
-                    }
-                });
+                // Kept in the list with its id until `reap_finished` finds the
+                // thread ended: until then the thread still writes the slot
+                // the id names. A retirement that never completes leaves the
+                // worker listed as retiring, and its id unavailable, for as
+                // long as the thread keeps running.
+                worker.retiring = true;
                 total -= 1;
                 last_scale_down = Instant::now();
                 metrics.worker_retired();
@@ -649,7 +715,52 @@ pub(super) async fn run_scale_manager(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::php::worker_registry::NOT_SERVING_GRACE_US;
     use futures_util::FutureExt;
+
+    #[test]
+    fn a_worker_stuck_out_of_its_serve_loop_is_no_room_for_waiting_work() {
+        // A dynamic pool grows only once no worker has room. A worker-mode
+        // thread booting is about to have some; one that has been booting, or
+        // ending, for longer than the grace is not, and counted as room it
+        // would hold the pool at its size while requests wait.
+        let slot = WorkerSlot::new();
+        slot.begin_boot_at(1_000_000);
+        assert!(!has_no_room(&slot, 2_000_000), "booting: about to serve");
+        assert!(
+            has_no_room(&slot, 1_000_000 + NOT_SERVING_GRACE_US + 1),
+            "stuck booting past the grace"
+        );
+        slot.mark_serving();
+        assert!(!has_no_room(&slot, u64::MAX / 2), "waiting on the queue");
+        slot.stop_serving_at(1_000_000);
+        assert!(
+            has_no_room(&slot, 1_000_000 + NOT_SERVING_GRACE_US + 1),
+            "stuck ending past the grace"
+        );
+        slot.mark_serving();
+        slot.active_requests.store(1, Ordering::Relaxed);
+        assert!(has_no_room(&slot, 0), "a request in flight");
+    }
+
+    #[test]
+    fn scale_down_passes_over_a_worker_booting_or_ending() {
+        // A worker past its serve loop has not raised its exit yet while its
+        // script and its request shutdown still run; retired then, its own
+        // exit is counted as a retirement. One booting reads no flag until its
+        // first wait, so a retirement would cost a whole bootstrap for nothing.
+        let slot = WorkerSlot::new();
+        assert!(!must_not_retire(&slot), "a classic worker holding nothing");
+        slot.begin_boot_at(1);
+        assert!(must_not_retire(&slot), "booting");
+        slot.mark_serving();
+        assert!(!must_not_retire(&slot), "waiting on the queue");
+        slot.stop_serving_at(2);
+        assert!(must_not_retire(&slot), "ending");
+        slot.mark_serving();
+        slot.active_requests.store(1, Ordering::Relaxed);
+        assert!(must_not_retire(&slot), "a request in flight");
+    }
 
     #[test]
     fn a_worker_is_reaped_once_it_raises_its_exit_signal() {
@@ -687,6 +798,7 @@ mod tests {
             shutdown: Arc::new(AtomicBool::new(false)),
             last_active: Arc::new(LastActive::now()),
             exit,
+            retiring: false,
         }];
         let mut free_ids = VecDeque::new();
 
@@ -696,12 +808,213 @@ mod tests {
             reaped,
             Reaped {
                 dead: 0,
-                recycled: 1
+                recycled: 1,
+                retired: 0
             }
         );
         assert!(workers.is_empty());
         assert_eq!(free_ids, [1000]);
         releaser.join().unwrap();
+    }
+
+    /// A pool entry whose thread either runs until `shutdown` is raised or
+    /// has already ended. Ids past the end of the worker registry, so a reap
+    /// wipes no slot another test reads.
+    fn worker(id: usize, running: bool) -> ManagedWorker {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&shutdown);
+        let handle = std::thread::spawn(move || {
+            while running && !flag.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            WorkerExit::Ended
+        });
+        while !running && !handle.is_finished() {
+            std::thread::yield_now();
+        }
+        ManagedWorker {
+            id,
+            handle,
+            shutdown,
+            last_active: Arc::new(LastActive::now()),
+            exit: ExitSignal::new(&Arc::new(Notify::new())),
+            retiring: false,
+        }
+    }
+
+    fn stop(workers: Vec<ManagedWorker>) {
+        for w in &workers {
+            w.shutdown.store(true, Ordering::Relaxed);
+        }
+        for w in workers {
+            let _ = w.handle.join();
+        }
+    }
+
+    #[test]
+    fn scale_down_passes_over_a_worker_that_already_ended() {
+        // The reap and the choice run under two takes of the lock, so a worker
+        // can end between them. Retiring it then counts its own exit as a
+        // retirement and loses the scan's line about how it really ended.
+        let workers = vec![worker(1000, false), worker(1001, true)];
+        // Idle for ten seconds against a threshold of one millisecond.
+        let now = now_millis() + 10_000;
+        assert_eq!(
+            scale_down_candidate(&workers, now, 1, |_| false),
+            Some(1),
+            "the live idle worker is chosen, not the one that ended"
+        );
+        stop(workers);
+    }
+
+    #[test]
+    fn scale_down_passes_over_a_worker_on_its_way_out() {
+        // A worker raises its exit signal as the last thing its thread does,
+        // so the signal is up a moment before the thread has ended.
+        let workers = vec![worker(1000, true), worker(1001, true)];
+        workers[0].exit.raise();
+        let now = now_millis() + 10_000;
+        assert_eq!(scale_down_candidate(&workers, now, 1, |_| false), Some(1));
+        stop(workers);
+    }
+
+    #[test]
+    fn scale_down_does_not_ask_a_retiring_worker_twice() {
+        let mut workers = vec![worker(1000, true), worker(1001, true)];
+        workers[0].retiring = true;
+        // Idle for ten seconds against a threshold of one millisecond.
+        let now = now_millis() + 10_000;
+        assert_eq!(scale_down_candidate(&workers, now, 1, |_| false), Some(1));
+        assert_eq!(
+            scale_down_candidate(&workers, now, 1, |id| id == 1001),
+            None,
+            "a busy worker is not a candidate either"
+        );
+        stop(workers);
+    }
+
+    #[test]
+    fn a_retired_worker_keeps_its_id_until_its_thread_has_ended() {
+        // Handing the id to a replacement while the retired thread still runs
+        // has both write the same registry and metrics slots.
+        let mut workers = vec![worker(1000, true)];
+        workers[0].retiring = true;
+        let mut free_ids = VecDeque::new();
+
+        // Told to stop, the thread still finishes what it holds: nothing to
+        // reap yet. Its stop flag goes up only after this pass, or the thread
+        // could end before it.
+        let reaped = reap_finished(&mut workers, &mut free_ids);
+        assert_eq!(reaped.retired, 0);
+        assert!(free_ids.is_empty(), "the id stays with the running thread");
+        assert_eq!(
+            serving_count(&workers),
+            0,
+            "but the pool no longer counts it"
+        );
+
+        workers[0].shutdown.store(true, Ordering::Relaxed);
+        while !workers[0].handle.is_finished() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let reaped = reap_finished(&mut workers, &mut free_ids);
+        assert_eq!(
+            reaped,
+            Reaped {
+                dead: 0,
+                recycled: 0,
+                retired: 1
+            },
+            "a retirement is neither a death nor a recycle"
+        );
+        assert_eq!(free_ids, [1000]);
+        assert!(workers.is_empty());
+    }
+
+    #[test]
+    fn a_retiring_worker_that_panicked_is_counted_dead_as_well() {
+        // The pool asked it to go, but a panic is not how it was asked to:
+        // counted only as retired, the death would leave no warning.
+        let handle = std::thread::spawn(|| -> WorkerExit { panic!("worker thread panicked") });
+        while !handle.is_finished() {
+            std::thread::yield_now();
+        }
+        let mut workers = vec![ManagedWorker {
+            retiring: true,
+            handle,
+            ..worker(1000, false)
+        }];
+        let mut free_ids = VecDeque::new();
+        let reaped = reap_finished(&mut workers, &mut free_ids);
+        assert_eq!(
+            reaped,
+            Reaped {
+                dead: 1,
+                recycled: 0,
+                retired: 1
+            }
+        );
+        assert_eq!(free_ids, [1000]);
+    }
+
+    #[test]
+    fn the_pool_grows_only_when_every_worker_is_busy_and_work_waits() {
+        let workers = vec![worker(1000, true), worker(1001, true)];
+        assert!(saturated(&workers, 1, |_| true));
+        assert!(
+            !saturated(&workers, 0, |_| true),
+            "a client keeping the workers busy back to back leaves nothing for another"
+        );
+        assert!(
+            !saturated(&workers, 3, |id| id == 1000),
+            "an idle worker takes what waits"
+        );
+        stop(workers);
+    }
+
+    #[test]
+    fn a_retiring_worker_is_not_headroom() {
+        let mut workers = vec![worker(1000, true), worker(1001, true)];
+        workers[1].retiring = true;
+        assert!(
+            saturated(&workers, 1, |id| id == 1000),
+            "the idle worker on its way out takes nothing"
+        );
+        stop(workers);
+    }
+
+    #[test]
+    fn a_spawn_short_of_slot_ids_stops_instead_of_panicking() {
+        let strategy = SpawnStrategy::Traditional {
+            loop_mode: super::super::traditional::WorkerLoopMode::Static,
+            server_metrics: Arc::new(Metrics::new()),
+        };
+        let (_tx, rx) = crate::executor::handoff::bounded::<WorkerRequest>(1);
+        let metrics = Metrics::new();
+        let new = spawn_workers(
+            2,
+            &mut VecDeque::new(),
+            &strategy,
+            &rx,
+            &Arc::new(Notify::new()),
+            &metrics,
+        );
+        assert!(new.is_empty());
+    }
+
+    #[test]
+    fn the_pool_list_is_read_through_a_poisoned_lock() {
+        let workers = Arc::new(Mutex::new(vec![worker(1000, true)]));
+        let poisoner = Arc::clone(&workers);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.lock().unwrap();
+            panic!("poisoning the pool lock on purpose");
+        })
+        .join();
+        assert!(workers.is_poisoned());
+        let list: Vec<ManagedWorker> = lock_workers(&workers).drain(..).collect();
+        assert_eq!(list.len(), 1);
+        stop(list);
     }
 
     #[test]

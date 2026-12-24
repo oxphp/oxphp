@@ -174,13 +174,10 @@ const STALL_REPEAT_SCANS: u64 = 60;
 /// The state's other exit — a worker getting a request through — cannot be
 /// reached from outside once readiness carries the flag: the 503 is exactly
 /// what stops requests arriving. Anything the watch got wrong would therefore
-/// stay wrong for the life of the process, and a wedge is not the only thing
-/// that wears its shape. A replacement worker whose bootstrap waits on a
-/// dependency that is down wears it for as long as that dependency takes to
-/// answer, and a connect left to time out on retries runs to minutes — well
-/// past the delay that was chosen to sit out a framework's bootstrap. Dropping
-/// the state after a minute in which the pool has not looked wedged gives it a
-/// way back that needs no traffic.
+/// stay wrong for the life of the process, and the rule reads counters, not
+/// the workers themselves: a reading can be wrong. Dropping the state after a
+/// minute in which the pool has not looked wedged gives it a way back that
+/// needs no traffic.
 ///
 /// It cannot release a pool that is actually wedged. The shape needs work
 /// waiting, and the queue of a pool nothing is draining does not empty:
@@ -234,7 +231,8 @@ pub struct PoolScan {
     /// Cumulative work the pool has got through — see
     /// [`Metrics::pool_progress_total`](crate::metrics::Metrics::pool_progress_total).
     pub progress_total: u64,
-    /// Worker threads with nothing in flight.
+    /// Workers waiting on the queue with nothing in flight, and those that
+    /// have been booting or ending for longer than the grace.
     pub idle_workers: usize,
 }
 
@@ -307,17 +305,6 @@ impl StallWatch {
             return StallTransition::Quiet;
         }
 
-        // A pool that has never got through anything has not shown it can, and
-        // the shape of one still booting is the shape of one wedged: worker
-        // mode publishes its worker count before any worker has finished
-        // running the application's bootstrap, so a pod taking traffic during
-        // a boot that runs into seconds has a filling queue, workers that read
-        // idle because none has begun a request, and no progress. Warning on
-        // every cold start is how an operator learns to ignore this line.
-        if scan.progress_total == 0 {
-            return StallTransition::Quiet;
-        }
-
         let work_waiting = scan.queue_depth > 0 || refused_delta > 0;
         if work_waiting && progress_delta == 0 && scan.idle_workers > 0 {
             self.stalled_scans += 1;
@@ -356,9 +343,8 @@ impl StallWatch {
         // longer has anything waiting either. That is not recovery, and for a
         // wedge it does not happen: the queue empties only as workers take
         // requests off it, so one nothing is draining stays full. What it is,
-        // is the way out for a reading that was wrong — a bootstrap that ran
-        // long enough to be called a wedge, whose worker has since gone on to
-        // serve, or a pool whose backlog expired unserved. Sitting in the
+        // is the way out for a reading that was wrong, or for a pool whose
+        // backlog expired unserved. Sitting in the
         // state costs an instance its place in rotation, and the exit above is
         // one the 503 itself prevents anything from reaching.
         self.quiet_scans += 1;
@@ -515,6 +501,35 @@ impl ShedWatch {
     }
 }
 
+/// Run `scan` once every `period` until `shutdown` is raised; the stopping
+/// side unparks the thread so the wait ends at once.
+///
+/// A scan that panics costs that scan alone. Left to unwind, it would end the
+/// thread, and with it every log line and gauge the supervisor keeps — and a
+/// stall flag it had raised would stay up, readiness answering 503, until the
+/// process restarted.
+fn run_scans(shutdown: &std::sync::atomic::AtomicBool, period: Duration, mut scan: impl FnMut()) {
+    let stopping = || shutdown.load(std::sync::atomic::Ordering::Acquire);
+    loop {
+        let due = Instant::now() + period;
+        loop {
+            if stopping() {
+                return;
+            }
+            let now = Instant::now();
+            if now >= due {
+                break;
+            }
+            std::thread::park_timeout(due - now);
+        }
+        // The scan's state is plain counters and caches: a panic part-way
+        // through leaves them stale for a scan, not unsound.
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut scan)).is_err() {
+            tracing::error!("Supervisor scan panicked; carrying on with the next one");
+        }
+    }
+}
+
 pub struct Supervisor {
     pub scan_period: Duration,
     pub stuck_threshold_us: u64,
@@ -555,8 +570,7 @@ impl Supervisor {
         let mut cpu_cache = CpuStatCache::new();
         let mut stall = StallWatch::default();
         let mut shed = ShedWatch::default();
-        while !shutdown.load(std::sync::atomic::Ordering::Relaxed) {
-            std::thread::sleep(self.scan_period);
+        run_scans(&shutdown, self.scan_period, || {
             if let Some(workers) = WORKERS.get() {
                 #[cfg(target_os = "linux")]
                 self.scan_once_at_with_cache(workers, monotonic_us(), &mut cpu_cache);
@@ -566,7 +580,7 @@ impl Supervisor {
             let _ = self.report_admission_stall(&mut stall);
             let _ = self.report_shedding(&mut shed);
             crate::php::opcache_restart::report_waiting();
-        }
+        });
     }
 
     /// Say out loud when the server starts shedding load, and when it stops.
@@ -701,20 +715,44 @@ impl Supervisor {
     /// metrics and the rule — which numbers reach which field is the one part
     /// of this the rule's own tests cannot see.
     fn report_admission_stall(&self, watch: &mut StallWatch) -> StallTransition {
-        self.report_admission_stall_with(watch, crate::php::worker_registry::busy_workers())
+        let idle = WORKERS
+            .get()
+            .map_or(0, |workers| self.idle_workers_in(workers, monotonic_us()));
+        self.report_admission_stall_with(watch, idle)
     }
 
-    /// Test seam: the same check against an explicit busy count.
+    /// Workers that should be taking requests and have none in flight: those
+    /// waiting on the queue, and those that have been unable to take any for
+    /// longer than [`NOT_SERVING_GRACE_US`](crate::php::worker_registry::NOT_SERVING_GRACE_US).
+    /// A worker re-running the application's bootstrap after a recycle, or
+    /// running its script's code after the serve loop, is neither busy nor
+    /// idle until then, and counted idle it would wear the wedge's shape on
+    /// every recycle.
+    fn idle_workers_in(&self, workers: &[WorkerSlot], now_us: u64) -> usize {
+        workers
+            .iter()
+            .filter(|slot| {
+                slot.stuck_at(now_us)
+                    || slot.is_serving()
+                        && slot
+                            .active_requests
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                            == 0
+            })
+            .count()
+    }
+
+    /// Test seam: the same check against an explicit idle count.
     ///
-    /// `busy_workers()` reads a process-global registry that other tests in
-    /// the same binary mark up and clear again, so a test that took it from
+    /// The idle count comes from a process-global registry that other tests
+    /// in the same binary mark up and clear again, so a test that took it from
     /// there would pass or fail on what happened to be running beside it.
-    /// Passing it in also pins the last piece of the wiring: that the busy
+    /// Passing it in also pins the last piece of the wiring: that the idle
     /// count is what decides whether the pool has headroom.
     fn report_admission_stall_with(
         &self,
         watch: &mut StallWatch,
-        busy_workers: usize,
+        workers_idle: usize,
     ) -> StallTransition {
         // An executor without a queue has no admission to stall.
         let Some(queue) = self.metrics.queue_snapshot() else {
@@ -729,8 +767,6 @@ impl Supervisor {
         let Some(progress_total) = self.metrics.pool_progress_total() else {
             return StallTransition::Quiet;
         };
-        let workers_idle = self.metrics.workers_current().saturating_sub(busy_workers);
-
         let transition = watch.observe(PoolScan {
             queue_depth: queue.depth,
             refused_total: self.metrics.admission_refused_overload_total(),
@@ -746,16 +782,12 @@ impl Supervisor {
         // The flag waits for the repeat rather than going up with the first
         // warning. Two scans are enough to say something on a line an
         // operator reads with the rest of the context; they are not enough to
-        // take an instance out of rotation, because a worker that exited on
-        // its memory ceiling and is re-running the application's bootstrap
-        // presents exactly this shape — the pool still counts it, it has
-        // begun no request so it reads idle, the queue behind it fills, and
-        // nothing completes. That is a healthy pool a second or two from
-        // serving again, and removing it from rotation takes away the traffic
-        // whose completion is what clears the state. A bootstrap that is still
-        // running a minute later is not that — and for the readings that are
-        // wrong anyway, the state also comes down after a minute in which the
-        // pool has not looked wedged, which needs no traffic at all.
+        // take an instance out of rotation. The rule reads counters sampled a
+        // second apart, not the workers, and removing a pool from rotation on
+        // a misreading takes away the traffic whose completion is what clears
+        // the state. For the readings that are wrong anyway, the state also
+        // comes down after a minute in which the pool has not looked wedged,
+        // which needs no traffic at all.
         match transition {
             StallTransition::Entered | StallTransition::Persisting => {
                 if transition == StallTransition::Persisting {
@@ -919,6 +951,70 @@ impl Supervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::php::worker_registry::NOT_SERVING_GRACE_US;
+
+    #[test]
+    fn a_panicking_scan_costs_one_scan_and_a_stop_ends_the_loop() {
+        // A scan that panicked used to end the thread, silently: the stall
+        // and shedding lines stopped, per-worker gauges froze, and a stall
+        // flag that was up stayed up — readiness 503 for the rest of the
+        // process. And the stop flag the thread polls was never raised.
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let scans = Arc::new(AtomicUsize::new(0));
+        let handle = {
+            let shutdown = Arc::clone(&shutdown);
+            let scans = Arc::clone(&scans);
+            std::thread::spawn(move || {
+                run_scans(&shutdown, Duration::from_millis(1), || {
+                    if scans.fetch_add(1, Ordering::SeqCst) == 0 {
+                        panic!("a scan that panics");
+                    }
+                })
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while scans.load(Ordering::SeqCst) < 3 && Instant::now() < deadline && !handle.is_finished()
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            scans.load(Ordering::SeqCst) >= 3,
+            "the scans after the one that panicked still ran"
+        );
+
+        // A long period: the stop has to cut the wait short, not sit it out.
+        shutdown.store(true, Ordering::SeqCst);
+        handle.thread().unpark();
+        let stopped_by = Instant::now() + Duration::from_secs(2);
+        while !handle.is_finished() && Instant::now() < stopped_by {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(handle.is_finished(), "the stop ends the loop");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_stop_does_not_wait_out_the_scan_period() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let handle = {
+            let shutdown = Arc::clone(&shutdown);
+            std::thread::spawn(move || run_scans(&shutdown, Duration::from_secs(60), || {}))
+        };
+        std::thread::sleep(Duration::from_millis(20));
+        shutdown.store(true, Ordering::SeqCst);
+        handle.thread().unpark();
+        let stopped_by = Instant::now() + Duration::from_secs(2);
+        while !handle.is_finished() && Instant::now() < stopped_by {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            handle.is_finished(),
+            "a stop raised mid-period ends the loop at once"
+        );
+        handle.join().unwrap();
+    }
 
     #[test]
     fn classify_table() {
@@ -1393,17 +1489,17 @@ mod tests {
         let (_metrics, supervisor) = wedged_supervisor(45);
         let mut watch = StallWatch::default();
         assert_eq!(
-            supervisor.report_admission_stall_with(&mut watch, 0),
+            supervisor.report_admission_stall_with(&mut watch, 4),
             StallTransition::Quiet,
             "first scan only seeds the window"
         );
         assert_eq!(
-            supervisor.report_admission_stall_with(&mut watch, 0),
+            supervisor.report_admission_stall_with(&mut watch, 4),
             StallTransition::Quiet,
             "one scan is not enough to announce"
         );
         assert_eq!(
-            supervisor.report_admission_stall_with(&mut watch, 0),
+            supervisor.report_admission_stall_with(&mut watch, 4),
             StallTransition::Entered
         );
     }
@@ -1421,7 +1517,7 @@ mod tests {
         let mut watch = StallWatch::default();
         for scan in 0..5 {
             assert_eq!(
-                supervisor.report_admission_stall_with(&mut watch, 0),
+                supervisor.report_admission_stall_with(&mut watch, 4),
                 StallTransition::Quiet,
                 "scan {scan}: an empty queue with nothing refused is an idle server"
             );
@@ -1429,16 +1525,16 @@ mod tests {
     }
 
     #[test]
-    fn the_supervisor_reads_the_busy_count_as_the_pool_s_headroom() {
-        // The third field of the wiring. A pool whose every worker is busy is
-        // at capacity, not wedged, however deep the queue behind it — and a
-        // busy count that never reached the rule would turn every overloaded
+    fn the_supervisor_reads_the_idle_count_as_the_pool_s_headroom() {
+        // The third field of the wiring. A pool with no idle worker is at
+        // capacity, not wedged, however deep the queue behind it — and an
+        // idle count that never reached the rule would turn every overloaded
         // server into a reported fault.
         let (_metrics, supervisor) = wedged_supervisor(45);
         let mut watch = StallWatch::default();
         for scan in 0..5 {
             assert_eq!(
-                supervisor.report_admission_stall_with(&mut watch, 4),
+                supervisor.report_admission_stall_with(&mut watch, 0),
                 StallTransition::Quiet,
                 "scan {scan}: all four workers busy is a pool at capacity"
             );
@@ -1452,10 +1548,10 @@ mod tests {
         // would leave the pool announced as wedged for the life of the process.
         let (metrics, supervisor) = wedged_supervisor(45);
         let mut watch = StallWatch::default();
-        supervisor.report_admission_stall_with(&mut watch, 0);
-        supervisor.report_admission_stall_with(&mut watch, 0);
+        supervisor.report_admission_stall_with(&mut watch, 4);
+        supervisor.report_admission_stall_with(&mut watch, 4);
         assert_eq!(
-            supervisor.report_admission_stall_with(&mut watch, 0),
+            supervisor.report_admission_stall_with(&mut watch, 4),
             StallTransition::Entered
         );
 
@@ -1465,28 +1561,23 @@ mod tests {
             .requests_handled_total
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(
-            supervisor.report_admission_stall_with(&mut watch, 0),
+            supervisor.report_admission_stall_with(&mut watch, 4),
             StallTransition::Recovered
         );
     }
 
     #[test]
     fn the_wedge_comes_down_when_the_pool_stops_looking_wedged() {
-        // The flag's only way down was a worker getting a request through, and
-        // the 503 it causes is what stops requests arriving. So a reading the
-        // watch got wrong had no way back: a replacement worker whose
-        // bootstrap sat on a connect to a dependency that was down holds the
-        // shape for as long as that connect takes to fail, which on SYN
-        // retries is minutes — past the delay chosen to sit out a framework
-        // bootstrap. By the time the dependency returns the pool is healthy,
-        // idle and out of rotation, with liveness answering 200 so nothing
-        // restarts it either. On a shared dependency that is every replica at
-        // once.
+        // The flag's other way down is a worker getting a request through, and
+        // the 503 it causes is what stops requests arriving. A reading the
+        // watch got wrong would have no way back from that alone, with
+        // liveness answering 200 so nothing restarts the instance either; on
+        // a cause shared by every replica, all of them at once.
         let (metrics, supervisor, depth) = wedged_supervisor_draining(45);
         let mut watch = StallWatch::default();
 
         for _ in 0..=(STALL_CONFIRM_SCANS + STALL_REPEAT_SCANS) {
-            supervisor.report_admission_stall_with(&mut watch, 0);
+            supervisor.report_admission_stall_with(&mut watch, 4);
         }
         assert!(
             metrics.pool_stalled(),
@@ -1496,7 +1587,7 @@ mod tests {
         // Holding the shape is not a lull, however quiet the log has gone: a
         // pool that is still not draining its queue is still wedged.
         for _ in 0..STALL_CLEAR_SCANS {
-            supervisor.report_admission_stall_with(&mut watch, 0);
+            supervisor.report_admission_stall_with(&mut watch, 4);
         }
         assert!(
             metrics.pool_stalled(),
@@ -1509,7 +1600,7 @@ mod tests {
         depth.store(0, std::sync::atomic::Ordering::Relaxed);
         let mut transition = StallTransition::Quiet;
         for _ in 0..STALL_CLEAR_SCANS {
-            transition = supervisor.report_admission_stall_with(&mut watch, 0);
+            transition = supervisor.report_admission_stall_with(&mut watch, 4);
         }
         assert_eq!(transition, StallTransition::Subsided);
         assert!(
@@ -1530,28 +1621,27 @@ mod tests {
         let mut watch = StallWatch::default();
         assert!(!metrics.pool_stalled(), "nothing seen yet");
 
-        supervisor.report_admission_stall_with(&mut watch, 0);
-        supervisor.report_admission_stall_with(&mut watch, 0);
+        supervisor.report_admission_stall_with(&mut watch, 4);
+        supervisor.report_admission_stall_with(&mut watch, 4);
         assert!(
             !metrics.pool_stalled(),
             "a single unconfirmed scan must not take an instance out of rotation"
         );
 
         assert_eq!(
-            supervisor.report_admission_stall_with(&mut watch, 0),
+            supervisor.report_admission_stall_with(&mut watch, 4),
             StallTransition::Entered
         );
         assert!(
             !metrics.pool_stalled(),
             "the first confirmation is worth a warning, not a removal from rotation: \
-             a worker re-running the application's bootstrap after a recycle reads \
-             exactly like this and is seconds from serving"
+             the rule reads counters, and a misreading would cost the instance its traffic"
         );
 
-        // Still there a minute later, which a bootstrap is not.
+        // Still there a minute later.
         let mut transition = StallTransition::Quiet;
         for _ in 0..STALL_REPEAT_SCANS {
-            transition = supervisor.report_admission_stall_with(&mut watch, 0);
+            transition = supervisor.report_admission_stall_with(&mut watch, 4);
         }
         assert_eq!(transition, StallTransition::Persisting);
         assert!(
@@ -1563,7 +1653,7 @@ mod tests {
         // and so must the flag — or a wedged pool with no traffic on it would
         // read as recovered and go straight back into rotation.
         assert_eq!(
-            supervisor.report_admission_stall_with(&mut watch, 0),
+            supervisor.report_admission_stall_with(&mut watch, 4),
             StallTransition::Quiet
         );
         assert!(metrics.pool_stalled(), "quiet is not recovery");
@@ -1574,7 +1664,7 @@ mod tests {
             .requests_handled_total
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(
-            supervisor.report_admission_stall_with(&mut watch, 0),
+            supervisor.report_admission_stall_with(&mut watch, 4),
             StallTransition::Recovered
         );
         assert!(
@@ -1604,7 +1694,7 @@ mod tests {
         let mut watch = StallWatch::default();
         for _ in 0..5 {
             assert_eq!(
-                supervisor.report_admission_stall_with(&mut watch, 0),
+                supervisor.report_admission_stall_with(&mut watch, 4),
                 StallTransition::Quiet
             );
         }
@@ -1620,39 +1710,110 @@ mod tests {
         let mut watch = StallWatch::default();
         for _ in 0..5 {
             assert_eq!(
-                supervisor.report_admission_stall_with(&mut watch, 0),
+                supervisor.report_admission_stall_with(&mut watch, 4),
                 StallTransition::Quiet
             );
         }
     }
 
     #[test]
-    fn a_pool_that_has_never_served_is_booting_not_wedged() {
-        // Worker mode boots the application once per worker, and the pool
-        // publishes its worker count before any of them has finished doing so.
-        // A pod taking traffic during a boot that runs into seconds therefore
-        // has a filling queue, workers that read idle because none has begun a
-        // request, and no progress — the wedge's exact shape, on a server that
-        // is merely starting. A warning on every cold start is how an operator
-        // learns to ignore this one.
+    fn a_worker_still_booting_is_not_idle() {
+        // A replacement worker runs the application's bootstrap before it
+        // waits for its first request, and until then it can take nothing: a
+        // pool whose one worker is booting has no headroom, whatever its
+        // registry slot reads. Counted idle, it wears the wedge's shape on
+        // every recycle of a one-worker pool.
+        let metrics = Arc::new(Metrics::new_with_workers(2));
+        metrics.set_workers_current(2);
+        let supervisor =
+            Supervisor::with_threshold(Arc::clone(&metrics), 500_000, Duration::from_millis(1));
+        let workers: Vec<WorkerSlot> = (0..2).map(|_| WorkerSlot::new()).collect();
+        let now = 5_000_000;
+        for slot in &workers {
+            slot.begin_boot_at(now);
+        }
+        assert_eq!(
+            supervisor.idle_workers_in(&workers, now + 1_000_000),
+            0,
+            "both still booting"
+        );
+
+        workers[0].mark_serving();
+        assert_eq!(supervisor.idle_workers_in(&workers, now + 1_000_000), 1);
+
+        workers[0]
+            .active_requests
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            supervisor.idle_workers_in(&workers, now + 1_000_000),
+            0,
+            "the serving one is busy"
+        );
+    }
+
+    #[test]
+    fn a_worker_that_cannot_take_requests_for_a_minute_counts_as_idle() {
+        // A bootstrap that never returns — a read with no timeout — or a
+        // teardown that never ends leaves a worker that will take nothing.
+        // Counted as booting for good, a one-worker pool stuck there serves
+        // nothing while the wedge signal and readiness both say it is fine.
+        let metrics = Arc::new(Metrics::new_with_workers(2));
+        let supervisor =
+            Supervisor::with_threshold(Arc::clone(&metrics), 500_000, Duration::from_millis(1));
+        let workers: Vec<WorkerSlot> = (0..2).map(|_| WorkerSlot::new()).collect();
+        let start = 5_000_000;
+        workers[0].begin_boot_at(start);
+        workers[1].mark_serving();
+        workers[1].stop_serving_at(start);
+        assert_eq!(
+            supervisor.idle_workers_in(&workers, start + NOT_SERVING_GRACE_US),
+            0,
+            "within the grace, booting and ending are not idle"
+        );
+        assert_eq!(
+            supervisor.idle_workers_in(&workers, start + NOT_SERVING_GRACE_US + 1),
+            2,
+            "past it, neither is booting or ending any more"
+        );
+        assert_eq!(
+            supervisor.idle_workers_in(&[WorkerSlot::new()], u64::MAX / 2),
+            0,
+            "a slot with no worker-mode thread is never idle"
+        );
+    }
+
+    #[test]
+    fn a_pool_that_is_booting_is_not_wedged() {
+        // Worker mode boots the application once per worker, on start and on
+        // every recycle, and a booting worker is not idle: a pod taking traffic
+        // during a boot that runs into seconds has a filling queue and no
+        // progress, but no worker that could take the work and does not.
         let booting = PoolScan {
             queue_depth: 120,
             refused_total: 0,
-            progress_total: 0,
-            idle_workers: 4,
+            progress_total: HANDLED_BEFORE_WEDGE,
+            idle_workers: 0,
         };
         let mut watch = StallWatch::default();
         for _ in 0..10 {
             assert_eq!(watch.observe(booting), StallTransition::Quiet);
         }
-        // Once the pool has got through something it has shown it can, and the
-        // ordinary rule applies from there.
-        watch.observe(wedged_scan(120, 0, 0));
-        watch.observe(wedged_scan(120, 0, 0));
-        assert_eq!(
-            watch.observe(wedged_scan(120, 0, 0)),
-            StallTransition::Entered
-        );
+    }
+
+    #[test]
+    fn a_pool_that_wedges_before_serving_anything_is_reported() {
+        // Nothing done since the process started is no excuse once a worker
+        // has finished booting and sits idle in front of a queue.
+        let first = PoolScan {
+            queue_depth: 120,
+            refused_total: 0,
+            progress_total: 0,
+            idle_workers: 1,
+        };
+        let mut watch = StallWatch::default();
+        watch.observe(first);
+        watch.observe(first);
+        assert_eq!(watch.observe(first), StallTransition::Entered);
     }
 
     #[test]

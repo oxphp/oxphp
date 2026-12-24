@@ -12402,6 +12402,11 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
             }
         }
 
+        /* The worker takes no request from here on, through the parked ones'
+         * ends below and the script's code after this call returns, until the
+         * script enters a serve loop again. */
+        oxphp_bridge_worker_loop_ended();
+
         /* Cleanup. The loop above leaves the moment it sees an exit condition, so
          * requests this worker was multiplexing can still be parked here: end them
          * first, each into its own response, while the state they parked with is

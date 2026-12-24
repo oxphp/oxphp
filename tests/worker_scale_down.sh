@@ -7,9 +7,9 @@
 # Four things are asserted, because a build can satisfy any one of them
 # without the others:
 #
-#   1. The pool sizes itself from real demand. A worker that answered a
-#      request and then went quiet has to look idle again, or the manager
-#      sees a pool with nobody idle in it and keeps spawning.
+#   1. The pool sizes itself from real demand: it grows when every worker is
+#      busy and requests wait in the queue, and a pool with nothing to do does
+#      not grow.
 #   2. The retired thread actually stops. Worker-mode threads used to ignore
 #      their per-worker shutdown flag and leave only when the request channel
 #      closed — so a "retired" worker kept reading the shared channel for the
@@ -17,10 +17,9 @@
 #      replacement.
 #   3. A worker still serving is not retired out from under its request — the
 #      idle stamp records when work arrived, not whether it finished.
-#   4. The process can still exit. The channel closes in SapiExecutor::drop,
-#      which runs after drop(runtime), and drop(runtime) waits for the blocking
-#      pool — where the retirement join sits. A single retired worker was
-#      enough to make SIGTERM never finish.
+#   4. The process can still exit after a retirement: SIGTERM joins every
+#      worker the pool still lists, a retiring one included, so a retired
+#      thread that never ended would hold the exit until the join deadline.
 #
 # NOT wired into run_all.sh or CI (like tests/graceful_drain.sh and
 # tests/cli_run.sh) — run manually after touching the worker wait path or the
@@ -69,10 +68,10 @@ start_pool() {
 	return 1
 }
 
-# worker_of <port> — one request, echoes the id of the worker that answered
-# (the fixture prints "worker <id>").
+# worker_of <port> [query] — one request, echoes the id of the worker that
+# answered (the fixture prints "worker <id>").
 worker_of() {
-	curl -fsS --max-time 10 "http://localhost:$1/" 2>/dev/null | awk '/^worker /{print $2; exit}'
+	curl -fsS --max-time 10 "http://localhost:$1/${2:-}" 2>/dev/null | awk '/^worker /{print $2; exit}'
 }
 
 wait_exit_seconds() {
@@ -90,19 +89,10 @@ echo "== dynamic worker pool ($IMAGE) =="
 
 # ── Part 1: a quiet pool stops growing ───────────────────────────────────────
 #
-# One request, then silence. A single arrival can still land inside the 200ms
-# window the manager treats as "busy" and buy one spawn — that is the sizing
-# rule doing its job, and it is not what this asserts. What must happen next is
-# that the pool settles: with nobody sending anything, every worker ages past
-# the threshold and no further spawn can be justified.
-#
-# This is the half that fails when the idle stamp is written in a different
-# unit than the manager reads. The age computed for a worker that has served is
-# then always zero, so it never becomes idle again — the manager sees a pool
-# with no idle worker in it, spawns, retires the untouched spare a moment later
-# for being the only one that can look idle, and starts over. Left alone the
-# cycle repeats for the life of the process, so counting spawns across a quiet
-# window separates it from a pool that has settled.
+# One request, then silence. With nothing waiting in the queue nothing
+# justifies a spawn, and a pool that spawned and retired in a cycle would show
+# here as spawns still climbing across a window wider than the 5s scale-down
+# cooldown.
 PORT_A="${PORT:-$(free_port)}"
 start_pool "$SCALE_A" "$PORT_A" \
 	&& ok "container up (quiet pool)" \
@@ -118,6 +108,22 @@ SPAWNS_AFTER=$(docker logs "$SCALE_A" 2>&1 | grep -c "Scale-up: spawned worker")
 	&& ok "quiet pool stopped growing (spawns held at $SPAWNS_AFTER)" \
 	|| bad "quiet pool kept spawning ($SPAWNS_BEFORE then $SPAWNS_AFTER) — a served worker never looks idle"
 
+# One client sending requests one after another keeps a worker busy back to
+# back without ever leaving a request waiting for another: no spawn either.
+END=$(( $(date +%s) + 4 ))
+SEQUENTIAL=0
+while [ "$(date +%s)" -lt "$END" ]; do
+	[ -n "$(worker_of "$PORT_A")" ] && SEQUENTIAL=$((SEQUENTIAL + 1))
+done
+SPAWNS_SEQUENTIAL=$(docker logs "$SCALE_A" 2>&1 | grep -c "Scale-up: spawned worker")
+if [ "$SEQUENTIAL" -lt 20 ]; then
+	bad "only $SEQUENTIAL sequential requests answered — the check proves nothing"
+elif [ "$SPAWNS_SEQUENTIAL" = "$SPAWNS_AFTER" ]; then
+	ok "one sequential client did not grow the pool ($SEQUENTIAL requests)"
+else
+	bad "one sequential client grew the pool ($SPAWNS_AFTER then $SPAWNS_SEQUENTIAL spawns)"
+fi
+
 docker rm -f "$SCALE_A" >/dev/null 2>&1
 
 # ── Part 2: a worker that has served gets retired ────────────────────────────
@@ -126,18 +132,24 @@ start_pool "$SCALE_B" "$PORT_B" \
 	&& ok "container up (loaded pool)" \
 	|| { bad "container never answered"; docker logs "$SCALE_B" 2>&1 | tail -20; exit 1; }
 
-# Drive traffic until every worker in the pool has an arrival inside the
-# manager's 200ms idle window — that, and only that, is what makes it grow.
-# Collect the ids that answered: the retirement below has to name one of them,
-# and on a build where a served worker never ages that is exactly what cannot
-# happen.
-SERVED=""
+# Drive traffic from four clients at once, each request holding its worker
+# thread for 100 ms: the one worker is busy and requests wait in the queue,
+# which is what makes the pool grow. A single client sending one request after
+# another never does. Collect the ids that answered: the retirement below has
+# to name one of them, and on a build where a served worker never ages that is
+# exactly what cannot happen.
+SERVED_FILE="$(mktemp)"
 END=$(( $(date +%s) + 6 ))
-while [ "$(date +%s)" -lt "$END" ]; do
-	id="$(worker_of "$PORT_B")"
-	[ -n "$id" ] || continue
-	case " $SERVED " in *" $id "*) ;; *) SERVED="$SERVED $id" ;; esac
+for _ in 1 2 3 4; do
+	(
+		while [ "$(date +%s)" -lt "$END" ]; do
+			worker_of "$PORT_B" "?ms=100"
+		done >> "$SERVED_FILE"
+	) &
 done
+wait
+SERVED="$(grep -E '^[0-9]+$' "$SERVED_FILE" | sort -un | sed 's/^/ /' | tr -d '\n')"
+rm -f "$SERVED_FILE"
 [ -n "$SERVED" ] \
 	&& ok "traffic served by worker(s):$SERVED" \
 	|| { bad "no request was answered — the scenario proves nothing"; docker logs "$SCALE_B" 2>&1 | tail -20; exit 1; }
@@ -237,9 +249,15 @@ done
 	&& ok "container up (traditional pool)" \
 	|| { bad "container never answered"; docker logs "$SCALE_C" 2>&1 | tail -20; exit 1; }
 
-END=$(( $(date +%s) + 6 ))
-while [ "$(date +%s)" -lt "$END" ]; do
-	curl -fsS --max-time 10 "http://localhost:${PORT_C}/ping.php" >/dev/null 2>&1
+# Three requests at once, each holding its worker for a second: one worker
+# busy and two requests queued behind it, which is what makes the pool grow.
+END=$(( $(date +%s) + 8 ))
+while [ "$(date +%s)" -lt "$END" ] \
+	&& ! docker logs "$SCALE_C" 2>&1 | grep -q "Scale-up: spawned worker"; do
+	for _ in 1 2 3; do
+		curl -fsS --max-time 15 "http://localhost:${PORT_C}/slow.php?s=1" >/dev/null 2>&1 &
+	done
+	wait
 done
 docker logs "$SCALE_C" 2>&1 | grep -q "Scale-up: spawned worker" \
 	&& ok "traditional pool grew under load" \
@@ -253,10 +271,10 @@ SLOW1=$!
 curl -fsS --max-time 30 "http://localhost:${PORT_C}/slow.php?s=10" >"$SLOW_OUT2" 2>&1 &
 SLOW2=$!
 
-# Count retirements from here on only. The warm-up's pings come one at a time
-# and go to the worker that finished last, so the other one may sit idle past
-# 1s and retire before the long requests, as it should. Half a second in, both
-# workers hold a long request and neither stamp has reached 1s yet.
+# Count retirements from here on only. A worker the warm-up left idle past 1s
+# may retire before the long requests, as it should; the pool then grows again
+# for the second of them. Half a second in, both workers hold a long request
+# and neither stamp has reached 1s yet.
 sleep 0.5
 retirements() { docker logs "$SCALE_C" 2>&1 | grep -c '"message":"Scale-down: retired worker"'; }
 RETIRED_BEFORE=$(retirements)
