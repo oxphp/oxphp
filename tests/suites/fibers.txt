@@ -429,9 +429,9 @@ fibers/test_fatal_after_a_swallowed_one_spares_the_destructor_of_what_was_made_b
 fibers/test_fatal_closing_a_session_no_request_holds
 fibers/test_fatal_releasing_a_tasks_closure_keeps_other_destructors >> ?swallowed=1
 fibers/test_fatal_releasing_a_tasks_closure_keeps_other_destructors >> ?swallowed=handler
-# A fatal inside a declare(ticks) function leaves the function callable, and what
-# the release of the session runs after one free to start a Fiber.
-fibers/test_tick_function_outlives_a_fatal_inside_it
+# A declare(ticks) function a fatal ends in goes with its request, and the fatal
+# leaves what the release of the session runs after it free to start a Fiber.
+fibers/test_tick_function_a_fatal_ends_in_goes_with_its_request
 fibers/test_tick_fatal_php_caught_between_requests_leaves_fibers_to_start
 fibers/test_tick_fatal_php_caught_as_a_session_goes_leaves_fibers_to_start
 fibers/test_fatal_php_caught_in_serialize_between_requests_ends_the_call
@@ -647,6 +647,22 @@ fibers/test_wait_after_a_dropped_out_of_memory_exit_ends_the_request
 fibers/test_fatal_past_the_end_spares_the_neighbours >> ?way=put_back
 fibers/test_fatal_past_the_end_spares_the_neighbours >> ?way=client
 fibers/test_fatal_past_the_end_spares_the_neighbours >> ?way=promise
+
+# A declare(ticks) function a request registers ends with it: the first line
+# waits while two others run, each pair after it is a request and the one after
+# it.
+fibers/test_tick_function_ends_with_its_request
+fibers/test_tick_function_ends_with_its_request >> ?action=register
+fibers/test_tick_function_ends_with_its_request >> ?action=check
+fibers/test_tick_function_ends_with_its_request >> ?action=late
+fibers/test_tick_function_ends_with_its_request >> ?action=late_check
+
+# A shutdown function and a tick function the bootstrap registers are the
+# worker's. The first and third lines retire the worker they run on.
+fibers/test_boot_registrations_belong_to_the_worker
+fibers/test_boot_registrations_belong_to_the_worker >> ?action=first
+fibers/test_boot_registrations_belong_to_the_worker >> ?action=second
+fibers/test_boot_registrations_belong_to_the_worker >> ?action=probe
 
 # How close to the end of its C stack a request or a task may recurse before the
 # engine throws. The second line drives an internal function that uses a lot of

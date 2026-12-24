@@ -9040,6 +9040,17 @@ static void oxphp_putenv_hook_restore(void)
 }
 #endif
 
+/* unregister_tick_function(), with the scheduler told an entry may have left
+ * the list, so that the worker script's ones it keeps apart are known by
+ * entries still on it — see oxphp_scheduler_own_registrations(). */
+static zif_handler oxphp_orig_unregister_tick_function = NULL;
+
+static ZEND_NAMED_FUNCTION(oxphp_unregister_tick_function_hook)
+{
+    oxphp_orig_unregister_tick_function(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+    oxphp_fiber_note_tick_function_unregistered();
+}
+
 /* chdir(), with the move recorded for the scheduler, which puts each request
  * and task it runs in its own directory — see oxphp_cwd_own(). Swapped before
  * OPcache's post-startup wraps the same handler, so its wrapper calls this one.
@@ -12021,6 +12032,9 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
      * putenv() is put back to. */
     oxphp_scheduler_own_putenv(&sched);
 
+    /* And what it registered to run at its end, or on its ticks, stays its own. */
+    oxphp_scheduler_own_registrations(&sched);
+
     /* And the directory the boot left the thread in is where every request
      * starts, as the script's own directory is under PHP-FPM; and a file mode
      * mask the boot set is the one every request's is put back to. */
@@ -12432,6 +12446,7 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
          * this jump abandons. The cleanup above is not run. */
         oxphp_scheduler_release_execution_timer(&sched);
         oxphp_scheduler_release_putenv(&sched);
+        oxphp_scheduler_release_registrations(&sched);
         oxphp_cwd_leave();
         oxphp_umask_end();
         oxphp_scheduler_return_session_holder(&sched);
@@ -12441,6 +12456,7 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
     } zend_end_try();
     oxphp_scheduler_release_execution_timer(&sched);
     oxphp_scheduler_release_putenv(&sched);
+    oxphp_scheduler_release_registrations(&sched);
     oxphp_cwd_leave();
     oxphp_umask_end();
 }
@@ -15852,6 +15868,8 @@ PHP_MINIT_FUNCTION(oxphp_sapi)
     oxphp_putenv_hook_install();
 #endif
     oxphp_chdir_hook_install();
+    oxphp_hook_swap("unregister_tick_function", sizeof("unregister_tick_function") - 1,
+                    oxphp_unregister_tick_function_hook, &oxphp_orig_unregister_tick_function);
     oxphp_umask_minit();
     oxphp_hook_swap("umask", sizeof("umask") - 1, oxphp_umask_replacement, &oxphp_orig_umask);
     oxphp_setlocale_hook_install();
@@ -15892,6 +15910,9 @@ PHP_MSHUTDOWN_FUNCTION(oxphp_sapi)
     oxphp_define_hook_restore();
     oxphp_setlocale_hook_restore();
     oxphp_chdir_hook_restore();
+    oxphp_hook_restore("unregister_tick_function", sizeof("unregister_tick_function") - 1,
+                       oxphp_orig_unregister_tick_function);
+    oxphp_orig_unregister_tick_function = NULL;
     oxphp_hook_restore("umask", sizeof("umask") - 1, oxphp_orig_umask);
     oxphp_orig_umask = NULL;
 #ifdef HAVE_PUTENV
