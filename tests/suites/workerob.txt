@@ -1,0 +1,18 @@
+# profile: workerob
+# description: Worker mode under output_buffering and zlib.output_compression — every request starts inside a default output buffer, and under zlib's compressing handler when its client accepts gzip, as PHP starts them
+
+# Run twice: the first request a worker serves follows its boot, the second
+# the reset between requests.
+worker/test_output_startup_follows_the_ini
+worker/test_output_startup_follows_the_ini
+# From a client that accepts gzip, then from one that accepts nothing, then
+# from one that accepts gzip again: zlib starts its handler only in a request
+# that has not started one, and the first request's must not count for the
+# third.
+worker/test_zlib_output_compression_follows_the_ini | GET | --compressed | | content-encoding:gzip
+worker/test_zlib_output_compression_follows_the_ini
+worker/test_zlib_output_compression_follows_the_ini | GET | --compressed | | content-encoding:gzip
+# A compressed response longer than zlib's chunk, after a flush: it ends whole,
+# gzip stream included (the second line checks that end, which curl does not).
+worker/test_zlib_output_compression_finishes_a_long_response | GET | --compressed | | content-encoding:gzip
+worker/test_zlib_output_compression_finishes_a_long_response >> ?action=strict

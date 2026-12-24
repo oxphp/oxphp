@@ -420,6 +420,13 @@ typedef struct {
     zend_string *strtok_string;
     char *strtok_last;
     size_t strtok_len;
+    /* What zlib decided for this request: the coding its client accepts, the
+     * chunk size of its compression, and the stream ob_gzhandler() called as a
+     * function compresses into. zlib keeps them per thread for a whole request.
+     * The stream is owned while parked; NULL when there is none. */
+    int zlib_coding;
+    zend_long zlib_output_compression;
+    void *zlib_ob_gzhandler;
     /* The class names whose autoloaders it is running, in the order the engine
      * added them, each with a reference of its own. The engine keeps them in a
      * table on the thread and answers "not found" for a class named there
@@ -1533,9 +1540,8 @@ void oxphp_fiber_release_between_requests(const oxphp_fiber_scheduler *sched);
 void oxphp_fiber_release_unowned(void (*release)(void));
 
 /* Give back the request cells a worker would otherwise carry from one request
- * into the next — the headers of the last http:// fetch, strtok()'s string,
- * where output started and the request's bits of OG(flags) — which PHP resets
- * as a request starts up, and a worker starts up once. On the fast path,
+ * into the next: thread state PHP resets as a request starts up or empties as
+ * one ends, where a worker starts up once and ends once. On the fast path,
  * php_output_activate() has already cleared the output ones. Called as a
  * request starts, on either path into one. Runs no PHP. */
 void oxphp_reset_request_cells(void);

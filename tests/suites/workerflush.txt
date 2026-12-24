@@ -1,0 +1,7 @@
+# profile: workerflush
+# description: Worker mode under implicit_flush = On — every request starts with unbuffered output flushed on each write, as PHP starts it
+
+# Run twice: the first request a worker serves follows its boot, the second
+# the reset between requests.
+worker/test_output_startup_follows_the_ini
+worker/test_output_startup_follows_the_ini

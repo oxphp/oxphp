@@ -25,6 +25,7 @@ OxPHP uses PHP Fibers to handle multiple HTTP requests concurrently on a single 
    - `connection_status()`;
    - what `http_get_last_response_headers()` reports;
    - the string `strtok()` continues;
+   - the coding zlib chose from the client's `Accept-Encoding` for `ob_gzhandler` and zlib's compression, and the stream `ob_gzhandler()` called as a function compresses into;
    - the classes autoloaders are loading;
    - the ini directives the request changed, except those that stay on the worker while their request is paused (see [Worker State Between Requests](worker-state.md#what-gets-reset-between-requests)).
 

@@ -293,7 +293,7 @@ Each streaming script should call `set_time_limit(0)` at the top so the per-requ
 
 ## Notes
 
-- Event streams are never compressed, by either of two independent rules: `text/event-stream` is not a compressible media type, and a response whose length is unknown when the headers go out is passed through whatever the client accepts. That holds for every coding OxPHP offers — Brotli, Zstandard and gzip alike — so no configuration can turn compression on for a stream.
+- OxPHP never compresses an event stream, by either of two independent rules: `text/event-stream` is not a compressible media type, and a response whose length is unknown when the headers go out is passed through whatever the client accepts. That holds for every coding OxPHP offers — Brotli, Zstandard and gzip alike — so no OxPHP setting can turn compression on for a stream. PHP's own compression is another matter: with `zlib.output_compression` on or `ob_gzhandler` named in `output_handler` in `php.ini`, PHP compresses a stream to a client that accepts gzip or deflate, and `oxphp_stream_flush()` sends each event compressed.
 - `oxphp_stream_flush()` returns `false` if `oxphp_finish_request()` was already called on the same request.
 - In worker mode, a stream occupies one of its worker's 256 request slots until the script exits; whether it also holds the worker between events depends on how it waits — see [SSE with Worker Mode](#sse-with-worker-mode).
 
