@@ -43,6 +43,7 @@
 #include "ext/spl/spl_observer.h"
 #include "ext/standard/basic_functions.h"
 #include "ext/standard/file.h" /* FG(): the stream error state is per thread on 8.6 */
+#include "ext/standard/php_filestat.h" /* php_clear_stat_cache() */
 #include "Zend/zend_smart_str.h" /* smart_str_free: what the URL rewriter appends */
 #include "ext/standard/php_fopen_wrappers.h" /* php_stream_php_wrapper: php://input makes bodies */
 #include <unistd.h> /* close/read for the epoll and timerfd descriptors */
@@ -6579,6 +6580,13 @@ void oxphp_reset_request_cells(void) {
      * flush too, rather than set from the implicit_flush directive: the engine
      * applies that one in the request startup a worker runs once, at boot. */
     OG(flags) &= ~OXPHP_OUTPUT_REQUEST_FLAGS;
+    /* What stat() and lstat() last looked up, which the engine's request
+     * shutdown empties (RSHUTDOWN(filestat)), so that a request reads a file as
+     * it is rather than as an earlier request on the thread found it. Left
+     * standing across a park: it holds what the file system said, not what the
+     * request did. The realpath cache stays, as the engine keeps it from one
+     * request to the next. */
+    php_clear_stat_cache(0, NULL, 0);
 }
 
 /* Take the class names a request or task is autoloading off the thread as it
