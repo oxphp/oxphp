@@ -15,9 +15,9 @@ pub use crate::bridge::cancel::CancelReason;
 /// [`WorkerSlot`]'s serve state for a worker waiting on the queue.
 const SERVING: u64 = u64::MAX;
 
-/// How long a worker-mode thread may be unable to take requests — booting the
-/// application, or ending after its serve loop — before it counts as stuck
-/// there. A framework boots in seconds; one still booting a minute later, on a
+/// How long a worker thread may be unable to take requests — booting the
+/// application, or ending after its loop — before it counts as stuck there.
+/// A framework boots in seconds; one still booting a minute later, on a
 /// connect with no timeout say, is not about to serve, and a pool whose
 /// workers are all stuck that way serves nothing. Past this the supervisor
 /// counts such a worker idle and a dynamic pool stops counting it as room.
@@ -51,10 +51,11 @@ pub struct WorkerSlot {
     /// Weigh all three readers before changing how this counter is maintained.
     pub active_requests: AtomicUsize,
     pub heartbeat: crate::php::heartbeat::WorkerHeartbeat,
-    /// [`SERVING`] once the worker-mode thread in this slot has reached its
-    /// wait for a request; otherwise the `monotonic_us` stamp, never 0, of
-    /// when it last stopped taking them — its thread's start, or its serve loop's end — or 0
-    /// for no worker-mode thread at all.
+    /// [`SERVING`] while the thread in this slot takes requests: from its
+    /// first wait for one in worker mode, from its start in Traditional mode.
+    /// Otherwise the `monotonic_us` stamp, never 0, of when it last stopped
+    /// taking them — a worker-mode thread's start, or the end of its loop in
+    /// either mode — or 0 for no thread, or one not yet attached to PHP.
     serve_state: AtomicU64,
     /// Kicks between loading `interrupt_flag_ptr` and finishing the write
     /// through it. `retire_interrupt` waits for this to reach zero before the
@@ -80,7 +81,7 @@ impl WorkerSlot {
         self.serve_state.store(now_us, Ordering::Relaxed);
     }
 
-    /// Record that the worker in this slot has reached its wait for a request.
+    /// Record that the worker in this slot takes requests.
     pub fn mark_serving(&self) {
         if self.serve_state.load(Ordering::Relaxed) != SERVING {
             self.serve_state.store(SERVING, Ordering::Relaxed);
@@ -100,9 +101,9 @@ impl WorkerSlot {
         self.serve_state.load(Ordering::Relaxed) == SERVING
     }
 
-    /// Since when the worker-mode thread in this slot has been unable to take
-    /// requests, booting or ending; `None` while it serves, or with no such
-    /// thread in the slot.
+    /// Since when the thread in this slot has been unable to take requests,
+    /// booting or ending; `None` while it serves, or with no thread in the
+    /// slot.
     pub fn not_serving_since(&self) -> Option<u64> {
         match self.serve_state.load(Ordering::Relaxed) {
             0 | SERVING => None,
@@ -110,8 +111,8 @@ impl WorkerSlot {
         }
     }
 
-    /// Whether the worker-mode thread in this slot has been unable to take
-    /// requests for longer than [`NOT_SERVING_GRACE_US`] at `now_us`.
+    /// Whether the thread in this slot has been unable to take requests for
+    /// longer than [`NOT_SERVING_GRACE_US`] at `now_us`.
     pub fn stuck_at(&self, now_us: u64) -> bool {
         self.not_serving_since()
             .is_some_and(|since| now_us.saturating_sub(since) > NOT_SERVING_GRACE_US)
@@ -259,15 +260,16 @@ pub fn begin_boot(worker_id: usize) {
     }
 }
 
-/// Record that worker `worker_id`'s serve loop has ended: it takes no request
-/// while its script runs on, until the script enters a serve loop again.
+/// Record that worker `worker_id`'s loop has ended: it takes no request from
+/// here on — through a Traditional thread's teardown, or the worker script's
+/// code that runs on until it enters a serve loop again.
 pub fn stop_serving(worker_id: usize) {
     if let Some(slot) = WORKERS.get().and_then(|w| w.get(worker_id)) {
         slot.stop_serving_at(crate::php::heartbeat::monotonic_us());
     }
 }
 
-/// Record that worker `worker_id` has finished booting: see
+/// Record that worker `worker_id` takes requests: see
 /// [`WorkerSlot::mark_serving`].
 pub fn mark_serving(worker_id: usize) {
     if let Some(slot) = WORKERS.get().and_then(|w| w.get(worker_id)) {

@@ -955,10 +955,10 @@ mod tests {
 
     #[test]
     fn a_panicking_scan_costs_one_scan_and_a_stop_ends_the_loop() {
-        // A scan that panicked used to end the thread, silently: the stall
-        // and shedding lines stopped, per-worker gauges froze, and a stall
-        // flag that was up stayed up — readiness 503 for the rest of the
-        // process. And the stop flag the thread polls was never raised.
+        // A panic that ended the thread would do so silently: the stall and
+        // shedding lines would stop, per-worker gauges freeze, and a stall
+        // flag that was up stay up — readiness 503 for the rest of the
+        // process.
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         let shutdown = Arc::new(AtomicBool::new(false));
         let scans = Arc::new(AtomicUsize::new(0));

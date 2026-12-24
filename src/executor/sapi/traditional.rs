@@ -205,6 +205,7 @@ fn worker_thread(
     }
 
     tracing::info!(worker = %thread_name, "PHP worker thread started");
+    crate::php::worker_registry::mark_serving(worker_id);
 
     let mut exit = WorkerExit::Ended;
     match loop_mode {
@@ -330,6 +331,10 @@ fn worker_thread(
         }
     }
 
+    // The thread takes no request from here to its end, and has not raised
+    // its exit yet: a scale-down that picked it now would count its own exit,
+    // a panic's included, as a retirement.
+    crate::php::worker_registry::stop_serving(worker_id);
     tracing::info!(worker = %thread_name, "PHP worker thread stopped");
     exit
 }
@@ -436,12 +441,13 @@ fn execute_request(
             }
         };
 
-    // A client that left while the open waited is answered here: the kick its
-    // cancellation sent landed on no PHP request, and the request startup
-    // below clears it.
-    if request.cancel_state.get() != crate::bridge::cancel::CancelReason::None {
+    // A client that left while the open waited, or a drain that ran out of
+    // time meanwhile, is answered here: the kick the cancellation sent landed
+    // on no PHP request, and the request startup below clears it.
+    let reason = request.cancel_state.get();
+    if reason != crate::bridge::cancel::CancelReason::None {
         note_if_abandoned(request);
-        let _ = response_tx.send(crate::types::ScriptResponse::client_closed());
+        let _ = response_tx.send(crate::types::ScriptResponse::cancelled_before_start(reason));
         return Ok(None);
     }
 

@@ -125,23 +125,26 @@ impl ExitSignal {
 /// ordinary — a worker plainly in the middle of its work being offered up
 /// because its last arrival is older than the threshold.
 ///
-/// A worker-mode thread booting or ending is passed over too: one ending has
-/// not raised its exit yet while its script and request shutdown run, and
-/// retired then, its own exit would be counted as the retirement; one booting
-/// reads the flag only at its first wait, after a whole bootstrap for nothing.
+/// A thread booting or ending is passed over too: one ending has not raised
+/// its exit yet while its worker script runs on or the thread tears down, and
+/// retired then, its own exit would be counted as the retirement; a worker-mode
+/// thread booting reads the flag only at its first wait, after a whole
+/// bootstrap for nothing.
 fn must_not_retire(slot: &WorkerSlot) -> bool {
     slot.active_requests.load(Ordering::Relaxed) > 0 || slot.not_serving_since().is_some()
 }
 
-/// Whether the worker in `slot` is no room for a request waiting in the queue:
-/// it has one in flight, or it has been booting or ending for longer than
-/// [`NOT_SERVING_GRACE_US`](crate::php::worker_registry::NOT_SERVING_GRACE_US). One booting within that is about to take work.
+/// Whether the worker in `slot` has no room for a request waiting in the
+/// queue: it has one in flight, or it has been booting or ending for longer
+/// than [`NOT_SERVING_GRACE_US`](crate::php::worker_registry::NOT_SERVING_GRACE_US).
+/// One booting within that is about to take work.
 fn has_no_room(slot: &WorkerSlot, now_us: u64) -> bool {
     slot.active_requests.load(Ordering::Relaxed) > 0 || slot.stuck_at(now_us)
 }
 
 /// Ask `check` of worker `id`'s registry slot. An absent registry answers
-/// `false`, which is how the pool behaved before it asked.
+/// `false`: only a unit test leaves it absent, as `main` sets it up before any
+/// pool exists.
 fn slot_is(id: usize, check: impl Fn(&WorkerSlot) -> bool) -> bool {
     crate::php::worker_registry::WORKERS
         .get()
@@ -240,9 +243,6 @@ pub(super) struct Reaped {
     pub dead: usize,
     /// Workers that recycled on purpose — logged as information.
     pub recycled: usize,
-    /// Workers scale-down retired: the pool asked them to go, and has already
-    /// counted them out. One whose thread panicked is counted dead as well.
-    pub retired: usize,
 }
 
 /// Take every finished worker out of `workers`, return its slot id to
@@ -262,14 +262,14 @@ pub(super) fn reap_finished(
     let mut reaped = Reaped {
         dead: 0,
         recycled: 0,
-        retired: 0,
     };
     for w in workers.extract_if(.., |w| w.exit.is_raised() || w.handle.is_finished()) {
         free_ids.push_back(w.id);
         clear_worker_slot(w.id);
         let exit = w.handle.join();
+        // Scale-down counted a retired worker out when it asked it to go; one
+        // whose thread panicked on the way is a death all the same.
         if w.retiring {
-            reaped.retired += 1;
             if exit.is_err() {
                 reaped.dead += 1;
             }
@@ -808,8 +808,7 @@ mod tests {
             reaped,
             Reaped {
                 dead: 0,
-                recycled: 1,
-                retired: 0
+                recycled: 1
             }
         );
         assert!(workers.is_empty());
@@ -904,8 +903,8 @@ mod tests {
         // Told to stop, the thread still finishes what it holds: nothing to
         // reap yet. Its stop flag goes up only after this pass, or the thread
         // could end before it.
-        let reaped = reap_finished(&mut workers, &mut free_ids);
-        assert_eq!(reaped.retired, 0);
+        reap_finished(&mut workers, &mut free_ids);
+        assert_eq!(workers.len(), 1);
         assert!(free_ids.is_empty(), "the id stays with the running thread");
         assert_eq!(
             serving_count(&workers),
@@ -922,8 +921,7 @@ mod tests {
             reaped,
             Reaped {
                 dead: 0,
-                recycled: 0,
-                retired: 1
+                recycled: 0
             },
             "a retirement is neither a death nor a recycle"
         );
@@ -934,7 +932,7 @@ mod tests {
     #[test]
     fn a_retiring_worker_that_panicked_is_counted_dead_as_well() {
         // The pool asked it to go, but a panic is not how it was asked to:
-        // counted only as retired, the death would leave no warning.
+        // left out of the count, the death would leave no warning.
         let handle = std::thread::spawn(|| -> WorkerExit { panic!("worker thread panicked") });
         while !handle.is_finished() {
             std::thread::yield_now();
@@ -950,8 +948,7 @@ mod tests {
             reaped,
             Reaped {
                 dead: 1,
-                recycled: 0,
-                retired: 1
+                recycled: 0
             }
         );
         assert_eq!(free_ids, [1000]);

@@ -240,7 +240,7 @@ for shape in $SHAPES; do
 				|| bad "$shape: one long internal call should read as c_call, never cpu ($seen)" ;;
 		neighbours)
 			# Past the threshold with requests ending beside it the whole
-			# time — each one ending used to read the worker idle. The
+			# time — none of them may reset the worker's age. The
 			# premise is the neighbours: about two a second over the minute.
 			handled=$(awk '$1 == "oxphp_worker_requests_handled_total" { print $2 }' "$TMP/$shape.metrics")
 			[ "${handled:-0}" -ge 60 ] 2>/dev/null \
