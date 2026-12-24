@@ -657,6 +657,13 @@ fibers/test_tick_function_ends_with_its_request >> ?action=check
 fibers/test_tick_function_ends_with_its_request >> ?action=late
 fibers/test_tick_function_ends_with_its_request >> ?action=late_check
 
+# An output buffer a request opens after its buffers are ended goes with it,
+# unsent: the first line waits while two others run, the next two are a request
+# and the one after it.
+fibers/test_late_output_buffer_ends_with_its_request
+fibers/test_late_output_buffer_ends_with_its_request >> ?action=leave
+fibers/test_late_output_buffer_ends_with_its_request >> ?action=check
+
 # A shutdown function and a tick function the bootstrap registers are the
 # worker's. The first and third lines retire the worker they run on.
 fibers/test_boot_registrations_belong_to_the_worker
