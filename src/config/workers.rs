@@ -63,12 +63,16 @@ pub fn default_static_workers(cpus: usize) -> usize {
 /// - `""` or `"0"` → Static([`default_static_workers`])
 /// - `"N"` → Static(N)
 /// - `"MIN:MAX"` → Dynamic { min, max }
-/// - `"0:0"` → Dynamic { min: cpu/4 (min 1), max: cpu*2 }
+/// - `"0:0"` → Dynamic { min: cpu/4 (min 1), max: [`default_static_workers`],
+///   raised to `min` if below it }; a `0` on one side alone gets the same
 pub fn parse_php_workers(val: &str) -> Result<WorkerMode, String> {
     let cpu = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
+    parse_php_workers_for(val, cpu)
+}
 
+fn parse_php_workers_for(val: &str, cpu: usize) -> Result<WorkerMode, String> {
     if let Some((left, right)) = val.split_once(':') {
         if left.is_empty() || right.is_empty() {
             return Err(format!(
@@ -84,7 +88,12 @@ pub fn parse_php_workers(val: &str) -> Result<WorkerMode, String> {
         } else {
             min_raw
         };
-        let max = if max_raw == 0 { cpu * 2 } else { max_raw };
+        // The static default, cap included, and never below the minimum.
+        let max = if max_raw == 0 {
+            default_static_workers(cpu).max(min)
+        } else {
+            max_raw
+        };
         if min > max {
             return Err(format!("PHP_WORKERS: min ({min}) > max ({max})"));
         }
@@ -167,7 +176,7 @@ mod tests {
             parse_php_workers("2:0").unwrap(),
             WorkerMode::Dynamic {
                 min: 2,
-                max: cpu * 2,
+                max: default_static_workers(cpu).max(2),
             }
         );
     }
@@ -181,8 +190,47 @@ mod tests {
             parse_php_workers("0:0").unwrap(),
             WorkerMode::Dynamic {
                 min: (cpu / 4).max(1),
-                max: cpu * 2,
+                max: default_static_workers(cpu).max((cpu / 4).max(1)),
             }
+        );
+    }
+
+    #[test]
+    fn dynamic_auto_max_has_the_static_default_s_cap() {
+        // What is sized from the maximum — HTTP/2 streams, slot tables, the
+        // database connections each worker opens — grows with it, and the
+        // static default stops at the cap for that reason.
+        assert_eq!(
+            parse_php_workers_for("0:0", 64).unwrap(),
+            WorkerMode::Dynamic {
+                min: 16,
+                max: DEFAULT_WORKERS_CAP
+            }
+        );
+        assert_eq!(
+            parse_php_workers_for("4:0", 64).unwrap(),
+            WorkerMode::Dynamic {
+                min: 4,
+                max: DEFAULT_WORKERS_CAP
+            }
+        );
+        assert_eq!(
+            parse_php_workers_for("4:0", 4).unwrap(),
+            WorkerMode::Dynamic { min: 4, max: 8 },
+            "below the cap it is twice the CPUs, as before"
+        );
+    }
+
+    #[test]
+    fn dynamic_auto_max_is_never_below_the_minimum() {
+        // An automatic maximum must not turn an explicit minimum into an error.
+        assert_eq!(
+            parse_php_workers_for("40:0", 64).unwrap(),
+            WorkerMode::Dynamic { min: 40, max: 40 }
+        );
+        assert_eq!(
+            parse_php_workers_for("0:0", 256).unwrap(),
+            WorkerMode::Dynamic { min: 64, max: 64 }
         );
     }
 

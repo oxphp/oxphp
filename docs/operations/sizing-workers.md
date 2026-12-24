@@ -54,11 +54,11 @@ Set `PHP_WORKERS` to `MIN:MAX` for automatic scaling:
 
 ```bash
 PHP_WORKERS=2:16   # Scale between 2 and 16 workers
-PHP_WORKERS=4:0    # 4 minimum, auto-detect maximum (CPU × 2)
+PHP_WORKERS=4:0    # 4 minimum, auto-detect maximum (CPU × 2, max 32, never below the minimum)
 PHP_WORKERS=0:16   # auto-detect minimum (CPU / 4, min 1), 16 maximum
 ```
 
-In dynamic mode, OxPHP scales workers up when all are busy and scales down when workers have been idle longer than `PHP_WORKERS_IDLE_SECONDS`.
+In dynamic mode, OxPHP adds a worker when every worker has a request in flight and requests are waiting in the queue, and scales down when workers have been idle longer than `PHP_WORKERS_IDLE_SECONDS`. A single client that waits for each response before sending its next request keeps one worker busy without leaving a request waiting, so it does not grow the pool — unless the handler goes on working after `oxphp_finish_request()` has sent its response, when the next request can arrive while the worker is still busy and wait in the queue. In Worker mode a worker that has been loading the application for longer than a minute counts as busy, so a bootstrap that never finishes does not hold the pool at its size.
 
 ## Why Twice the CPUs
 

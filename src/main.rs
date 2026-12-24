@@ -213,7 +213,7 @@ fn main() -> Result<(), types::BoxError> {
     // Spawn the per-second observability supervisor (no automatic
     // intervention — operators react to the exposed metrics).
     let supervisor_shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let _supervisor_handle = oxphp::php::supervisor::Supervisor::production(Arc::clone(&metrics))
+    let supervisor_handle = oxphp::php::supervisor::Supervisor::production(Arc::clone(&metrics))
         .spawn(Arc::clone(&supervisor_shutdown));
 
     // Create executor AFTER plugin functions are on the bridge —
@@ -275,6 +275,22 @@ fn main() -> Result<(), types::BoxError> {
         http_listener,
         internal_listener,
     ));
+
+    // The supervisor watches the drain too — a request stuck past its deadline
+    // is still classified — and stops once the server has. A scan caught in a
+    // call that does not return must not hold the stop, so the wait is bounded
+    // and the thread is left to the process exit past it.
+    supervisor_shutdown.store(true, std::sync::atomic::Ordering::Release);
+    supervisor_handle.thread().unpark();
+    let supervisor_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !supervisor_handle.is_finished() && std::time::Instant::now() < supervisor_deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    if supervisor_handle.is_finished() {
+        let _ = supervisor_handle.join();
+    } else {
+        tracing::warn!("Worker supervisor did not stop within 2 seconds; leaving it to the exit");
+    }
 
     // Shutdown ordering is load-bearing. The PHP engine teardown
     // (php_module_shutdown/sapi_shutdown/tsrm_shutdown) lives in

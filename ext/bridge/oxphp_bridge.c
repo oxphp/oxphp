@@ -2536,13 +2536,16 @@ const char* oxphp_bridge_get_document_root(size_t *out_len) {
 static oxphp_worker_wait_fn_t rust_worker_wait = NULL;
 static oxphp_worker_send_fn_t rust_worker_send = NULL;
 static oxphp_worker_idle_fn_t rust_worker_idle = NULL;
+static oxphp_worker_loop_end_fn_t rust_worker_loop_end = NULL;
 
 void oxphp_bridge_set_worker_callbacks(oxphp_worker_wait_fn_t wait_fn,
                                        oxphp_worker_send_fn_t send_fn,
-                                       oxphp_worker_idle_fn_t idle_fn) {
+                                       oxphp_worker_idle_fn_t idle_fn,
+                                       oxphp_worker_loop_end_fn_t loop_end_fn) {
     rust_worker_wait = wait_fn;
     rust_worker_send = send_fn;
     rust_worker_idle = idle_fn;
+    rust_worker_loop_end = loop_end_fn;
 }
 
 void oxphp_bridge_set_worker_mode(uint64_t max_memory_mib) {
@@ -2599,6 +2602,12 @@ int oxphp_bridge_worker_wait(void) {
 void oxphp_bridge_thread_idle(void) {
     if (rust_worker_idle != NULL) {
         rust_worker_idle();
+    }
+}
+
+void oxphp_bridge_worker_loop_ended(void) {
+    if (rust_worker_loop_end != NULL) {
+        rust_worker_loop_end();
     }
 }
 
