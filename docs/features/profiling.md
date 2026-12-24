@@ -63,7 +63,9 @@ to turn that into production insight.
 ## What the profiler does
 
 - **Captures every PHP function call** via the Zend Observer API — no
-  bytecode patching, no changes to application code.
+  bytecode patching, no changes to application code. A call OPcache has
+  replaced at compile time with the constant the function returns, or removed
+  because the function is empty, no longer happens and is not in the profile.
 - **Builds a span tree** with wall-time, CPU-time, memory at entry/exit,
   attributes, and events.
 - **Exports two formats** simultaneously: `xhprof.json` and `collapsed` (for

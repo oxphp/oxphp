@@ -121,10 +121,6 @@ extern "C" {
         >,
     );
 
-    pub fn oxphp_bridge_set_decorator_fn_id(
-        f: Option<extern "C" fn(code: usize, scope: usize) -> usize>,
-    );
-
     pub fn oxphp_bridge_set_decorator_begin(
         f: Option<
             unsafe extern "C" fn(

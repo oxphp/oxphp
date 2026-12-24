@@ -1675,7 +1675,6 @@ oxphp_native_dispatch_fn_t oxphp_bridge_get_native_dispatch(void)    { return na
 /* ── Decorator system — global callbacks (set once before worker threads) ── */
 static void *decorator_registry_ptr = NULL;
 static oxphp_decorator_resolve_fn_t decorator_resolve_fn = NULL;
-static oxphp_decorator_fn_id_fn_t decorator_fn_id_fn = NULL;
 static oxphp_decorator_begin_fn_t decorator_begin_fn = NULL;
 static oxphp_decorator_end_fn_t decorator_end_fn = NULL;
 static oxphp_decorator_forget_fn_t decorator_forget_fn = NULL;
@@ -1686,9 +1685,6 @@ void *oxphp_bridge_get_decorator_registry(void) { return decorator_registry_ptr;
 
 void oxphp_bridge_set_decorator_resolve(oxphp_decorator_resolve_fn_t fn) { decorator_resolve_fn = fn; }
 oxphp_decorator_resolve_fn_t oxphp_bridge_get_decorator_resolve(void) { return decorator_resolve_fn; }
-
-void oxphp_bridge_set_decorator_fn_id(oxphp_decorator_fn_id_fn_t fn) { decorator_fn_id_fn = fn; }
-oxphp_decorator_fn_id_fn_t oxphp_bridge_get_decorator_fn_id(void) { return decorator_fn_id_fn; }
 
 void oxphp_bridge_set_decorator_begin(oxphp_decorator_begin_fn_t fn) { decorator_begin_fn = fn; }
 oxphp_decorator_begin_fn_t oxphp_bridge_get_decorator_begin(void) { return decorator_begin_fn; }
@@ -1910,24 +1906,6 @@ void oxphp_bridge_set_cli_args(int argc, char **argv) {
     SG(request_info).argv = argv;
 }
 
-/* PHP's default optimization level, 0x7FFEBFFF, without bit 0x8000. That bit
- * lets OPcache replace a call to a function whose body is one `return` of a
- * constant with the constant (zend_try_inline_call, Zend/Optimizer/
- * optimize_func_calls.c, PHP 8.4-8.6); the call is then gone, and a decorator's
- * observer never sees it. A level set in php.ini or conf.d replaces this one.
- * The string is persistent: the configuration hash frees it with
- * config_zval_dtor. */
-static void oxphp_ini_default_no_call_inlining(HashTable *configuration_hash) {
-    zval tmp;
-    ZVAL_NEW_STR(&tmp, zend_string_init("0x7FFE3FFF", sizeof("0x7FFE3FFF") - 1, 1));
-    zend_hash_str_update(configuration_hash, "opcache.optimization_level",
-                         sizeof("opcache.optimization_level") - 1, &tmp);
-}
-
-void oxphp_bridge_server_ini_defaults(void *configuration_hash) {
-    oxphp_ini_default_no_call_inlining((HashTable *)configuration_hash);
-}
-
 void oxphp_bridge_cli_ini_defaults(void *configuration_hash) {
     /* php-cli's INI_DEFAULT (sapi/cli/php_cli.c). The string is persistent:
      * the configuration hash frees it with config_zval_dtor. */
@@ -1935,7 +1913,6 @@ void oxphp_bridge_cli_ini_defaults(void *configuration_hash) {
     ZVAL_NEW_STR(&tmp, zend_string_init("stderr", sizeof("stderr") - 1, 1));
     zend_hash_str_update((HashTable *)configuration_hash, "display_errors",
                          sizeof("display_errors") - 1, &tmp);
-    oxphp_ini_default_no_call_inlining((HashTable *)configuration_hash);
 }
 
 int oxphp_bridge_get_exit_status(void) {
@@ -3858,6 +3835,18 @@ int oxphp_bridge_request_end_pending(void) {
         return sapi_request_end_check();
     }
     return 0;
+}
+
+static void (*sapi_decorator_abandon)(void) = NULL;
+
+void oxphp_bridge_set_decorator_abandon(void (*fn)(void)) {
+    sapi_decorator_abandon = fn;
+}
+
+void oxphp_bridge_decorator_abandon(void) {
+    if (sapi_decorator_abandon != NULL) {
+        sapi_decorator_abandon();
+    }
 }
 
 /* ─── Async-task fiber scheduler callbacks ─────────────────── */
@@ -7682,6 +7671,16 @@ static uint8_t oxphp_prof_capture_cpu_default = 1;
 void oxphp_bridge_set_profiler_capture(uint8_t mem, uint8_t cpu) {
     oxphp_prof_capture_mem_default = mem ? 1 : 0;
     oxphp_prof_capture_cpu_default = cpu ? 1 : 0;
+}
+
+static bool oxphp_prof_enabled = false;
+
+void oxphp_bridge_set_profiler_enabled(bool enabled) {
+    oxphp_prof_enabled = enabled;
+}
+
+bool oxphp_bridge_profiler_enabled(void) {
+    return oxphp_prof_enabled;
 }
 
 /* --- internal helpers ----------------------------------------- */

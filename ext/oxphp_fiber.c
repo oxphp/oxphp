@@ -723,6 +723,7 @@ void oxphp_callback_stack_leave(const oxphp_callback_stack *s, zend_execute_data
  * empty, which tells the handlers no PHP may run for it. The rest of the chain is
  * the caller's, and its calls end as they return. */
 static void oxphp_callback_end_observed(const zend_execute_data *frame, const zend_execute_data *bottom) {
+    oxphp_decorator_frames_abandon_to(frame, bottom);
     if (!ZEND_OBSERVER_ENABLED) {
         return;
     }
@@ -5704,12 +5705,13 @@ static void oxphp_recover(const oxphp_vm_stack_mark *mark, bool discard_pending)
         zend_try {
             zend_observer_fcall_end_all();
         } zend_end_try();
-        /* For the calls a fatal in the walk kept it from: the release below
-         * frees code their Rust decorators are found by. */
-        oxphp_decorator_frames_abandon();
         oxphp_recovery_drop_raised(mark, ex_on_entry);
         oxphp_bailout_frame = bailout_frame;
     }
+    /* Before the release below: it frees code the Rust decorators of these calls
+     * are found by, and what holds a decorated call open in its frame, which
+     * would end the call as one that returned. */
+    oxphp_decorator_frames_abandon();
 
     /* Guarded for the same reason the walk above is, and it is the same code it
      * reaches: giving a frame back gives back what its variables held, and a
@@ -5800,8 +5802,8 @@ static void oxphp_recover(const oxphp_vm_stack_mark *mark, bool discard_pending)
         } zend_end_try();
         oxphp_recovery_drop_raised(mark, ex_on_entry);
         EG(current_observed_frame) = NULL;
-        oxphp_decorator_frames_abandon();
     }
+    oxphp_decorator_frames_abandon();
 
     /* The caller's exception back where it came in. The last drop above leaves
      * the slot holding it, or empty because a step took it out: chained it

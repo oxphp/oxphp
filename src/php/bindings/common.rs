@@ -274,6 +274,7 @@ extern "C" {
     /// Set once at plugin init from `ProfilerConfig.max_spans`.
     pub fn oxphp_bridge_set_profiler_max_spans(cap: u32);
     pub fn oxphp_bridge_set_profiler_capture(mem: u8, cpu: u8);
+    pub fn oxphp_bridge_set_profiler_enabled(enabled: bool);
 
     pub fn oxphp_execute_script_safe(file_handle: *mut c_void) -> c_int;
 
@@ -490,6 +491,9 @@ extern "C" {
     /// Set the callback told that the worker script on the calling thread has
     /// entered its serve loop. Call once, before any PHP thread runs.
     pub fn oxphp_bridge_set_serve_loop_entered_callback(f: Option<unsafe extern "C" fn()>);
+    /// End, as failed, the decorated calls a bailout left open on this thread.
+    /// Call before `php_request_shutdown()`.
+    pub fn oxphp_bridge_decorator_abandon();
     /// Wrap the handler set with `set_exception_handler()`, if there is one, so
     /// that an exception it takes from here to the request's end marks the
     /// request failed too. Call on the request's thread once its script has
@@ -512,9 +516,6 @@ extern "C" {
         content_type: *const c_char,
         content_length: c_long,
     );
-
-    // ─── Server SAPI module ─────────────────────────────
-    pub fn oxphp_bridge_server_ini_defaults(configuration_hash: *mut c_void);
 
     // ─── CLI one-shot (oxphp run) ───────────────────────
     pub fn oxphp_bridge_set_cli_args(argc: c_int, argv: *mut *mut c_char);

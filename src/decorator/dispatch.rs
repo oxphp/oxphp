@@ -1,5 +1,5 @@
 //! Rust-side dispatch callbacks installed into the C bridge.
-//! These are called from observer begin/end handlers on PHP worker threads.
+//! The SAPI calls these as decorated calls begin and end, on PHP worker threads.
 
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_int};
@@ -33,7 +33,6 @@ pub fn install_bridge_callbacks(registry: Arc<DecoratorRegistry>) {
     // the `ffi` declarations mirror.
     unsafe {
         crate::bridge::ffi::oxphp_bridge_set_decorator_resolve(Some(resolve_callback));
-        crate::bridge::ffi::oxphp_bridge_set_decorator_fn_id(Some(fn_id_callback));
         crate::bridge::ffi::oxphp_bridge_set_decorator_begin(Some(begin_callback));
         crate::bridge::ffi::oxphp_bridge_set_decorator_end(Some(end_callback));
         crate::bridge::ffi::oxphp_bridge_set_decorator_forget(Some(forget_callback));
@@ -71,8 +70,8 @@ unsafe fn collect_names(names: *const *const c_char, count: u32) -> Vec<String> 
     out
 }
 
-/// Called by observer init — resolve which decorators apply to the function
-/// with this `code` and `scope`. Returns its id, 0 when it has none; see
+/// Called at a function's first call — resolve which decorators apply to the
+/// function with this `code` and `scope`. Returns its id, 0 when it has none; see
 /// [`DecoratorRegistry::resolve`].
 ///
 /// Function/method and class attribute names arrive in separate arrays so the
@@ -96,13 +95,6 @@ unsafe extern "C" fn resolve_callback(
     registry.resolve(code, scope, &fn_names, &class_names, attr_ctx)
 }
 
-/// Called by observer begin — the id `resolve_callback` gave this `code` and
-/// `scope`, 0 if none.
-#[allow(dead_code)]
-extern "C" fn fn_id_callback(code: usize, scope: usize) -> usize {
-    get_registry().fn_id(code, scope)
-}
-
 /// Called when the engine frees `code`: forgets its ids and hands each to
 /// `retired`, on the calling thread, with no registry lock held.
 #[allow(dead_code)]
@@ -115,7 +107,7 @@ extern "C" fn forget_callback(code: usize, retired: Option<extern "C" fn(fn_id: 
     }
 }
 
-/// Called by observer begin — dispatch on_begin to Rust decorators in
+/// Called as a call begins — dispatch on_begin to Rust decorators in
 /// attribute order, until one rejects the call. Writes each one's per-call
 /// value into `tokens` and how many began, the rejecting one included, into
 /// `*begun`; decorators past `tokens_cap` take no part. Returns 0=Continue,
@@ -196,7 +188,7 @@ unsafe extern "C" fn begin_callback(
     0
 }
 
-/// Called by observer end — dispatch on_end, in reverse order, to the first
+/// Called as a call ends — dispatch on_end, in reverse order, to the first
 /// `begun` Rust decorators, each with the value its on_begin wrote.
 ///
 /// # Safety

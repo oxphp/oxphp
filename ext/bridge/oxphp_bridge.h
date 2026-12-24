@@ -777,9 +777,9 @@ oxphp_native_dispatch_fn_t oxphp_bridge_get_native_dispatch(void);
 
 /* `fn_id` in the callbacks below is the id the resolve callback returned for
  * a function's code (`op_array.opcodes`) and scope, 0 when it has no
- * decorators. The engine keeps a function's observer handlers in its run-time
- * cache (ZEND_OBSERVER_DATA), which copies of the function can share (a
- * closure made with `f(...)`, closure objects of one declaration:
+ * decorators. The SAPI keeps it in the function's run-time cache, which copies
+ * of the function can share (a closure made with `f(...)`, closure objects of
+ * one declaration:
  * zend_create_closure_ex); copies that share it have the same code and scope
  * but not the same address. Read from PHP 8.4-8.6. */
 typedef uintptr_t (*oxphp_decorator_resolve_fn_t)(
@@ -791,9 +791,6 @@ typedef uintptr_t (*oxphp_decorator_resolve_fn_t)(
     uint32_t class_attr_count,
     void *attr_ctx
 );
-
-/* The id resolve gave this code and scope, 0 if it never gave one. */
-typedef uintptr_t (*oxphp_decorator_fn_id_fn_t)(uintptr_t code, uintptr_t scope);
 
 /* Forgets every id resolve gave this code, freed by the engine, then calls
  * `retired` with each one on the calling thread. */
@@ -970,9 +967,6 @@ void *oxphp_bridge_get_decorator_registry(void);
 void oxphp_bridge_set_decorator_resolve(oxphp_decorator_resolve_fn_t fn);
 oxphp_decorator_resolve_fn_t oxphp_bridge_get_decorator_resolve(void);
 
-void oxphp_bridge_set_decorator_fn_id(oxphp_decorator_fn_id_fn_t fn);
-oxphp_decorator_fn_id_fn_t oxphp_bridge_get_decorator_fn_id(void);
-
 void oxphp_bridge_set_decorator_begin(oxphp_decorator_begin_fn_t fn);
 oxphp_decorator_begin_fn_t oxphp_bridge_get_decorator_begin(void);
 
@@ -1080,18 +1074,11 @@ int oxphp_bridge_get_response_code(void);
  *  array and its strings must outlive php_request_startup(). */
 void oxphp_bridge_set_cli_args(int argc, char **argv);
 
-/** The CLI module's `ini_defaults` callback: `display_errors=stderr` and the
- *  server's `opcache.optimization_level` (see oxphp_bridge_server_ini_defaults),
+/** The CLI module's `ini_defaults` callback: `display_errors=stderr`,
  *  put in the configuration hash before php.ini is read, so php.ini overrides
- *  them as it overrides php-cli's `display_errors=1`. `configuration_hash` is a
+ *  it as it overrides php-cli's `display_errors=1`. `configuration_hash` is a
  *  `HashTable *`. */
 void oxphp_bridge_cli_ini_defaults(void *configuration_hash);
-
-/** The server module's `ini_defaults` callback: `opcache.optimization_level`
- *  without OPcache's inlining of functions that return a constant, so every
- *  call of a decorated function reaches the decorator. php.ini overrides it.
- *  `configuration_hash` is a `HashTable *`. */
-void oxphp_bridge_server_ini_defaults(void *configuration_hash);
 
 /** Return EG(exit_status) — the script's exit code (set by exit()/die(),
  *  255 after a fatal error, 0 on normal completion). Read it after
@@ -1861,6 +1848,12 @@ void oxphp_bridge_set_request_end_check(oxphp_request_end_check_fn_t fn);
  * Returns 0 when no SAPI callback is registered. */
 int oxphp_bridge_request_end_pending(void);
 
+/* Ends, as failed, the decorated calls a bailout left open on the calling
+ * thread. Call before php_request_shutdown(), so that what its shutdown
+ * functions call is not taken for part of those calls. */
+void oxphp_bridge_decorator_abandon(void);
+void oxphp_bridge_set_decorator_abandon(void (*fn)(void));
+
 /** Register the SAPI getter behind `oxphp_bridge_current_task_trace`: the
  *  task fiber running on the thread is the SAPI's to know, as for the
  *  in-fiber check. */
@@ -2616,6 +2609,11 @@ void oxphp_bridge_set_profiler_max_spans(uint32_t cap);
  * CPU clock (cpu_ns) on every call. Process-wide, set once at plugin init
  * from PROFILER_CAPTURE_MEM / PROFILER_CAPTURE_CPU; both default to 1. */
 void oxphp_bridge_set_profiler_capture(uint8_t mem, uint8_t cpu);
+
+/* Whether the profiler plugin is on. Set at plugin init, before
+ * php_module_startup(): PHP takes observers of calls only until it has started. */
+void oxphp_bridge_set_profiler_enabled(bool enabled);
+bool oxphp_bridge_profiler_enabled(void);
 
 /* ─── Shareable interface ───────────────────
  *

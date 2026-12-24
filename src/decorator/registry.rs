@@ -34,7 +34,7 @@ pub struct DecoratorRegistry {
     rust_decorators: DashMap<String, Arc<dyn Decorator>>,
     php_decorators: DashMap<String, PhpDecoratorMeta>,
     /// Id of each decorated function by its `(code, scope)`; see
-    /// [`Self::resolve`]. Read on every decorated call.
+    /// [`Self::resolve`].
     fn_ids: DashMap<(usize, usize), usize>,
     /// The scopes `fn_ids` has for a code, for [`Self::forget_code`]: a trait
     /// method has one per class that uses the trait.
@@ -80,12 +80,12 @@ impl DecoratorRegistry {
     }
 
     /// Resolve the decorators of a function and return its id, or 0 when it
-    /// has none. Called by observer init, once per run-time cache.
+    /// has none. Called at a function's first call, once per run-time cache.
     ///
     /// The function is identified by its `code` (`op_array.opcodes`) and
     /// `scope` (class entry, 0 for none), not by its address. In PHP 8.4-8.6
-    /// every copy of a function that shares its run-time cache, and with it the
-    /// observer handlers (such as a closure made with `f(...)` or another
+    /// every copy of a function that shares its run-time cache, which is where
+    /// the caller keeps the id (such as a closure made with `f(...)` or another
     /// closure object of the same declaration: `zend_create_closure_ex`), has
     /// the same code and scope, while a trait method copied into two classes
     /// (`zend_add_trait_method`) has the same code and two scopes. The id stays
@@ -152,7 +152,8 @@ impl DecoratorRegistry {
     }
 
     /// The id [`Self::resolve`] gave this `(code, scope)`, or 0 if none.
-    pub fn fn_id(&self, code: usize, scope: usize) -> usize {
+    #[cfg(test)]
+    fn fn_id(&self, code: usize, scope: usize) -> usize {
         self.fn_ids.get(&(code, scope)).map_or(0, |id| *id)
     }
 
@@ -217,11 +218,6 @@ impl DecoratorRegistry {
             }
             None => None,
         }
-    }
-
-    /// Clear resolution cache (called at RSHUTDOWN in traditional mode).
-    pub fn clear_cache(&self) {
-        self.resolved.clear();
     }
 }
 
@@ -601,29 +597,6 @@ mod tests {
         let cached = registry.get_resolved(id);
         assert!(cached.is_some());
         assert_eq!(cached.unwrap().len(), 1);
-    }
-
-    #[test]
-    fn test_clear_cache() {
-        let registry = DecoratorRegistry::new();
-        let dec = Arc::new(MockDecorator {
-            name: "App\\Timer",
-            targets: AttributeTargets::FUNCTION,
-        });
-        registry.register_rust(dec);
-        registry.register_php("App\\Cache".to_string(), AttributeTargets::METHOD);
-
-        let attrs = vec!["App\\Timer".to_string()];
-        let id = registry.resolve(1, 0, &attrs, &[], std::ptr::null_mut());
-        assert!(registry.get_resolved(id).is_some());
-
-        registry.clear_cache();
-
-        // Cache entry is gone.
-        assert!(registry.get_resolved(id).is_none());
-        // Registrations are still present.
-        assert!(registry.is_registered("App\\Timer"));
-        assert!(registry.is_registered("App\\Cache"));
     }
 
     /// Freed code takes every scope's id with it, and new code at the same

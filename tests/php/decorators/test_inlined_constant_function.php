@@ -10,9 +10,8 @@ $t = new TestCase('inlined_constant_function', 'decorators');
 // body is a single `return` of a constant (or empty) and the compiler knows the
 // callee: here a function or a static method declared in this file, and a
 // private method called on `$this`. Bit 0x8000 of opcache.optimization_level
-// ("inline functions") enables it; the call is then gone and no observer sees
-// it. The server's default level clears that bit, and this suite runs with no
-// level of its own.
+// ("inline functions") enables it, as PHP's default level does. A function that
+// can be decorated must not look like one of those to the optimizer.
 
 #[\Attribute(\Attribute::TARGET_FUNCTION | \Attribute::TARGET_METHOD)]
 class InlineProbe implements \OxPHP\Decorator\AttributeInterface
@@ -82,7 +81,7 @@ $t->assertTrue('OPcache is enabled', is_array($status) && ($status['opcache_enab
 $t->assertTrue('this script is cached', opcache_is_script_cached(__FILE__));
 $level = opcache_get_configuration()['directives']['opcache.optimization_level'];
 $t->assertTrue('optimizer pass 4 (function calls) is on', ($level & 0x8) !== 0);
-$t->assertSame('inlining (0x8000) is off', $level & 0x8000, 0);
+$t->assertTrue('inlining (0x8000) is on', ($level & 0x8000) !== 0);
 
 $values = [
     inline_probe_trivial(),

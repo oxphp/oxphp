@@ -1688,11 +1688,12 @@ int     oxphp_async_sched_cancel(int64_t fiber_id);
 #define OXPHP_EXCEPTION_DRAIN_LIMIT 16u
 void    oxphp_discard_pending_exception(void);
 
-/* ─── Decorated calls the engine stops tracking ──────────
- * Drops the records of the decorated calls open on the running fiber context,
- * for a recovery that empties the engine's chain of observed frames: those
- * calls get no end. Defined in oxphp_sapi.c. */
+/* ─── Decorated calls a bailout went past ────────────────
+ * Ends, as failed and without running after(), the decorated calls open on the
+ * running fiber context, or those on the frames from `frame` down to `bottom`.
+ * Defined in oxphp_sapi.c. */
 void    oxphp_decorator_frames_abandon(void);
+void    oxphp_decorator_frames_abandon_to(const zend_execute_data *frame, const zend_execute_data *bottom);
 /* Releases the exceptions that a fatal error in a decorator's after() left set
  * aside; destructors can run. Defined in oxphp_sapi.c. */
 void    oxphp_decorator_release_orphans(void);

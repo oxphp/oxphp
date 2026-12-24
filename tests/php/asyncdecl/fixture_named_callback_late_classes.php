@@ -137,7 +137,10 @@ class AsyncDeclLinkedMaker extends AsyncDeclLinkedEvalParent
 
     private static function helper(): int
     {
-        return 3;
+        // A static variable: OPcache puts a constant in place of a call to a
+        // function that only returns one, and nothing would reach the class.
+        static $three = 3;
+        return $three;
     }
 }
 
@@ -293,7 +296,8 @@ function asyncdecl_linked_anonymous_class(): string
 
         private static function helper(): int
         {
-            return 3;
+            static $three = 3;
+            return $three;
         }
     };
     return $object::class;

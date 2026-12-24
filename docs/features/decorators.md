@@ -12,7 +12,7 @@ OxPHP decorators intercept PHP function and method calls using PHP 8 attributes.
 1. **Define** a concrete decorator class (not abstract, not an enum) that implements `OxPHP\Decorator\AttributeInterface` and is annotated with `#[Attribute]`
 2. **Register** it once at bootstrap with `oxphp_register_decorator(ClassName::class)`
 3. **Apply** the attribute to any function, method, or class
-4. On the first call to a decorated function, OxPHP detects the attribute and installs interception hooks
+4. On the first call to a function with an attribute, OxPHP looks up which of its attributes are registered decorators
 5. On every subsequent call, `before()` runs before the function and `after()` runs after it returns or throws, with the exceptions listed under [Multiple Decorators](#multiple-decorators)
 
 ## Writing a Decorator
@@ -120,6 +120,10 @@ class OrderService
 }
 ```
 
+The class is the one the method is declared in. A closure created outside the class and bound to it with `Closure::bind()` is not one of its methods: only an attribute of the closure's own decorates it.
+
+An attribute on a parameter, a promoted constructor parameter included, does not decorate the function.
+
 ## The Context Object
 
 Both `before()` and `after()` receive an `OxPHP\Decorator\Context` object with information about the decorated call.
@@ -146,7 +150,7 @@ Both `before()` and `after()` receive an `OxPHP\Decorator\Context` object with i
 
 ### Inspecting Arguments
 
-`getParams()` returns the arguments as a numerically-indexed array:
+`getParams()` returns the arguments as a numerically-indexed array. `before()` runs once the function has received its parameters, so in `before()` the values are those the function sees: converted to the declared types, with the arguments past the declared parameters at the end. Parameters the call left to their defaults are not among them. A call with too few arguments or one of the wrong type fails with its `ArgumentCountError` or `TypeError` before any decorator runs. In a constructor, promoted properties are already set when `before()` runs.
 
 ```php
 <?php
@@ -300,6 +304,13 @@ class PaymentService
         // Span named "PaymentService::charge"
         return true;
     }
+
+    #[Trace(name: 'payment.refund')]
+    public function refund(float $amount): bool
+    {
+        // Span named "payment.refund"
+        return true;
+    }
 }
 ```
 
@@ -313,9 +324,10 @@ For more on APM tracing, see [Distributed Tracing & APM](distributed-tracing.md)
 
 ## Limitations
 
-- **User functions only** — built-in PHP functions cannot be decorated. Only functions and methods defined in PHP code are interceptable
+- **User functions only** — built-in PHP functions cannot be decorated. Only functions and methods defined in PHP code are interceptable. Code an extension loads already compiled, as the loader of an encoder does, is not interceptable either
 - **Registration before first call** — decorators must be registered before the first invocation of any function they target. Register during bootstrap
-- **OPcache inlining** — OPcache can replace a call to a function whose body is a single `return` of a constant, or empty, with the value; no decorator sees that call. OxPHP's default `opcache.optimization_level` turns this off. An `opcache.optimization_level` set in `php.ini` or `conf.d` replaces that default: keep bit `0x8000` clear in it, or decorators on such functions are skipped where PHP can inline the call. See [OPcache optimization level](../php/opcache.md#optimization-level)
+- **Missing return value** — a function with a declared return type that ends without a `return` ends its call for the decorators first, with `hasResult()` returning `false`, and only then throws the `TypeError`: `#[Trace]` does not record it as an error
+- **Backtraces** — a backtrace taken in `before()` or `after()` can show an internal `oxphp_decorator_*()` function between the decorator and the decorated function
 - **Scalar constructor arguments** — attribute constructor arguments are evaluated once at first call. Complex expressions or runtime values in attributes are not supported
 - **Max 256 nesting levels** — up to 256 decorated calls can be open at once on one stack: the request's, or a `Fiber`'s. A call past that is refused with `OxPHP\Decorator\StackOverflowException`
 - **Up to 8 built-in decorators per call** — of the server's own decorators (`OxPHP\Profile\Mark`, `SlowThreshold`, `MemoryThreshold`, `OxPHP\Apm\Trace`), the first 8 on a function take part in each call; the ones past the eighth are not run

@@ -11,7 +11,7 @@ $t = new TestCase('first_class_callable', 'decorators');
 // A closure made from a function (`f(...)`, `Closure::fromCallable()` once the
 // function has been called) and the closure objects of one declaration are
 // copies of the function that share its run-time cache, which is where the
-// engine keeps the observer's decision. Each copy must run the decorators of
+// decision whether it is decorated is kept. Each copy must run the decorators of
 // the function it was made from, whichever form is called first. The decorated
 // bodies take a typed parameter so OPcache never inlines them.
 

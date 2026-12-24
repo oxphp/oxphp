@@ -18,6 +18,9 @@ function _pd_inner(): void
 
 function _pd_c(): void
 {
+    // Not empty: OPcache removes the call of an empty function.
+    static $calls = 0;
+    ++$calls;
 }
 
 function _pd_b(Fiber $f): void
