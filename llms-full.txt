@@ -3952,7 +3952,7 @@ class OrderService
 }
 ```
 
-The class is the one the method is declared in. A closure created outside the class and bound to it with `Closure::bind()` is not one of its methods: only an attribute of the closure's own decorates it.
+The class is the one the method is declared in. A closure declared in one of its methods counts as one of them. One declared outside any class, or in a class with no attributes, and bound to it with `Closure::bind()` does not: only an attribute of the closure's own decorates it.
 
 An attribute on a parameter, a promoted constructor parameter included, does not decorate the function.
 
@@ -3982,7 +3982,7 @@ Both `before()` and `after()` receive an `OxPHP\Decorator\Context` object with i
 
 ### Inspecting Arguments
 
-`getParams()` returns the arguments as a numerically-indexed array. `before()` runs once the function has received its parameters, so in `before()` the values are those the function sees: converted to the declared types, with the arguments past the declared parameters at the end. Parameters the call left to their defaults are not among them. A call with too few arguments or one of the wrong type fails with its `ArgumentCountError` or `TypeError` before any decorator runs. In a constructor, promoted properties are already set when `before()` runs.
+`getParams()` returns the arguments as a numerically-indexed array. `before()` runs once the function has received its parameters, so in `before()` the values are those the function sees: converted to the declared types, with the arguments past the declared parameters at the end. Parameters the call left to their defaults are not among them, except those before a later one passed by name: for `function f($a = 1, $b = 2)`, `f(b: 5)` gives `[1, 5]`. A call with too few arguments or one of the wrong type fails with its `ArgumentCountError` or `TypeError` before any decorator runs. In a constructor, promoted properties are already set when `before()` runs.
 
 ```php
 <?php
@@ -4033,7 +4033,7 @@ function getProduct(int $id): array
 
 If `before()` throws an exception, the call is refused: none of the decorated function's body runs — not its first statement, not its own `try`, `catch` or `finally` — and the caller receives the exception. `after()` runs in reverse order on the decorators that completed their `before()`, and **not** on the decorator whose `before()` threw; an exception one of them throws is discarded. A decorator whose constructor throws refuses the call the same way, with the constructor's exception — for example `ArgumentCountError`, or the `Error` an attribute argument naming a parameter the constructor does not have raises. A decorator class that cannot be found takes no part in the call; an exception an autoloader throws while looking for it refuses the call.
 
-For a generator each resume is a call. A refused resume receives the exception where the generator is paused: before its first statement on the first resume, and at the `yield` it stopped at after that, as `Generator::throw()` delivers one, so a `try` around that `yield` can catch it.
+For a generator each resume by `current()`, `next()`, `send()` or `foreach` is a call. One by `Generator::throw()` is not: if the generator catches the exception, what it then runs up to its next `yield` or its end gets no `before()` and no `after()`, and no `#[Trace]` span. A refused resume receives the exception where the generator is paused: before its first statement on the first resume, and at the `yield` it stopped at after that, as `Generator::throw()` delivers one, so a `try` around that `yield` can catch it.
 
 A call that a fatal error ends — `max_execution_time` running out, a compile error in a file it includes — does not return, and `after()` is not called for it. Neither is it for a call that a stream's flush ends when the stream's client has gone (see [Detecting client disconnects](sse.md#detecting-client-disconnects)). In worker mode, a decorated call in the script around `oxphp_worker()` that is still running when the worker recovers from a fatal error raised between requests, in a destructor the garbage collector runs there for example, counts as ended by that error: it gets no `after()` when it later returns.
 

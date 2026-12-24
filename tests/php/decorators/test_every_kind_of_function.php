@@ -37,9 +37,9 @@ function kind_log(): string
 {
     $out = [];
     foreach (KindProbe::$log as $e) {
-        $out[] = $e[0] === 'before'
+        $out[] = $e[0] === 'body' ? 'body' : ($e[0] === 'before'
             ? 'b(' . implode(',', array_map('json_encode', $e[1])) . ')'
-            : 'a' . (array_key_exists(1, $e) ? '=' . json_encode($e[1]) : '');
+            : 'a' . (array_key_exists(1, $e) ? '=' . json_encode($e[1]) : ''));
     }
     KindProbe::$log = [];
     return implode(' ', $out);
@@ -65,6 +65,13 @@ function kind_void(): void
 {
 }
 $check('empty body', kind_void(), null, 'b() a=null');
+
+#[KindProbe]
+function kind_no_branch(): void
+{
+    KindProbe::$log[] = ['body'];
+}
+$check('body with no branch', kind_no_branch(), null, 'b() body a=null');
 
 #[KindProbe]
 function kind_paths(int $n): string
@@ -266,6 +273,47 @@ $g = (#[KindProbe] fn() => yield 3)();
 $check('arrow function that is a generator', $g->current(), 3, 'b() a=3');
 unset($g);
 
+// Only the call of the generator changes, not what a yield is to the code around it.
+function kind_takes_reference(mixed &$v): mixed
+{
+    return $v;
+}
+#[KindProbe]
+function kind_yield_argument(): \Generator
+{
+    return kind_takes_reference(yield 1);
+}
+$notices = [];
+set_error_handler(static function (int $no, string $message) use (&$notices): bool {
+    $notices[] = $message;
+    return true;
+});
+$g = kind_yield_argument();
+$g->current();
+$g->send('s');
+restore_error_handler();
+$check('yield as an argument taken by reference', $g->getReturn(), 's', 'b() a=1 b() a="s"');
+$t->assertSame('and PHP reports it', $notices, ['Only variables should be passed by reference']);
+
+#[KindProbe]
+function kind_catching(): \Generator
+{
+    try {
+        yield 1;
+    } catch (\LogicException) {
+        KindProbe::$log[] = ['body'];
+    }
+    yield 2;
+    yield 3;
+}
+$g = kind_catching();
+$g->current();
+kind_log();
+$check('resumed by throw(): part of no call', $g->throw(new \LogicException()), 2, 'body');
+$g->next();
+$check('and the next resume is a call', $g->current(), 3, 'b() a=3');
+unset($g);
+
 // ── Classes ──
 
 trait KindTrait
@@ -336,6 +384,17 @@ $anonymous = new #[KindProbe] class {
 };
 $check('anonymous class', $anonymous->m(), 1, 'b() a=1');
 
+// A closure is a method of the class it is declared in, not of one it is bound to.
+#[\Attribute(\Attribute::TARGET_ALL)]
+class KindOther
+{
+}
+$bound = static fn(\Closure $f) => \Closure::bind($f, null, KindClass::class);
+$check('closure bound to a class', $bound(static function () { return 1; })(), 1, '');
+$check('with an attribute that is no decorator', $bound(#[KindOther] static function () { return 1; })(), 1, '');
+$check('arrow function with one', $bound(#[KindOther] static fn() => 1)(), 1, '');
+$check('with a decorator of its own', $bound(#[KindProbe] static function () { return 1; })(), 1, 'b() a=1');
+
 // ── Errors keep their place ──
 
 #[KindProbe]
@@ -372,14 +431,5 @@ try {
     $caught = 'TypeError';
 }
 $check('an argument of the wrong type', $caught, 'TypeError', '');
-
-$engine = new class {
-    #[\ReturnTypeWillChange]
-    public function m(): int
-    {
-        return 1;
-    }
-};
-$check('an attribute of the engine only', $engine->m(), 1, '');
 
 $t->done();

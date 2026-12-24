@@ -491,8 +491,9 @@ extern "C" {
     /// Set the callback told that the worker script on the calling thread has
     /// entered its serve loop. Call once, before any PHP thread runs.
     pub fn oxphp_bridge_set_serve_loop_entered_callback(f: Option<unsafe extern "C" fn()>);
-    /// End, as failed, the decorated calls a bailout left open on this thread.
-    /// Call before `php_request_shutdown()`.
+    /// End, as failed, the decorated calls a bailout left open on the context
+    /// this thread is running, a fiber's or its main one. Call before
+    /// `php_request_shutdown()`.
     pub fn oxphp_bridge_decorator_abandon();
     /// Wrap the handler set with `set_exception_handler()`, if there is one, so
     /// that an exception it takes from here to the request's end marks the

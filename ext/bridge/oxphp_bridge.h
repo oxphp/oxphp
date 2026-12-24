@@ -1848,9 +1848,10 @@ void oxphp_bridge_set_request_end_check(oxphp_request_end_check_fn_t fn);
  * Returns 0 when no SAPI callback is registered. */
 int oxphp_bridge_request_end_pending(void);
 
-/* Ends, as failed, the decorated calls a bailout left open on the calling
- * thread. Call before php_request_shutdown(), so that what its shutdown
- * functions call is not taken for part of those calls. */
+/* Ends, as failed, the decorated calls a bailout left open on the context the
+ * calling thread is running, a fiber's or its main one. Call before
+ * php_request_shutdown(), so that what its shutdown functions call is not taken
+ * for part of those calls. */
 void oxphp_bridge_decorator_abandon(void);
 void oxphp_bridge_set_decorator_abandon(void (*fn)(void));
 

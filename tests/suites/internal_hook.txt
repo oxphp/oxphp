@@ -1,0 +1,8 @@
+# profile: internal_hook
+# description: Decorators with an extension that hooks the calls of internal functions
+
+decorators/test_every_kind_of_function
+decorators/test_after_does_not_reach_the_result
+decorators/test_results_of_hot_functions
+decorators/test_dispatch_order
+decorators/test_rejection_is_a_veto
