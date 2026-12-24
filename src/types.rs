@@ -541,6 +541,22 @@ impl ScriptResponse {
         }
     }
 
+    /// The answer for a request cancelled after a worker took it and before
+    /// any of its PHP ran. A drain past its deadline gets `503`, as a request
+    /// it cuts short inside PHP does when nothing set another status, and the
+    /// connection adds the drain's `Retry-After`; anything else is a client
+    /// that left. The other reasons are set only while PHP runs.
+    pub fn cancelled_before_start(reason: crate::bridge::cancel::CancelReason) -> Self {
+        match reason {
+            crate::bridge::cancel::CancelReason::Shutdown => Self {
+                status: 503,
+                cancel_reason: reason as u8,
+                ..Default::default()
+            },
+            _ => Self::client_closed(),
+        }
+    }
+
     /// 529 body shared by every path that refuses for overload — the fail-fast
     /// shed, a wait budget that ran out at the gate or in the queue, and the
     /// worker-side pickup check — so they cannot drift apart.
@@ -584,6 +600,22 @@ mod tests {
         assert_eq!(resp.execution_time_us, 0);
         assert!(resp.stream_rx.is_none());
         assert!(resp.errors.is_empty());
+    }
+
+    #[test]
+    fn a_drain_cut_before_any_php_ran_is_answered_as_the_drain_answers() {
+        use crate::bridge::cancel::CancelReason;
+        let cut = ScriptResponse::cancelled_before_start(CancelReason::Shutdown);
+        assert_eq!(
+            (cut.status, cut.cancel_reason),
+            (503, CancelReason::Shutdown as u8),
+            "not a 499: the client is still there, and is owed the retry window"
+        );
+        let left = ScriptResponse::cancelled_before_start(CancelReason::ClientAbort);
+        assert_eq!(
+            (left.status, left.cancel_reason),
+            (499, CancelReason::ClientAbort as u8)
+        );
     }
 
     #[tokio::test]

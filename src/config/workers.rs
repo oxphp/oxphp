@@ -217,7 +217,7 @@ mod tests {
         assert_eq!(
             parse_php_workers_for("4:0", 4).unwrap(),
             WorkerMode::Dynamic { min: 4, max: 8 },
-            "below the cap it is twice the CPUs, as before"
+            "below the cap it is twice the CPUs"
         );
     }
 

@@ -1218,8 +1218,7 @@ mod tests {
             reaped,
             pool::Reaped {
                 dead: 2,
-                recycled: 1,
-                retired: 0
+                recycled: 1
             },
             "one recycle, and two deaths: the breaker-or-crash exit and the panic"
         );
