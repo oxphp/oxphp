@@ -108,8 +108,6 @@ if (!class_exists('OxphpReleaseLeaves', false)) {
 
 OxphpReleaseProbe::$how = (string) ($_GET['how'] ?? 'throw');
 ini_set('display_errors', OxphpReleaseProbe::$how === 'quiet-fatal' ? '0' : '1');
-// PHP 8.6 starts a Fiber at level 0 where the directive has no value.
-ini_set('error_reporting', (string) E_ALL);
 
 // Runs after the worker has dealt with the abandoned frames.
 register_shutdown_function(static function (): void {

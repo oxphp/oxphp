@@ -136,13 +136,14 @@ Only one of `-f` and `-r` may be given, once. `-n` and `-c` need a script, as `-
 
 ### Default ini for `run`
 
-The `run` role applies these CLI-oriented defaults. As under `php`, `php.ini` and the files in `conf.d` do not change them, except `display_errors`; [`-d`](#-d-ini-overrides) overrides any of them:
+The `run` role applies these CLI-oriented defaults. As under `php`, `php.ini` and the files in `conf.d` do not change them, except `display_errors` and `error_reporting`; [`-d`](#-d-ini-overrides) overrides any of them:
 
 | Directive | Default | Why |
 |---|---|---|
 | `max_execution_time` | `0` | A one-shot job (migration, importer, daemon) must not be killed by PHP's execution timer. |
 | `max_input_time` | `-1` | No input-parsing deadline for CLI. |
 | `display_errors` | `stderr` | Errors go to standard error, not standard output. A `display_errors` in `php.ini` or `conf.d` replaces this default, as it replaces the `1` that `php` defaults to: `On` shows errors on standard output, as under `php`, and `Off` shows none: errors the script raises then reach standard error, or wherever `error_log` sends them, only with `log_errors` on, which it is not by default. `-d display_errors=stderr` keeps them on standard error whatever `php.ini` says. |
+| `error_reporting` | `E_ALL` on PHP 8.6, not set on 8.4 and 8.5 | PHP 8.6 starts every `Fiber` at the level this directive gives, and at `0` when it is unset, so a `Fiber` the script starts would report no error; 8.4 and 8.5 fall back to `E_ALL` themselves. A level in `php.ini` or `conf.d` replaces this default. |
 | `html_errors` | `0` | Plain-text errors for a terminal. |
 | `output_buffering` | `0` | Output is written as it is produced. |
 | `implicit_flush` | `1` | Each write is flushed immediately. |

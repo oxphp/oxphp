@@ -60,6 +60,18 @@ if (($_GET['step'] ?? '') === 'write') {
         {
             return 0;
         }
+
+        // PHP 8.6 deprecates a handler object without either of these, and a
+        // deprecation here ends the request before its session has started.
+        public function create_sid(): string
+        {
+            return bin2hex(random_bytes(16));
+        }
+
+        public function validateId(string $id): bool
+        {
+            return true;
+        }
     }, false);
     session_start();
     $_SESSION['n'] = 1;

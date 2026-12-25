@@ -393,6 +393,8 @@ session.use_only_cookies = 1
 
 > **Note:** Do not add `zend_extension=opcache` to this file. OPcache is already loaded in the OxPHP image — compiled into PHP on 8.5 and 8.6, loaded by the PHP base image's `conf.d/docker-php-ext-opcache.ini` on 8.4 — and the extra line costs a message every time PHP starts. See [OPcache](../php/opcache.md).
 
+> **Note:** On PHP 8.6, OxPHP sets `error_reporting` to `E_ALL` before it reads `php.ini`, both for the server and for [`oxphp run`](cli.md#default-ini-for-run). PHP 8.6 starts every `Fiber` at the level the directive gives, and with the directive unset that level is `0`: a `Fiber` the application starts — under Revolt or AMPHP, say — PHP would display and write to its error log none of the errors raised in it, fatal ones included, and an error handler that checks `error_reporting()` would skip them all. Outside a `Fiber`, PHP already reports at `E_ALL` when the directive is unset, so what changes besides is that `ini_get('error_reporting')`, `get_cfg_var('error_reporting')` and `phpinfo()` show the level where they showed no value. An `error_reporting` line in `php.ini` or `conf.d` replaces this default.
+
 In development, set `opcache.validate_timestamps = 1` and `opcache.revalidate_freq = 0` so PHP picks up file changes without a container restart.
 
 See [OPcache](../php/opcache.md) for recommended settings and JIT configuration.

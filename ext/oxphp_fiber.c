@@ -10986,9 +10986,8 @@ static ZEND_NAMED_FUNCTION(oxphp_fiber_loop_handler) {
              * string rather than NULL, so the E_ALL default below would
              * never apply and every request would start at level 0.
              * zend_ini_str_ex() keeps the NULL that INI_STR() returned.
-             * PHP's own fiber start has no such default as of 8.6.0RC5, so
-             * a userland `new Fiber` inside a request starts at level 0 when
-             * the directive is unset. */
+             * PHP's own fiber start has no such default (8.6.1), which is why
+             * the server's ini defaults set the directive on 8.6. */
             zend_long error_reporting = zend_ini_long_literal("error_reporting");
             if (!error_reporting
                 && !zend_ini_str_ex("error_reporting", sizeof("error_reporting") - 1, false, NULL)) {

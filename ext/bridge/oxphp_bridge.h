@@ -1074,11 +1074,18 @@ int oxphp_bridge_get_response_code(void);
  *  array and its strings must outlive php_request_startup(). */
 void oxphp_bridge_set_cli_args(int argc, char **argv);
 
-/** The CLI module's `ini_defaults` callback: `display_errors=stderr`,
- *  put in the configuration hash before php.ini is read, so php.ini overrides
- *  it as it overrides php-cli's `display_errors=1`. `configuration_hash` is a
+/** The CLI module's `ini_defaults` callback: `display_errors=stderr` and the
+ *  server's default (see oxphp_bridge_server_ini_defaults), put in the
+ *  configuration hash before php.ini is read, so php.ini overrides them as it
+ *  overrides php-cli's `display_errors=1`. `configuration_hash` is a
  *  `HashTable *`. */
 void oxphp_bridge_cli_ini_defaults(void *configuration_hash);
+
+/** The server module's `ini_defaults` callback: on PHP 8.6
+ *  `error_reporting=E_ALL`, as PHP 8.6 starts each Fiber at the directive's
+ *  level, 0 when it is unset. Nothing on earlier versions. php.ini overrides
+ *  it. `configuration_hash` is a `HashTable *`. */
+void oxphp_bridge_server_ini_defaults(void *configuration_hash);
 
 /** Return EG(exit_status) — the script's exit code (set by exit()/die(),
  *  255 after a fatal error, 0 on normal completion). Read it after
