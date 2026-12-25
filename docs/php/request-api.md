@@ -741,11 +741,11 @@ Setting `SUPERGLOBALS_ENABLED=false` skips the work of describing the request to
 | `$_POST`, `$_FILES`, `$_COOKIE` | **Populated as usual** — they are built from the body and the `Cookie` header, which this setting does not touch |
 | `$_REQUEST` | Populated — PHP merges it as always (see [Superglobals](superglobals.md#_request)); only what `$_GET` would have contributed is missing |
 | `$_GET` | Empty |
-| `$_SERVER` | During a request, four keys and no more: `REQUEST_TIME`, `REQUEST_TIME_FLOAT`, `argc` and `argv`, every one of them registered by PHP itself rather than by the server. No `REQUEST_METHOD`, no `REQUEST_URI`, no `HTTP_*`, no process environment. **Worker mode bootstraps differently:** the code above `oxphp_worker()` runs before any request and sees a `$_SERVER` built as though the setting were on — the whole process environment included, plus a placeholder `REQUEST_URI` of `/` |
+| `$_SERVER` | During a request, and in a worker's bootstrap above `oxphp_worker()`, only the keys PHP registers itself rather than the server: `REQUEST_TIME` and `REQUEST_TIME_FLOAT`, and `argc` and `argv` while `register_argc_argv` is on — PHP's default on 8.4, not on 8.5 and 8.6. No `REQUEST_METHOD`, no `REQUEST_URI`, no `HTTP_*`, no process environment: read configuration with `getenv()` |
 
 So this setting is not a way to keep request data out of PHP's globals, and it is not a way to stop a form body being parsed. The work it skips is the per-request `$_SERVER` fold — the CGI and `HTTP_*` variables plus the process environment — and PHP's parse of the query string into `$_GET`.
 
-Code that routes on `$_SERVER['REQUEST_URI']` finds nothing there under this setting and has to read `oxphp_http_request()->path()` instead. In a worker entry script that applies to the handler; the bootstrap above it sees the placeholder `/` described in the table, which is not a route either.
+Code that routes on `$_SERVER['REQUEST_URI']` finds nothing there under this setting and has to read `oxphp_http_request()->path()` instead.
 
 What `$_GET` would have held is `query()`. The script and connection keys have methods of their own: `scriptName()`, `scriptFilename()`, `pathInfo()` and `deniedPattern()` under [Script](#script), `remotePort()` under [Client](#client), and the `OXPHP_TRACE_*` ids under [Trace Context](#trace-context). `DOCUMENT_ROOT` is `oxphp_server_info()['document_root']`, which does not depend on a request.
 

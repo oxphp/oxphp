@@ -158,6 +158,7 @@ fn worker_mode_thread(
     // Populate $_SERVER with boot-phase values so the worker script
     // can access SCRIPT_FILENAME, DOCUMENT_ROOT, etc. during bootstrap.
     // Without this, frameworks like Symfony abort early on empty $_SERVER.
+    // With SUPERGLOBALS_ENABLED=false it gets none of them, as a request does.
     sapi::set_boot_server_vars(&config.entry_file, &config.document_root);
 
     // The worker's one PHP request lasts as long as the thread.
