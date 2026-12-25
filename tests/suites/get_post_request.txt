@@ -11,3 +11,4 @@ get_post_request/test_post_urlencoded | POST | -H "Content-Type: application/x-w
 get_post_request/test_post_multipart | POST | -F "name=dio" -F "lang=php" | |
 get_post_request/test_request_merge >> ?get_key=get_val | POST | -H "Content-Type: application/x-www-form-urlencoded" -d "post_key=post_val" | |
 get_post_request/test_request_cookie_order >> ?k=get | POST | -H "Content-Type: application/x-www-form-urlencoded" -d "k=body" -b "k=cookie" | |
+get_post_request/test_filter_input_not_carried_to_the_next_request

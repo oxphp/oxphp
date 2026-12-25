@@ -1,0 +1,95 @@
+<?php
+
+declare(strict_types=1);
+
+// A fatal in code reached through __call() or __callStatic() that PHP calls from
+// C, in the place a call of the error handler had and from the function that
+// raised the error the handler heard, leaves the worker's handler as it was. The
+// server reads such a frame as the handler's call still running only when it
+// runs the handler: on its object, or statically on its class; its method; with
+// the handler's four arguments. Read as running, the fatal would have the server
+// give back a reference the handler's call had already given back, and the
+// handler would be freed while it stands. Each form below differs from the
+// handler in one of those alone:
+//
+//   (none)    a Closure, and a usort() comparator reached through __call();
+//   ?object=1 [$object, 'stream_open'], and the stream_open() of a stream
+//             wrapper of the same class, which is another object;
+//   ?same=1   [Class, 'stream_open'], and that wrapper's stream_open(), on an
+//             object of Class rather than on the class;
+//   ?class=1  [Other, 'stream_open'], and Class::stream_open() called statically,
+//             through __callStatic(), with four arguments;
+//   ?name=1   [Class, 'stream_opened'], and that same static call;
+//   ?args=1   [Class, 'compare'], and that comparator, which gets two arguments.
+
+// require_once, not require: PHP_WORKERS=1 in this profile, so every test in it
+// hits the same persistent worker and a bare require re-declares TestCase.
+require_once __DIR__ . '/../test_helper.php';
+require_once __DIR__ . '/fiber_park_registry.php';
+require_once __DIR__ . '/error_handler_magic_probe.php';
+
+$form = 'closure';
+foreach (['object', 'same', 'class', 'name', 'args'] as $name) {
+    if (isset($_GET[$name])) {
+        $form = $name;
+    }
+}
+$t = new TestCase('error_handler_outlives_a_fatal_in_a_callback_reached_through_call' . ($form !== 'closure' ? "_$form" : ''), 'fibers');
+$run = bin2hex(random_bytes(4));
+
+// Built at run time: a literal array has no reference count to lose.
+$handler = match ($form) {
+    'closure' => static function (int $severity, string $message): bool {
+        OxphpErrorHandlerMagic::$heard[] = "closure:$message";
+
+        return true;
+    },
+    'object' => [new OxphpErrorHandlerMagic(), strtolower('STREAM_OPEN')],
+    'same' => [OxphpErrorHandlerMagic::class, strtolower('STREAM_OPEN')],
+    'class' => [OxphpErrorHandlerMagicOther::class, strtolower('STREAM_OPEN')],
+    'name' => [OxphpErrorHandlerMagic::class, strtolower('STREAM_OPENED')],
+    'args' => [OxphpErrorHandlerMagic::class, strtolower('COMPARE')],
+};
+$query = match ($form) {
+    'closure', 'args' => 'via=usort',
+    'object', 'same' => 'via=open',
+    default => 'via=self',
+};
+$query .= $form === 'args' ? '&static=1' : '';
+
+$prefix = match ($form) {
+    'closure' => 'closure',
+    'class' => 'other-stream_open',
+    default => $handler[1],
+};
+$raised = match ($query) {
+    'via=open' => 'Failed to open stream',
+    'via=self' => 'Use of "self" in callables is deprecated',
+    default => 'Returning bool from comparison function is deprecated',
+};
+
+OxphpErrorHandlerMagic::$heard = [];
+set_error_handler($handler);
+$before = OxphpErrorHandlerMagic::references($handler);
+$body = fiber_inner_request("/tests/fibers/fixture_error_handler_callback_fatal.php?$query&run=$run", 10.0);
+$after = OxphpErrorHandlerMagic::references($handler);
+$heardInner = OxphpErrorHandlerMagic::$heard;
+OxphpErrorHandlerMagic::$heard = [];
+trigger_error("after-$run", E_USER_WARNING);
+$heardAfter = OxphpErrorHandlerMagic::$heard;
+restore_error_handler();
+
+$t->assertContains('premise: the inner request fataled in the callback', $body, 'OxphpDestructProbeFatal');
+$t->assertNotContains('premise: and went no further', $body, 'not reached');
+// array_map() raises its deprecation twice: once for its argument, and once
+// more as it calls, where PHP looks the callable up again.
+$t->assertTrue('premise: the handler heard what was raised before the callback, and returned', $heardInner !== []);
+$t->assertSame(
+    'premise: all of it raised by the function that then called the callback',
+    array_values(array_filter($heardInner, static fn (string $heard): bool => !str_starts_with($heard, "$prefix:") || !str_contains($heard, $raised))),
+    [],
+);
+$t->assertSame("the handler's references are what they were", $after, $before);
+$t->assertSame('and it hears the next error', $heardAfter, ["$prefix:after-$run"]);
+
+$t->done();
