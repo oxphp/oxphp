@@ -320,10 +320,11 @@ function oxphp_usleep(int $microseconds): void {}
  * The loop exits when the server shuts down, when a dynamic pool
  * (PHP_WORKERS=MIN:MAX) retires this worker after it has sat idle, when the
  * application calls Worker::scheduleExit(), when the worker passes
- * WORKER_MAX_MEMORY_MIB, when requests ended by a fatal error, a time limit or
- * a cancellation have left it holding too much memory, or after three
- * consecutive requests come apart — a fatal error in the handler being the
- * usual one.
+ * WORKER_MAX_MEMORY_MIB, after three consecutive requests come apart — a fatal
+ * error in the handler being the usual one — or when the worker schedules its
+ * own exit, for an OPcache restart or after a request that left it unfit to
+ * keep serving. The Worker Recycling page of the documentation lists every
+ * case.
  * Code after oxphp_worker() runs once the loop has exited, for any of those
  * reasons and not only on shutdown.
  *
@@ -3043,31 +3044,35 @@ namespace OxPHP\Server {
         /**
          * Mark this worker for graceful exit after the current request
          * completes. The supervisor brings a fresh worker up in its place,
-         * re-running the outer scope of the entry script — on the pool's next
-         * scan for a static pool, and on a dynamic one only while the pool
-         * is at or below its minimum.
+         * re-running the outer scope of the entry script — as soon as the old
+         * worker's thread has ended for a static pool, unless the pool is
+         * holding replacements back for worker scripts that end before their
+         * serve loop, and on a dynamic one only while the pool is at or below
+         * its minimum.
          *
-         * Idempotent: subsequent calls are no-ops; the first call wins
-         * and exitReason() reports 'scheduled'.
+         * Idempotent: subsequent calls are no-ops. exitReason() reports
+         * 'scheduled' from here on, unless the worker stops for its
+         * consecutive-error limit or memory ceiling first; once it has left
+         * for a server shutdown or a fatal error, it reports null.
          *
          * No-op in traditional mode (the script is exiting anyway).
          */
         public function scheduleExit(): void {}
 
         /**
-         * True iff scheduleExit() has been called for this worker, or
-         * the worker loop has otherwise queued an exit (e.g. memory cap
-         * exceeded). Always false in traditional mode.
+         * True once an exit has been scheduled for this worker, by
+         * scheduleExit() or by the worker itself. Always false in traditional
+         * mode.
          */
         public function isExitScheduled(): bool {}
 
         /**
          * Reason for the pending exit, or null when no exit is pending.
-         * One of: 'scheduled' (scheduleExit() was called, or the worker retired
-         * itself because requests ended by a fatal error, a time limit or a
-         * cancellation had left it holding too much memory), 'max_memory'
-         * (WORKER_MAX_MEMORY_MIB threshold crossed), 'error' (the worker loop bailed). Always null in
-         * traditional mode.
+         * One of: 'scheduled' (an exit was scheduled, by scheduleExit() or by
+         * the worker itself in one of the cases the Worker Recycling page of the
+         * documentation lists), 'max_memory' (WORKER_MAX_MEMORY_MIB threshold
+         * crossed), 'error' (three consecutive requests came apart). Always null
+         * in traditional mode.
          */
         public function exitReason(): ?string {}
 

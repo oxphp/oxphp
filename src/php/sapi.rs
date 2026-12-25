@@ -2430,12 +2430,56 @@ pub unsafe fn install_error_cb() {
     crate::php::bindings::oxphp_bridge_set_request_failed_callback(Some(
         mark_request_failed_callback,
     ));
+    crate::php::bindings::oxphp_bridge_set_fatal_converted_callback(Some(fatal_converted_callback));
+    crate::php::bindings::oxphp_bridge_set_serve_loop_entered_callback(Some(
+        serve_loop_entered_callback,
+    ));
+}
+
+/// FFI callback: the worker script on this thread has entered its serve loop.
+unsafe extern "C" fn serve_loop_entered_callback() {
+    crate::php::worker_registry::note_serve_loop_entered();
 }
 
 /// FFI callback: an exception left the script running on this thread once its
 /// status could no longer change.
 unsafe extern "C" fn mark_request_failed_callback() {
     RESPONSE.with(|r| r.borrow_mut().failed = true);
+}
+
+thread_local! {
+    /// The response's status and failure as they stood before the fatal this
+    /// thread reported last stamped them. `None` once given back, and while
+    /// `oxphp_error_cb` is out of the chain (Xdebug's `develop` and `debug`
+    /// modes take it out), so a conversion it did not stamp restores nothing.
+    static BEFORE_FATAL_STAMP: std::cell::Cell<Option<(u16, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Stamp the fatal-error status, keeping what it replaces for
+/// [`fatal_converted_callback`]. Only from the error callback, ahead of the
+/// callbacks below it: one of them can turn the fatal into an exception.
+fn stamp_fatal_status() {
+    BEFORE_FATAL_STAMP.with(|before| {
+        before.set(Some(RESPONSE.with(|r| {
+            let r = r.borrow();
+            (r.status_code, r.failed)
+        })))
+    });
+    set_fatal_error_status_if_default();
+}
+
+/// FFI callback: the fatal reported last on this thread became an exception
+/// below `oxphp_error_cb`, which the application can catch, so the response
+/// gets back what that fatal's stamp replaced.
+unsafe extern "C" fn fatal_converted_callback() {
+    let Some((status_code, failed)) = BEFORE_FATAL_STAMP.with(std::cell::Cell::take) else {
+        return;
+    };
+    RESPONSE.with(|r| {
+        let mut r = r.borrow_mut();
+        r.status_code = status_code;
+        r.failed = failed;
+    });
 }
 
 /// Map PHP error type constant to (tracing level, human-readable name).
@@ -2487,7 +2531,7 @@ unsafe extern "C" fn oxphp_error_cb(
         if msg.starts_with("Maximum execution time of") {
             let _ = bindings::oxphp_bridge_set_cancel_reason(2 /* Timeout */);
         }
-        set_fatal_error_status_if_default();
+        stamp_fatal_status();
 
         // On async worker threads, capture the error message for exception propagation.
         // When an uncaught exception triggers zend_exception_error → zend_bailout,
@@ -6872,6 +6916,32 @@ mod tests {
         RESPONSE.with(|r| r.borrow_mut().status_code = 200);
         set_fatal_error_status_if_default();
         RESPONSE.with(|r| assert_eq!(r.borrow().status_code, 500));
+    }
+
+    #[test]
+    fn a_fatal_turned_into_an_exception_gives_back_what_its_stamp_replaced_once() {
+        let _g = FATAL_STATUS_LOCK.lock().unwrap();
+        // SAFETY: a null pointer is the "no cancel state" the bridge accepts;
+        // FATAL_STATUS_LOCK keeps the other tests that set it out.
+        unsafe { bindings::oxphp_bridge_set_cancel_ptr(std::ptr::null()) };
+        RESPONSE.with(|r| {
+            let mut r = r.borrow_mut();
+            r.status_code = 200;
+            r.failed = false;
+        });
+        stamp_fatal_status();
+        RESPONSE.with(|r| assert_eq!((r.borrow().status_code, r.borrow().failed), (500, true)));
+        // SAFETY: touches only this thread's Rust thread-locals; no PHP state.
+        unsafe { fatal_converted_callback() };
+        RESPONSE.with(|r| assert_eq!((r.borrow().status_code, r.borrow().failed), (200, false)));
+
+        // With nothing stamped since, as when the server's error callback is
+        // out of the chain, a conversion leaves the response as it is.
+        RESPONSE.with(|r| r.borrow_mut().failed = true);
+        // SAFETY: as above.
+        unsafe { fatal_converted_callback() };
+        RESPONSE.with(|r| assert!(r.borrow().failed));
+        RESPONSE.with(|r| r.borrow_mut().failed = false);
     }
 
     #[test]

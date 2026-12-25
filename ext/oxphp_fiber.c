@@ -922,6 +922,8 @@ static void oxphp_bailout_frame_cb(int type, zend_string *file, const uint32_t l
      * SYNC: php-src/Zend/zend_exceptions.c zend_exception_error(),
      *       zend_throw_exception_internal();
      *       php-src/Zend/zend_fibers.c zend_fiber_object_destroy() */
+    oxphp_request_fiber *const reporting = oxphp_current_fiber;
+    const bool fatal_before = reporting != NULL && reporting->fatal_reported;
     if ((type & OXPHP_BAILOUT_ERROR_TYPES) && (type & E_DONT_BAIL)) {
         if (EG(current_execute_data) == NULL) {
             oxphp_record_bailout_frame();
@@ -965,6 +967,7 @@ static void oxphp_bailout_frame_cb(int type, zend_string *file, const uint32_t l
              * the Fiber the report runs in would leave it half done and the
              * hold over whatever its resumer runs next. */
             const bool switch_blocked = oxphp_fiber_switch_block_inside();
+            zend_object *const exception_before = EG(exception);
             oxphp_park_blocked++;
             zend_try {
                 oxphp_next_error_cb_in_compile(type, file, line, message);
@@ -975,6 +978,27 @@ static void oxphp_bailout_frame_cb(int type, zend_string *file, const uint32_t l
                 }
                 if (!oxphp_destructed_snapshot_marked()) {
                     oxphp_destructed_snapshot_forget();
+                    /* A callback further down the chain bailed out without
+                     * php_error_cb()'s flag and with an exception it threw: it
+                     * turned the fatal into that exception, for a catch of its
+                     * own to hand to the application — ext/soap's client does
+                     * this with a SoapFault. No fatal, then: the response keeps
+                     * the status it had, and the bailout left behind is not the
+                     * request coming apart. One that was standing already is
+                     * not that: the delayed out-of-memory report comes with its
+                     * unwind_exit, and its display write can be cancelled
+                     * before the flag.
+                     * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1
+                     *       ext/soap/soap.c soap_real_error_handler(),
+                     *       SOAP_CLIENT_END_CODE();
+                     *       Zend/zend_alloc.c zend_handle_delayed_oom() */
+                    if (EG(exception) != NULL && EG(exception) != exception_before) {
+                        oxphp_bridge_fatal_converted();
+                        if (reporting != NULL) {
+                            reporting->fatal_reported = fatal_before;
+                            reporting->fault_converted = true;
+                        }
+                    }
                 }
                 oxphp_destructed_snapshot.landed = oxphp_destructed_snapshot.alive != NULL;
                 zend_bailout();
@@ -6104,11 +6128,26 @@ static void oxphp_fiber_end_after_refusals(oxphp_request_fiber *fiber) {
     if (fiber->zf->context.status != ZEND_FIBER_STATUS_SUSPENDED) {
         fiber->completed = true;
     }
-    if (!fiber->task_mode) {
-        oxphp_fiber_answer_failure();
+    if (fiber->task_mode) {
+        return;
     }
-    fiber->handler_failed = true;
-    fiber->failure_source = "fiber refused to park";
+    oxphp_fiber_answer_failure();
+    /* An application outcome, neutral for the breaker as an uncaught exception
+     * is: the graceful exit unwound the request as PHP unwinds a Fiber it
+     * destroys and left the engine where it was, and a fresh worker would run
+     * the same code into the same refusals. Logged here, as nothing else says
+     * why the request got its 500. Straight to the SAPI's logger for the reason
+     * the breaker's line is: php_log_err() allocates when error_log names a
+     * file. */
+    fiber->handler_threw = true;
+    char msg[160];
+    snprintf(msg, sizeof(msg),
+             "oxphp: worker %d ended a request that kept calling Fiber::suspend() "
+             "on the server's fiber after %d refusals",
+             oxphp_bridge_get_worker_id(), OXPHP_MAX_SUSPEND_REFUSALS);
+    if (sapi_module.log_message != NULL) {
+        sapi_module.log_message(msg, OXPHP_LOG_SERVER);
+    }
 }
 
 /* The refusal is built here and thrown only inside the fiber it is delivered to.
@@ -9874,27 +9913,14 @@ static void oxphp_fiber_unpark_umask(oxphp_request_fiber *fiber) {
 /* Defined with the rest of the session bookkeeping below. */
 static bool oxphp_session_state_present(void);
 
-/* File a bailout from a window past the handler's own that runs user code on
- * the loop's frame — a save handler as the session is written, a destructor an
- * ini handler drops as the request's ini is put back — and give back what it
- * abandoned. One place, so the windows cannot file the same ending differently.
- *
- * Filed as the shutdown windows file theirs. A fatal there is the request coming
- * apart, and one that does it every time is what the breaker is for. A deadline
- * that ran out is a cancellation. So is the write path's own claim: a stream
- * whose client left is ended by a warning or an echo the window produces, which
- * is the client leaving and not the handler failing — filed as the claim above
- * the final flush files it. The claim is read after the recovery, as that one
- * is: giving the frames back runs destructors, and a fatal one of them raises
- * stands against the claim.
- *
- * CG(unclean_shutdown) is raised again because the window may have lowered it
- * on its way out, and the recovery gives the abandoned frames back the safe way
- * only while it is up. */
-static void oxphp_file_late_bailout(oxphp_request_fiber *fiber,
-                                    const oxphp_vm_stack_mark *mark,
-                                    const char *source) {
-    bool came_apart = fiber->handler_failed;
+/* File a request as one that came apart in a window past the handler's, from
+ * `source`. A deadline that ran out there is a cancellation, which the engine
+ * takes past the interrupt handler, so only the bit says so. `came_apart` is
+ * whether the request had already failed before the window: the bit stands for
+ * the rest of the request once raised, and read alone it would file a request
+ * whose handler fataled and whose later code outlived the deadline as a
+ * cancellation, wiping the failure; and the first source named stays. */
+static void oxphp_file_failure(oxphp_request_fiber *fiber, bool came_apart, const char *source) {
     if (!came_apart && (PG(connection_status) & PHP_CONNECTION_TIMEOUT)) {
         fiber->cancelled = true;
     }
@@ -9902,14 +9928,70 @@ static void oxphp_file_late_bailout(oxphp_request_fiber *fiber,
     if (!came_apart) {
         fiber->failure_source = source;
     }
+}
+
+/* The same for a bailout read off CG(unclean_shutdown) once a window that PHP
+ * runs under a catch of its own has returned. That flag stays up past whatever
+ * raised it, and a fatal that a callback turned into an exception and handed to
+ * the application raised it too, however long before; filed alone it would be
+ * a request coming apart in a window that did nothing. A deadline that ran out
+ * still makes it a cancellation. */
+static void oxphp_file_window_bailout(oxphp_request_fiber *fiber, bool came_apart,
+                                      const char *source) {
+    const bool fault_only = fiber->fault_converted && !fiber->fatal_reported;
+    fiber->fault_converted = false;
+    if (!fault_only) {
+        oxphp_file_failure(fiber, came_apart, source);
+    } else if (!came_apart && (PG(connection_status) & PHP_CONNECTION_TIMEOUT)) {
+        fiber->cancelled = true;
+    }
+}
+
+/* Give back what a bailout in a window past the handler's own abandoned, and
+ * read the write path's claim: a stream whose client left is ended by a warning
+ * or an echo the window produces, which is the client leaving and not the
+ * handler failing — filed as the claim above the final flush files it. The
+ * claim is read after the recovery, as that one is: giving the frames back runs
+ * destructors, and a fatal one of them raises stands against the claim.
+ *
+ * CG(unclean_shutdown) is raised again because the window may have lowered it
+ * on its way out, and the recovery gives the abandoned frames back the safe way
+ * only while it is up.
+ *
+ * discard_pending: drop the exception standing on the way in too, for the
+ * window that was reporting it. */
+static void oxphp_recover_late(oxphp_request_fiber *fiber,
+                               const oxphp_vm_stack_mark *mark,
+                               bool discard_pending) {
     CG(unclean_shutdown) = 1;
-    oxphp_recover_from_bailout(mark);
+    oxphp_recover(mark, discard_pending);
     if (fiber->cancel_bailout_pending) {
         fiber->cancel_bailout_pending = false;
         if (!fiber->fatal_reported) {
             fiber->cancelled = true;
         }
     }
+}
+
+/* File a bailout from a window past the handler's own that runs user code on
+ * the loop's frame — a save handler as the session is written, a destructor an
+ * ini handler drops as the request's ini is put back — and give back what it
+ * abandoned. One place, so the windows cannot file the same ending differently.
+ * Filed as the shutdown windows file theirs: a fatal there is the request
+ * coming apart, and one that does it every time is what the breaker is for; a
+ * deadline that ran out is a cancellation. */
+static void oxphp_file_late_bailout_ex(oxphp_request_fiber *fiber,
+                                       const oxphp_vm_stack_mark *mark,
+                                       const char *source,
+                                       bool discard_pending) {
+    oxphp_file_failure(fiber, fiber->handler_failed, source);
+    oxphp_recover_late(fiber, mark, discard_pending);
+}
+
+static void oxphp_file_late_bailout(oxphp_request_fiber *fiber,
+                                    const oxphp_vm_stack_mark *mark,
+                                    const char *source) {
+    oxphp_file_late_bailout_ex(fiber, mark, source, false);
 }
 
 /* File an out-of-memory error one of those windows ran into. None of them sees
@@ -9926,12 +10008,15 @@ static void oxphp_file_late_oom(oxphp_request_fiber *fiber, const oxphp_vm_stack
 
 /* File a fatal that PHP caught itself in one of those windows: session_destroy()
  * in a destructor, say. Nothing but the flag tells of it, and left up it is taken
- * for a fatal of the next request to end. Running out of memory raises the flag
- * too, and is filed by oxphp_file_late_oom(). */
+ * for a fatal of the next request to end. Read as the shutdown windows read it.
+ * Running out of memory raises the flag too, and is filed by
+ * oxphp_file_late_oom(). */
 static void oxphp_file_late_swallowed(oxphp_request_fiber *fiber, const oxphp_vm_stack_mark *mark) {
     if (UNEXPECTED(CG(unclean_shutdown)) && !oxphp_late_oom_reported()) {
         oxphp_drop_swallowed_bailout_frame();
-        oxphp_file_late_bailout(fiber, mark, "bailout PHP caught as the request ended");
+        oxphp_file_window_bailout(fiber, fiber->handler_failed,
+                                  "bailout PHP caught as the request ended");
+        oxphp_recover_late(fiber, mark, false);
     }
 }
 
@@ -9948,12 +10033,15 @@ static void oxphp_report_late_exception(oxphp_request_fiber *fiber,
         fiber->handler_threw = true;
     }
     /* The drop inside the guard as well: what the report leaves standing has a
-     * destructor to run, and a fatal there is one more bailout in the window. */
+     * destructor to run, and a fatal there is one more bailout in the window.
+     * The report runs __toString(), user code, and a fatal in it is the request
+     * coming apart as in any other late window: filed, or it would read as the
+     * neutral throw above and leave the breaker's count where it was. */
     zend_try {
         zend_exception_error(EG(exception), E_ERROR);
         oxphp_discard_pending_exception();
     } zend_catch {
-        oxphp_recover(mark, true);
+        oxphp_file_late_bailout_ex(fiber, mark, "bailout reporting an uncaught exception", true);
     } zend_end_try();
 }
 
@@ -10021,6 +10109,7 @@ static void oxphp_fiber_reset_outcome(oxphp_request_fiber *fiber)
     fiber->handler_failed = false;
     fiber->failure_source = NULL;
     fiber->fatal_reported = false;
+    fiber->fault_converted = false;
     fiber->cancel_bailout_pending = false;
     fiber->handler_threw = false;
     fiber->cancelled = false;
@@ -10029,9 +10118,11 @@ static void oxphp_fiber_reset_outcome(oxphp_request_fiber *fiber)
 }
 
 /* End the output buffers a request opened, which are those above `level`, and send its
- * headers; or all that are left of a task's. */
-static void oxphp_fiber_end_output(const oxphp_request_fiber *fiber, int level, oxphp_vm_stack_mark *mark) {
+ * headers; or all that are left of a task's. Returns whether that bailed out, which
+ * it recovers from but leaves for the caller to file. */
+static bool oxphp_fiber_end_output(const oxphp_request_fiber *fiber, int level, oxphp_vm_stack_mark *mark) {
     volatile bool ended;
+    volatile bool bailed = false;
     volatile int bailed_at = level;
     do {
         ended = true;
@@ -10055,6 +10146,7 @@ static void oxphp_fiber_end_output(const oxphp_request_fiber *fiber, int level, 
                 sapi_send_headers();
             }
         } zend_catch {
+            bailed = true;
             oxphp_recover_from_bailout(mark);
             /* The layers below are still to be ended, and left standing they
              * would take the output of what runs next. The recovery disabled
@@ -10068,11 +10160,13 @@ static void oxphp_fiber_end_output(const oxphp_request_fiber *fiber, int level, 
         } zend_end_try();
     } while (!ended);
     /* One that PHP caught itself in there is recovered from as one that
-     * reached the catch above is, and filed no more than that one. */
+     * reached the catch above is, and filed as that one is. */
     if (UNEXPECTED(CG(unclean_shutdown))) {
+        bailed = true;
         oxphp_drop_swallowed_bailout_frame();
         oxphp_recover_from_bailout(mark);
     }
+    return bailed;
 }
 
 /* The loop every fiber runs, as the body of the fabricated callable the engine
@@ -10596,26 +10690,14 @@ static ZEND_NAMED_FUNCTION(oxphp_fiber_loop_handler) {
         bool came_apart = fiber->handler_failed;
         php_call_shutdown_functions();
         if (CG(unclean_shutdown)) {
-            if (!came_apart && (PG(connection_status) & PHP_CONNECTION_TIMEOUT)) {
-                fiber->cancelled = true;
-            }
-            fiber->handler_failed = true;
-            if (!came_apart) {
-                fiber->failure_source = "bailout in a shutdown function";
-            }
+            oxphp_file_window_bailout(fiber, came_apart, "bailout in a shutdown function");
             oxphp_drop_swallowed_bailout_frame();
             oxphp_recover_from_bailout(&mark);
         }
         came_apart = fiber->handler_failed;
         php_free_shutdown_functions();
         if (CG(unclean_shutdown)) {
-            if (!came_apart && (PG(connection_status) & PHP_CONNECTION_TIMEOUT)) {
-                fiber->cancelled = true;
-            }
-            fiber->handler_failed = true;
-            if (!came_apart) {
-                fiber->failure_source = "bailout freeing the shutdown functions";
-            }
+            oxphp_file_window_bailout(fiber, came_apart, "bailout freeing the shutdown functions");
             oxphp_drop_swallowed_bailout_frame();
             oxphp_recover_from_bailout(&mark);
         }
@@ -10700,10 +10782,18 @@ static ZEND_NAMED_FUNCTION(oxphp_fiber_loop_handler) {
          * thread-wide, and anything standing on it below this mark was opened
          * for the worker rather than for this request. Both calls are no-ops for
          * a request that has already flushed. */
-        oxphp_fiber_end_output(fiber, ob_level, &mark);
+        came_apart = fiber->handler_failed;
+        bool flush_bailed = oxphp_fiber_end_output(fiber, ob_level, &mark);
         /* The flush above is the one write of the request that is not the
          * request's: a client that left before it is a client that left after
-         * being served. Drop the claim rather than file it. */
+         * being served. Drop the claim rather than file it. Any other bailout
+         * there — an output callback that fatals or runs out of memory, a
+         * destructor the recovery runs — is the request coming apart, as in the
+         * windows above; so is a fatal after the claim, which the claim does
+         * not answer for. */
+        if (flush_bailed && (!fiber->cancel_bailout_pending || fiber->fatal_reported)) {
+            oxphp_file_window_bailout(fiber, came_apart, "bailout in the final flush");
+        }
         fiber->cancel_bailout_pending = false;
 
         /* An output callback or a header callback can throw in the flush, and
@@ -13492,10 +13582,9 @@ void oxphp_scheduler_finalize_fiber(oxphp_fiber_scheduler *sched, oxphp_request_
      * that exception reaches the same arm, ahead of the handler call.
      *
      * What is left is what the breaker is for: a request that came apart
-     * (bailout, OOM, a fiber that would not start, a fiber the request would not
-     * stop suspending) did not finish its own work, and the server was not the
-     * one cutting it short — and a bailout leaves engine state the next request
-     * on this worker inherits besides. */
+     * (bailout, OOM, a fiber that would not start) did not finish its own work,
+     * and the server was not the one cutting it short — and a bailout leaves
+     * engine state the next request on this worker inherits besides. */
     if (fiber->drain_kill || fiber->cancelled) {
         /* neutral */
     } else if (fiber->handler_failed) {

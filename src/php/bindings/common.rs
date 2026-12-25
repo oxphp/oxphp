@@ -482,6 +482,13 @@ extern "C" {
     /// Set the callback that marks the request on the calling thread as failed.
     /// Call once, before any PHP thread runs.
     pub fn oxphp_bridge_set_request_failed_callback(f: Option<unsafe extern "C" fn()>);
+    /// Set the callback that gives the request on the calling thread back the
+    /// status and failure it had before the fatal reported last on it. Call
+    /// once, before any PHP thread runs.
+    pub fn oxphp_bridge_set_fatal_converted_callback(f: Option<unsafe extern "C" fn()>);
+    /// Set the callback told that the worker script on the calling thread has
+    /// entered its serve loop. Call once, before any PHP thread runs.
+    pub fn oxphp_bridge_set_serve_loop_entered_callback(f: Option<unsafe extern "C" fn()>);
     /// Wrap the handler set with `set_exception_handler()`, if there is one, so
     /// that an exception it takes from here to the request's end marks the
     /// request failed too. Call on the request's thread once its script has

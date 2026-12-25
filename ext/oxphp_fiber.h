@@ -700,17 +700,19 @@ typedef struct _oxphp_request_fiber {
      * consecutive-error breaker counts one of them and not the other:
      *
      * handler_failed — the request came apart: a zend_bailout (uncaught fatal,
-     *   OOM), a fiber that could not be started at all, or one
-     *   the request would not stop suspending from userland, which the server
-     *   ends. What they share is that the request did not finish its own work
-     *   and the server was not the one cutting it short; a bailout also leaves
-     *   engine state the next request on this worker inherits. That is what the
-     *   breaker exists to retire a worker over.
+     *   OOM) or a fiber that could not be started at all. What they share is
+     *   that the request did not finish its own work and the server was not the
+     *   one cutting it short; a bailout also leaves engine state the next
+     *   request on this worker inherits. That is what the breaker exists to
+     *   retire a worker over.
      * handler_threw — an uncaught exception unwound cleanly to the top. The
      *   request gets its 500 and the worker is intact, so it says nothing about
      *   the worker's health. Also the arm an exception raised while building the
      *   request's input arrives on, which any client can provoke with a body
-     *   over max_input_vars against an application whose error handler throws. */
+     *   over max_input_vars against an application whose error handler throws,
+     *   and the one a request ends on that kept retrying Fiber::suspend() on
+     *   the server's fiber: the server unwinds it with a graceful exit, as PHP
+     *   does a Fiber it destroys. */
     bool handler_failed;
     bool handler_threw;
     /* Which of the handler_failed sites raised the flag, as a literal that
@@ -729,8 +731,15 @@ typedef struct _oxphp_request_fiber {
      * arrives at the cancellation mark looking exactly like an ordinary echo.
      * Read there, and where the claim that mark raises is turned into
      * `cancelled`. Guarded on oxphp_current_fiber, because the callback is
-     * global and fatals are raised outside request fibers too. */
+     * global and fatals are raised outside request fibers too. Taken back when
+     * a callback further down turns the fatal into an exception instead. */
     bool fatal_reported;
+    /* A callback further down the error chain turned a fatal into an exception
+     * and bailed out to a catch of its own, which handed the exception to the
+     * application and left CG(unclean_shutdown) up. Read, and cleared, where a
+     * window past the handler reads that flag: on its own it is no request
+     * coming apart. */
+    bool fault_converted;
     /* The bailout about to happen is a cancellation. Raised by the SAPI's mark
      * immediately before the bridge's write path bails out, and turned into
      * `cancelled` by the request loop once the request's own work is over —

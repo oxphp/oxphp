@@ -1087,6 +1087,7 @@ mod tests {
             last_active: Arc::new(crate::executor::idle_clock::LastActive::now()),
             exit: pool::ExitSignal::new(&Arc::new(tokio::sync::Notify::new())),
             retiring: false,
+            started: std::time::Instant::now(),
         }
     }
 
@@ -1185,6 +1186,7 @@ mod tests {
             last_active: Arc::new(crate::executor::idle_clock::LastActive::now()),
             exit: pool::ExitSignal::new(&Arc::new(tokio::sync::Notify::new())),
             retiring: false,
+            started: std::time::Instant::now(),
         }
     }
 
@@ -1209,18 +1211,22 @@ mod tests {
             finished_worker(BASE + 3, || {
                 panic!("a worker thread dying past its own guard")
             }),
+            finished_worker(BASE + 4, || pool::WorkerExit::NeverServed),
         ];
+        let never_served_started = workers[4].started;
         let mut free_ids = std::collections::VecDeque::new();
 
         let reaped = pool::reap_finished(&mut workers, &mut free_ids);
 
         assert_eq!(
-            reaped,
-            pool::Reaped {
-                dead: 2,
-                recycled: 1
-            },
-            "one recycle, and two deaths: the breaker-or-crash exit and the panic"
+            (reaped.dead, reaped.recycled),
+            (3, 1),
+            "one recycle, and three deaths: the breaker-or-crash exit, the panic, and the script that never served"
+        );
+        assert_eq!(
+            reaped.newest_never_served,
+            Some(never_served_started),
+            "the script that never served is told apart, by when it was started"
         );
         assert_eq!(
             workers.iter().map(|w| w.id).collect::<Vec<_>>(),
@@ -1229,7 +1235,7 @@ mod tests {
         );
         assert_eq!(
             free_ids,
-            [BASE, BASE + 1, BASE + 3],
+            [BASE, BASE + 1, BASE + 3, BASE + 4],
             "every finished worker's slot goes back for its replacement, recycled or dead"
         );
 

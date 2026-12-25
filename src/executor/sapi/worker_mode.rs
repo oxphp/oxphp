@@ -211,6 +211,20 @@ fn worker_mode_thread(
         }
     }));
 
+    // A script that never reached its serve loop is a configuration or a
+    // bootstrap that cannot work, which the pool would otherwise only show as
+    // workers dying and requests refused for want of one. How it ended is not
+    // told apart: an uncaught exception and exit() end the script without a
+    // bailout, as a return does, and PHP's own line before this one names an error, if there was one.
+    let never_served = !crate::php::worker_registry::serve_loop_entered_here();
+    if never_served {
+        tracing::error!(
+            worker = %thread_name,
+            path = %config.entry_file.display(),
+            "Worker script ended before it entered its serve loop: it must call oxphp_worker() or Worker::serve() to take requests"
+        );
+    }
+
     if result.is_err() {
         tracing::error!(worker = %thread_name, "Worker mode thread panicked");
         // Try to send 500 for any pending request
@@ -291,16 +305,17 @@ fn worker_mode_thread(
         ),
     }
 
-    worker_exit_for(exit_reason)
+    worker_exit_for(exit_reason, never_served)
 }
 
 /// What the pool is told about a worker-mode thread that left its loop with
 /// `exit_reason`. Only the two exits the worker chose are a recycle; the
-/// breaker's retirement and anything unplanned — a worker script that
-/// returned without serving, a fatal in its bootstrap — are reported there as
-/// a worker that died.
-fn worker_exit_for(exit_reason: u8) -> WorkerExit {
-    if matches!(exit_reason, 1 | 2) {
+/// breaker's retirement and anything unplanned are reported there as a worker
+/// that died, and one whose script never reached its serve loop as that.
+fn worker_exit_for(exit_reason: u8, never_served: bool) -> WorkerExit {
+    if never_served {
+        WorkerExit::NeverServed
+    } else if matches!(exit_reason, 1 | 2) {
         WorkerExit::Recycled
     } else {
         WorkerExit::Ended
@@ -316,11 +331,23 @@ mod tests {
         // 1 is a scheduled exit and 2 the memory ceiling: both the worker's own
         // choice. 3 is the consecutive-error breaker. 0 is a thread that ended
         // with no reason set: a shutdown, which the pool's scan never sees, a
-        // retirement, which it counts as one, or a worker script that returned
-        // without serving, which it counts as a death.
-        assert!(matches!(worker_exit_for(1), WorkerExit::Recycled));
-        assert!(matches!(worker_exit_for(2), WorkerExit::Recycled));
-        assert!(matches!(worker_exit_for(3), WorkerExit::Ended));
-        assert!(matches!(worker_exit_for(0), WorkerExit::Ended));
+        // retirement, which it counts as one, or a fatal that took the serve
+        // loop with it, which it counts as a death.
+        assert!(matches!(worker_exit_for(1, false), WorkerExit::Recycled));
+        assert!(matches!(worker_exit_for(2, false), WorkerExit::Recycled));
+        assert!(matches!(worker_exit_for(3, false), WorkerExit::Ended));
+        assert!(matches!(worker_exit_for(0, false), WorkerExit::Ended));
+    }
+
+    #[test]
+    fn a_script_that_never_served_is_told_apart_whatever_its_reason() {
+        // A script can schedule an exit in its bootstrap and then return: the
+        // reason it leaves set is no recycle when no loop ever took it.
+        for reason in 0..=3 {
+            assert!(matches!(
+                worker_exit_for(reason, true),
+                WorkerExit::NeverServed
+            ));
+        }
     }
 }

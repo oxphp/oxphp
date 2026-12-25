@@ -289,6 +289,35 @@ pub fn begin_request(worker_id: usize, state: &std::sync::Arc<CancellationState>
     }
 }
 
+/// Worker-mode threads that have reached their serve loop, since the process
+/// started. Only ever goes up, so a reader that kept an earlier value can tell
+/// that some worker booted since.
+static SERVE_LOOPS_ENTERED: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static SERVE_LOOP_ENTERED_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Note that this worker-mode thread has reached its serve loop. Counted once
+/// per thread: a script can run more than one.
+pub fn note_serve_loop_entered() {
+    SERVE_LOOP_ENTERED_HERE.with(|here| {
+        if !here.replace(true) {
+            SERVE_LOOPS_ENTERED.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+}
+
+/// Whether this thread has reached a serve loop, by [`note_serve_loop_entered`].
+pub fn serve_loop_entered_here() -> bool {
+    SERVE_LOOP_ENTERED_HERE.with(|here| here.get())
+}
+
+/// How many worker-mode threads have reached their serve loop so far.
+pub fn serve_loops_entered() -> u64 {
+    SERVE_LOOPS_ENTERED.load(Ordering::Relaxed)
+}
+
 thread_local! {
     /// The requests in flight on this worker thread, oldest first: each one's
     /// start stamp, keyed by its cancellation state. Worker mode runs many at

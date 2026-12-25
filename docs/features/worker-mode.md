@@ -96,9 +96,9 @@ Worker Mode persists bootstrap state (autoloader, DI container, DB connections) 
 
 ## Troubleshooting
 
-### Requests hang and never complete
+### Workers die at boot and requests are refused
 
-If `oxphp_worker()` is never called in the bootstrap script, no requests are dispatched and every request waits indefinitely. Verify that your script calls `oxphp_worker()` unconditionally in the normal code path.
+A worker script takes requests only once it reaches `oxphp_worker()` (or `Worker::serve()`). One that returns before it does, or whose bootstrap ends in a fatal error first, ends its worker without serving: the server logs `Worker script ended before it entered its serve loop` at `ERROR` with the script's path, after PHP's own line for the error if there was one, and the pool reports the worker as dead. Requests wait for a worker that can serve them until their queue wait runs out, and are then refused with `529` — see [Overload](../operations/overload.md). The pool replaces the first round of such workers as it replaces any dead one, but while the replacements keep ending the same way it holds each new round of them back twice as long as the last, from half a second up to 30 seconds, and logs `Worker replacements held back` at `WARN` with the hold; any worker that reaches its serve loop ends the holds. Check that the script calls `oxphp_worker()` unconditionally in its normal code path, and that its bootstrap can reach what it needs at startup.
 
 ### State leaks between requests
 
@@ -128,7 +128,7 @@ docker logs <container> 2>&1 | grep '"reason":"max_memory"'
 
 ### Worker recycles immediately (error limit)
 
-Three consecutive counted failures trigger a recycle. A fatal error in the request callback is the usual one, so check your application logs for those first — not for uncaught exceptions, and not for cancelled requests, unless a fatal was reported on the cancelled request as well, before or after the cancellation. A recycle with no fatal behind it is one of the two fiber failures instead, and the `WARN` line below names which: `fiber would not start` points at `fiber.stack_size` or at the host — that C stack is mapped from the operating system rather than allocated from PHP's heap, so neither `memory_limit` nor the `WORKER_MAX_MEMORY_MIB` above is the knob for it — unless the line before it gives `out of memory` as the reason, which points at `memory_limit` and at a request that held the worker's heap full while it waited — and `fiber refused to park` points at a `Fiber::suspend()` your own code keeps retrying.
+Three consecutive counted failures trigger a recycle. A fatal error in the request callback is the usual one, so check your application logs for those first — not for uncaught exceptions, and not for cancelled requests, unless a fatal was reported on the cancelled request as well, before or after the cancellation. A recycle with no fatal behind it is a fiber that would not start instead, which the `WARN` line below names as `fiber would not start`: it points at `fiber.stack_size` or at the host — that C stack is mapped from the operating system rather than allocated from PHP's heap, so neither `memory_limit` nor the `WORKER_MAX_MEMORY_MIB` above is the knob for it — unless the line before it gives `out of memory` as the reason, which points at `memory_limit` and at a request that held the worker's heap full while it waited.
 
 The server says so itself at `WARN`: one line per counted failure, naming the worker, where the failure came from and how many have run consecutively, and one line for the recycle that follows the third. A fiber that would not start is preceded by one more, `request fiber would not start: …`, which carries the reason the engine gave. The worker is named because the count is per worker — three lines from one worker are a recycle, three lines from three workers are not.
 
@@ -197,7 +197,7 @@ The class also exposes runtime introspection useful for graceful self-recycling,
 | `$worker->memoryUsage(): int` | Current `memory_get_usage(true)` for this worker |
 | `$worker->rss(): int` | Current resident set size in bytes (Linux/macOS) |
 | `$worker->maxMemoryBytes(): int` | Recycle threshold — `WORKER_MAX_MEMORY_MIB` × 1 MiB, or `0` when unlimited |
-| `$worker->isExitScheduled(): bool` | Whether `scheduleExit()` has been called |
+| `$worker->isExitScheduled(): bool` | Whether an exit has been scheduled, by `scheduleExit()` or by the worker itself |
 | `$worker->exitReason(): ?string` | `null` while running; `"scheduled"`, `"max_memory"`, or `"error"` once the worker is going down |
 
 See [`OxPHP\Server\Worker`](../php/worker-class.md) for full signatures and worked examples.
