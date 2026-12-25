@@ -76,13 +76,10 @@ $_GET['puts_back'] = new OxphpSessionBailoutPutsBack((string) ($_GET['orphan'] ?
 // Hooked: the request holding the session is taken in while this one waits.
 oxphp_sleep(1.5);
 
-// For the orphan the destructor opens: after the response there is no cookie to
-// carry its id, and session.* settings refuse to move once headers have gone
-// out. They are the thread's, not the request's, so these still stand when the
-// destructor runs. Not before the park: the request holding the session reads
-// its id from the cookie.
-ini_set('session.use_cookies', '0');
-ini_set('session.use_strict_mode', '0');
+// The orphan the destructor opens comes after the response, with no cookie to
+// carry its id and with session.* settings refusing to move once headers have
+// gone out: it opens under the ones the request holding the session set, in
+// flight and parked by then (fixture_session_held_at_a_bailout.php).
 
 header('Content-Type: application/json');
 echo json_encode(['put_back' => true, 'request_count' => $requestCount]);

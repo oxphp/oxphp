@@ -19,7 +19,14 @@ set_exception_handler(null);
 // id the store has never seen for a fresh one. The probe looks the session up by
 // the client's cookie, so it has to be kept.
 ini_set('session.use_strict_mode', '0');
+// The destructor in fixture_session_bailout_put_back.php opens a session after
+// headers have gone out, which takes cookies off. A request's session.* changes
+// go back as it ends unless one still in flight has changed them too, and this
+// one is in flight, parked, when the destructor runs; so it takes them off here
+// and reads its id from the cookie itself.
+ini_set('session.use_cookies', '0');
 
+session_id((string) ($_COOKIE['PHPSESSID'] ?? ''));
 session_start();
 $_SESSION['marker'] = 'written by the request that held it';
 file_put_contents('/tmp/oxphp-session-bailout-held', json_encode([

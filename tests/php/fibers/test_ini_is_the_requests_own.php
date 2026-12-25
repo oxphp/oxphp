@@ -27,14 +27,19 @@ require_once __DIR__ . '/ini_probe_state.php';
 //   - this one must come back to exactly its own values, which also means the
 //     directive only the inner request changed is back at the boot value.
 //
-// The inner request also tightens open_basedir, which is not one of the
-// directives that travel: it stays on the worker while this request is still
-// in flight, and fibers/test_ini_the_worker_keeps_goes_back_with_the_last_request
-// reads it once this request, the last one out, has ended. This request leaves
-// a task it does not await behind for that one: a worker still reclaiming a
-// task's promise is not idle, so the next request is taken without the reset
-// an idle worker runs first, and what it finds is what this request's own end
-// left.
+// Both requests also tighten open_basedir, which is not one of the directives
+// that travel: it stays on the worker while a request that changed it is in
+// flight, so the inner request's end leaves it to this one, and
+// fibers/test_ini_the_worker_keeps_goes_back_with_the_last_request reads it
+// once this request, the last of the two, has ended. This request leaves a task
+// it does not await behind for that one: a worker still reclaiming a task's
+// promise is not idle, so the next request is taken without the reset an idle
+// worker runs first, and what it finds is what this request's own end left.
+//
+// The inner request also changes pcre.backtrack_limit, which does not travel
+// and does not go back as the request that changed it ends: its handler acts as
+// it stores, so it stands while any other request is in flight. That test reads
+// it too.
 
 if (!isset($iniBoot) || !is_array($iniBoot)) {
     http_response_code(500);
@@ -52,6 +57,9 @@ $iuaEntry = ini_get('ignore_user_abort');
 // Likewise, and this request leaves it alone.
 $basedirEntry = ini_get('open_basedir');
 OxphpIniProbeState::$basedirBaseline = $basedirEntry;
+OxphpIniProbeState::$backtrackBaseline = ini_get('pcre.backtrack_limit');
+// Wider than the inner request's, which can then only tighten it further.
+ini_set('open_basedir', '/var/www/html:/tmp:/usr');
 
 $mine = [
     'precision'         => $iniBoot['precision'] === '3' ? '4' : '3',
@@ -72,6 +80,7 @@ $after = [
     'user_agent'        => ini_get('user_agent'),
     'ignore_user_abort' => ini_get('ignore_user_abort'),
     'open_basedir'      => ini_get('open_basedir'),
+    'pcre.backtrack_limit' => ini_get('pcre.backtrack_limit'),
 ];
 
 // Put back before any assertion can end the request, so a failure here is not
@@ -88,7 +97,16 @@ if (!is_array($inner)) {
 $t->assertSame(
     'the inner request changed its own values',
     $inner['set'] ?? null,
-    ['precision' => '11', 'user_agent' => 'oxphp-inner-ini-probe', 'open_basedir' => '/var/www/html:/tmp']
+    [
+        'precision' => '11',
+        'user_agent' => 'oxphp-inner-ini-probe',
+        'open_basedir' => '/var/www/html:/tmp',
+        'pcre.backtrack_limit' => '1000007',
+    ]
+);
+$t->assertTrue(
+    'the worker does not start with the backtrack limit the inner request set',
+    OxphpIniProbeState::$backtrackBaseline !== '1000007'
 );
 
 $t->assertSame(
@@ -123,9 +141,14 @@ $t->assertSame(
     $iniBoot['user_agent']
 );
 $t->assertSame(
-    'and a directive that does not travel is still the neighbour\'s while this request is in flight',
+    'and a directive that does not travel, which this request changed too, stands as the neighbour left it',
     $after['open_basedir'],
     '/var/www/html:/tmp'
+);
+$t->assertSame(
+    'and one that waits for the last request in flight stands as the neighbour left it',
+    $after['pcre.backtrack_limit'],
+    '1000007'
 );
 
 // The task the next test relies on; see the header. is_file before unlink, not

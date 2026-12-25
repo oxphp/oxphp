@@ -50,6 +50,7 @@
 #include <string.h> /* strdup/strndup/strstr for async-task exception capture */
 #include <time.h>   /* clock_gettime/CLOCK_MONOTONIC for per-call await deadlines */
 #include <poll.h>   /* struct pollfd: how a waiter states its interest and reads the outcome */
+#include <pthread.h> /* pthread_once: the ini handlers the watch stands in for are recorded once */
 #include <sys/epoll.h>   /* the readiness backend for IO_WAIT-suspended fibers */
 #include <sys/timerfd.h> /* periodic timer that bounds an idle wait inside epoll */
 #include <errno.h>  /* EINTR from the readiness wait */
@@ -8588,13 +8589,19 @@ static void oxphp_error_handler_calls_settle(oxphp_error_handler_calls *calls) {
     }
 }
 
+/* How many ini quiet windows are open on this thread (oxphp_ini_quiet_begin()).
+ * Inside one the handler slot and stack are the window's, not the
+ * application's: a set or restore there says nothing about the calls below, and
+ * a call made there is not one of them. */
+static __thread int oxphp_ini_quiet_depth = 0;
+
 /* Past a set or a restore, an empty slot no longer says that a call has not
  * returned, so what it says is settled ahead of one. With no handler standing,
  * every call not noted as over is still out — it runs, or waits in a Fiber — and
  * the handler the application takes off is one it set inside the call; unless PHP
  * caught a fatal that ended the call, and the handler goes back first. */
 void oxphp_fiber_error_handler_changing(void) {
-    if (oxphp_schedulers_on_thread == 0) {
+    if (oxphp_schedulers_on_thread == 0 || oxphp_ini_quiet_depth > 0) {
         return;
     }
 #if PHP_VERSION_ID >= 80500
@@ -8620,6 +8627,9 @@ void oxphp_fiber_error_handler_changing(void) {
 
 void oxphp_fiber_error_handler_changed(void) {
 #if PHP_VERSION_ID >= 80500
+    if (oxphp_ini_quiet_depth > 0) {
+        return;
+    }
     oxphp_error_handler_mask = EG(user_error_handler_error_reporting);
     oxphp_error_handler_deaf_again();
 #endif
@@ -8664,6 +8674,12 @@ static void oxphp_error_handler_call_observer(int type, zend_string *file, uint3
     }
     if (oxphp_compile_is_open()) {
         oxphp_errors_heard++;
+    }
+    /* Not in an ini quiet window, whose handler goes as the window closes: counted
+     * with the request's calls, a fatal later in the request can take the call
+     * for one it cut short and put the handler back in the request's slot. */
+    if (oxphp_ini_quiet_depth > 0) {
+        return;
     }
     oxphp_error_handler_calls *calls = oxphp_error_handler_calls_here();
     uint8_t kept = 0;
@@ -8824,6 +8840,15 @@ static void oxphp_error_handler_calls_release(oxphp_request_fiber *fiber) {
     oxphp_error_handler_calls_drop(&fiber->error_handler_calls);
 }
 
+/* Drop the changes `fiber` was noted for. */
+static void oxphp_ini_changes_forget(oxphp_request_fiber *fiber) {
+    if (fiber->php_state.ini_changed) {
+        zend_hash_destroy(fiber->php_state.ini_changed);
+        FREE_HASHTABLE(fiber->php_state.ini_changed);
+        fiber->php_state.ini_changed = NULL;
+    }
+}
+
 /* Free per-fiber owned state at teardown: the task-mode payload (reconstructed
  * closure, captured return value, captured-exception strings) and any parked
  * unhandled-exception capture. The borrowed task_args belong to the Rust driver
@@ -8936,6 +8961,7 @@ static void oxphp_fiber_free_task_payload(oxphp_request_fiber *fiber) {
         FREE_HASHTABLE(fiber->php_state.ini_parked);
         fiber->php_state.ini_parked = NULL;
     }
+    oxphp_ini_changes_forget(fiber);
     if (fiber->php_state.cwd_parked) {
         efree(fiber->php_state.cwd_parked);
         fiber->php_state.cwd_parked = NULL;
@@ -9255,8 +9281,8 @@ static void oxphp_capture_unhandled(zend_object *ex) {
  * applying it again on every resume would restart it from the whole limit, each
  * time the request suspends. What a request's limit is and when it runs out is
  * kept with the request instead, apart from the directive (see
- * oxphp_exec_timer_enter()), so the directive itself stays where the last
- * change left it — which is what ini_get() reports. memory_limit is the ceiling
+ * oxphp_exec_timer_enter()), so the directive itself is only the value
+ * ini_get() reports. memory_limit is the ceiling
  * of the thread's one heap, and lowering it is refused outright while more than
  * the new value is mapped — as it is whenever a neighbour holds memory.
  * opcache.enable has a rule of its own, see oxphp_ini_keep_opcache_disabled().
@@ -9272,10 +9298,11 @@ static void oxphp_capture_unhandled(zend_object *ex) {
  * active, so none of them could be put back as a request parks with its
  * session open.
  *
- * All of these are left in the modified set and rolled back where they always
- * were, in the reset a worker runs between requests with nothing else in
- * flight — which gives the session back before it restores the directives, so
- * nothing is left active to refuse them.
+ * They stay on the thread while their request is parked. Most are put back as
+ * the request that changed them ends (see oxphp_ini_follows_its_request()) —
+ * after it has given its session back, so nothing is left active to refuse
+ * them. The rest wait for the reset a worker runs between requests with nothing
+ * else in flight (see oxphp_ini_waits_for_idle()).
  *
  * SYNC: php-src/ext/session/session.c OnUpdateSaveHandler() /
  *       PHP_FUNCTION(session_set_save_handler) */
@@ -9306,8 +9333,7 @@ static bool oxphp_ini_is_worker_scoped(const zend_ini_entry *entry) {
  * whatever directory the thread is in at that moment. So those stay on the
  * thread while their request is parked — seen by the requests the worker runs
  * in the meantime, as every directive was before any of them travelled — and
- * are put back when the last request in flight ends (see
- * oxphp_fiber_end_request_ini()).
+ * are put back at the end of a request as oxphp_ini_goes_back_with() decides.
  *
  * The standard setters are compared by address. The four named are the core's
  * own handlers that store and validate and nothing else; they are static
@@ -9338,6 +9364,35 @@ static bool oxphp_ini_travels(const zend_ini_entry *entry) {
         || zend_string_equals_literal(entry->name, "error_reporting");
 }
 
+/* What a bailout raised inside a handler leaves on the thread, taken before the
+ * call so it can be put back after one. _zend_bailout raises the unclean-shutdown
+ * flag and the collector's guard and clears the frame pointer on its way out.
+ * The engine can leave all three when a restore bails, because it is shutting
+ * the request down and the rest of that shutdown resets them; a move here is on
+ * a worker that goes on serving, where the flag would be read as the next
+ * request's own fatal, the guard would stop every later request's cycles from
+ * being collected, and the frame pointer is the one the scheduler or the
+ * resuming request stands on.
+ *
+ * SYNC: php-src/Zend/zend.c _zend_bailout() */
+typedef struct {
+    zend_execute_data *frame;
+    bool unclean_shutdown;
+    bool gc_protected;
+} oxphp_ini_engine_state;
+
+static void oxphp_ini_engine_save(oxphp_ini_engine_state *e) {
+    e->frame = EG(current_execute_data);
+    e->unclean_shutdown = CG(unclean_shutdown);
+    e->gc_protected = gc_protected();
+}
+
+static void oxphp_ini_engine_restore(const oxphp_ini_engine_state *e) {
+    EG(current_execute_data) = e->frame;
+    CG(unclean_shutdown) = e->unclean_shutdown;
+    oxphp_gc_unprotect_after_bailout(e->gc_protected);
+}
+
 /* What a directive's handler may report while its value is being moved, kept
  * out of every request.
  *
@@ -9350,7 +9405,11 @@ static bool oxphp_ini_travels(const zend_ini_entry *entry) {
  * catch, and the report itself would become the last error of whichever request
  * reads error_get_last() next. So for the length of a move there is no user
  * handler, no reporting level, no throwing, and the last error is put back the
- * way it was. What that leaves is the server's own log: the SAPI's error
+ * way it was. The application's stack of earlier handlers is off the thread too,
+ * so that a set_error_handler() or restore_error_handler() that code run in
+ * here makes works on a stack of its own: whatever that leaves is let go of as
+ * the window closes, and the application's handler and stack come back as they
+ * were. What that leaves is the server's own log: the SAPI's error
  * callback is handed every report before PHP filters it by level, and logs each
  * one at its own severity. PHP's error_log is filtered by the level and gets
  * none of them but an E_CORE_* report, which PHP passes whatever the level —
@@ -9376,6 +9435,9 @@ static bool oxphp_ini_travels(const zend_ini_entry *entry) {
  *       php-src/ext/standard/assert.c OnChangeCallback() */
 typedef struct {
     zval user_error_handler;
+    int user_error_handler_error_reporting;
+    zend_stack user_error_handlers;
+    zend_stack user_error_handlers_error_reporting;
     int error_reporting;
     zend_error_handling_t error_handling;
     int last_error_type;
@@ -9389,8 +9451,14 @@ typedef struct {
 
 static void oxphp_ini_quiet_begin(oxphp_ini_quiet *q) {
     oxphp_park_blocked++;
+    oxphp_ini_quiet_depth++;
     ZVAL_COPY_VALUE(&q->user_error_handler, &EG(user_error_handler));
     ZVAL_UNDEF(&EG(user_error_handler));
+    q->user_error_handler_error_reporting = EG(user_error_handler_error_reporting);
+    q->user_error_handlers = EG(user_error_handlers);
+    q->user_error_handlers_error_reporting = EG(user_error_handlers_error_reporting);
+    zend_stack_init(&EG(user_error_handlers), sizeof(zval));
+    zend_stack_init(&EG(user_error_handlers_error_reporting), sizeof(int));
     q->error_reporting = EG(error_reporting);
     EG(error_reporting) = 0;
     q->error_handling = EG(error_handling);
@@ -9427,13 +9495,52 @@ static inline void oxphp_ini_quiet_hold(void) {
     EG(error_reporting) = 0;
 }
 
-static void oxphp_ini_quiet_end(oxphp_ini_quiet *q) {
+/* Let go of what code run in the window left in it — the error handlers it set,
+ * the slot and the window's own stack, and on 8.5 the backtrace a fatal took —
+ * while the window still holds, so that a destructor this runs runs on the same
+ * terms as the handler that left it, and an error it raises is the window's.
+ * Letting go of one can run a destructor, which can leave another, so they are
+ * looked at again, a few times at most. True when a destructor bailed out.
+ * SYNC: php-src/Zend/zend_execute_API.c zend_shutdown_executor_values() */
+static bool oxphp_ini_quiet_drop_handlers(void) {
+    volatile bool bailed = false;
+    oxphp_ini_engine_state engine;
+    oxphp_ini_engine_save(&engine);
+    zend_try {
+        for (int round = 0; round < 4; round++) {
 #if PHP_VERSION_ID >= 80500
-    /* A fatal a handler raised in here took a backtrace of its own. Let go of
-     * it while the window still holds, so that whatever that runs runs on the
-     * same terms as the handler that raised it, and before the last error is
-     * put back, so that an error it raises does not stand in its place. */
-    oxphp_fatal_backtrace_release();
+            oxphp_fatal_backtrace_release();
+#endif
+            if (Z_ISUNDEF(EG(user_error_handler))
+                    && zend_stack_is_empty(&EG(user_error_handlers))) {
+                break;
+            }
+            zval handler;
+            ZVAL_COPY_VALUE(&handler, &EG(user_error_handler));
+            ZVAL_UNDEF(&EG(user_error_handler));
+            zend_stack handlers = EG(user_error_handlers);
+            zend_stack levels = EG(user_error_handlers_error_reporting);
+            zend_stack_init(&EG(user_error_handlers), sizeof(zval));
+            zend_stack_init(&EG(user_error_handlers_error_reporting), sizeof(int));
+            zend_stack_clean(&levels, NULL, true);
+            zend_stack_clean(&handlers, (void (*)(void *)) ZVAL_PTR_DTOR, true);
+            zval_ptr_dtor(&handler);
+        }
+    } zend_catch {
+        oxphp_ini_engine_restore(&engine);
+        bailed = true;
+    } zend_end_try();
+    return bailed;
+}
+
+/* True when letting go of what the window's code left bailed out: see
+ * oxphp_ini_retire_after_bailout(). */
+static bool oxphp_ini_quiet_end(oxphp_ini_quiet *q) {
+    /* Before anything of the request's is put back: on 8.5 an error a
+     * destructor raises lets go of the backtrace standing, and any error stands
+     * as the last one. */
+    bool bailed = oxphp_ini_quiet_drop_handlers();
+#if PHP_VERSION_ID >= 80500
     ZVAL_COPY_VALUE(&EG(last_fatal_error_backtrace), &q->last_fatal_error_backtrace);
 #endif
     if (PG(last_error_message)) {
@@ -9447,39 +9554,17 @@ static void oxphp_ini_quiet_end(oxphp_ini_quiet *q) {
     PG(last_error_message) = q->last_error_message;
     PG(last_error_file) = q->last_error_file;
 
+    zend_stack_destroy(&EG(user_error_handlers));
+    zend_stack_destroy(&EG(user_error_handlers_error_reporting));
+    EG(user_error_handlers) = q->user_error_handlers;
+    EG(user_error_handlers_error_reporting) = q->user_error_handlers_error_reporting;
+    EG(user_error_handler_error_reporting) = q->user_error_handler_error_reporting;
     ZVAL_COPY_VALUE(&EG(user_error_handler), &q->user_error_handler);
     EG(error_reporting) = q->error_reporting;
     EG(error_handling) = q->error_handling;
+    oxphp_ini_quiet_depth--;
     oxphp_park_blocked--;
-}
-
-/* What a bailout raised inside a handler leaves on the thread, taken before the
- * call so it can be put back after one. _zend_bailout raises the unclean-shutdown
- * flag and the collector's guard and clears the frame pointer on its way out.
- * The engine can leave all three when a restore bails, because it is shutting
- * the request down and the rest of that shutdown resets them; a move here is on
- * a worker that goes on serving, where the flag would be read as the next
- * request's own fatal, the guard would stop every later request's cycles from
- * being collected, and the frame pointer is the one the scheduler or the
- * resuming request stands on.
- *
- * SYNC: php-src/Zend/zend.c _zend_bailout() */
-typedef struct {
-    zend_execute_data *frame;
-    bool unclean_shutdown;
-    bool gc_protected;
-} oxphp_ini_engine_state;
-
-static void oxphp_ini_engine_save(oxphp_ini_engine_state *e) {
-    e->frame = EG(current_execute_data);
-    e->unclean_shutdown = CG(unclean_shutdown);
-    e->gc_protected = gc_protected();
-}
-
-static void oxphp_ini_engine_restore(const oxphp_ini_engine_state *e) {
-    EG(current_execute_data) = e->frame;
-    CG(unclean_shutdown) = e->unclean_shutdown;
-    oxphp_gc_unprotect_after_bailout(e->gc_protected);
+    return bailed;
 }
 
 /* Let go of the callback assert.callback holds, ahead of its handler, which would
@@ -9583,15 +9668,89 @@ static zend_result oxphp_ini_put_back(zend_ini_entry *entry, bool *bailed) {
 typedef struct {
     /* Keep each value moved, for the request to take with it. */
     bool keeping;
-    /* Move only the directives that travel (oxphp_ini_travels()); otherwise
-     * every one the worker does not keep. */
-    bool travelling_only;
+    /* The request whose end this pass is, which also moves the directives that
+     * do not travel (see oxphp_ini_goes_back_with()); NULL for a pass that
+     * moves only those that do (oxphp_ini_travels()). */
+    const oxphp_request_fiber *ending;
     /* These two change under the pass's zend_try and are read after its
      * catch, which is only defined for a volatile object. */
     HashTable *volatile kept;
     /* A handler bailed out: see oxphp_fiber_end_request_ini(). */
     volatile bool bailed;
 } oxphp_ini_pass;
+
+/* Directives that wait for the worker to have nothing in flight. opcache.enable:
+ * see oxphp_ini_keep_opcache_disabled(). The save handler and serializer name
+ * the handler oxphp_session_settle() hands from one request to the next, and a
+ * request can install one over another's without changing either directive —
+ * session_set_save_handler() leaves it alone while it already names "user" — so
+ * putting one back as the other request ended would take the handler away from
+ * the request using it; the save path is that handler's. The trans-sid tags for
+ * url_rewriter.tags' reason, given at oxphp_ini_follows_its_request().
+ *
+ * SYNC: php-src/ext/session/session.c PHP_FUNCTION(session_set_save_handler) */
+static bool oxphp_ini_waits_for_idle(const zend_ini_entry *entry) {
+    return zend_string_equals_literal(entry->name, "opcache.enable")
+        || zend_string_equals_literal(entry->name, "session.save_handler")
+        || zend_string_equals_literal(entry->name, "session.save_path")
+        || zend_string_equals_literal(entry->name, "session.serialize_handler")
+        || zend_string_equals_literal(entry->name, "session.trans_sid_tags");
+}
+
+/* Directives that do not travel and go back as the request that changed them
+ * ends, while others are still in flight: those whose handler acts on nothing a
+ * request in flight can have set some other way. memory_limit's sets the heap's
+ * ceiling, which nothing else sets, and max_execution_time's the timer, whose
+ * deadline each request keeps apart from it (see oxphp_exec_timer_enter()); the
+ * others only check and store.
+ *
+ * Any other handler waits for the last request in flight, as one that acts can
+ * undo what a request still in flight did without the directive:
+ * assert.callback drops the callback assert_options() set, and url_rewriter.tags
+ * frees the tags a paused request's rewriter is part-way through.
+ *
+ * SYNC: php-src/main/main.c OnChangeMemoryLimit() / OnUpdateTimeout() /
+ *       OnUpdateErrorLog(); php-src/main/fopen_wrappers.c OnUpdateBaseDir();
+ *       php-src/ext/date/php_date.c OnUpdate_date_timezone();
+ *       php-src/ext/session/session.c PHP_INI_BEGIN();
+ *       php-src/ext/standard/assert.c PHP_FUNCTION(assert_options);
+ *       php-src/ext/standard/url_scanner_ex.re php_ini_on_update_tags() /
+ *       php_ini_on_update_hosts() */
+static bool oxphp_ini_follows_its_request(const zend_ini_entry *entry) {
+    if (zend_string_starts_with_literal(entry->name, "session.")) {
+        return !oxphp_ini_waits_for_idle(entry);
+    }
+    return zend_string_equals_literal(entry->name, "memory_limit")
+        || zend_string_equals_literal(entry->name, "max_execution_time")
+        || zend_string_equals_literal(entry->name, "open_basedir")
+        || zend_string_equals_literal(entry->name, "date.timezone")
+        || zend_string_equals_literal(entry->name, "error_log");
+}
+
+/* Whether a directive that does not travel goes back as `ending` ends. One that
+ * follows its request does unless another request still in flight has changed
+ * it and not put it back, whose own end puts it back instead; any other only
+ * once no other request is in flight. A fiber flagged completed is one whose
+ * request is over and whose finalize has not run yet, so it is not in flight. */
+static bool oxphp_ini_goes_back_with(const zend_ini_entry *entry,
+                                     const oxphp_request_fiber *ending) {
+    if (oxphp_ini_waits_for_idle(entry)) {
+        return false;
+    }
+    const bool follows = oxphp_ini_follows_its_request(entry);
+    const zend_ulong key = (zend_ulong) (uintptr_t) entry;
+    for (const oxphp_request_fiber *fiber = ending->owner_sched->fibers_head; fiber;
+         fiber = fiber->next) {
+        if (fiber == ending || fiber->completed) {
+            continue;
+        }
+        if (!follows || (fiber->php_state.ini_changed != NULL
+                         && zend_hash_index_exists(fiber->php_state.ini_changed, key))) {
+            return false;
+        }
+    }
+    return true;
+}
 
 /* Put one entry of the modified set back and, for a pass that is keeping, keep
  * the value the request had given it. True when the entry is to leave the set.
@@ -9601,8 +9760,8 @@ typedef struct {
  * without giving it a new value, and lowers the level through the engine's own
  * per-fiber copy instead, which the switch carries by itself. */
 static bool oxphp_ini_take_entry(zend_ini_entry *entry, oxphp_ini_pass *pass) {
-    if (oxphp_ini_is_worker_scoped(entry)
-        || (pass->travelling_only && !oxphp_ini_travels(entry))) {
+    if (!oxphp_ini_travels(entry)
+        && (pass->ending == NULL || !oxphp_ini_goes_back_with(entry, pass->ending))) {
         return false;
     }
 
@@ -9673,8 +9832,9 @@ static void oxphp_ini_retire_after_bailout(void) {
  *
  * SYNC: php-src/Zend/zend_ini.c zend_alter_ini_entry_ex();
  *       php-src/Zend/zend_hash.c zend_hash_iterator_add(), zend_hash_rehash() */
-static HashTable *oxphp_ini_run_pass(bool keeping, bool travelling_only, bool *bailed) {
-    oxphp_ini_pass pass = { keeping, travelling_only, NULL, false };
+static HashTable *oxphp_ini_run_pass(bool keeping, const oxphp_request_fiber *ending,
+                                     bool *bailed) {
+    oxphp_ini_pass pass = { keeping, ending, NULL, false };
     HashTable *set = EG(modified_ini_directives);
     if (!set || zend_hash_num_elements(set) == 0) {
         return NULL;
@@ -9708,7 +9868,9 @@ static HashTable *oxphp_ini_run_pass(bool keeping, bool travelling_only, bool *b
     if (iter != (uint32_t) -1) {
         zend_hash_iterator_del(iter);
     }
-    oxphp_ini_quiet_end(&q);
+    if (oxphp_ini_quiet_end(&q)) {
+        pass.bailed = true;
+    }
 
     if (pass.bailed) {
         oxphp_ini_retire_after_bailout();
@@ -9741,7 +9903,7 @@ static HashTable *oxphp_ini_run_pass(bool keeping, bool travelling_only, bool *b
  * is why a request parked inside `@` resumes still silenced. */
 static void oxphp_fiber_park_ini(oxphp_request_fiber *fiber) {
     ZEND_ASSERT(fiber->php_state.ini_parked == NULL);
-    fiber->php_state.ini_parked = oxphp_ini_run_pass(true, true, NULL);
+    fiber->php_state.ini_parked = oxphp_ini_run_pass(true, NULL, NULL);
 }
 
 /* Put back whatever travelling directive is standing on the thread as a request
@@ -9752,7 +9914,7 @@ static void oxphp_fiber_park_ini(oxphp_request_fiber *fiber) {
  * a session through, or a destructor it ran — and would otherwise be taken for
  * the next request that parks, and carried by it from then on. */
 static void oxphp_ini_sweep(void) {
-    oxphp_ini_run_pass(false, true, NULL);
+    oxphp_ini_run_pass(false, NULL, NULL);
 }
 
 /* True when the handler bailed out. */
@@ -9809,7 +9971,9 @@ static void oxphp_fiber_unpark_ini(oxphp_request_fiber *fiber) {
         oxphp_ini_engine_restore(&engine);
         bailed = true;
     } zend_end_try();
-    oxphp_ini_quiet_end(&q);
+    if (oxphp_ini_quiet_end(&q)) {
+        bailed = true;
+    }
     if (bailed) {
         oxphp_ini_retire_after_bailout();
     }
@@ -9818,43 +9982,141 @@ static void oxphp_fiber_unpark_ini(oxphp_request_fiber *fiber) {
     FREE_HASHTABLE(parked);
 }
 
-/* Is any request on this worker but `except` still in flight?
- *
- * A fiber already flagged completed is one whose request is over and whose
- * finalize has not run yet, so it is not in flight. */
-static bool oxphp_request_in_flight_besides(const oxphp_fiber_scheduler *sched,
-                                            const oxphp_request_fiber *except) {
-    for (const oxphp_request_fiber *fiber = sched->fibers_head; fiber; fiber = fiber->next) {
-        if (fiber != except && !fiber->completed) {
-            return true;
-        }
-    }
-    return false;
-}
-
 /* End the ini changes of a request that has finished, as the engine does at
  * request shutdown, which a worker does not run per request. Without it the
  * next request on this worker would start with them — on the event loop there
  * is nothing else between two requests that would roll them back.
  *
  * The travelling directives are this request's alone and are always put back.
- * The others were on the thread for every request in flight beside it, which
- * may have changed them too or be relying on what this one set, so they are put
- * back by whichever request is the last one out. The worker-scoped set stays,
- * for the reasons given at oxphp_ini_is_worker_scoped(); so does an entry whose
- * handler refuses.
+ * The others stay on the thread while their request is parked, shared by every
+ * request in flight, and oxphp_ini_goes_back_with() decides which go back now.
+ * Under steady load a worker always has one in flight, so a change put back
+ * only once none is would be the setting of every request the worker takes from
+ * then on. An entry whose handler refuses stays.
+ *
+ * memory_limit goes back as a value even where the allocator's ceiling cannot
+ * be lowered to it, while more than that is mapped: its handler ignores that
+ * refusal at this stage. So the ceiling is set again at the end of every
+ * request, which finishes the job once what the worker holds leaves room.
  *
  * True when the pass bailed out on the way: the engine state is put back and
  * the worker is retiring (see oxphp_ini_retire_after_bailout()), but the frames
  * user code had on the VM stack are the caller's to give back.
  *
- * SYNC: php-src/Zend/zend_ini.c zend_ini_deactivate() */
-static bool oxphp_fiber_end_request_ini(const oxphp_request_fiber *fiber) {
+ * SYNC: php-src/Zend/zend_ini.c zend_ini_deactivate();
+ *       php-src/main/main.c OnChangeMemoryLimit() */
+static bool oxphp_fiber_end_request_ini(oxphp_request_fiber *fiber) {
     bool bailed = false;
-    oxphp_ini_run_pass(false,
-                       oxphp_request_in_flight_besides(fiber->owner_sched, fiber),
-                       &bailed);
+    oxphp_ini_run_pass(false, fiber, &bailed);
+    oxphp_ini_changes_forget(fiber);
+    zend_set_memory_limit((size_t) PG(memory_limit));
     return bailed;
+}
+
+/* The handlers of the directives that follow their request, by name, as they
+ * were before oxphp_ini_watch_changes() stood in for them. Recorded once, from
+ * the first thread to serve: every thread's directives are copies of the ones
+ * registered at startup, handlers included. Read-only from then on. */
+static HashTable oxphp_ini_watched;
+static pthread_once_t oxphp_ini_watched_once = PTHREAD_ONCE_INIT;
+
+/* Whether a change the handler has just accepted leaves the directive at the
+ * value it had before any request changed it. By content, not by address: a
+ * request sets a value back as often by setting it again — session_name($old),
+ * set_time_limit(), ini_set() with what ini_get() returned — as with
+ * ini_restore(). The value compared is the one the engine stores next, which
+ * from 8.5 is the handler's own when it has put one in place: memory_limit
+ * clamped to max_memory_limit. A baseline can be no value at all — error_log
+ * unset — which only putting it back leaves.
+ *
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_ini.c zend_alter_ini_entry_ex(),
+ *       zend_restore_ini_entry_cb() */
+static bool oxphp_ini_left_at_baseline(const zend_ini_entry *entry, zend_string *new_value,
+                                       const zend_string *before) {
+#if PHP_VERSION_ID >= 80500
+    zend_string *left = entry->value == before ? new_value : entry->value;
+#else
+    (void) before;
+    zend_string *left = new_value;
+#endif
+    return left == entry->orig_value
+        || (left != NULL && entry->orig_value != NULL && zend_string_equals(left, entry->orig_value));
+}
+
+/* A change to a directive that follows its request, noted for the request
+ * making it. A change that leaves it at its baseline value is no request's: it
+ * takes the note off every request of the scheduler, since whatever any of them
+ * set is gone — the request's own, or another's, as when ini_restore() in one
+ * puts back what a request still in flight set, after which the engine never
+ * calls the handler for that request's own ini_restore().
+ * Watched at the handler, which every change reaches whichever function makes it
+ * — ini_set(), set_time_limit(), session_name() — and not read from the value a
+ * change leaves, which can be the very string another request set: a literal
+ * both share. A change made with no request current, by code the scheduler runs
+ * between requests, is nobody's.
+ *
+ * Noted before the handler runs, not after: a handler can raise an error, the
+ * application's error handler can park, and until the handler returns the entry
+ * is modified but still holds the value it had — another request's end would
+ * put it back under the change, which the engine then completes on an entry no
+ * longer in the modified set, where nothing puts it back. */
+static ZEND_INI_MH(oxphp_ini_watched_handler) {
+    ZEND_INI_MH((*handler)) = (ZEND_INI_MH((*))) zend_hash_find_ptr(&oxphp_ini_watched, entry->name);
+    oxphp_request_fiber *fiber = oxphp_current_fiber;
+    if (fiber == NULL) {
+        return handler(entry, new_value, mh_arg1, mh_arg2, mh_arg3, stage);
+    }
+    const zend_ulong key = (zend_ulong) (uintptr_t) entry;
+    if (fiber->php_state.ini_changed == NULL) {
+        ALLOC_HASHTABLE(fiber->php_state.ini_changed);
+        zend_hash_init(fiber->php_state.ini_changed, 8, NULL, NULL, 0);
+    }
+    const bool noted = zend_hash_index_add_empty_element(fiber->php_state.ini_changed, key) != NULL;
+    const zend_string *before = entry->value;
+    int result = handler(entry, new_value, mh_arg1, mh_arg2, mh_arg3, stage);
+    /* Read again: the request can have been torn down while the handler ran. */
+    HashTable *changed = fiber->php_state.ini_changed;
+    if (changed == NULL) {
+        return result;
+    }
+    if (result != SUCCESS) {
+        if (noted) {
+            zend_hash_index_del(changed, key);
+        }
+    } else if (oxphp_ini_left_at_baseline(entry, new_value, before)) {
+        for (oxphp_request_fiber *f = fiber->owner_sched->fibers_head; f; f = f->next) {
+            if (f->php_state.ini_changed != NULL) {
+                zend_hash_index_del(f->php_state.ini_changed, key);
+            }
+        }
+    }
+    return result;
+}
+
+static void oxphp_ini_watched_record(void) {
+    zend_hash_init(&oxphp_ini_watched, 64, NULL, NULL, 1);
+    zend_ini_entry *entry;
+    ZEND_HASH_MAP_FOREACH_PTR(EG(ini_directives), entry) {
+        if (entry->on_modify != NULL && !oxphp_ini_travels(entry)
+            && oxphp_ini_follows_its_request(entry)) {
+            zend_hash_str_add_ptr(&oxphp_ini_watched, ZSTR_VAL(entry->name),
+                                  ZSTR_LEN(entry->name), (void *) entry->on_modify);
+        }
+    } ZEND_HASH_FOREACH_END();
+}
+
+void oxphp_ini_watch_changes(void) {
+    pthread_once(&oxphp_ini_watched_once, oxphp_ini_watched_record);
+    zend_ini_entry *entry;
+    ZEND_HASH_MAP_FOREACH_PTR(EG(ini_directives), entry) {
+        /* Only where the handler is the one recorded, which is what the
+         * stand-in calls; a thread that serves a second time has its own in
+         * place already. */
+        void *recorded = zend_hash_find_ptr(&oxphp_ini_watched, entry->name);
+        if (recorded != NULL && recorded == (void *) entry->on_modify) {
+            entry->on_modify = oxphp_ini_watched_handler;
+        }
+    } ZEND_HASH_FOREACH_END();
 }
 
 /* ─── putenv() per request ─────────────────────────────── */
@@ -10073,7 +10335,9 @@ static oxphp_cwd_outcome oxphp_cwd_call_chdir(const char *dir) {
         oxphp_ini_engine_restore(&engine);
         bailed = true;
     } zend_end_try();
-    oxphp_ini_quiet_end(&q);
+    if (oxphp_ini_quiet_end(&q)) {
+        bailed = true;
+    }
     PG(open_basedir) = open_basedir;
     bool moved = Z_TYPE(ret) == IS_TRUE;
     zval_ptr_dtor(&ret);
@@ -11437,6 +11701,9 @@ oxphp_request_fiber *oxphp_scheduler_create_fiber(
     fiber->fci = fci;
     fiber->fcc = fcc;
     oxphp_fiber_clear_suspend(fiber);
+    /* A change its last request made past the end of its ini — from the report
+     * of a late exception, say — is that request's, not this one's. */
+    oxphp_ini_changes_forget(fiber);
     oxphp_fiber_reset_outcome(fiber);
     fiber->consecutive_errors = 0;
     /* Capture this request's cancel cell here, in the one place both request
@@ -13521,6 +13788,30 @@ void oxphp_fiber_time_limit_changed(void) {
     oxphp_timer_fired = 0;
 }
 
+void oxphp_fiber_time_limit_put_back(void) {
+    /* The engine has stopped the timer and armed nothing, as it does once a
+     * request has ended. Here the request the timer counts for is still ending,
+     * and what is left of that is its own: the rest of the pass can run a
+     * destructor — assert.callback's callback dropped — and the report of an
+     * exception one throws. So its limit and deadline go back on the timer,
+     * whichever directive comes first in the set. A deadline already past is
+     * dropped, as the engine dropped any timeout it had raised: left standing
+     * with nothing armed, this request's next park would read the stopped timer
+     * as one that fired. */
+    oxphp_request_fiber *fiber = oxphp_timer_owner;
+    if (fiber == NULL) {
+        return;
+    }
+    EG(timeout_seconds) = fiber->timeout_seconds;
+    const uint64_t now = oxphp_exec_now_ns();
+    if (fiber->exec_deadline_ns > now) {
+        oxphp_timer_fired = 0;
+        oxphp_exec_timer_set(fiber->exec_deadline_ns - now, NULL);
+    } else {
+        fiber->exec_deadline_ns = 0;
+    }
+}
+
 void oxphp_scheduler_own_execution_timer(oxphp_fiber_scheduler *sched) {
     sched->timeout_baseline = EG(timeout_seconds);
     oxphp_timer_owner = NULL;
@@ -13564,6 +13855,7 @@ static inline void oxphp_exec_timer_begin(const oxphp_fiber_scheduler *sched,
 static inline void oxphp_exec_timer_enter(oxphp_request_fiber *fiber) { (void)fiber; }
 static inline void oxphp_exec_timer_leave(oxphp_request_fiber *fiber) { (void)fiber; }
 void oxphp_fiber_time_limit_changed(void) {}
+void oxphp_fiber_time_limit_put_back(void) {}
 void oxphp_scheduler_own_execution_timer(oxphp_fiber_scheduler *sched) { (void)sched; }
 void oxphp_scheduler_release_execution_timer(const oxphp_fiber_scheduler *sched) { (void)sched; }
 static inline void oxphp_exec_timer_minit(void) {}

@@ -7,15 +7,20 @@ declare(strict_types=1);
 require_once __DIR__ . '/../test_helper.php';
 require_once __DIR__ . '/ini_probe_state.php';
 
-// A directive that does not travel with its request is put back once the last
-// request in flight has ended.
+// A directive that does not travel with its request, and that two requests
+// changed, is put back once the last of them has ended.
 //
-// fibers/test_ini_is_the_requests_own, just before this in the suite, had an
-// inner request tighten open_basedir while the outer one was parked. That
-// directive stays on the worker while any request is in flight, so the inner
-// request could not put it back as it ended — the outer one was still running
-// on it. The outer one was the last out, and put it back as it ended; this
-// request is the next one in and must find the value the outer one found.
+// fibers/test_ini_is_the_requests_own, just before this in the suite, tightened
+// open_basedir and then had an inner request tighten it further while it was
+// parked. That directive stays on the worker while a request that changed it is
+// in flight, so the inner request could not put it back as it ended — the outer
+// one, which had changed it too, was still running on it. The outer one put it
+// back as it ended; this request is the next one in and must find the value the
+// outer one found.
+//
+// The inner request also changed pcre.backtrack_limit, which the outer one left
+// alone. That directive waits for the last request in flight, whoever changed
+// it, and the outer one was the last: its end put it back as well.
 //
 // A worker that goes idle puts every directive back in the reset it runs before
 // its next request, which would pass this test with the end of the last request
@@ -37,6 +42,15 @@ $t->assertSame(
     'open_basedir is back at that baseline',
     ini_get('open_basedir'),
     OxphpIniProbeState::$basedirBaseline
+);
+$t->assertNotNull(
+    'the test before this one recorded the backtrack limit\'s baseline',
+    OxphpIniProbeState::$backtrackBaseline
+);
+$t->assertSame(
+    'pcre.backtrack_limit is back at its baseline',
+    ini_get('pcre.backtrack_limit'),
+    OxphpIniProbeState::$backtrackBaseline
 );
 
 $t->done();

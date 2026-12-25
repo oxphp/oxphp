@@ -30,6 +30,27 @@ if (!class_exists('OxphpIniPutBackProbe', false)) {
         /** Whether the destructor test_ini_put_back_survives_a_growing_set leaves ran. */
         public static bool $growerRan = false;
 
+        /** Whether the destructor test_ini_put_back_lets_go_of_an_error_handler_it_sets leaves ran. */
+        public static bool $handlerSetterRan = false;
+
+        /** Whether the error handler that destructor set has been let go of. */
+        public static bool $windowHandlerReleased = false;
+
+        /** The handler that test sets beneath its last one, for its probe to restore. */
+        public static ?\Closure $earlierHandler = null;
+
+        /** How many times the handler test_ini_put_back_lets_go_of_an_error_handler_it_calls leaves has been called. */
+        public static int $calledHandlerCalls = 0;
+
+        /** How many of them the destructor that set it saw, right after its warning. */
+        public static ?int $callsInTheWindow = null;
+
+        /** Whether that handler has been let go of. */
+        public static bool $calledHandlerReleased = false;
+
+        /** Whether the __toString() of the exception that destructor threw ran. */
+        public static bool $toStringRan = false;
+
         /**
          * Directives that destructor sets: all changeable from a script, none
          * touched by the request it runs in, and more than the set of modified
@@ -80,6 +101,12 @@ if (!class_exists('OxphpIniPutBackProbe', false)) {
          * reads: the worker it ran on is gone by then, and its statics with it.
          */
         public const FATAL_STATE = '/tmp/oxphp-ini-put-back-fatal-state';
+
+        /**
+         * Where test_ini_put_back_runs_under_the_requests_deadline leaves what
+         * its probe reads, for the same reason.
+         */
+        public const DEADLINE_STATE = '/tmp/oxphp-ini-put-back-deadline-state';
 
         /** The neighbour's connection, held open so it is not answered as closed. */
         public static mixed $sock = null;

@@ -11636,6 +11636,11 @@ static void oxphp_ini_persist_value(zend_ini_entry *entry) {
     }
 
     zend_string *persistent = zend_string_init(ZSTR_VAL(value), ZSTR_LEN(value), 1);
+    /* Only this thread ever counts its references, which a debug build requires
+     * to be said of a persistent string: ini_get_all() takes one, and the check
+     * on that aborts without the mark.
+     * SYNC: php-src/Zend/zend_types.h ZEND_RC_MOD_CHECK() */
+    GC_MAKE_PERSISTENT_LOCAL(persistent);
 
     if (entry->on_modify && !oxphp_ini_handler_reads_startup_as_floor(entry)) {
         zend_try {
@@ -11644,7 +11649,15 @@ static void oxphp_ini_persist_value(zend_ini_entry *entry) {
         } zend_end_try();
     }
 
-    entry->value = persistent;
+    /* A handler may put a value of its own in place, which the engine leaves
+     * standing from 8.5: PHP 8.5's memory_limit handler does, clamped to
+     * max_memory_limit.
+     * SYNC: php-src 8.5.14 / 8.6.1 Zend/zend_ini.c zend_alter_ini_entry_ex() */
+    if (entry->value == value) {
+        entry->value = persistent;
+    } else {
+        zend_string_release(persistent);
+    }
     zend_string_release(value);
 }
 
@@ -12003,6 +12016,7 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
      * the loop through here, so this is the one place that is past the whole boot
      * script and ahead of every request. */
     oxphp_ini_take_baseline();
+    oxphp_ini_watch_changes();
 
     /* Prevent handler closure from being GC'd during worker lifetime */
     zend_fcc_addref(fcc);
@@ -15888,9 +15902,13 @@ static PHP_INI_MH(oxphp_OnUpdateTimeout)
     /* The engine arms the timer at every stage but startup and deactivate, and
      * of those only the runtime one reaches a serving worker: OxPHP applies no
      * per-directory, per-host or .htaccess ini. The deactivate stage is the
-     * worker putting its ini back between requests, which never arms it. */
+     * worker putting the directive back — as the request that changed it ends,
+     * or between requests — which stops the timer and never arms it; the
+     * request ending, if any, has its own deadline armed again. */
     if (rc == SUCCESS && stage == PHP_INI_STAGE_RUNTIME && oxphp_serve_in_progress) {
         oxphp_fiber_time_limit_changed();
+    } else if (rc == SUCCESS && stage == PHP_INI_STAGE_DEACTIVATE && oxphp_serve_in_progress) {
+        oxphp_fiber_time_limit_put_back();
     }
 
     /* Neither stage reaches the branch below as the code stands, and neither

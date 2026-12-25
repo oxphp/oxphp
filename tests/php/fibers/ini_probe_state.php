@@ -9,6 +9,7 @@ declare(strict_types=1);
 final class OxphpIniProbeState
 {
     public static ?string $basedirBaseline = null;
+    public static ?string $backtrackBaseline = null;
 
     /** Written by the task the first test leaves running, when it finishes. */
     public const TASK_DONE = '/tmp/oxphp-ini-last-out-task-done';
