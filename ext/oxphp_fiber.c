@@ -936,8 +936,7 @@ static void oxphp_next_error_cb_in_compile(int type, zend_string *file, const ui
  * SYNC: php-src 8.4.28 / 8.5.13 Zend/zend_gc.c zend_gc_collect_cycles()
  *       (gc_call_destructors_in_fiber) */
 bool oxphp_fiber_switch_block_inside(void) {
-    const zend_fiber *fiber = EG(active_fiber);
-    if (fiber == NULL || (oxphp_current_fiber != NULL && fiber == oxphp_current_fiber->zf)) {
+    if (!oxphp_in_application_fiber()) {
         return false;
     }
     zend_fiber_switch_block();
@@ -978,6 +977,14 @@ static bool oxphp_in_soap_client_call(void) {
         }
     }
     return false;
+}
+
+/* Whether PHP that runs next runs in a Fiber the application started, or in the one the
+ * engine runs destructors in, rather than on a request's or task's own context or outside
+ * any. Such a Fiber can be suspended there and kept, and what it raised with it. */
+bool oxphp_in_application_fiber(void) {
+    const zend_fiber *fiber = EG(active_fiber);
+    return fiber != NULL && (oxphp_current_fiber == NULL || fiber != oxphp_current_fiber->zf);
 }
 
 static void oxphp_bailout_frame_cb(int type, zend_string *file, const uint32_t line, zend_string *message) {
@@ -1190,7 +1197,7 @@ struct oxphp_compile_mark {
     uint32_t classes;
     uint32_t errors_heard;
     bool header_callback;
-    bool counted; /* nothing parks while it is open: see oxphp_compile_begin() */
+    bool parks_held; /* nothing parks while it is open: see oxphp_compile_begin() */
     bool switch_blocked; /* nor does the Fiber it runs in switch */
     oxphp_open_compile_note outer_note; /* filled only in the middle of another compile */
 };
@@ -1306,9 +1313,18 @@ static void oxphp_compile_begin(oxphp_compile_mark *mark, zend_string *source, z
      * 8.5 records those warnings for after the count.
      * SYNC: php-src 8.4.29 / 8.5.14 ext/opcache/ZendAccelerator.c opcache_compile_file(),
      *       persistent_compile_file() */
-    mark->counted = PHP_VERSION_ID < 80500 && (CG(compiler_options) & ZEND_COMPILE_IGNORE_OTHER_FILES);
-    mark->switch_blocked = mark->counted && oxphp_fiber_switch_block_inside();
-    oxphp_park_blocked += mark->counted;
+    const bool counted = PHP_VERSION_ID < 80500 && (CG(compiler_options) & ZEND_COMPILE_IGNORE_OTHER_FILES);
+    mark->switch_blocked = counted && oxphp_fiber_switch_block_inside();
+    /* Nor any compile a request or task runs on its own context. The compiler's and the
+     * scanner's state is the thread's, and a compile saves the one it interrupts and puts
+     * it back as it ends: user code run in the middle of one that parked would let another
+     * request compile and park in its own, and the two end in the wrong order, each with
+     * the other's text and stacks. One in a Fiber the application started is left free:
+     * a parking count it raised would stay up for as long as the Fiber is kept suspended.
+     * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_language_scanner.l compile_file(),
+     *       zend_save_lexical_state(), zend_restore_lexical_state() */
+    mark->parks_held = counted || !oxphp_in_application_fiber();
+    oxphp_park_blocked += mark->parks_held;
     mark->within = EG(current_fiber_context);
     mark->outer = oxphp_open_compiles;
     oxphp_open_compiles = mark;
@@ -1323,7 +1339,7 @@ static void oxphp_compile_take_off(const oxphp_compile_mark *mark) {
         link = &(*link)->outer;
     }
     *link = mark->outer;
-    oxphp_park_blocked -= mark->counted;
+    oxphp_park_blocked -= mark->parks_held;
     if (mark->switch_blocked) {
         zend_fiber_switch_unblock();
     }
@@ -12007,6 +12023,29 @@ static void oxphp_url_rewriter_park(oxphp_request_fiber *fiber) {
     }
 }
 
+/* The scanner's states, local to url_scanner_ex.re: the first two are outside a tag the
+ * table names, the rest inside one, where the scan reads the table's entry for it.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 ext/standard/url_scanner_ex.re (STATE_PLAIN,
+ *       STATE_TAG), handle_tag(), tag_arg() */
+#define OXPHP_URL_SCANNER_STATE_PLAIN 0
+#define OXPHP_URL_SCANNER_STATE_TAG 1
+
+/* A scan that parked inside a tag points into the table of tags, which is the thread's: a
+ * request in the window that set url_rewriter.tags or session.trans_sid_tags built it anew
+ * and freed the entry. Look the tag up again; gone from the table, the rest of it passes
+ * through as it is. */
+static void oxphp_url_rewriter_find_tag_again(url_adapt_state_ex_t *ctx) {
+    if (ctx->state == OXPHP_URL_SCANNER_STATE_PLAIN || ctx->state == OXPHP_URL_SCANNER_STATE_TAG) {
+        return;
+    }
+    ctx->lookup_data = ctx->tags != NULL && ctx->tag.s != NULL
+                           ? zend_hash_str_find_ptr(ctx->tags, ZSTR_VAL(ctx->tag.s), ZSTR_LEN(ctx->tag.s))
+                           : NULL;
+    if (ctx->lookup_data == NULL) {
+        ctx->state = OXPHP_URL_SCANNER_STATE_PLAIN;
+    }
+}
+
 /* Put back what oxphp_url_rewriter_park() took, giving up what stands in its
  * place. That belongs to a request that has ended — one still running would
  * have taken its own — and the handlers that could read it went with the stack
@@ -12015,9 +12054,11 @@ static void oxphp_url_rewriter_unpark(oxphp_request_fiber *fiber) {
     oxphp_url_rewriter_free(&BG(url_adapt_session_ex));
     memcpy(&BG(url_adapt_session_ex), &fiber->php_state.url_rewriter_session, OXPHP_URL_REWRITER_REQUEST_PART);
     memset(&fiber->php_state.url_rewriter_session, 0, OXPHP_URL_REWRITER_REQUEST_PART);
+    oxphp_url_rewriter_find_tag_again(&BG(url_adapt_session_ex));
     oxphp_url_rewriter_free(&BG(url_adapt_output_ex));
     memcpy(&BG(url_adapt_output_ex), &fiber->php_state.url_rewriter_output, OXPHP_URL_REWRITER_REQUEST_PART);
     memset(&fiber->php_state.url_rewriter_output, 0, OXPHP_URL_REWRITER_REQUEST_PART);
+    oxphp_url_rewriter_find_tag_again(&BG(url_adapt_output_ex));
 
     if (Z_ISUNDEF(fiber->php_state.sid)) {
         oxphp_sid_clear();

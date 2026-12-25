@@ -1084,6 +1084,10 @@ extern __thread uint32_t oxphp_park_blocked;
  * where zend_fiber_switch_unblock() is to follow. */
 bool oxphp_fiber_switch_block_inside(void);
 
+/* PHP that runs next runs in a Fiber the application started, or in the engine's
+ * destructor Fiber: not on a request's or task's own context, nor outside any. */
+bool oxphp_in_application_fiber(void);
+
 /* How many fiber schedulers this thread runs: from oxphp_scheduler_init() until
  * oxphp_scheduler_release_thread(). With one up and no request or task fiber
  * current, the code running is on the scheduler's own frame, between slices —

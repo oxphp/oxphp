@@ -22,6 +22,12 @@ declare(strict_types=1);
 //
 // ?role=sid opens nothing and reports the SID constant.
 //
+// ?role=midtag adds ?tok=<value> to the rewriter, which by default rewrites
+// forms, prints the start of a form tag and flushes it through the rewriter,
+// parks for &park=<s> in the middle of the tag, and then prints the rest of it.
+//
+// ?role=tags sets url_rewriter.tags to &tags=<value> and reports what it set.
+//
 // A request that parks sets $sharedState['url_rewriter_parked'] first.
 
 set_error_handler(null);
@@ -74,6 +80,24 @@ if ($role === 'var') {
         $sharedState['url_rewriter_parked'] = microtime(true);
         oxphp_sleep($park);
     }
+    return;
+}
+
+if ($role === 'midtag') {
+    ini_set('url_rewriter.tags', 'form=');
+    output_add_rewrite_var('tok', (string) ($_GET['tok'] ?? ''));
+    echo '<form ';
+    ob_flush();
+    $sharedState['url_rewriter_parked'] = microtime(true);
+    oxphp_sleep($park);
+    // Something after the ">", or the scanner leaves it unread and adds no field.
+    echo 'action="/next.php"></form>' . "\n";
+    return;
+}
+
+if ($role === 'tags') {
+    ini_set('url_rewriter.tags', (string) ($_GET['tags'] ?? ''));
+    echo ini_get('url_rewriter.tags');
     return;
 }
 

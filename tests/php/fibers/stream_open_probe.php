@@ -21,6 +21,9 @@ if (!class_exists('OxphpStreamOpenWrapper', false)) {
 
         public static bool $parked = false;
 
+        /** The path the last open was for: what an open of the same stream from inside it names. */
+        public static string $opening = self::PATH;
+
         /** What opens() gave inside the open, once the request went on. */
         public static string $inside = '';
 
@@ -41,6 +44,7 @@ if (!class_exists('OxphpStreamOpenWrapper', false)) {
         {
             $do = self::$do;
             self::$do = '';
+            self::$opening = $path;
             if ($do === 'fatal') {
                 engine_fatal('OxphpStreamOpenFatal');
             }
@@ -110,7 +114,7 @@ if (!class_exists('OxphpStreamOpenWrapper', false)) {
         public static function opens(): string
         {
             $ends = [];
-            foreach (['same' => self::PATH, 'remote' => 'data:,x'] as $which => $path) {
+            foreach (['same' => self::$opening, 'remote' => 'data:,x'] as $which => $path) {
                 try {
                     $opened = is_resource(@fopen($path, 'r'));
                 } catch (\Throwable) {

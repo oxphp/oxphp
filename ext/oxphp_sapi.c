@@ -8574,6 +8574,106 @@ static void oxphp_array_multisort_guard_restore(void)
     oxphp_orig_array_multisort = NULL;
 }
 
+/* ─── Scans that run user code in the middle ──────────────
+ *
+ * These calls hold one of PHP's scanners in the middle of a text while what they print, or
+ * report about it, can run user code: an output handler, an error handler. The scanners'
+ * state is the thread's. The language scanner saves the state it interrupts and puts it back
+ * as it ends, and the INI scanner saves nothing. User code there that parked would let another
+ * request scan meanwhile, and park in the middle of its own: the two end in the wrong order,
+ * each with the other's text and stacks, or the INI scan frees the other's file name. So
+ * nothing parks for the length of the call, and a wait in that code holds the thread. A
+ * compile is held the same way, by its wrapper (oxphp_compile_begin()).
+ * Not in a Fiber the application started: a parking count it raised would stay up for as
+ * long as the Fiber is kept suspended.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 ext/standard/basic_functions.c highlight_file(),
+ *       highlight_string(), parse_ini_file(), parse_ini_string(); ext/tokenizer/tokenizer.c;
+ *       Zend/zend_ini_parser.y ini_error(); Zend/zend_ini_scanner.l shutdown_ini_scanner() */
+#define OXPHP_SCANS(X)                         \
+    X(HIGHLIGHT_FILE, "highlight_file")        \
+    X(SHOW_SOURCE, "show_source")              \
+    X(HIGHLIGHT_STRING, "highlight_string")    \
+    X(TOKEN_GET_ALL, "token_get_all")          \
+    X(PARSE_INI_FILE, "parse_ini_file")        \
+    X(PARSE_INI_STRING, "parse_ini_string")
+
+enum {
+#define OXPHP_SCAN_ID(id, name) OXPHP_SCAN_##id,
+    OXPHP_SCANS(OXPHP_SCAN_ID)
+#undef OXPHP_SCAN_ID
+    OXPHP_SCAN_COUNT
+};
+
+static zif_handler oxphp_orig_scans[OXPHP_SCAN_COUNT];
+static zif_handler oxphp_orig_tokenize = NULL;
+
+static void oxphp_scan_held(zif_handler orig, INTERNAL_FUNCTION_PARAMETERS)
+{
+    if (oxphp_current_fiber == NULL || oxphp_in_application_fiber()) {
+        orig(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+        return;
+    }
+    oxphp_park_blocked++;
+    zend_try {
+        orig(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+    } zend_catch {
+        /* The count is the thread's: left up, the worker would never park again. */
+        oxphp_park_blocked--;
+        zend_bailout();
+    } zend_end_try();
+    oxphp_park_blocked--;
+}
+
+#define OXPHP_SCAN_HOOK(id, name)                                                \
+    static ZEND_NAMED_FUNCTION(oxphp_scan_##id)                                  \
+    {                                                                            \
+        oxphp_scan_held(oxphp_orig_scans[OXPHP_SCAN_##id], INTERNAL_FUNCTION_PARAM_PASSTHRU); \
+    }
+OXPHP_SCANS(OXPHP_SCAN_HOOK)
+#undef OXPHP_SCAN_HOOK
+
+static ZEND_NAMED_FUNCTION(oxphp_scan_tokenize)
+{
+    oxphp_scan_held(oxphp_orig_tokenize, INTERNAL_FUNCTION_PARAM_PASSTHRU);
+}
+
+/* PhpToken::tokenize() of the tokenizer, which can be built without. A class extending
+ * PhpToken copies the method as it is declared, after this. */
+static zend_function *oxphp_tokenize_method(void)
+{
+    const zend_class_entry *ce = zend_hash_str_find_ptr(CG(class_table), "phptoken", sizeof("phptoken") - 1);
+    zend_function *fn = ce != NULL ? zend_hash_str_find_ptr(&ce->function_table, "tokenize", sizeof("tokenize") - 1)
+                                   : NULL;
+    return fn != NULL && fn->type == ZEND_INTERNAL_FUNCTION ? fn : NULL;
+}
+
+static void oxphp_scan_guards_install(void)
+{
+#define OXPHP_SCAN_SWAP(id, name) \
+    oxphp_hook_swap(name, sizeof(name) - 1, oxphp_scan_##id, &oxphp_orig_scans[OXPHP_SCAN_##id]);
+    OXPHP_SCANS(OXPHP_SCAN_SWAP)
+#undef OXPHP_SCAN_SWAP
+    zend_function *tokenize = oxphp_tokenize_method();
+    if (tokenize != NULL) {
+        oxphp_orig_tokenize = tokenize->internal_function.handler;
+        tokenize->internal_function.handler = oxphp_scan_tokenize;
+    }
+}
+
+static void oxphp_scan_guards_restore(void)
+{
+#define OXPHP_SCAN_PUT_BACK(id, name)                                                    \
+    oxphp_hook_restore(name, sizeof(name) - 1, oxphp_orig_scans[OXPHP_SCAN_##id]); \
+    oxphp_orig_scans[OXPHP_SCAN_##id] = NULL;
+    OXPHP_SCANS(OXPHP_SCAN_PUT_BACK)
+#undef OXPHP_SCAN_PUT_BACK
+    zend_function *tokenize = oxphp_tokenize_method();
+    if (tokenize != NULL && oxphp_orig_tokenize != NULL) {
+        tokenize->internal_function.handler = oxphp_orig_tokenize;
+    }
+    oxphp_orig_tokenize = NULL;
+}
+
 /* ─── session_start() and the session slot ───────────────
  *
  * One session at a time is open on a worker: the files handler locks the session
@@ -16790,6 +16890,7 @@ PHP_MINIT_FUNCTION(oxphp_sapi)
     oxphp_request_parse_body_guard_install();
     oxphp_fclose_hook_install();
     oxphp_array_multisort_guard_install();
+    oxphp_scan_guards_install();
     oxphp_session_gate_install();
     oxphp_exception_handler_hooks_install();
     oxphp_error_handler_hooks_install();
@@ -16850,6 +16951,7 @@ PHP_MSHUTDOWN_FUNCTION(oxphp_sapi)
     oxphp_putenv_hook_restore();
 #endif
     oxphp_array_multisort_guard_restore();
+    oxphp_scan_guards_restore();
     oxphp_fclose_hook_restore();
     oxphp_request_parse_body_guard_restore();
 #if PHP_VERSION_ID >= 80600
