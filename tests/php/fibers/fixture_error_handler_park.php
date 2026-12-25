@@ -59,7 +59,8 @@ declare(strict_types=1);
 //                 it and installs one PHP reaches through __call(), then raises
 //                 an error that one hears and parks in. Reports the handler that
 //                 stands once both calls have returned, then puts the worker's
-//                 back.
+//                 back. With &form=static, through __callStatic(), named as
+//                 [Class, method]; with &form=string, as "Class::method".
 //   ?mode=inner-returned has a handler that, inside its call, installs one of its
 //                 own, raises an error in its own frame that one hears, takes it
 //                 off again and parks in a plain call. Leaves the worker's
@@ -138,6 +139,21 @@ if (!class_exists('OxphpErrorHandlerCollector', false)) {
         {
             if (($args[1] ?? '') === "inner-{$this->run}") {
                 ($this->park)('via-call');
+            }
+
+            return true;
+        }
+    }
+
+    final class OxphpErrorHandlerViaCallStatic
+    {
+        public static string $run = '';
+        public static ?\Closure $park = null;
+
+        public static function __callStatic(string $name, array $args): bool
+        {
+            if (($args[1] ?? '') === 'inner-' . self::$run) {
+                (self::$park)('via-call');
             }
 
             return true;
@@ -425,10 +441,17 @@ if (($_GET['mode'] ?? '') === 'nest') {
 
 if (($_GET['mode'] ?? '') === 'via-call') {
     $viaCall = new OxphpErrorHandlerViaCall($run, $park);
-    set_error_handler(static function (int $severity, string $message) use ($run, $viaCall): bool {
+    OxphpErrorHandlerViaCallStatic::$run = $run;
+    OxphpErrorHandlerViaCallStatic::$park = $park;
+    $inner = match ($_GET['form'] ?? '') {
+        'static' => [OxphpErrorHandlerViaCallStatic::class, 'viaCall'],
+        'string' => OxphpErrorHandlerViaCallStatic::class . '::viaCall',
+        default => [$viaCall, 'viaCall'],
+    };
+    set_error_handler(static function (int $severity, string $message) use ($run, $inner): bool {
         if ($message === "outer-$run") {
             restore_error_handler();
-            set_error_handler([$viaCall, 'viaCall']);
+            set_error_handler($inner);
             trigger_error("inner-$run", E_USER_NOTICE);
         }
 
@@ -437,7 +460,7 @@ if (($_GET['mode'] ?? '') === 'via-call') {
     trigger_error("outer-$run", E_USER_NOTICE);
     $after = set_error_handler(null);
     restore_error_handler();
-    echo 'HANDLER-AFTER:', is_array($after) && $after[0] === $viaCall ? 'via-call' : get_debug_type($after), "\n";
+    echo 'HANDLER-AFTER:', $after === $inner ? 'via-call' : get_debug_type($after), "\n";
     restore_error_handler();
     echo "DONE\n";
 

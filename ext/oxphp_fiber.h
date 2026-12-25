@@ -561,10 +561,12 @@ typedef struct {
  * call lends the worker, and the one it gets back after a fatal inside the call.
  * `context` is the stack the error was raised on, `call` where the handler's
  * frame goes on that stack, `page` the stack page that address is on — a frame
- * that does not fit there goes first on the page linked after it — and `caller`
- * the frame the error was raised in. A call nested deeper than the array has room
- * for goes unrecorded. No park lends after that, until the request or task ends:
- * the unrecorded call can stand where a recorded one did and be taken for it. */
+ * that does not fit there goes first on the page linked after it — `caller` the
+ * frame the error was raised in, and `message` the error's, only compared: it can
+ * be gone once the call has returned, with another string at its address. A call
+ * nested deeper than the array has room for goes unrecorded. No park lends after
+ * that, until the request or task ends: the unrecorded call can stand where a
+ * recorded one did and be taken for it. */
 #define OXPHP_ERROR_HANDLER_CALLS 8
 
 /* Database calls one fiber can be inside at once and have recorded: see `db_calls`. */
@@ -575,6 +577,7 @@ typedef struct {
     const zend_execute_data *call;
     const struct _zend_vm_stack *page;
     const zend_execute_data *caller;
+    const zend_string *message;
     int depth;                      /* zend_stack_count(&EG(user_error_handlers)) */
     bool returned;                  /* found to have, while a handler stood */
     bool cut_short;                 /* by a bailout, and the engine's reference given back */

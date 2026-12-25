@@ -5,8 +5,9 @@ declare(strict_types=1);
 // PHP takes an error handler off the thread for the length of its call, so that an
 // error raised inside it is not handed back to it. A fatal that PHP caught itself
 // earlier in the request leaves that as it is, also for a handler that waits inside
-// its call: whether the call goes on cannot be told from outside for one that PHP
-// reaches through __call(), and it does.
+// its call: whether the call goes on cannot be told from outside while it waits in
+// the destructor of a variable of the handler's own, which PHP runs as the call
+// returns and before it puts the handler back, and it does.
 //
 // ?run=<run> is the request it is in, which answers 500, as one does that a fatal
 // was caught in.
@@ -26,26 +27,28 @@ if (isset($_GET['run'])) {
             $heard[] = $message;
         }
         if ($message === "outer-$run") {
-            usleep(20_000); // parks this request
-            ob_start();
-            ini_set('display_errors', '1');
-            trigger_error("inside-$run", E_USER_WARNING);
-            ini_set('display_errors', '0');
-            $shown = (string) ob_get_clean();
+            $leaving = new class (static function () use (&$shown, $run): void {
+                usleep(20_000); // parks this request
+                ob_start();
+                ini_set('display_errors', '1');
+                trigger_error("inside-$run", E_USER_WARNING);
+                ini_set('display_errors', '0');
+                $shown = (string) ob_get_clean();
+            }) {
+                public function __construct(private readonly Closure $then)
+                {
+                }
+
+                public function __destruct()
+                {
+                    ($this->then)();
+                }
+            };
         }
 
         return true;
     };
-    set_error_handler([new class ($hear) {
-        public function __construct(private readonly Closure $hear)
-        {
-        }
-
-        public function __call(string $name, array $arguments): bool
-        {
-            return ($this->hear)(...$arguments);
-        }
-    }, 'hear']);
+    set_error_handler($hear);
     ini_set('display_errors', '0');
 
     $file = sys_get_temp_dir() . '/oxphp-left-' . bin2hex(random_bytes(4));
