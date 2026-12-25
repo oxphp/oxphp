@@ -94,7 +94,9 @@ typedef struct {
      *  Pre-computed from MB to avoid per-request multiplication. */
     uint64_t max_memory_bytes;
 
-    /** Exit reason for worker mode (0=shutdown, 1=scheduled, 2=max_memory, 3=error). */
+    /** Exit reason for worker mode (0=shutdown, 1=scheduled, 2=max_memory, 3=error),
+     *  written by the serve loop as it leaves. 0 after a fatal that took the loop
+     *  with it. */
     uint8_t exit_reason;
 
     /** PHP memory usage the serve loop measured when it ended the worker for
@@ -102,8 +104,9 @@ typedef struct {
      *  only alongside it. */
     uint64_t exit_memory_bytes;
 
-    /** Whether Worker::scheduleExit() has been called for this worker.
-     *  Once true, the worker loop exits after the current request completes. */
+    /** Whether an exit has been scheduled for this worker, by
+     *  Worker::scheduleExit() or by the runtime. Once true, the worker loop
+     *  exits after the current request completes. */
     bool exit_scheduled;
 
     /** Whether the current handler invocation failed (bailout/fatal error). */
@@ -924,6 +927,21 @@ typedef void (*oxphp_request_failed_fn_t)(void);
 void oxphp_bridge_set_request_failed_callback(oxphp_request_failed_fn_t fn);
 void oxphp_bridge_mark_request_failed(void);
 
+/* Gives the request on the calling thread back the status and failure it had
+ * before the fatal reported last on it, through a callback Rust sets once
+ * before any PHP thread runs: an error callback below the server's turned that
+ * fatal into an exception, and no fatal reached PHP. A no-op until then. */
+typedef void (*oxphp_fatal_converted_fn_t)(void);
+void oxphp_bridge_set_fatal_converted_callback(oxphp_fatal_converted_fn_t fn);
+void oxphp_bridge_fatal_converted(void);
+
+/* Tells Rust that the worker script on the calling thread has entered its
+ * serve loop, through a callback Rust sets once before any PHP thread runs.
+ * A no-op until then. */
+typedef void (*oxphp_serve_loop_entered_fn_t)(void);
+void oxphp_bridge_set_serve_loop_entered_callback(oxphp_serve_loop_entered_fn_t fn);
+void oxphp_bridge_serve_loop_entered(void);
+
 /* Registered by the PHP extension at MINIT: wraps the handler set with
  * set_exception_handler(), if there is one, so that an exception it takes from
  * here to the request's end marks the request failed as well. For a request
@@ -1624,11 +1642,12 @@ const char *oxphp_bridge_take_interrupted_request_shutdown(void);
 
 /* ─── Worker Mode Metrics Getters ─────────────────────────── */
 
-/** Set the exit flag with reason 'scheduled' (1). Idempotent.
- *  Called from PHP via Worker::scheduleExit(). */
+/** Set the exit flag. Idempotent. Called from PHP via Worker::scheduleExit()
+ *  and by the runtime's own retires. The reason is not set here: the serve
+ *  loop records 'scheduled' (1) when the flag is what it exits on. */
 void oxphp_bridge_schedule_exit(void);
 
-/** True if Worker::scheduleExit() has been called for the current worker. */
+/** True once an exit has been scheduled for the current worker. */
 bool oxphp_bridge_is_exit_scheduled(void);
 
 /** Get the exit reason for the last worker mode exit

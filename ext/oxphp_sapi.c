@@ -93,6 +93,12 @@ static __thread zval oxphp_worker_singleton;
 /* Per-thread re-entry sentinel for Worker::serve(). */
 static __thread bool oxphp_serve_in_progress = false;
 
+/* Whether the serve loop running or last run on this thread has left: after
+ * settling the reason it left with, or by a long jump that sets none. Until
+ * then Worker::exitReason() reads an exit asked for and not yet taken as
+ * 'scheduled'. */
+static __thread bool oxphp_serve_loop_left = false;
+
 /* HTTP Object API supporting classes */
 static zend_class_entry *oxphp_http_session_ce = NULL;
 static zend_class_entry *oxphp_http_attributes_ce = NULL;
@@ -11974,6 +11980,7 @@ PHP_FUNCTION(oxphp_worker)
         oxphp_serve_loop(&fci, &fcc);
     } zend_catch {
         oxphp_serve_in_progress = false;
+        oxphp_serve_loop_left = true;
         zend_bailout();
     } zend_end_try();
     oxphp_serve_in_progress = false;
@@ -11984,6 +11991,13 @@ PHP_FUNCTION(oxphp_worker)
 static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
 {
     oxphp_ctx_t *ctx = oxphp_bridge_get_ctx();
+
+    /* Here and not at the loop's first wait for a request: a loop kept busy
+     * from its first tick, or left after it, never reaches that wait. */
+    oxphp_bridge_serve_loop_entered();
+    /* The reason an earlier loop on this thread left with is not this one's. */
+    ctx->exit_reason = 0;
+    oxphp_serve_loop_left = false;
 
     /* Worker mode keeps $_ENV for the life of the worker so that values a .env
      * loader wrote at boot survive — it does that by disarming the _ENV
@@ -12069,6 +12083,7 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
      * counted: the growth since the last collection, or the window's before it. */
     int64_t left_behind = 0;
     int64_t collected_heap = 0;
+    bool shut_down = false;
 
     zend_try {
         while (1) {
@@ -12092,6 +12107,7 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
                 int wait_rc = oxphp_bridge_worker_wait();
                 if (wait_rc < 0) {
                     ctx->exit_reason = 0;
+                    shut_down = true;
                     break;
                 }
                 if (wait_rc > 0) {
@@ -12119,7 +12135,6 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
                     if (oxphp_bridge_is_draining()) {
                         if (wait_rc == 2) {
                             ctx->exit_scheduled = false;
-                            ctx->exit_reason = 0;
                             char msg[160];
                             snprintf(msg, sizeof(msg),
                                      "oxphp: worker %d stays: the server began to drain "
@@ -12187,6 +12202,7 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
                 int rc = oxphp_scheduler_tick(&sched);
                 if (rc == -1) {
                     ctx->exit_reason = 0; /* shutdown */
+                    shut_down = true;
                     break;
                 }
 
@@ -12223,7 +12239,6 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
                 break;
             }
             if (ctx->exit_scheduled) {
-                /* exit_reason was already set to 1 by oxphp_bridge_schedule_exit. */
                 break;
             }
             if (ctx->max_memory_bytes > 0) {
@@ -12401,6 +12416,16 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
                 }
             }
         }
+
+        /* Named where the loop takes the exit rather than where it was asked
+         * for: a fatal between two slices leaves by the catch below with an exit
+         * asked for and not taken, which is the worker dying; and an exit asked
+         * for as the parked requests are ended below, once the loop stopped for
+         * the breaker, the memory cap or the server, is not what it stopped for. */
+        if (ctx->exit_scheduled && !shut_down && ctx->exit_reason == 0) {
+            ctx->exit_reason = 1;
+        }
+        oxphp_serve_loop_left = true;
 
         /* The worker takes no request from here on, through the parked ones'
          * ends below and the script's code after this call returns, until the
@@ -13974,10 +13999,15 @@ ZEND_METHOD(OxPHP_Server_Worker, isExitScheduled) {
 
 /* {{{ OxPHP\Server\Worker::exitReason(): ?string
  * Returns null when no exit pending; otherwise one of
- * 'scheduled' | 'max_memory' | 'error'. Always null in traditional mode. */
+ * 'scheduled' | 'max_memory' | 'error'. Always null in traditional mode.
+ * An exit scheduled and not yet taken reads 'scheduled': the loop records the
+ * reason only as it leaves. */
 ZEND_METHOD(OxPHP_Server_Worker, exitReason) {
     ZEND_PARSE_PARAMETERS_NONE();
     uint8_t r = oxphp_bridge_get_exit_reason();
+    if (r == 0 && !oxphp_serve_loop_left && oxphp_bridge_is_exit_scheduled()) {
+        r = 1;
+    }
     switch (r) {
         case 1: RETURN_STRING("scheduled");
         case 2: RETURN_STRING("max_memory");
@@ -14023,6 +14053,7 @@ ZEND_METHOD(OxPHP_Server_Worker, serve) {
         oxphp_serve_loop(&fci, &fcc);
     } zend_catch {
         oxphp_serve_in_progress = false;
+        oxphp_serve_loop_left = true;
         zend_bailout();
     } zend_end_try();
     oxphp_serve_in_progress = false;

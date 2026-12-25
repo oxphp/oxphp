@@ -37,9 +37,12 @@ pub(super) enum WorkerExit {
     /// Every other end. The scan counts an end it asked for by the request,
     /// not by this — a retired worker is marked `retiring`, and shutdown ends
     /// workers only after the scan has stopped — so this is a worker that
-    /// died: the consecutive-error breaker, a panic, a failed startup, a
-    /// worker script that returned without serving.
+    /// died: the consecutive-error breaker, a panic, a failed startup.
     Ended,
+    /// A worker-mode script that ended, by returning or by a fatal error,
+    /// without reaching its serve loop. A death too, and one its replacement
+    /// is likely to repeat: see [`BootRetry`].
+    NeverServed,
 }
 
 /// Per-worker state for the managed worker pool.
@@ -56,6 +59,9 @@ pub(super) struct ManagedWorker {
     /// finds it ended: the thread still writes its registry and metrics slots
     /// until then, and a replacement handed the same id would share them.
     pub retiring: bool,
+    /// When the thread was spawned, which tells the rounds of [`BootRetry`]
+    /// apart.
+    pub started: Instant,
 }
 
 /// The lock on the pool's list, taken through poison: the list is intact
@@ -243,6 +249,9 @@ pub(super) struct Reaped {
     pub dead: usize,
     /// Workers that recycled on purpose — logged as information.
     pub recycled: usize,
+    /// Of the dead whose script never reached its serve loop, when the one
+    /// started last was started; `None` when there are none.
+    pub newest_never_served: Option<Instant>,
 }
 
 /// Take every finished worker out of `workers`, return its slot id to
@@ -262,6 +271,7 @@ pub(super) fn reap_finished(
     let mut reaped = Reaped {
         dead: 0,
         recycled: 0,
+        newest_never_served: None,
     };
     for w in workers.extract_if(.., |w| w.exit.is_raised() || w.handle.is_finished()) {
         free_ids.push_back(w.id);
@@ -282,6 +292,10 @@ pub(super) fn reap_finished(
         match exit {
             Ok(WorkerExit::Recycled) => reaped.recycled += 1,
             Ok(WorkerExit::Ended) | Err(_) => reaped.dead += 1,
+            Ok(WorkerExit::NeverServed) => {
+                reaped.dead += 1;
+                reaped.newest_never_served = reaped.newest_never_served.max(Some(w.started));
+            }
         }
     }
     reaped
@@ -316,6 +330,7 @@ fn spawn_workers(
         let shutdown = Arc::new(AtomicBool::new(false));
         let last_active = Arc::new(LastActive::now());
         let exit = ExitSignal::new(worker_exit);
+        let started = Instant::now();
         let handle = strategy.spawn(SpawnArgs {
             id,
             rx: request_rx.clone(),
@@ -330,6 +345,7 @@ fn spawn_workers(
             last_active,
             exit,
             retiring: false,
+            started,
         });
         metrics.worker_spawned();
     }
@@ -388,6 +404,70 @@ fn to_respawn(
         (false, _) => wanted,
         (true, 0) => wanted.min(1),
         (true, _) => 0,
+    }
+}
+
+/// Longest a replacement for a worker whose script never reached its serve
+/// loop is held back.
+const BOOT_RETRY_MAX_HOLD: Duration = Duration::from_secs(30);
+
+/// Paces the replacement of workers whose script ended before its serve loop.
+/// Such a script ends the same way each time — an entry script that never
+/// calls `oxphp_worker()`, a bootstrap that cannot reach its database — and
+/// replaced at the monitor's pace it reruns the bootstrap twice a second, with
+/// a death in the log each time, for as long as that lasts. The first round of
+/// such deaths is replaced as any death is, as it may be a blip; each further
+/// round holds the replacements back twice as long, from one tick up to
+/// [`BOOT_RETRY_MAX_HOLD`]. Any worker reaching its serve loop ends the run.
+///
+/// A round is the workers started between two steps of the run. Each exit can
+/// wake the monitor, so a pool's workers dying a few milliseconds apart reach
+/// it in up to as many passes, and counted by pass the run would hit the
+/// ceiling within the first round.
+#[derive(Debug, Default)]
+pub(super) struct BootRetry {
+    streak: u32,
+    hold_until: Option<Instant>,
+    entries_seen: u64,
+    stepped_at: Option<Instant>,
+}
+
+impl BootRetry {
+    /// Take in a pass whose reaped workers that never served include one
+    /// started at `newest_never_served`, with `entries` the count of serve
+    /// loops reached so far. Returns the hold it started, if any, for the
+    /// caller to log.
+    pub(super) fn note(
+        &mut self,
+        newest_never_served: Option<Instant>,
+        entries: u64,
+        now: Instant,
+    ) -> Option<Duration> {
+        if entries != self.entries_seen {
+            self.entries_seen = entries;
+            self.streak = 0;
+            self.hold_until = None;
+            self.stepped_at = None;
+        }
+        let started = newest_never_served?;
+        if self.stepped_at.is_some_and(|at| started < at) {
+            return None;
+        }
+        self.stepped_at = Some(now);
+        self.streak = self.streak.saturating_add(1);
+        if self.streak < 2 {
+            return None;
+        }
+        let hold = Duration::from_millis(500)
+            .saturating_mul(1u32 << (self.streak - 2).min(16))
+            .min(BOOT_RETRY_MAX_HOLD);
+        self.hold_until = Some(now + hold);
+        Some(hold)
+    }
+
+    /// Whether replacements are held back at `now`.
+    pub(super) fn holds(&self, now: Instant) -> bool {
+        self.hold_until.is_some_and(|until| now < until)
     }
 }
 
@@ -464,6 +544,7 @@ pub(super) fn spawn_initial(
         let shutdown = Arc::new(AtomicBool::new(false));
         let last_active = Arc::new(LastActive::now());
         let exit = ExitSignal::new(worker_exit);
+        let started = Instant::now();
         let handle = strategy.spawn(SpawnArgs {
             id,
             rx: request_rx.clone(),
@@ -478,6 +559,7 @@ pub(super) fn spawn_initial(
             last_active,
             exit,
             retiring: false,
+            started,
         });
     }
     managed
@@ -501,6 +583,17 @@ pub(super) fn seed_metrics(metrics: &Metrics, mode: &WorkerMode, initial_count: 
     }
 }
 
+/// Feed a pass's reaping to `boot_retry`, and log a hold it starts.
+fn note_boot_retry(boot_retry: &mut BootRetry, newest_never_served: Option<Instant>, now: Instant) {
+    let entries = crate::php::worker_registry::serve_loops_entered();
+    if let Some(hold) = boot_retry.note(newest_never_served, entries, now) {
+        tracing::warn!(
+            hold_ms = hold.as_millis() as u64,
+            "Worker replacements held back: worker scripts keep ending before their serve loop"
+        );
+    }
+}
+
 /// Health monitor for static mode: detects dead workers and respawns to target count.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_worker_monitor(
@@ -518,6 +611,7 @@ pub(super) async fn run_worker_monitor(
     // pull from this free-list so the WORKERS / metrics slot tables
     // (sized to `target` on startup) always cover the live worker set.
     let mut free_ids: VecDeque<usize> = VecDeque::new();
+    let mut boot_retry = BootRetry::default();
 
     loop {
         let woke_on_exit = tokio::select! {
@@ -531,7 +625,13 @@ pub(super) async fn run_worker_monitor(
         if global_shutdown.load(Ordering::Relaxed) {
             break;
         }
-        let Reaped { dead, recycled, .. } = reap_finished(&mut guard, &mut free_ids);
+        let Reaped {
+            dead,
+            recycled,
+            newest_never_served,
+        } = reap_finished(&mut guard, &mut free_ids);
+        let now = Instant::now();
+        note_boot_retry(&mut boot_retry, newest_never_served, now);
 
         if dead > 0 {
             tracing::warn!(
@@ -552,13 +652,17 @@ pub(super) async fn run_worker_monitor(
 
         // Compute how many to spawn, then drop the Mutex — pthread_create
         // (~10-50μs per thread) must not run under the lock.
-        let to_spawn = to_respawn(
-            target.saturating_sub(guard.len()),
-            recycled,
-            woke_on_exit,
-            guard.len(),
-            draining.load(Ordering::Relaxed),
-        );
+        let to_spawn = if boot_retry.holds(now) {
+            0
+        } else {
+            to_respawn(
+                target.saturating_sub(guard.len()),
+                recycled,
+                woke_on_exit,
+                guard.len(),
+                draining.load(Ordering::Relaxed),
+            )
+        };
         drop(guard);
 
         // The initial pool occupies 0..target and every worker that ended gave
@@ -602,6 +706,7 @@ pub(super) async fn run_scale_manager(
     // Bounded to max workers ⇒ slot tables (WORKERS / metrics) always
     // index into a real slot.
     let mut free_ids: VecDeque<usize> = (min..max).collect();
+    let mut boot_retry = BootRetry::default();
 
     loop {
         // A retired worker wakes this too; the pass reaps it, and scaling
@@ -619,8 +724,15 @@ pub(super) async fn run_scale_manager(
         let now = now_millis();
         let now_us = crate::php::heartbeat::monotonic_us();
 
-        let Reaped { dead, recycled, .. } = reap_finished(&mut workers_guard, &mut free_ids);
+        let Reaped {
+            dead,
+            recycled,
+            newest_never_served,
+        } = reap_finished(&mut workers_guard, &mut free_ids);
         let total = serving_count(&workers_guard);
+        let boot_now = Instant::now();
+        note_boot_retry(&mut boot_retry, newest_never_served, boot_now);
+        let boot_held = boot_retry.holds(boot_now);
 
         if dead > 0 {
             tracing::warn!(dead, remaining = total, "Dead workers detected, respawning");
@@ -632,13 +744,17 @@ pub(super) async fn run_scale_manager(
         // Respawn to maintain minimum, after dead and recycled workers alike.
         // Compute the count, drop the Mutex, spawn OS threads outside the lock,
         // then re-acquire — pthread_create must not run under `workers`.
-        let to_spawn_min = to_respawn(
-            min.saturating_sub(total),
-            recycled,
-            woke_on_exit,
-            total,
-            draining.load(Ordering::Relaxed),
-        );
+        let to_spawn_min = if boot_held {
+            0
+        } else {
+            to_respawn(
+                min.saturating_sub(total),
+                recycled,
+                woke_on_exit,
+                total,
+                draining.load(Ordering::Relaxed),
+            )
+        };
         drop(workers_guard);
 
         let new = spawn_workers(
@@ -664,6 +780,7 @@ pub(super) async fn run_scale_manager(
                 slot_is(id, |slot| has_no_room(slot, now_us))
             })
             && last_scale_up.elapsed() >= Duration::from_millis(500)
+            && !boot_held
             && !draining.load(Ordering::Relaxed);
 
         if needs_scale_up {
@@ -717,6 +834,94 @@ mod tests {
     use super::*;
     use crate::php::worker_registry::NOT_SERVING_GRACE_US;
     use futures_util::FutureExt;
+
+    #[test]
+    fn boots_that_keep_failing_hold_their_replacements_back_longer_each_time() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut retry = BootRetry::default();
+
+        // A first round of scripts that never served is replaced as any death
+        // is.
+        assert_eq!(
+            retry.note(Some(t0), 0, ms(1)),
+            None,
+            "a first failed boot may be a blip"
+        );
+        assert!(!retry.holds(ms(1)));
+
+        // Each further round — workers started after the run last moved —
+        // doubles the hold, up to the ceiling.
+        let mut holds = Vec::new();
+        let mut at = 1;
+        for _ in 0..10 {
+            let started = ms(at + 1);
+            at += 100;
+            holds.push(
+                retry
+                    .note(Some(started), 0, ms(at))
+                    .expect("a hold for every round"),
+            );
+        }
+        assert_eq!(holds[0], Duration::from_millis(500));
+        assert_eq!(holds[1], Duration::from_secs(1));
+        assert_eq!(holds[2], Duration::from_secs(2));
+        assert_eq!(*holds.last().unwrap(), BOOT_RETRY_MAX_HOLD);
+        assert!(retry.holds(ms(at) + Duration::from_secs(29)));
+        assert!(!retry.holds(ms(at) + BOOT_RETRY_MAX_HOLD));
+
+        // A pass with no failed boot neither adds to the run nor ends it.
+        assert_eq!(retry.note(None, 0, ms(at)), None);
+        assert!(retry.holds(ms(at)), "the hold already started stands");
+    }
+
+    #[test]
+    fn a_round_of_failed_boots_reaped_over_many_passes_moves_the_run_once() {
+        // Each exit wakes the monitor, so eight workers of one round dying a
+        // few milliseconds apart reach it in eight passes. Counted by pass,
+        // the first round alone held the pool for the full ceiling.
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut retry = BootRetry::default();
+        for pass in 0..8 {
+            assert_eq!(
+                retry.note(Some(t0), 0, ms(10 + pass)),
+                None,
+                "the first round is replaced as any death is"
+            );
+        }
+        // The replacements of that round, started after its first pass, are
+        // the next round: one step, the shortest hold.
+        let mut holds = Vec::new();
+        for pass in 0..8 {
+            holds.extend(retry.note(Some(ms(11)), 0, ms(200 + pass)));
+        }
+        assert_eq!(holds, [Duration::from_millis(500)]);
+    }
+
+    #[test]
+    fn a_worker_reaching_its_serve_loop_ends_the_run_of_failed_boots() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut retry = BootRetry::default();
+        retry.note(Some(t0), 0, ms(1));
+        retry.note(Some(ms(2)), 0, ms(3));
+        assert!(retry.holds(ms(3)));
+
+        // Some worker served since: the hold is lifted, and the next failed
+        // boot counts as a first again rather than where the run had got to.
+        assert_eq!(retry.note(None, 1, ms(4)), None);
+        assert!(!retry.holds(ms(4)), "lifted at once");
+        assert_eq!(
+            retry.note(Some(ms(4)), 1, ms(5)),
+            None,
+            "a first failure again"
+        );
+        assert_eq!(
+            retry.note(Some(ms(6)), 1, ms(7)),
+            Some(Duration::from_millis(500))
+        );
+    }
 
     #[test]
     fn a_worker_stuck_out_of_its_serve_loop_is_no_room_for_waiting_work() {
@@ -799,6 +1004,7 @@ mod tests {
             last_active: Arc::new(LastActive::now()),
             exit,
             retiring: false,
+            started: Instant::now(),
         }];
         let mut free_ids = VecDeque::new();
 
@@ -808,7 +1014,8 @@ mod tests {
             reaped,
             Reaped {
                 dead: 0,
-                recycled: 1
+                recycled: 1,
+                newest_never_served: None,
             }
         );
         assert!(workers.is_empty());
@@ -838,6 +1045,7 @@ mod tests {
             last_active: Arc::new(LastActive::now()),
             exit: ExitSignal::new(&Arc::new(Notify::new())),
             retiring: false,
+            started: Instant::now(),
         }
     }
 
@@ -921,7 +1129,8 @@ mod tests {
             reaped,
             Reaped {
                 dead: 0,
-                recycled: 0
+                recycled: 0,
+                newest_never_served: None,
             },
             "a retirement is neither a death nor a recycle"
         );
@@ -939,6 +1148,7 @@ mod tests {
         }
         let mut workers = vec![ManagedWorker {
             retiring: true,
+            started: Instant::now(),
             handle,
             ..worker(1000, false)
         }];
@@ -948,7 +1158,8 @@ mod tests {
             reaped,
             Reaped {
                 dead: 1,
-                recycled: 0
+                recycled: 0,
+                newest_never_served: None,
             }
         );
         assert_eq!(free_ids, [1000]);

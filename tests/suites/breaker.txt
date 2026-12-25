@@ -275,16 +275,22 @@ breaker/test_breaker_stream_walk_stale_flag
 breaker/test_breaker_stream_walk_session_fatal | GET | | 503 |
 breaker/test_breaker_stream_walk_session_fatal_retires
 
-# The failures that are not a bailout. A request that catches the server's
-# refusal to let it suspend its own fiber and tries again is ended after a
-# bounded number of refusals and answers 500, since it did not run to its end, and
-# three of them retire the worker.
+# Not a failure, though the request answers 500. A request that catches the
+# server's refusal to let it suspend the fiber it runs in, and tries again, is
+# ended after a bounded number of refusals with a graceful exit, as exit() ends
+# one: the application's doing, as an uncaught exception is, and three of them
+# leave the worker serving. The log says why each got its 500.
 breaker/test_breaker_suspend_retry >> /tests/fibers/fixture_suspend_retry.php | GET | | 500 |
 breaker/test_breaker_suspend_retry >> /tests/fibers/fixture_suspend_retry.php | GET | | 500 |
 breaker/test_breaker_suspend_retry >> /tests/fibers/fixture_suspend_retry.php | GET | | 500 |
+breaker/test_breaker_suspend_retries_do_not_retire
+log ~oxphp: worker 0 ended a request that kept calling Fiber::suspend() on the server's fiber after 32 refusals
+
+# A fresh worker for the test after this block.
+breaker/test_breaker_fatal | GET | | 500 |
+breaker/test_breaker_fatal | GET | | 500 |
+breaker/test_breaker_fatal | GET | | 500 |
 breaker/test_breaker_replaced
-log ~oxphp: worker 0 request failed (fiber refused to park) — 3 in a row
-log ~Worker mode thread retired after consecutive request failures
 
 # Not a failure: a stack size a parked request set does not size the fibers the
 # event loop's tick starts for other requests in the meantime. Right after the
@@ -358,3 +364,34 @@ log ~oxphp: worker 0 request failed (bailout in a shutdown function)
 # fatal PHP caught itself, though it leaves the same mark on the thread.
 breaker/test_breaker_oom_as_a_request_ends_keeps_its_reason >> /tests/fibers/fixture_oom_in_a_superglobal_destructor.php?step=oom&run=ab12 | GET | | 500 |
 log ~oxphp: worker 0 request failed (out-of-memory error after the handler)
+
+# A fatal in an output callback as the worker ends the buffers a request left
+# open counts as one in the handler does. The probe ahead completes, so the run
+# starts from zero, and three retire the worker.
+breaker/test_breaker_serving
+breaker/test_breaker_flush_fatal | GET | | 500 |
+breaker/test_breaker_flush_fatal | GET | | 500 |
+breaker/test_breaker_flush_fatal | GET | | 500 |
+breaker/test_breaker_replaced
+log ~oxphp: worker 0 request failed (bailout in the final flush) — 3 in a row
+
+# So does a fatal in the __toString() of a shutdown function's uncaught
+# exception, which the worker runs as it reports that exception.
+breaker/test_breaker_serving
+breaker/test_breaker_shutdown_throw_fatal_tostring | GET | | 500 |
+breaker/test_breaker_shutdown_throw_fatal_tostring | GET | | 500 |
+breaker/test_breaker_shutdown_throw_fatal_tostring | GET | | 500 |
+breaker/test_breaker_replaced
+log ~oxphp: worker 0 request failed (bailout reporting an uncaught exception) — 3 in a row
+
+# A retire for the breaker stays one when an exit is scheduled as the worker
+# ends a request it held parked, from that request's shutdown function, once
+# the serve loop has stopped. Read as a scheduled exit, it would be a planned
+# recycle, logged at info, and lost at this profile's level.
+breaker/test_breaker_scheduled_exit_after_trip_stage
+breaker/test_breaker_fatal | GET | | 500 |
+breaker/test_breaker_fatal | GET | | 500 |
+breaker/test_breaker_fatal | GET | | 500 |
+breaker/test_breaker_replaced
+log ~Worker mode thread retired after consecutive request failures
+log ~Dead workers detected, respawning

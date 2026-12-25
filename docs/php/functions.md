@@ -268,10 +268,11 @@ Enters the persistent worker mode loop. OxPHP calls `$handler` once for each inc
 
 The worker loop exits when any of the following conditions are met:
 - The server shuts down gracefully
-- 3 consecutive requests come apart — a fatal error in the handler is the usual one, with two failures around the request's fiber counting alongside it (an uncaught exception is answered and does not count, and neither does a request the server cancelled unless a fatal was reported on it as well — see [Worker Recycling](../features/worker-recycling.md#recycling))
+- 3 consecutive requests come apart — a fatal error in the handler is the usual one, with a fiber for the request that would not start counting alongside it (an uncaught exception is answered and does not count, and neither does a request the server cancelled unless a fatal was reported on it as well — see [Worker Recycling](../features/worker-recycling.md#recycling))
 - The worker exceeds `WORKER_MAX_MEMORY_MIB`
 - Requests ended by a fatal error, a time limit or a cancellation have left the worker holding more than 4 MiB — see [Memory left behind by ended requests](../features/worker-recycling.md#memory-left-behind-by-ended-requests)
 - The application calls [`Worker::scheduleExit()`](worker-class.md#scheduleexit)
+- The worker schedules its own exit: for an OPcache restart, or after a request that left it unfit to keep serving — every case is listed under [Recycling](../features/worker-recycling.md#recycling)
 - A dynamic pool (`PHP_WORKERS=MIN:MAX`) retires this worker for being idle longer than `PHP_WORKERS_IDLE_SECONDS` (default 30) while holding nothing. The server keeps serving; the pool is scaling down — see [Dynamic Pool](../architecture/overview.md#dynamic-pool)
 
 Code after `oxphp_worker()` runs on every one of those, not only on the first. On a dynamic pool that makes it a recurring event on a healthy server: an idle worker retires, its teardown runs, and the rest of the pool serves on. Write that block as worker teardown rather than as server shutdown — a line logging "server stopping" there is wrong every time but the last, and a resource shared beyond the worker is torn down underneath a running server.

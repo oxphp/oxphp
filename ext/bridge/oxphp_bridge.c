@@ -2739,7 +2739,6 @@ void oxphp_bridge_request_interrupt_at(void* addr) {
 
 void oxphp_bridge_schedule_exit(void) {
     ctx.exit_scheduled = true;
-    ctx.exit_reason = 1;  /* 'scheduled' */
 }
 
 bool oxphp_bridge_is_exit_scheduled(void) {
@@ -5609,6 +5608,30 @@ void oxphp_bridge_set_request_failed_callback(oxphp_request_failed_fn_t fn) {
 void oxphp_bridge_mark_request_failed(void) {
     if (rust_request_failed) {
         rust_request_failed();
+    }
+}
+
+static oxphp_fatal_converted_fn_t rust_fatal_converted = NULL;
+
+void oxphp_bridge_set_fatal_converted_callback(oxphp_fatal_converted_fn_t fn) {
+    rust_fatal_converted = fn;
+}
+
+void oxphp_bridge_fatal_converted(void) {
+    if (rust_fatal_converted) {
+        rust_fatal_converted();
+    }
+}
+
+static oxphp_serve_loop_entered_fn_t rust_serve_loop_entered = NULL;
+
+void oxphp_bridge_set_serve_loop_entered_callback(oxphp_serve_loop_entered_fn_t fn) {
+    rust_serve_loop_entered = fn;
+}
+
+void oxphp_bridge_serve_loop_entered(void) {
+    if (rust_serve_loop_entered) {
+        rust_serve_loop_entered();
     }
 }
 
