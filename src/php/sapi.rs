@@ -2343,8 +2343,8 @@ fn export_php_log(
 }
 
 /// The trace context of the request running on this thread: its trace, and
-/// with APM on, the span `oxphp_apm_span_id()` answers (without draining the
-/// profiler's buffer), else the request's own span. On a thread with no
+/// with APM on, the span `oxphp_apm_span_id()` answers (but without draining
+/// the profiler's buffer: an error can be raised anywhere), else the request's own span. On a thread with no
 /// request, that of the async task running there.
 fn current_log_trace() -> Option<PhpLogTrace> {
     // Off, the context holds only the profiler's spans, which are not exported.

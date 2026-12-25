@@ -1,0 +1,15 @@
+# Collector for tests/otel_profile.sh: OTLP over gRPC in, spans to the debug
+# exporter (stdout), which the test reads.
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+exporters:
+  debug:
+    verbosity: detailed
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      exporters: [debug]

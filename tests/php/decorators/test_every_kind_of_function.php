@@ -384,6 +384,38 @@ $g->next();
 $check('and the next resume is a call', $g->current(), 3, 'b() a=3');
 unset($g);
 
+#[KindProbe]
+function kind_catching_from(bool $yields): \Generator
+{
+    yield 0;
+    try {
+        yield from (static function () {
+            yield 1;
+            throw new \LogicException();
+        })();
+    } catch (\LogicException) {
+        KindProbe::$log[] = ['body'];
+    }
+    if ($yields) {
+        yield 2;
+    }
+    return 'end';
+}
+$g = kind_catching_from(true);
+$check('yield before a yield from', $g->current(), 0, 'b(true) a=0');
+$g->next();
+$check('yield from: no result, not the value yielded before it', $g->current(), 1, 'b(true) a');
+$g->next();
+$check('the source of a yield from throws: part of no call', $g->current(), 2, 'body');
+$g->next();
+$check('and the next resume is a call again', $g->getReturn(), 'end', 'b(true) a="end"');
+$g = kind_catching_from(false);
+$g->next();
+kind_log();
+$g->next();
+$check('up to the end of the generator', $g->getReturn(), 'end', 'body');
+unset($g);
+
 // ── Classes ──
 
 trait KindTrait

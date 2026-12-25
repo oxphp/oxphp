@@ -13708,9 +13708,9 @@ static zend_always_inline void oxphp_dec_leave(zend_execute_data *frame, zval *g
  * `\oxphp_decorator_resume(yield \oxphp_decorator_suspend(VALUE))`: suspend()
  * ends the call with the value as its result, resume() begins the next one, and
  * refuses it by throwing where the generator is paused. A `yield from` has no
- * result of its own. Generator::throw() reaches neither: the exception leaves
- * the yield before resume() is called, and what the body then runs, up to its
- * next yield, is part of no call. */
+ * result of its own. An exception that leaves the yield, from Generator::throw()
+ * or from what a `yield from` reads, skips resume(): what the body then runs, up
+ * to its next yield, is part of no call. */
 static zend_always_inline void oxphp_dec_suspend(zend_execute_data *frame, zval *value, zval *return_value)
 {
     ZVAL_COPY_DEREF(return_value, value);

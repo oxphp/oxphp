@@ -8,8 +8,9 @@ name: Docker E2E
 # tests/otel_resource.sh, which checks the resource and the root span's address
 # attributes the same way, tests/otel_route.sh, which checks the root span's
 # name and route, tests/otel_metrics.sh, which checks the request duration
-# metric a collector receives, and tests/otel_logs.sh, which checks PHP's log
-# records a collector receives. None of them runs in
+# metric a collector receives, tests/otel_logs.sh, which checks PHP's log
+# records a collector receives, and tests/otel_profile.sh, which checks the
+# parents and events of a profiled request's spans. None of them runs in
 # pr.yml, and weekly-rebuild.yml only runs a fixed list of suites against the
 # released tags.
 
@@ -125,6 +126,10 @@ jobs:
       - name: Run tests/otel_logs.sh
         if: ${{ !cancelled() }}
         run: ./tests/otel_logs.sh oxphp-e2e:php${{ matrix.php }}
+
+      - name: Run tests/otel_profile.sh
+        if: ${{ !cancelled() }}
+        run: ./tests/otel_profile.sh oxphp-e2e:php${{ matrix.php }}
 
   sweep:
     name: Profile sweep (PHP ${{ matrix.php }})
