@@ -81,3 +81,12 @@ async/test_promise_closure_release_fatal
 async/test_task_fiber_suspend_is_refused
 async/test_task_suspend_value_runs_no_collection_outside_the_task
 async/test_task_suspend_value_left_in_a_cycle_is_collected
+
+# putenv() across threads: two requests on two workers set one name, and either
+# one ends first — the other keeps its value — and the next request finds the
+# variable as it was before both. Adjacent: `after` checks what the two left.
+async/test_putenv_same_name_two_threads >> ?mode=first_ends_first
+async/test_putenv_same_name_two_threads >> ?mode=last_ends_first
+async/test_putenv_same_name_two_threads >> ?mode=after
+# And what a task sets ends with the task.
+async/test_putenv_task_rolled_back
