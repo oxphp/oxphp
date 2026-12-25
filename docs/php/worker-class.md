@@ -76,7 +76,7 @@ The count goes up as a request starts, so if `bootstrap()` can suspend (`oxphp_s
 
 ### scheduleExit
 
-Application-driven worker recycling. The current request completes normally; the loop checks `isExitScheduled()` afterwards and breaks out. The supervisor brings a fresh worker up in its place, re-running the outer scope of the worker file — as soon as the old worker's thread has ended for a static pool, unless it is holding replacements back for worker scripts that end before their serve loop, and on a dynamic one only while the pool is at or below its minimum; see [Recycling](../features/worker-recycling.md#recycling).
+Application-driven worker recycling. The current request completes normally; the loop checks `isExitScheduled()` afterwards and breaks out. The supervisor brings a fresh worker up in its place, re-running the outer scope of the worker file — as soon as the old worker's thread has ended for a static pool, even while it holds back the replacements of worker scripts that end before their serve loop, and on a dynamic one only while the pool is at or below its minimum; see [Recycling](../features/worker-recycling.md#recycling).
 
 ```php
 <?php

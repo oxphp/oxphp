@@ -901,6 +901,42 @@ bool oxphp_fiber_switch_block_inside(void) {
     return true;
 }
 
+/* The fatal the engine raises once max_execution_time has run out.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_execute_API.c zend_timeout() */
+static bool oxphp_is_timeout_fatal(const zend_string *message) {
+    return zend_string_starts_with_literal(message, "Maximum execution time of");
+}
+
+/* Whether the code running now is inside a call to one of the SoapClient
+ * methods that hold ext/soap's catch: the constructor, __call() and
+ * __soapCall(). ext/soap keeps what turns a fatal into a SoapFault per thread,
+ * not per call, so while one request on a worker waits inside such a call it
+ * turns the fatal of any other request there into a SoapFault as well — thrown
+ * into a request with no such catch on its stack, whose bailout lands wherever
+ * a fatal's would. The walk crosses into the frame each Fiber was resumed from,
+ * as a backtrace does, so a Fiber resumed inside the call is inside it, as its
+ * bailout, handed on to its resumer, is; the scheduler resumes a request's
+ * Fiber from its own loop, never from inside another request.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 ext/soap/soap.c soap_error_handler(),
+ *       SOAP_CLIENT_BEGIN_CODE(), SoapClient::__construct(), do_soap_call();
+ *       Zend/zend_fibers.c zend_fiber_resume(), zend_fiber_switch_to() */
+static bool oxphp_in_soap_client_call(void) {
+    for (const zend_execute_data *ex = EG(current_execute_data); ex != NULL; ex = ex->prev_execute_data) {
+        const zend_function *func = ex->func;
+        if (func == NULL || func->type != ZEND_INTERNAL_FUNCTION || func->common.scope == NULL
+            || !zend_string_equals_literal_ci(func->common.scope->name, "SoapClient")) {
+            continue;
+        }
+        const zend_string *name = func->common.function_name;
+        if (zend_string_equals_literal_ci(name, "__construct")
+            || zend_string_equals_literal_ci(name, "__call")
+            || zend_string_equals_literal_ci(name, "__soapCall")) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void oxphp_bailout_frame_cb(int type, zend_string *file, const uint32_t line, zend_string *message) {
     if (zend_alloc_in_memory_limit_error_reporting()) {
         oxphp_heap_past_limit = true;
@@ -939,6 +975,9 @@ static void oxphp_bailout_frame_cb(int type, zend_string *file, const uint32_t l
          * is the last point ahead of that write. */
         if (oxphp_current_fiber != NULL) {
             oxphp_current_fiber->fatal_reported = true;
+            if (oxphp_is_timeout_fatal(message)) {
+                oxphp_current_fiber->timeout_caught = false;
+            }
         }
     }
     if ((type & OXPHP_DESTRUCTED_FLAG_ERROR_TYPES) && !(type & E_DONT_BAIL)
@@ -968,6 +1007,10 @@ static void oxphp_bailout_frame_cb(int type, zend_string *file, const uint32_t l
              * hold over whatever its resumer runs next. */
             const bool switch_blocked = oxphp_fiber_switch_block_inside();
             zend_object *const exception_before = EG(exception);
+            /* Ahead of the chain: a bailout clears the current frame before it
+             * jumps, and the catch below would walk an empty stack.
+             * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend.c _zend_bailout() */
+            const bool in_soap_client_call = oxphp_in_soap_client_call();
             oxphp_park_blocked++;
             zend_try {
                 oxphp_next_error_cb_in_compile(type, file, line, message);
@@ -984,19 +1027,25 @@ static void oxphp_bailout_frame_cb(int type, zend_string *file, const uint32_t l
                      * own to hand to the application — ext/soap's client does
                      * this with a SoapFault. No fatal, then: the response keeps
                      * the status it had, and the bailout left behind is not the
-                     * request coming apart. One that was standing already is
-                     * not that: the delayed out-of-memory report comes with its
+                     * request coming apart. Only where that catch is on this
+                     * stack, though; with none, the bailout ends the request as
+                     * a fatal's does. One that was standing already is not that
+                     * either: the delayed out-of-memory report comes with its
                      * unwind_exit, and its display write can be cancelled
                      * before the flag.
                      * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1
                      *       ext/soap/soap.c soap_real_error_handler(),
                      *       SOAP_CLIENT_END_CODE();
                      *       Zend/zend_alloc.c zend_handle_delayed_oom() */
-                    if (EG(exception) != NULL && EG(exception) != exception_before) {
+                    if (EG(exception) != NULL && EG(exception) != exception_before
+                        && in_soap_client_call) {
                         oxphp_bridge_fatal_converted();
                         if (reporting != NULL) {
                             reporting->fatal_reported = fatal_before;
                             reporting->fault_converted = true;
+                            if (oxphp_is_timeout_fatal(message)) {
+                                reporting->timeout_caught = true;
+                            }
                         }
                     }
                 }
@@ -9913,6 +9962,13 @@ static void oxphp_fiber_unpark_umask(oxphp_request_fiber *fiber) {
 /* Defined with the rest of the session bookkeeping below. */
 static bool oxphp_session_state_present(void);
 
+/* Whether a deadline that ran out stands against the request: the timeout bit
+ * the engine's timer raises ahead of the fatal, unless the application caught
+ * that fatal as an exception and no deadline has run out since. */
+static bool oxphp_deadline_ran_out(const oxphp_request_fiber *fiber) {
+    return (PG(connection_status) & PHP_CONNECTION_TIMEOUT) && !fiber->timeout_caught;
+}
+
 /* File a request as one that came apart in a window past the handler's, from
  * `source`. A deadline that ran out there is a cancellation, which the engine
  * takes past the interrupt handler, so only the bit says so. `came_apart` is
@@ -9921,7 +9977,7 @@ static bool oxphp_session_state_present(void);
  * whose handler fataled and whose later code outlived the deadline as a
  * cancellation, wiping the failure; and the first source named stays. */
 static void oxphp_file_failure(oxphp_request_fiber *fiber, bool came_apart, const char *source) {
-    if (!came_apart && (PG(connection_status) & PHP_CONNECTION_TIMEOUT)) {
+    if (!came_apart && oxphp_deadline_ran_out(fiber)) {
         fiber->cancelled = true;
     }
     fiber->handler_failed = true;
@@ -9942,7 +9998,7 @@ static void oxphp_file_window_bailout(oxphp_request_fiber *fiber, bool came_apar
     fiber->fault_converted = false;
     if (!fault_only) {
         oxphp_file_failure(fiber, came_apart, source);
-    } else if (!came_apart && (PG(connection_status) & PHP_CONNECTION_TIMEOUT)) {
+    } else if (!came_apart && oxphp_deadline_ran_out(fiber)) {
         fiber->cancelled = true;
     }
 }
@@ -10110,6 +10166,7 @@ static void oxphp_fiber_reset_outcome(oxphp_request_fiber *fiber)
     fiber->failure_source = NULL;
     fiber->fatal_reported = false;
     fiber->fault_converted = false;
+    fiber->timeout_caught = false;
     fiber->cancel_bailout_pending = false;
     fiber->handler_threw = false;
     fiber->cancelled = false;
@@ -10594,17 +10651,19 @@ static ZEND_NAMED_FUNCTION(oxphp_fiber_loop_handler) {
              * EG(timed_out) itself, ahead of zend_interrupt_function, and calls
              * zend_timeout() — which reaches the same bailout as a fatal and is
              * indistinguishable from one here. What tells them apart is the bit
-             * zend_timeout() sets on the way, through the on_timeout hook the
-             * engine calls first: the request that ran out of time is the one
-             * carrying PHP_CONNECTION_TIMEOUT. Both dispatch paths clear
+             * the engine's timer raises ahead of it, through the on_timeout
+             * hook: the request that ran out of time is the one carrying
+             * PHP_CONNECTION_TIMEOUT. Both dispatch paths clear
              * connection_status when a request starts and a suspended fiber
              * carries its own, so the bit belongs to this request.
              *
              * Marked here rather than left to count, because a deadline is the
              * server ending the request — and it is the shape a slow dependency
              * gives every request it touches, which is precisely what must not
-             * rotate the pool. */
-            if (PG(connection_status) & PHP_CONNECTION_TIMEOUT) {
+             * rotate the pool.
+             * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_execute_API.c
+             *       zend_timeout_handler(), zend_timeout() */
+            if (oxphp_deadline_ran_out(fiber)) {
                 fiber->cancelled = true;
             }
             /* A fatal inside the input build jumps over the line that lifts the

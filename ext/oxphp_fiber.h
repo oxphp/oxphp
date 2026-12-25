@@ -740,6 +740,12 @@ typedef struct _oxphp_request_fiber {
      * window past the handler reads that flag: on its own it is no request
      * coming apart. */
     bool fault_converted;
+    /* The timeout bit in connection_status went up for a max_execution_time
+     * the application caught as an exception and went on from. PHP leaves the
+     * bit up for the rest of the request, for connection_status() to read,
+     * and until another deadline runs out it says nothing about how the
+     * request ends. */
+    bool timeout_caught;
     /* The bailout about to happen is a cancellation. Raised by the SAPI's mark
      * immediately before the bridge's write path bails out, and turned into
      * `cancelled` by the request loop once the request's own work is over —

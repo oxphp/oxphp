@@ -15,15 +15,39 @@ final class SlowSoapClient extends SoapClient
     }
 }
 
-// The application's own answer to a SOAP service that timed out: 502.
-function soap_timeout_answer(): string
+// A SoapClient whose transport waits without holding the worker, so another
+// request runs on it while this one is inside the call. It answers nothing,
+// which ext/soap turns into a SoapFault of its own.
+final class ParkingSoapClient extends SoapClient
+{
+    public function __doRequest($request, $location, $action, $version, $oneWay = false, ...$rest): ?string
+    {
+        oxphp_sleep(1.5);
+        return '';
+    }
+}
+
+// Runs a SOAP call that outlasts max_execution_time, and catches the SoapFault
+// ext/soap turns the timeout into. Returns whether it did. The call goes
+// through __call(), or through __soapCall() with $soapCall.
+function soap_timeout_caught(bool $soapCall = false): bool
 {
     set_time_limit(1);
     try {
-        (new SlowSoapClient(null, ['location' => 'http://127.0.0.1:1/', 'uri' => 'urn:oxphp-test']))->ping();
-        return "no-fault\n";
+        $client = new SlowSoapClient(null, ['location' => 'http://127.0.0.1:1/', 'uri' => 'urn:oxphp-test']);
+        $soapCall ? $client->__soapCall('ping', []) : $client->ping();
+        return false;
     } catch (SoapFault $e) {
-        http_response_code(502);
-        return "timeout-fault\n";
+        return true;
     }
+}
+
+// The application's own answer to a SOAP service that timed out: 502.
+function soap_timeout_answer(bool $soapCall = false): string
+{
+    if (!soap_timeout_caught($soapCall)) {
+        return "no-fault\n";
+    }
+    http_response_code(502);
+    return "timeout-fault\n";
 }
