@@ -8449,6 +8449,92 @@ static bool oxphp_error_handler_runs_as(const zval *handler, const zend_function
                                   ZSTR_LEN(func->common.function_name), str, len) == 0;
 }
 
+/* Whether frame `ex` runs __call() or __callStatic() for a call of the handler,
+ * which the engine runs in the frame the call was entered in with two arguments:
+ * the method's name and an array of the call's four, the error's message second,
+ * the very string the observer was given: C that calls the handler as a callback
+ * of its own passes another. The callable — [object or class, method] or
+ * "Class::method" — names the method, and the object the frame runs on or the
+ * class it is called statically on, by the name the callable gives; read off it
+ * rather than resolved, which could autoload. A class is not taken on an object:
+ * PHP calls the handler on the $this of the code that raised the error when that
+ * is one of the class, and a callback C makes on another of its objects looks
+ * the same. The arguments are read as the method has them by then: one that has
+ * made the name or the message another, or anything read here a reference, is not
+ * taken for one either.
+ * SYNC: php-src Zend/zend_vm_def.h ZEND_CALL_TRAMPOLINE — 8.4.29 :8919-8923,
+ *       8.5.14 :9013-9017, 8.6.1 :9133-9137; Zend/zend.c zend_error_zstr_at(),
+ *       the message — 8.4.29 :1497/:1516, 8.5.14 :1546/:1565, 8.6.1 :1549/:1568;
+ *       Zend/zend_API.c, the $this a class is called on — 8.4.29 :3868-3875,
+ *       8.5.14 :3826-3833, 8.6.1 :3829-3836. */
+static bool oxphp_error_handler_runs_through_call_magic(const oxphp_error_handler_call *rec,
+                                                        const zend_execute_data *ex) {
+    const zval *handler = &rec->handler;
+    const zend_function *func = ex->func;
+    const zend_class_entry *scope = func->common.scope;
+    if (ZEND_CALL_NUM_ARGS(ex) != 2 || scope == NULL || (func != scope->__call && func != scope->__callstatic)) {
+        return false;
+    }
+    const zval *target = NULL;
+    const zval *method = handler;
+    if (Z_TYPE_P(handler) == IS_ARRAY) {
+        target = zend_hash_index_find(Z_ARRVAL_P(handler), 0);
+        method = zend_hash_index_find(Z_ARRVAL_P(handler), 1);
+        if (target == NULL || method == NULL) {
+            return false;
+        }
+        ZVAL_DEREF(target);
+        ZVAL_DEREF(method);
+    }
+    if (Z_TYPE_P(method) != IS_STRING) {
+        return false;
+    }
+    const char *name = Z_STRVAL_P(method);
+    size_t name_len = Z_STRLEN_P(method);
+    const char *class_name = NULL;
+    size_t class_len = 0;
+    const char *colon = zend_memrchr(name, ':', name_len);
+    if (target == NULL) {
+        if (colon == NULL || colon == name || colon[-1] != ':') {
+            return false;
+        }
+        class_name = name;
+        class_len = (size_t) (colon - 1 - name);
+        name_len -= (size_t) (colon + 1 - name);
+        name = colon + 1;
+    } else if (colon != NULL) {
+        return false;
+    } else if (Z_TYPE_P(target) == IS_STRING) {
+        class_name = Z_STRVAL_P(target);
+        class_len = Z_STRLEN_P(target);
+    } else if (Z_TYPE_P(target) != IS_OBJECT
+               || Z_TYPE(ex->This) != IS_OBJECT || Z_OBJ(ex->This) != Z_OBJ_P(target)) {
+        return false;
+    }
+    if (class_name != NULL) {
+        if (class_len > 0 && class_name[0] == '\\') {
+            class_name++;
+            class_len--;
+        }
+        if (Z_TYPE(ex->This) == IS_OBJECT) {
+            return false;
+        }
+        const zend_class_entry *called = Z_CE(ex->This);
+        if (called == NULL || zend_binary_strcasecmp(ZSTR_VAL(called->name), ZSTR_LEN(called->name),
+                                                     class_name, class_len) != 0) {
+            return false;
+        }
+    }
+    const zval *called_name = ZEND_CALL_ARG(ex, 1);
+    const zval *args = ZEND_CALL_ARG(ex, 2);
+    if (Z_TYPE_P(called_name) != IS_STRING || Z_TYPE_P(args) != IS_ARRAY
+            || zend_binary_strcasecmp(Z_STRVAL_P(called_name), Z_STRLEN_P(called_name), name, name_len) != 0) {
+        return false;
+    }
+    const zval *message = zend_hash_index_find(Z_ARRVAL_P(args), 1);
+    return message != NULL && Z_TYPE_P(message) == IS_STRING && Z_STR_P(message) == rec->message;
+}
+
 typedef enum {
     OXPHP_ERROR_HANDLER_CALL_RETURNED,
     OXPHP_ERROR_HANDLER_CALL_RUNNING,
@@ -8459,21 +8545,24 @@ typedef enum {
 /* Whether the call is still running on the chain from `from` down to the
  * fiber's bottom: the frame entered from the one the error was raised in — a
  * chain holds at most one — standing where the call's frame was to go, entered
- * from C with the engine's four arguments, and running the handler's function.
- * Found by the frame it was entered from rather than by where it stands: a frame
- * the handler itself calls can start the next page as well. A call that has
- * returned leaves an address a later frame can reuse. A callback C makes from a
- * frame where the error's was — a stream wrapper's stream_open() under fopen() —
- * lands there too, with the four arguments, but runs a function of its own.
+ * from C, and running the handler: its function with the engine's four
+ * arguments, or __call() or __callStatic() for it. Found by the frame it was
+ * entered from rather than by where it stands: a frame the handler itself calls
+ * can start the next page as well. A call that has returned leaves an address a
+ * later frame can reuse. A callback C makes from a frame where the error's was —
+ * a stream wrapper's stream_open() under fopen(), a comparator under usort() —
+ * lands there too, but runs a function, method or object of its own, or with
+ * arguments of its own. One that runs the handler's own with four arguments is
+ * not told from it by its frame: see oxphp_error_handler_call_state_from().
  *
  * Unsure where a frame entered from C stands there in another shape. The call
- * runs in two such: a call that reaches the handler through __call(), whose
- * frame holds two arguments, and the destructors of its frame's own variables,
- * which the engine runs once the frame is off the chain, entered from the frame
- * it was. A destructor or magic method run later from that frame, the call long
- * returned, looks the same.
- * SYNC: php-src Zend/zend_vm_def.h ZEND_CALL_TRAMPOLINE — 8.4.28 :8890-8915,
- *       8.5.13 :8977-9002, 8.6.0 :9097-9122; zend_leave_helper. */
+ * can run in one: in a __call() or __callStatic() that is not taken for the
+ * handler's, or in the destructors of its frame's own variables, which the
+ * engine runs once the frame is off the chain, entered from the frame it was. A
+ * destructor or magic method run later from that frame, the call long returned,
+ * looks the same.
+ * SYNC: php-src Zend/zend_vm_def.h zend_leave_helper — 8.4.29 :3005-3006,
+ *       8.5.14 :3058-3059, 8.6.1 :3081-3082. */
 static oxphp_error_handler_call_state oxphp_error_handler_call_state_of(
         const oxphp_error_handler_call *rec, const zend_execute_data *from,
         const zend_execute_data *bottom) {
@@ -8485,8 +8574,8 @@ static oxphp_error_handler_call_state oxphp_error_handler_call_state_of(
             return OXPHP_ERROR_HANDLER_CALL_RETURNED;
         }
         return oxphp_error_handler_call_frame(ex, rec)
-                && ZEND_CALL_NUM_ARGS(ex) == 4
-                && oxphp_error_handler_runs_as(&rec->handler, ex->func)
+                && (ZEND_CALL_NUM_ARGS(ex) == 4 ? oxphp_error_handler_runs_as(&rec->handler, ex->func)
+                                                : oxphp_error_handler_runs_through_call_magic(rec, ex))
             ? OXPHP_ERROR_HANDLER_CALL_RUNNING
             : OXPHP_ERROR_HANDLER_CALL_UNSURE;
     }
@@ -8499,7 +8588,13 @@ static oxphp_error_handler_calls *oxphp_error_handler_calls_here(void) {
 }
 
 /* The same question from code on any stack. Of a call made on another one — a
- * Fiber of the application's, the request's own — the frames are not at hand. */
+ * Fiber of the application's, the request's own — the frames are not at hand.
+ *
+ * A frame that looks like the call is not it once the handler stands again at the
+ * depth the call began at: the engine puts it there as the call returns, and C
+ * has then called the handler itself as a callback, from the same place. A
+ * handler that takes the one below it off and sets itself inside its call reads
+ * as returned too, which at worst leaves a reference on it. */
 static oxphp_error_handler_call_state oxphp_error_handler_call_state_from(
         const oxphp_error_handler_call *rec, const zend_fiber_context *context,
         const zend_execute_data *from, const zend_execute_data *bottom) {
@@ -8508,6 +8603,10 @@ static oxphp_error_handler_call_state oxphp_error_handler_call_state_from(
     }
     if (rec->context != context) {
         return OXPHP_ERROR_HANDLER_CALL_UNSURE;
+    }
+    if (rec->depth == zend_stack_count(&EG(user_error_handlers))
+            && oxphp_error_handler_is(&rec->handler, &EG(user_error_handler))) {
+        return OXPHP_ERROR_HANDLER_CALL_RETURNED;
     }
     return oxphp_error_handler_call_state_of(rec, from, bottom);
 }
@@ -8710,7 +8809,6 @@ static void oxphp_error_handler_call_observer(int type, zend_string *file, uint3
                                               zend_string *message) {
     (void) file;
     (void) line;
-    (void) message;
 #if PHP_VERSION_ID >= 80500
     /* The engine reports an error of the fatal class once it has shown those it
      * kept and put the level back itself. An E_USER_ERROR need not end in a
@@ -8754,6 +8852,7 @@ static void oxphp_error_handler_call_observer(int type, zend_string *file, uint3
     rec->call = (const zend_execute_data *) EG(vm_stack_top);
     rec->page = EG(vm_stack);
     rec->caller = EG(current_execute_data);
+    rec->message = message;
     rec->depth = zend_stack_count(&EG(user_error_handlers));
     rec->returned = false;
     rec->cut_short = false;

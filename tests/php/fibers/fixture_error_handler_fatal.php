@@ -18,7 +18,7 @@ declare(strict_types=1);
 //   ?pair=1    has the handler install another inside its call, raise an error
 //              that one hears, take it off again and fatal.
 //   ?many=1    first sets, calls and takes off eight handlers, one after another.
-//   ?park=1    has the handler park inside its call, and return.
+//   ?park=1    has the handler park inside its call, as it returns.
 //   ?refused=1 raises an E_USER_ERROR that the handler leaves to PHP, which ends
 //              the request for it once the call has returned.
 //   ?fiber=1   raises the warning inside a Fiber of its own.
