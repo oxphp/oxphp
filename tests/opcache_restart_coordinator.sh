@@ -33,12 +33,21 @@
 # ready to free it, and nothing else wakes the workers waiting for it: all three
 # must still leave, one turn apart.
 #
-# Usage: tests/opcache_restart_coordinator.sh <image> [scenarios, default ABCD]
+# Scenario E (a replacement due itself): two workers whose bootstrap outlasts
+# the 5 s turn by more than the supervisor's one-second tick, one
+# opcache_reset() with no load. The second worker leaves when the first one's
+# turn runs out, before that one's replacement is ready, and its own
+# replacement runs the restart; the first replacement is then due as well when
+# it gets ready. It must serve on until the second replacement is ready or the
+# second turn runs out, not free that turn and leave at once, which left the
+# pool empty until the second replacement had booted.
+#
+# Usage: tests/opcache_restart_coordinator.sh <image> [scenarios, default ABCDE]
 
 set -u
 
-IMAGE=${1:?usage: $0 <image> [ABCD]}
-SCENARIOS=${2:-ABCD}
+IMAGE=${1:?usage: $0 <image> [ABCDE]}
+SCENARIOS=${2:-ABCDE}
 FIXTURES="$(cd "$(dirname "$0")/fixtures/opcache_restart_coordinator" && pwd)"
 PREFIX="opcache-restart-coord-$$"
 FAILED=0
@@ -46,7 +55,7 @@ FAILED=0
 pass() { echo "  PASS: $*"; }
 fail() { echo "  FAIL: $*"; FAILED=1; }
 
-cleanup() { docker rm -f "$PREFIX-a" "$PREFIX-b" "$PREFIX-c" "$PREFIX-d" >/dev/null 2>&1; }
+cleanup() { docker rm -f "$PREFIX-a" "$PREFIX-b" "$PREFIX-c" "$PREFIX-d" "$PREFIX-e" >/dev/null 2>&1; }
 trap cleanup EXIT
 
 # run <name> [docker run args...] — start a server, print its host port once
@@ -259,6 +268,28 @@ if [ "$GROWN" -eq 2 ]; then
     fi
 else
     fail "the pool grew by $GROWN workers, not 2; the scenario does not apply"
+fi
+fi
+
+if [[ $SCENARIOS == *E* ]]; then
+echo "== Scenario E: a replacement due itself"
+E_PORT=$(run "$PREFIX-e" -e DOCUMENT_ROOT=/fixtures/www -e WORKER_MODE_ENABLED=true \
+    -e ENTRY_FILE=/fixtures/worker/worker.php -e PHP_WORKERS=2 -e BOOT_MS=7000 -e QUEUE_WAIT_TIMEOUT_MS=30000)
+for _ in $(seq 1 120); do
+    [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$E_PORT/x")" = 200 ] && break
+    sleep 0.25
+done
+sleep 3
+curl -s -o /dev/null "http://127.0.0.1:$E_PORT/x?do=reset"
+sleep 20
+RETIRES=$(marks "$PREFIX-e" 'Worker retiring: ')
+N=$(echo "$RETIRES" | grep -c 'Worker retiring')
+LAST=$(echo "$RETIRES" | tail -1)
+GAP=$(echo "$RETIRES" | tail -2 | python3 -c 'import sys; t=[int(l.split()[0]) for l in sys.stdin if l.strip()]; print(t[1]-t[0] if len(t)==2 else -1)')
+if [ "$N" -eq 3 ] && echo "$LAST" | grep -q 'opened while an OPcache restart was pending' && [ "$GAP" -ge 4000 ]; then
+    pass "the first replacement, due itself, served on for $GAP ms after the second worker left"
+else
+    fail "the first replacement left $GAP ms after the second worker ($N retires): $RETIRES"
 fi
 fi
 

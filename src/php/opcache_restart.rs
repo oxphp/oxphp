@@ -482,13 +482,18 @@ impl Coordinator {
             && self.turn_wanted[kind as usize].swap(false, SeqCst)
     }
 
-    /// A thread of `kind` is about to take work, which ends the turn in progress:
-    /// a retiring thread leaves it held until its replacement gets here, so that
-    /// the next thread does not stop taking work while that one still boots. A
-    /// thread started for any other reason ends it too, and two can then go
-    /// without new work at once for what is left of a window.
-    fn thread_ready(&self, kind: ThreadKind) {
-        self.drain_until_ms[kind as usize].store(0, SeqCst);
+    /// A thread of `kind` is about to take work for the first time; `why` when
+    /// it is to be replaced itself. A thread that goes without new work or has
+    /// left holds the turn until a thread is back in its place, so that the
+    /// next one goes only then: this ends it. A thread started for any other
+    /// reason ends it too, and two can then be away at once for what is left of
+    /// the turn. One to be replaced itself leaves the turn held: it would take
+    /// it back at once and go, while the holder's replacement can still be
+    /// booting.
+    fn thread_ready(&self, kind: ThreadKind, why: Option<Retire>) {
+        if why.is_none() {
+            self.drain_until_ms[kind as usize].store(0, SeqCst);
+        }
     }
 
     /// A restart OPcache asked for and that has not run after `timeout_ms`;
@@ -812,7 +817,7 @@ pub(crate) fn take_retire_turn(kind: ThreadKind) -> bool {
 /// the first call on a thread acts, so a caller may repeat it.
 pub(crate) fn thread_ready(kind: ThreadKind) {
     if !READY.with(|r| r.replace(true)) {
-        COORDINATOR.thread_ready(kind);
+        COORDINATOR.thread_ready(kind, retire_reason());
         if COORDINATOR.turn_freed(kind, now_ms()) {
             wake_all();
         }
@@ -1949,7 +1954,7 @@ mod tests {
         let c = coordinator();
         c.publish(1);
         let first = c.next_drain(W, Drain::Accepting, true, 100);
-        c.thread_ready(W);
+        c.thread_ready(W, None);
         let second = c.next_drain(W, Drain::Accepting, true, 200);
         assert_eq!(second, draining_from(200));
         assert_eq!(c.next_drain(W, first, false, 300), Drain::Accepting);
@@ -1969,7 +1974,7 @@ mod tests {
             c.next_drain(W, Drain::Accepting, true, 200),
             Drain::Accepting
         );
-        c.thread_ready(W);
+        c.thread_ready(W, None);
         assert_eq!(
             c.next_drain(W, Drain::Accepting, true, 200),
             draining_from(200)
@@ -1999,7 +2004,7 @@ mod tests {
             "nor does a thread go without work meanwhile"
         );
 
-        c.thread_ready(W);
+        c.thread_ready(W, None);
         assert!(c.turn_freed(W, 300), "the refused thread is woken");
         assert!(!c.turn_freed(W, 300), "once");
         assert_eq!(c.take_turn(W, None, 300), Some(300 + DRAIN_WINDOW_MS));
@@ -2033,6 +2038,42 @@ mod tests {
             c.take_turn(W, Some(until_ms), until_ms),
             Some(until_ms + DRAIN_WINDOW_MS),
             "one whose window ran out takes the free turn again"
+        );
+    }
+
+    #[test]
+    fn a_replacement_due_itself_leaves_the_turn_of_one_that_left() {
+        // Two workers whose bootstrap outlasts the turn.
+        let c = coordinator();
+        let lock = FakeLock::default();
+        let (a, ..) = open(c, &lock);
+        let (b, ..) = open(c, &lock);
+        c.ask(0);
+        c.publish(1);
+
+        assert_eq!(c.take_turn(W, None, 0), Some(DRAIN_WINDOW_MS));
+        assert!(!c.close(a));
+        let (a2, ..) = open(c, &lock);
+        assert!(!a2.holds, "B holds the restart while A's replacement boots");
+
+        let b_left = DRAIN_WINDOW_MS;
+        assert_eq!(c.take_turn(W, None, b_left), Some(b_left + DRAIN_WINDOW_MS));
+        assert!(c.close(b));
+        let (_b2, restarted, _) = open(c, &lock);
+        assert!(restarted, "B's replacement runs the restart as it boots");
+
+        let a2_ready = b_left + 1_000;
+        let why = c.retire(a2, false);
+        assert_eq!(why, Some(Retire::Uncached), "the restart has run");
+        c.thread_ready(W, why);
+        assert_eq!(
+            c.take_turn(W, None, a2_ready),
+            None,
+            "A's replacement, due itself, serves on while B's still boots"
+        );
+        assert_eq!(
+            c.take_turn(W, None, b_left + DRAIN_WINDOW_MS),
+            Some(b_left + 2 * DRAIN_WINDOW_MS)
         );
     }
 

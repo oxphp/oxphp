@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 // A bootstrap as long as an application's, so that a pool whose workers all
 // leave at once serves nothing for that long.
-usleep(1500000);
+usleep(1000 * (int) (getenv('BOOT_MS') ?: 1500));
 
 oxphp_worker(static function (): void {
     if (($_GET['do'] ?? '') === 'reset') {
