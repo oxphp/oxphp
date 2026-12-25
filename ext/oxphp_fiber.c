@@ -44,6 +44,11 @@
 #include "ext/standard/basic_functions.h"
 #include "ext/standard/file.h" /* FG(): the stream error state is per thread on 8.6 */
 #include "ext/standard/php_filestat.h" /* php_clear_stat_cache() */
+#include "ext/date/php_date.h" /* zend_date_globals: the time zone a request sets */
+#if __has_include("ext/mbstring/mbstring.h")
+# include "ext/mbstring/mbstring.h" /* to check oxphp_mb_globals_* against */
+# define OXPHP_HAVE_MBSTRING_H 1
+#endif
 #include "Zend/zend_smart_str.h" /* smart_str_free: what the URL rewriter appends */
 #include "ext/standard/php_fopen_wrappers.h" /* php_stream_php_wrapper: php://input makes bodies */
 #include <unistd.h> /* close/read for the epoll and timerfd descriptors */
@@ -8875,6 +8880,9 @@ static void oxphp_ini_changes_forget(oxphp_request_fiber *fiber) {
     }
 }
 
+/* Defined with the locale, mbstring settings and time zone per request below. */
+static void oxphp_fiber_free_regional(oxphp_request_fiber *fiber);
+
 /* Free per-fiber owned state at teardown: the task-mode payload (reconstructed
  * closure, captured return value, captured-exception strings) and any parked
  * unhandled-exception capture. The borrowed task_args belong to the Rust driver
@@ -8983,6 +8991,8 @@ static void oxphp_fiber_free_task_payload(oxphp_request_fiber *fiber) {
         efree(fiber->php_state.cwd_parked);
         fiber->php_state.cwd_parked = NULL;
     }
+    /* And the locale, mbstring settings and time zone it parked with. */
+    oxphp_fiber_free_regional(fiber);
     /* And the body it parked, with the temp files of its uploads. A fiber torn
      * down while parked never reaches the end of a request that would have
      * released them, and the worker's resource list — the only other thing that
@@ -9099,6 +9109,10 @@ static void oxphp_fiber_release_guarded(oxphp_request_fiber *fiber) {
     oxphp_bridge_net_set_abort(0);
 }
 
+/* Defined with the locale, mbstring settings and time zone per request below. */
+static void oxphp_fiber_unpark_settings(oxphp_request_fiber *fiber);
+static void oxphp_settings_to_floor(void);
+
 /* Defined with the parking of a request, which takes the rewriter's state along. */
 static void oxphp_url_rewriter_unpark(oxphp_request_fiber *fiber);
 static void oxphp_url_rewriter_release(void);
@@ -9125,9 +9139,13 @@ static void oxphp_scheduler_destroy_active(oxphp_request_fiber *fiber) {
      * (A task has been unwound by now, see oxphp_fiber_dtor_obj().) */
     oxphp_output_stack_unpark(fiber);
     oxphp_url_rewriter_unpark(fiber);
+    /* And its settings, which its finally blocks and destructors write files and
+     * format under. */
+    oxphp_fiber_unpark_settings(fiber);
     /* Before the bridge context below: the unwind runs PHP, which still
      * reads it. */
     oxphp_fiber_release_guarded(fiber);
+    oxphp_settings_to_floor();
     oxphp_url_rewriter_release();
     oxphp_output_stack_park(fiber);
     /* And after it, for the same reason: the unwind is PHP, so the request
@@ -9160,11 +9178,16 @@ void oxphp_scheduler_destroy(oxphp_fiber_scheduler *sched) {
         else sched->fibers_tail = holder->prev;
         oxphp_scheduler_destroy_active(holder);
     }
-    /* Free any remaining active fibers */
+    /* Free any remaining active fibers. The head moves past each one once it is
+     * freed: the list is walked during a later fiber's teardown, and after a
+     * fatal out of it, so it must never name freed memory. */
     oxphp_request_fiber * volatile fiber = sched->fibers_head;
     while (fiber) {
         oxphp_request_fiber *next = fiber->next;
         oxphp_scheduler_destroy_active(fiber);
+        sched->fibers_head = next;
+        if (next) next->prev = NULL;
+        else sched->fibers_tail = NULL;
         fiber = next;
     }
     /* Free the free list. Recycled fibers keep a live (suspended) looping
@@ -10640,6 +10663,634 @@ static void oxphp_fiber_unpark_umask(oxphp_request_fiber *fiber) {
     umask((mode_t)oxphp_umask_cell);
 }
 
+/* ─── Locale, mbstring settings and time zone per request ─── */
+
+/* setlocale(), mb_internal_encoding(), mb_http_output(),
+ * mb_substitute_character(), mb_detect_order(), mb_regex_encoding() and
+ * date_default_timezone_set() set state PHP keeps per thread, and PHP's request
+ * shutdown and startup put it back: the locale by basic's shutdown, mbstring's
+ * settings by its startup, which takes each from its directives, the time zone by
+ * date's shutdown. A worker runs those once in its life, so each is put back here,
+ * as a request or task starts and ends, and taken off the thread while it is
+ * parked. Each goes back to what the worker's boot set, as a directive the boot
+ * set with ini_set() does. PHP's request shutdown also drops where
+ * mb_output_handler() is in a response and the errors of the last date parsed:
+ * those start empty here too, whatever the boot left.
+ *
+ * mbstring's and date's globals are private to them and their ids are not
+ * exported, so they are reached through the module registry, as zlib's are;
+ * mbstring may be missing, or loaded as a shared extension.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 ext/mbstring/mbstring.c
+ *       PHP_RINIT_FUNCTION(mbstring), PHP_FUNCTION(mb_internal_encoding),
+ *       PHP_FUNCTION(mb_http_output), PHP_FUNCTION(mb_substitute_character),
+ *       PHP_FUNCTION(mb_detect_order); ext/date/php_date.c
+ *       PHP_FUNCTION(date_default_timezone_set), PHP_RSHUTDOWN_FUNCTION(date) */
+
+static void *oxphp_module_globals(const char *name, size_t len, size_t size) {
+    const zend_module_entry *module = zend_hash_str_find_ptr(&module_registry, name, len);
+    if (module == NULL || module->globals_size != size) {
+        return NULL;
+    }
+    return TSRMG_BULK(*module->globals_id_ptr, void *);
+}
+
+static zend_date_globals *oxphp_date_globals(void) {
+    static __thread zend_date_globals *globals;
+    static __thread bool looked_up;
+    if (!looked_up) {
+        looked_up = true;
+        globals = oxphp_module_globals(ZEND_STRL("date"), sizeof(zend_date_globals));
+    }
+    return globals;
+}
+
+/* What the boot set, from oxphp_regional_floor_take() to
+ * oxphp_regional_floor_leave(): NULL where it set no time zone, which leaves
+ * date.timezone's. */
+static __thread char *oxphp_floor_timezone;
+
+static bool oxphp_timezone_own(const zend_date_globals *date) {
+    return date->timezone != NULL
+        && (oxphp_floor_timezone == NULL || strcmp(date->timezone, oxphp_floor_timezone) != 0);
+}
+
+static void oxphp_timezone_to_floor(zend_date_globals *date) {
+    if (date->timezone != NULL) {
+        efree(date->timezone);
+    }
+    date->timezone = oxphp_floor_timezone != NULL ? estrdup(oxphp_floor_timezone) : NULL;
+}
+
+/* SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 ext/date/lib/timelib.c
+ *       timelib_error_container_dtor(), which libphp does not export */
+static void oxphp_date_errors_free(timelib_error_container *errors) {
+    for (int i = 0; i < errors->warning_count; i++) {
+        timelib_free(errors->warning_messages[i].message);
+    }
+    timelib_free(errors->warning_messages);
+    for (int i = 0; i < errors->error_count; i++) {
+        timelib_free(errors->error_messages[i].message);
+    }
+    timelib_free(errors->error_messages);
+    timelib_free(errors);
+}
+
+static void oxphp_date_errors_drop(zend_date_globals *date) {
+    if (date->last_errors != NULL) {
+        oxphp_date_errors_free(date->last_errors);
+        date->last_errors = NULL;
+    }
+}
+
+/* mbstring's globals, as ext/mbstring/mbstring.h declares them. Declared here
+ * because mbstring's headers are only there where mbstring was built with PHP —
+ * the 8.6 images add it afterwards, as a shared extension — and because the
+ * fields past http_output_conv_mimetypes move with mb_regex's (HAVE_MBREGEX),
+ * which is mbstring's own configure result, not the one the php_config.h this
+ * file sees records. Both forms are declared and the one in use is told by the
+ * size the module registered; wherever the header is there, the form it
+ * declares is checked against it below.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 ext/mbstring/mbstring.h
+ *       ZEND_BEGIN_MODULE_GLOBALS(mbstring) */
+typedef struct {
+    char *internal_encoding_name;
+    const void *internal_encoding;              /* const mbfl_encoding * */
+    const void *current_internal_encoding;
+    const void *http_output_encoding;
+    const void *current_http_output_encoding;
+    const void *http_input_identify;
+    const void *http_input_identify_get;
+    const void *http_input_identify_post;
+    const void *http_input_identify_cookie;
+    const void *http_input_identify_string;
+    const void **http_input_list;
+    size_t http_input_list_size;
+    const void **detect_order_list;
+    size_t detect_order_list_size;
+    const void **current_detect_order_list;     /* emalloc */
+    size_t current_detect_order_list_size;
+    int *default_detect_order_list;             /* enum mbfl_no_encoding * */
+    size_t default_detect_order_list_size;
+    HashTable *all_encodings_list;
+    int filter_illegal_mode;
+    uint32_t filter_illegal_substchar;
+    int current_filter_illegal_mode;
+    uint32_t current_filter_illegal_substchar;
+    int language;                               /* enum mbfl_no_language */
+    bool encoding_translation;
+    bool strict_detection;
+    size_t illegalchars;
+    bool outconv_enabled;
+    unsigned int outconv_state;
+    void *http_output_conv_mimetypes;
+} oxphp_mb_head;
+
+typedef struct {
+    zend_string *last_used_encoding_name;
+    const void *last_used_encoding;
+    bool internal_encoding_set;
+    bool http_output_set;
+    bool http_input_set;
+} oxphp_mb_tail;
+
+typedef struct {
+    oxphp_mb_head head;
+    oxphp_mb_tail tail;
+} oxphp_mb_globals_plain;
+
+typedef struct {
+    oxphp_mb_head head;
+    void *mb_regex_globals;
+    zend_long regex_stack_limit;
+    oxphp_mb_tail tail;
+    zend_long regex_retry_limit;
+} oxphp_mb_globals_mbregex;
+
+#ifdef OXPHP_HAVE_MBSTRING_H
+# ifdef HAVE_MBREGEX
+#  define OXPHP_MB_FORM oxphp_mb_globals_mbregex
+# else
+#  define OXPHP_MB_FORM oxphp_mb_globals_plain
+# endif
+# define OXPHP_MB_AT(field, mirror) \
+    (offsetof(zend_mbstring_globals, field) == offsetof(OXPHP_MB_FORM, mirror))
+_Static_assert(sizeof(zend_mbstring_globals) == sizeof(OXPHP_MB_FORM)
+               && OXPHP_MB_AT(internal_encoding, head.internal_encoding)
+               && OXPHP_MB_AT(current_internal_encoding, head.current_internal_encoding)
+               && OXPHP_MB_AT(http_output_encoding, head.http_output_encoding)
+               && OXPHP_MB_AT(current_http_output_encoding, head.current_http_output_encoding)
+               && OXPHP_MB_AT(current_detect_order_list, head.current_detect_order_list)
+               && OXPHP_MB_AT(current_detect_order_list_size,
+                              head.current_detect_order_list_size)
+               && OXPHP_MB_AT(current_filter_illegal_mode, head.current_filter_illegal_mode)
+               && OXPHP_MB_AT(current_filter_illegal_substchar,
+                              head.current_filter_illegal_substchar)
+               && OXPHP_MB_AT(outconv_enabled, head.outconv_enabled)
+               && OXPHP_MB_AT(outconv_state, head.outconv_state)
+               && OXPHP_MB_AT(http_output_conv_mimetypes, head.http_output_conv_mimetypes)
+               && OXPHP_MB_AT(last_used_encoding_name, tail.last_used_encoding_name)
+               && OXPHP_MB_AT(internal_encoding_set, tail.internal_encoding_set)
+               && OXPHP_MB_AT(http_output_set, tail.http_output_set),
+               "oxphp_mb_globals_* is ext/mbstring/mbstring.h's zend_mbstring_globals");
+# undef OXPHP_MB_AT
+# undef OXPHP_MB_FORM
+#endif
+
+/* The two parts of this thread's mbstring globals the settings live in. */
+typedef struct {
+    oxphp_mb_head *head;
+    oxphp_mb_tail *tail;
+} oxphp_mb;
+
+/* Looked up once per thread: every start, park and resume asks. NULL where
+ * mbstring is not loaded, or its globals are of neither form. */
+static const oxphp_mb *oxphp_mbstring_globals(void) {
+    static __thread oxphp_mb mb;
+    static __thread bool looked_up;
+    if (!looked_up) {
+        looked_up = true;
+        const zend_module_entry *module =
+            zend_hash_str_find_ptr(&module_registry, ZEND_STRL("mbstring"));
+        if (module != NULL && module->globals_size == sizeof(oxphp_mb_globals_plain)) {
+            oxphp_mb_globals_plain *g = TSRMG_BULK(*module->globals_id_ptr,
+                                                   oxphp_mb_globals_plain *);
+            mb = (oxphp_mb) {&g->head, &g->tail};
+        } else if (module != NULL
+                   && module->globals_size == sizeof(oxphp_mb_globals_mbregex)) {
+            oxphp_mb_globals_mbregex *g = TSRMG_BULK(*module->globals_id_ptr,
+                                                     oxphp_mb_globals_mbregex *);
+            mb = (oxphp_mb) {&g->head, &g->tail};
+        }
+    }
+    return mb.head != NULL ? &mb : NULL;
+}
+
+/* What the boot set. An encoding is NULL where it set none, which leaves the one
+ * mbstring's directives name. The substitute character and the detection order
+ * are the ones the boot left, set or taken from the directives; the order is a
+ * copy, since mb_detect_order() frees the list it replaces. */
+static __thread const void *oxphp_floor_internal_encoding;
+static __thread const void *oxphp_floor_http_output;
+static __thread int oxphp_floor_substitute_mode;
+static __thread uint32_t oxphp_floor_substitute_char;
+static __thread const void **oxphp_floor_detect_order;
+static __thread size_t oxphp_floor_detect_order_size;
+
+/* Whether an encoding is a request's own. Where the boot set none, one that is
+ * set is, by the function or by the deprecated directive of its name; one derived
+ * from default_charset and its kin follows them, and they are put back with the
+ * request's other ini directives. Where the boot set one, so is one marked not
+ * set: only the deprecated directive does that, as a request empties it and as it
+ * is put back.
+ * SYNC: php-src ext/mbstring/mbstring.c mbstring_internal_encoding_changed_hook(),
+ *       OnUpdate_mbstring_internal_encoding(), OnUpdate_mbstring_http_output() */
+static bool oxphp_encoding_own(bool set, const void *current, const void *floor) {
+    return floor == NULL ? set : !set || current != floor;
+}
+
+static bool oxphp_internal_encoding_own(const oxphp_mb *mb) {
+    return oxphp_encoding_own(mb->tail->internal_encoding_set,
+                              mb->head->current_internal_encoding,
+                              oxphp_floor_internal_encoding);
+}
+
+static void oxphp_internal_encoding_to_floor(const oxphp_mb *mb) {
+    mb->tail->internal_encoding_set = oxphp_floor_internal_encoding != NULL;
+    mb->head->current_internal_encoding = oxphp_floor_internal_encoding != NULL
+        ? oxphp_floor_internal_encoding : mb->head->internal_encoding;
+}
+
+static bool oxphp_http_output_own(const oxphp_mb *mb) {
+    return oxphp_encoding_own(mb->tail->http_output_set,
+                              mb->head->current_http_output_encoding,
+                              oxphp_floor_http_output);
+}
+
+static void oxphp_http_output_to_floor(const oxphp_mb *mb) {
+    mb->tail->http_output_set = oxphp_floor_http_output != NULL;
+    mb->head->current_http_output_encoding = oxphp_floor_http_output != NULL
+        ? oxphp_floor_http_output : mb->head->http_output_encoding;
+}
+
+/* By value: mbstring.substitute_character's handler sets the current character
+ * too, and is put back with the request's other ini directives. */
+static bool oxphp_substitute_own(const oxphp_mb *mb) {
+    return mb->head->current_filter_illegal_mode != oxphp_floor_substitute_mode
+        || mb->head->current_filter_illegal_substchar != oxphp_floor_substitute_char;
+}
+
+static void oxphp_substitute_to_floor(const oxphp_mb *mb) {
+    mb->head->current_filter_illegal_mode = oxphp_floor_substitute_mode;
+    mb->head->current_filter_illegal_substchar = oxphp_floor_substitute_char;
+}
+
+static const void **oxphp_detect_order_copy(const void **list, size_t size) {
+    if (list == NULL) {
+        return NULL;
+    }
+    const void **copy = safe_emalloc(size, sizeof(*list), 0);
+    memcpy(ZEND_VOIDP(copy), list, size * sizeof(*list));
+    return copy;
+}
+
+/* By value: on 8.6 mbstring.detect_order's handler replaces the current list
+ * too, at runtime though not as it is put back. */
+static bool oxphp_detect_order_own(const oxphp_mb *mb) {
+    size_t size = mb->head->current_detect_order_list_size;
+    if (size != oxphp_floor_detect_order_size
+            || (mb->head->current_detect_order_list == NULL) != (oxphp_floor_detect_order == NULL)) {
+        return true;
+    }
+    return size > 0 && memcmp(ZEND_VOIDP(mb->head->current_detect_order_list),
+                              ZEND_VOIDP(oxphp_floor_detect_order),
+                              size * sizeof(*oxphp_floor_detect_order)) != 0;
+}
+
+/* mb_output_handler() converts from a response's first piece to its last, and
+ * keeps here that it is, and where in a character its input stopped. */
+static void oxphp_outconv_to_floor(const oxphp_mb *mb) {
+    mb->head->outconv_enabled = false;
+    mb->head->outconv_state = 0;
+}
+
+/* mb_regex's globals are private to ext/mbstring/php_mbregex.c, so its encoding
+ * is read and set through mb_regex_encoding(), and only on a thread where that
+ * has been called to set one. Compared by value: default_charset and its kin move
+ * it too, and are put back with the request's other ini directives. What
+ * mb_ereg_search_init() starts stays the worker's: no function reads all of it. */
+static __thread bool oxphp_mb_regex_was_set;
+static __thread zend_string *oxphp_floor_mb_regex;
+
+void oxphp_fiber_note_mb_regex_encoding(void) {
+    oxphp_mb_regex_was_set = true;
+}
+
+/* The encoding, or, given `name`, one it returned before put back; NULL where
+ * there is no such function. Its handler is called on a frame of its own, as
+ * oxphp_cwd_call_chdir() calls chdir()'s: zend_call_function() would raise the
+ * deprecation the function carries from 8.6. */
+static zend_string *oxphp_mb_regex_call(zend_string *name) {
+    zend_function *fn = zend_hash_str_find_ptr(CG(function_table), ZEND_STRL("mb_regex_encoding"));
+    if (fn == NULL || fn->type != ZEND_INTERNAL_FUNCTION) {
+        return NULL;
+    }
+    zval ret;
+    ZVAL_NULL(&ret);
+    zend_execute_data *call = zend_vm_stack_push_call_frame(ZEND_CALL_TOP_FUNCTION, fn,
+                                                            name != NULL, NULL);
+    if (name != NULL) {
+        ZVAL_STR_COPY(ZEND_CALL_ARG(call, 1), name);
+    }
+    call->prev_execute_data = EG(current_execute_data);
+    EG(current_execute_data) = call;
+    fn->internal_function.handler(call, &ret);
+    EG(current_execute_data) = call->prev_execute_data;
+    zend_vm_stack_free_args(call);
+    zend_vm_stack_free_call_frame(call);
+    return Z_TYPE(ret) == IS_STRING ? Z_STR(ret) : NULL;
+}
+
+/* The encoding a request set, for the caller to release; NULL where it stands at
+ * the boot's. */
+static zend_string *oxphp_mb_regex_own(void) {
+    if (!oxphp_mb_regex_was_set || oxphp_floor_mb_regex == NULL) {
+        return NULL;
+    }
+    zend_string *current = oxphp_mb_regex_call(NULL);
+    if (current != NULL && zend_string_equals(current, oxphp_floor_mb_regex)) {
+        zend_string_release(current);
+        return NULL;
+    }
+    return current;
+}
+
+static void oxphp_mb_regex_to_floor(void) {
+    zend_string *own = oxphp_mb_regex_own();
+    if (own != NULL) {
+        oxphp_mb_regex_call(oxphp_floor_mb_regex);
+        zend_string_release(own);
+    }
+}
+
+/* The list standing is left to the caller. */
+static void oxphp_detect_order_to_floor(const oxphp_mb *mb) {
+    mb->head->current_detect_order_list = oxphp_detect_order_copy(oxphp_floor_detect_order,
+                                                                  oxphp_floor_detect_order_size);
+    mb->head->current_detect_order_list_size = oxphp_floor_detect_order_size;
+}
+
+static void oxphp_mbstring_floor_take(const oxphp_mb *mb) {
+    oxphp_floor_internal_encoding = mb->tail->internal_encoding_set
+        ? mb->head->current_internal_encoding : NULL;
+    oxphp_floor_http_output = mb->tail->http_output_set
+        ? mb->head->current_http_output_encoding : NULL;
+    oxphp_floor_substitute_mode = mb->head->current_filter_illegal_mode;
+    oxphp_floor_substitute_char = mb->head->current_filter_illegal_substchar;
+    oxphp_floor_detect_order = oxphp_detect_order_copy(mb->head->current_detect_order_list,
+                                                       mb->head->current_detect_order_list_size);
+    oxphp_floor_detect_order_size = mb->head->current_detect_order_list_size;
+    oxphp_floor_mb_regex = oxphp_mb_regex_call(NULL);
+}
+
+static void oxphp_mbstring_encodings_to_floor(const oxphp_mb *mb) {
+    if (oxphp_internal_encoding_own(mb)) {
+        oxphp_internal_encoding_to_floor(mb);
+    }
+    if (oxphp_http_output_own(mb)) {
+        oxphp_http_output_to_floor(mb);
+    }
+}
+
+static void oxphp_mbstring_to_floor(const oxphp_mb *mb) {
+    oxphp_mbstring_encodings_to_floor(mb);
+    oxphp_outconv_to_floor(mb);
+    oxphp_mb_regex_to_floor();
+    if (oxphp_substitute_own(mb)) {
+        oxphp_substitute_to_floor(mb);
+    }
+    if (oxphp_detect_order_own(mb)) {
+        if (mb->head->current_detect_order_list != NULL) {
+            efree(ZEND_VOIDP(mb->head->current_detect_order_list));
+        }
+        oxphp_detect_order_to_floor(mb);
+    }
+}
+
+static void oxphp_mbstring_floor_leave(void) {
+    oxphp_floor_internal_encoding = NULL;
+    oxphp_floor_http_output = NULL;
+    if (oxphp_floor_detect_order != NULL) {
+        efree(ZEND_VOIDP(oxphp_floor_detect_order));
+        oxphp_floor_detect_order = NULL;
+    }
+    oxphp_floor_detect_order_size = 0;
+    if (oxphp_floor_mb_regex != NULL) {
+        zend_string_release(oxphp_floor_mb_regex);
+        oxphp_floor_mb_regex = NULL;
+    }
+}
+
+static void oxphp_mbstring_park(const oxphp_mb *mb, oxphp_request_fiber *fiber) {
+    if (oxphp_internal_encoding_own(mb)) {
+        fiber->php_state.internal_encoding_parked = (oxphp_mb_encoding) {
+            true, mb->tail->internal_encoding_set, mb->head->current_internal_encoding};
+        oxphp_internal_encoding_to_floor(mb);
+    }
+    if (oxphp_http_output_own(mb)) {
+        fiber->php_state.http_output_parked = (oxphp_mb_encoding) {
+            true, mb->tail->http_output_set, mb->head->current_http_output_encoding};
+        oxphp_http_output_to_floor(mb);
+    }
+    fiber->php_state.outconv_enabled_parked = mb->head->outconv_enabled;
+    fiber->php_state.outconv_state_parked = mb->head->outconv_state;
+    oxphp_outconv_to_floor(mb);
+    fiber->php_state.mb_regex_parked = oxphp_mb_regex_own();
+    if (fiber->php_state.mb_regex_parked != NULL) {
+        oxphp_mb_regex_call(oxphp_floor_mb_regex);
+    }
+    if (oxphp_substitute_own(mb)) {
+        fiber->php_state.substitute_parked = true;
+        fiber->php_state.substitute_mode_parked = mb->head->current_filter_illegal_mode;
+        fiber->php_state.substitute_char_parked = mb->head->current_filter_illegal_substchar;
+        oxphp_substitute_to_floor(mb);
+    }
+    if (oxphp_detect_order_own(mb)) {
+        fiber->php_state.detect_order_parked = mb->head->current_detect_order_list;
+        fiber->php_state.detect_order_size_parked = mb->head->current_detect_order_list_size;
+        oxphp_detect_order_to_floor(mb);
+    }
+}
+
+/* Onto a thread at its floor. */
+static void oxphp_mbstring_unpark(const oxphp_mb *mb, oxphp_request_fiber *fiber) {
+    if (fiber->php_state.internal_encoding_parked.parked) {
+        mb->head->current_internal_encoding = fiber->php_state.internal_encoding_parked.current;
+        mb->tail->internal_encoding_set = fiber->php_state.internal_encoding_parked.set;
+    }
+    if (fiber->php_state.http_output_parked.parked) {
+        mb->head->current_http_output_encoding = fiber->php_state.http_output_parked.current;
+        mb->tail->http_output_set = fiber->php_state.http_output_parked.set;
+    }
+    mb->head->outconv_enabled = fiber->php_state.outconv_enabled_parked;
+    mb->head->outconv_state = fiber->php_state.outconv_state_parked;
+    if (fiber->php_state.mb_regex_parked != NULL) {
+        oxphp_mb_regex_call(fiber->php_state.mb_regex_parked);
+        zend_string_release(fiber->php_state.mb_regex_parked);
+        fiber->php_state.mb_regex_parked = NULL;
+    }
+    if (fiber->php_state.substitute_parked) {
+        mb->head->current_filter_illegal_mode = fiber->php_state.substitute_mode_parked;
+        mb->head->current_filter_illegal_substchar = fiber->php_state.substitute_char_parked;
+    }
+    if (fiber->php_state.detect_order_parked != NULL) {
+        if (mb->head->current_detect_order_list != NULL) {
+            efree(ZEND_VOIDP(mb->head->current_detect_order_list));
+        }
+        mb->head->current_detect_order_list = fiber->php_state.detect_order_parked;
+        mb->head->current_detect_order_list_size = fiber->php_state.detect_order_size_parked;
+        fiber->php_state.detect_order_parked = NULL;
+    }
+}
+
+void oxphp_regional_floor_take(void) {
+    oxphp_locale_floor_take();
+    const oxphp_mb *mb = oxphp_mbstring_globals();
+    if (mb != NULL) {
+        oxphp_mbstring_floor_take(mb);
+    }
+    zend_date_globals *date = oxphp_date_globals();
+    if (date != NULL && date->timezone != NULL) {
+        oxphp_floor_timezone = estrdup(date->timezone);
+    }
+}
+
+/* The encodings alone, for a request's end to drop before its ini is put back:
+ * putting back default_charset or the directives it stands in for moves the
+ * encodings derived from them only where none is set, and mbstring's request
+ * shutdown drops a request's before the engine puts its ini back.
+ * SYNC: php-src main/main.c php_request_shutdown();
+ *       ext/mbstring/mbstring.c mbstring_internal_encoding_changed_hook() */
+static void oxphp_encodings_to_floor(void) {
+    const oxphp_mb *mb = oxphp_mbstring_globals();
+    if (mb != NULL) {
+        oxphp_mbstring_encodings_to_floor(mb);
+    }
+}
+
+/* Put the thread back to its floor where what ran there set its own. */
+static void oxphp_regional_to_floor(void) {
+    oxphp_locale_enter_new();
+    const oxphp_mb *mb = oxphp_mbstring_globals();
+    if (mb != NULL) {
+        oxphp_mbstring_to_floor(mb);
+    }
+    zend_date_globals *date = oxphp_date_globals();
+    if (date != NULL) {
+        if (oxphp_timezone_own(date)) {
+            oxphp_timezone_to_floor(date);
+        }
+        oxphp_date_errors_drop(date);
+    }
+}
+
+void oxphp_regional_floor_leave(void) {
+    oxphp_regional_to_floor();
+    /* What the boot set stays set, for the script past the loop. */
+    oxphp_mbstring_floor_leave();
+    if (oxphp_floor_timezone != NULL) {
+        efree(oxphp_floor_timezone);
+        oxphp_floor_timezone = NULL;
+    }
+    oxphp_locale_floor_leave();
+}
+
+/* Take what a parking request or task set with it and put the thread back to its
+ * floor, for what the worker runs in the window. */
+static void oxphp_fiber_park_regional(oxphp_request_fiber *fiber) {
+    ZEND_ASSERT(fiber->php_state.locale_parked == NULL
+                && !fiber->php_state.internal_encoding_parked.parked
+                && !fiber->php_state.http_output_parked.parked
+                && fiber->php_state.mb_regex_parked == NULL
+                && !fiber->php_state.substitute_parked
+                && fiber->php_state.detect_order_parked == NULL
+                && fiber->php_state.timezone_parked == NULL
+                && fiber->php_state.date_errors_parked == NULL);
+    fiber->php_state.locale_parked = oxphp_locale_park();
+    const oxphp_mb *mb = oxphp_mbstring_globals();
+    if (mb != NULL) {
+        oxphp_mbstring_park(mb, fiber);
+    }
+    zend_date_globals *date = oxphp_date_globals();
+    if (date != NULL) {
+        if (oxphp_timezone_own(date)) {
+            fiber->php_state.timezone_parked = date->timezone;
+            date->timezone = NULL;
+            oxphp_timezone_to_floor(date);
+        }
+        fiber->php_state.date_errors_parked = date->last_errors;
+        date->last_errors = NULL;
+    }
+}
+
+/* And give it back on resume, over whatever the window set with no request to
+ * own it. */
+static void oxphp_fiber_unpark_regional(oxphp_request_fiber *fiber) {
+    oxphp_regional_to_floor();
+    oxphp_locale_unpark(fiber->php_state.locale_parked);
+    fiber->php_state.locale_parked = NULL;
+    const oxphp_mb *mb = oxphp_mbstring_globals();
+    if (mb != NULL) {
+        oxphp_mbstring_unpark(mb, fiber);
+    }
+    fiber->php_state.internal_encoding_parked.parked = false;
+    fiber->php_state.http_output_parked.parked = false;
+    fiber->php_state.substitute_parked = false;
+    zend_date_globals *date = oxphp_date_globals();
+    if (date != NULL) {
+        if (fiber->php_state.timezone_parked != NULL) {
+            if (date->timezone != NULL) {
+                efree(date->timezone);
+            }
+            date->timezone = fiber->php_state.timezone_parked;
+            fiber->php_state.timezone_parked = NULL;
+        }
+        date->last_errors = fiber->php_state.date_errors_parked;
+        fiber->php_state.date_errors_parked = NULL;
+    }
+}
+
+/* The directory, the file mode mask, the locale, the mbstring settings and the
+ * time zone, for every way a request or task starts, parks and runs again: the
+ * scheduler's, and the unwind of one torn down while parked. */
+static void oxphp_settings_to_floor(void) {
+    oxphp_cwd_enter_new();
+    oxphp_umask_enter_new();
+    oxphp_regional_to_floor();
+}
+
+static void oxphp_fiber_park_settings(oxphp_request_fiber *fiber) {
+    oxphp_fiber_park_cwd(fiber);
+    oxphp_fiber_park_umask(fiber);
+    oxphp_fiber_park_regional(fiber);
+}
+
+static void oxphp_fiber_unpark_settings(oxphp_request_fiber *fiber) {
+    oxphp_fiber_unpark_cwd(fiber);
+    oxphp_fiber_unpark_umask(fiber);
+    oxphp_fiber_unpark_regional(fiber);
+}
+
+/* For a fiber torn down while parked. */
+static void oxphp_fiber_free_regional(oxphp_request_fiber *fiber) {
+    oxphp_locale_parked_free(fiber->php_state.locale_parked);
+    fiber->php_state.locale_parked = NULL;
+    fiber->php_state.internal_encoding_parked.parked = false;
+    fiber->php_state.http_output_parked.parked = false;
+    fiber->php_state.substitute_parked = false;
+    if (fiber->php_state.mb_regex_parked != NULL) {
+        zend_string_release(fiber->php_state.mb_regex_parked);
+        fiber->php_state.mb_regex_parked = NULL;
+    }
+    if (fiber->php_state.detect_order_parked != NULL) {
+        efree(ZEND_VOIDP(fiber->php_state.detect_order_parked));
+        fiber->php_state.detect_order_parked = NULL;
+    }
+    if (fiber->php_state.timezone_parked != NULL) {
+        efree(fiber->php_state.timezone_parked);
+        fiber->php_state.timezone_parked = NULL;
+    }
+    if (fiber->php_state.date_errors_parked != NULL) {
+        oxphp_date_errors_free(fiber->php_state.date_errors_parked);
+        fiber->php_state.date_errors_parked = NULL;
+    }
+}
+
+void oxphp_scheduler_release_regional(oxphp_fiber_scheduler *sched) {
+    for (oxphp_request_fiber *fiber = sched->fibers_head; fiber; fiber = fiber->next) {
+        oxphp_fiber_free_regional(fiber);
+    }
+}
+
 /* Defined with the rest of the session bookkeeping below. */
 static bool oxphp_session_state_present(void);
 
@@ -11176,9 +11827,11 @@ static ZEND_NAMED_FUNCTION(oxphp_fiber_loop_handler) {
              * only there. */
             oxphp_fiber_heap_back_under_limit();
 
-            /* The file mode mask it set ends with it, past the last point above
-             * that runs user code for it, and before its awaiter is woken. */
+            /* The file mode mask, the locale, the mbstring settings and the time
+             * zone it set end with it, past the last point above that runs user code
+             * for it, and before its awaiter is woken. */
             oxphp_umask_end();
+            oxphp_regional_to_floor();
 
             oxphp_current_fiber = NULL;
             fiber->completed = true;
@@ -11582,6 +12235,13 @@ static ZEND_NAMED_FUNCTION(oxphp_fiber_loop_handler) {
          *
          * SYNC: php-src/main/main.c php_request_shutdown() steps 5 and 9;
          *       php-src/Zend/zend.c _zend_bailout() */
+        /* Except the locale: basic's shutdown puts that back before the
+         * session module's writes the session, so a save handler run then runs
+         * under the worker's. The mbstring settings and the time zone stay the
+         * request's past the write, below, as a built-in mbstring's and date's
+         * shutdowns leave them to it.
+         * SYNC: php-src/ext/standard/basic_functions.c PHP_RSHUTDOWN_FUNCTION(basic) */
+        oxphp_locale_enter_new();
         if (oxphp_session_state_present()) {
             zend_execute_data *frame = EG(current_execute_data);
             /* Parking blocked for the whole release, so the request gives its
@@ -11706,7 +12366,10 @@ static ZEND_NAMED_FUNCTION(oxphp_fiber_loop_handler) {
          * is — and retires the worker, for the reason given at
          * oxphp_ini_retire_after_bailout() — and an exception that destructor
          * throws is reported as a save handler's is: under the loop's frame the
-         * engine neither reports nor rethrows it. */
+         * engine neither reports nor rethrows it.
+         *
+         * The encodings the request set go first: see oxphp_encodings_to_floor(). */
+        oxphp_encodings_to_floor();
         if (oxphp_fiber_end_request_ini(fiber)) {
             oxphp_file_late_bailout(fiber, &mark, "bailout putting back ini");
         }
@@ -11756,8 +12419,10 @@ static ZEND_NAMED_FUNCTION(oxphp_fiber_loop_handler) {
          * putenv() there has no owner and the next request to end on this
          * worker puts it back. */
         oxphp_fiber_end_request_putenv(fiber);
-        /* And the file mode mask it set, at the same point for the same reason. */
+        /* And the file mode mask, the locale, the mbstring settings and the time
+         * zone it set, at the same point for the same reason. */
         oxphp_umask_end();
+        oxphp_regional_to_floor();
 
         oxphp_current_fiber = NULL;
 
@@ -12203,9 +12868,9 @@ void oxphp_fiber_save_php_state(oxphp_request_fiber *fiber) {
      * anything a handler reports on the way is logged against this request. */
     oxphp_fiber_park_ini(fiber);
 
-    /* And the directory it moved to, with the file mode mask it set. */
-    oxphp_fiber_park_cwd(fiber);
-    oxphp_fiber_park_umask(fiber);
+    /* And the directory it moved to, with the file mode mask, the locale, the
+     * mbstring settings and the time zone it set. */
+    oxphp_fiber_park_settings(fiber);
 
     /* Step 1g: and the class names whose autoloaders it is running. After the
      * last step that can run PHP for it, a handler step 1e puts back. */
@@ -12564,9 +13229,9 @@ void oxphp_fiber_restore_php_state(oxphp_request_fiber *fiber) {
      * multiplexing targets the wrong request. */
     oxphp_bridge_set_cancel_ptr(fiber->request_cancel_ptr);
 
-    /* And its working directory and file mode mask. */
-    oxphp_fiber_unpark_cwd(fiber);
-    oxphp_fiber_unpark_umask(fiber);
+    /* And its working directory, file mode mask, locale, mbstring settings and
+     * time zone. */
+    oxphp_fiber_unpark_settings(fiber);
 
     /* And the class names it is autoloading, ahead of the ini directives,
      * whose handlers run PHP for it. */
@@ -14021,9 +14686,9 @@ void oxphp_scheduler_start_fiber(oxphp_fiber_scheduler *sched, oxphp_request_fib
     oxphp_recover_from_reported_oom();
 
     /* Both paths into a request meet here, after anything the worker ran
-     * between two requests that could have moved the thread or set a mask. */
-    oxphp_cwd_enter_new();
-    oxphp_umask_enter_new();
+     * between two requests that could have moved the thread or set a mask, a
+     * locale, an mbstring setting or a time zone. */
+    oxphp_settings_to_floor();
 
     if (!sched->first_started) {
         sched->first_started = true;
@@ -14544,11 +15209,11 @@ void oxphp_scheduler_finalize_fiber(oxphp_fiber_scheduler *sched, oxphp_request_
  * requests leaves the tick as soon as it sees that, with whatever else it was
  * multiplexing still parked. The teardown that follows does not finish those
  * requests: it unwinds them through the Fiber object's destructor, with no more
- * of the state a parked request holds than its session and its output buffers, so
- * their finally blocks, destructors and shutdown functions run against whatever
- * the worker thread has standing — another request's superglobals and headers, and
- * a response bound for nobody. Their clients get the server's generic worker-error
- * page, and nothing anywhere says why.
+ * of the state a parked request holds than its session, its output buffers and its
+ * settings, so their finally blocks, destructors and shutdown functions run against
+ * whatever the worker thread has standing — another request's superglobals and
+ * headers, and a response bound for nobody. Their clients get the server's generic
+ * worker-error page, and nothing anywhere says why.
  *
  * Ended here instead, by the same route the drain sweep ends a straggler: each
  * one is resumed on its own state, bails uncatchably at the suspend point it
@@ -15855,24 +16520,25 @@ static void oxphp_task_start_fiber(oxphp_fiber_scheduler *sched, oxphp_request_f
 static void oxphp_task_resume_fiber(oxphp_fiber_scheduler *sched,
                                     oxphp_request_fiber *fiber, zval *value);
 
-/* A task that came back from its slice suspended takes its output buffers, directory
- * and mask with it. One that finished has put its mask back already and leaves its
- * directory for the next task's start to undo: the fiber goes on to that task,
- * and what was parked on it would be handed to that task's first resume. */
+/* A task that came back from its slice suspended takes its output buffers, directory,
+ * mask, locale, mbstring settings and time zone with it. One that finished has put
+ * all but its directory back already, and leaves that for the next task's start
+ * to undo: the fiber goes on to that task, and what was parked on it would be
+ * handed to that task's first resume. */
 static void oxphp_task_park_thread_state(oxphp_request_fiber *fiber) {
     if (!fiber->completed) {
         oxphp_swallowed_fatal_park(fiber);
         oxphp_output_stack_park(fiber);
-        oxphp_fiber_park_cwd(fiber);
-        oxphp_fiber_park_umask(fiber);
+        oxphp_fiber_park_settings(fiber);
     }
 }
 
 /* The end of a pool thread's request has PHP end the Fiber of a task still waiting, by
  * resuming it, ahead of oxphp_async_sched_shutdown(). Its output buffers are on the thread
  * for that: one that waits in an output handler goes back into the code that takes the
- * handler off the stack and frees it. A bailout out of it leaves them there, for the
- * request's end. */
+ * handler off the stack and frees it. So are its settings, which its finally blocks and
+ * destructors write files and format under. A bailout out of it leaves both there, for
+ * the request's end. */
 static void oxphp_fiber_dtor_obj(zend_object *object) {
     oxphp_request_fiber *task = NULL;
     if (oxphp_task_sched_inited && oxphp_fiber_is_ours((zend_fiber *) object)) {
@@ -15883,9 +16549,11 @@ static void oxphp_fiber_dtor_obj(zend_object *object) {
     }
     if (task != NULL) {
         oxphp_output_stack_unpark(task);
+        oxphp_fiber_unpark_settings(task);
     }
     oxphp_next_fiber_handlers->dtor_obj(object);
     if (task != NULL) {
+        oxphp_settings_to_floor();
         oxphp_output_stack_park(task);
     }
 }
@@ -15895,6 +16563,7 @@ static inline oxphp_fiber_scheduler *oxphp_task_sched_get(void) {
         oxphp_scheduler_init(&oxphp_task_sched);
         oxphp_cwd_own();
         oxphp_umask_own();
+        oxphp_regional_floor_take();
         oxphp_task_sched_inited = true;
     }
     return &oxphp_task_sched;
@@ -16015,8 +16684,7 @@ static void oxphp_task_last_error_unpark(oxphp_request_fiber *fiber) {
 static void oxphp_task_start_fiber(oxphp_fiber_scheduler *sched, oxphp_request_fiber *fiber) {
     /* As oxphp_scheduler_start_fiber() does, for the task's sake. */
     oxphp_recover_from_reported_oom();
-    oxphp_cwd_enter_new();
-    oxphp_umask_enter_new();
+    oxphp_settings_to_floor();
 
     sched->current = fiber;
 
@@ -16063,8 +16731,7 @@ static void oxphp_task_resume_fiber(oxphp_fiber_scheduler *sched,
     oxphp_error_handler_take_back(fiber);
     oxphp_stream_errors_unpark(fiber);
     oxphp_fiber_unpark_autoloading(fiber);
-    oxphp_fiber_unpark_cwd(fiber);
-    oxphp_fiber_unpark_umask(fiber);
+    oxphp_fiber_unpark_settings(fiber);
     oxphp_swallowed_fatal_unpark(fiber);
     oxphp_output_stack_unpark(fiber);
     oxphp_fiber_enter(fiber, value);
@@ -16586,5 +17253,6 @@ void oxphp_async_sched_shutdown(void) {
     oxphp_scheduler_destroy(&oxphp_task_sched);
     oxphp_cwd_release();
     oxphp_umask_end();
+    oxphp_regional_floor_leave();
     oxphp_task_sched_inited = false;
 }

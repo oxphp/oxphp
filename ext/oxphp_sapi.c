@@ -9073,6 +9073,18 @@ static void oxphp_chdir_hook_restore(void)
     oxphp_orig_chdir = NULL;
 }
 
+/* mb_regex_encoding(), with a change recorded for the scheduler, which has to ask
+ * the function itself what the encoding is — see oxphp_mb_regex_own(). */
+static zif_handler oxphp_orig_mb_regex_encoding = NULL;
+
+static ZEND_NAMED_FUNCTION(oxphp_mb_regex_encoding_hook)
+{
+    oxphp_orig_mb_regex_encoding(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+    if (Z_TYPE_P(return_value) == IS_TRUE) {
+        oxphp_fiber_note_mb_regex_encoding();
+    }
+}
+
 /* The builtin umask() handler, kept only to be put back at shutdown: the
  * replacement (oxphp_umask_replacement) does not call it. */
 static zif_handler oxphp_orig_umask = NULL;
@@ -9154,15 +9166,34 @@ static pthread_once_t oxphp_locale_base_once = PTHREAD_ONCE_INIT;
 static locale_t oxphp_locale_base;
 static oxphp_locale_names *oxphp_locale_base_names;
 
+/* The locale each request or task on this thread starts under, from
+ * oxphp_locale_floor_take() to oxphp_locale_floor_leave(): the one the worker's
+ * boot left, with the BG(ctype_string) it left. (locale_t) 0 and NULL for
+ * oxphp_locale_base, all a thread that runs one request at a time knows: its
+ * request shutdown puts the locale back. */
+static __thread locale_t oxphp_locale_floor_loc;
+static __thread oxphp_locale_names *oxphp_locale_floor_names_own;
+static __thread zend_string *oxphp_locale_floor_ctype;
+
 /* This thread's locale once a request has changed it; (locale_t) 0 and NULL
- * while the thread runs under oxphp_locale_base. */
+ * while the thread runs under its floor. */
 static __thread locale_t oxphp_locale_own;
 static __thread oxphp_locale_names *oxphp_locale_own_names;
 static __thread bool oxphp_locale_thread_on = false;
 
+static locale_t oxphp_locale_floor(void)
+{
+    return oxphp_locale_floor_loc ? oxphp_locale_floor_loc : oxphp_locale_base;
+}
+
+static const oxphp_locale_names *oxphp_locale_floor_names(void)
+{
+    return oxphp_locale_floor_names_own ? oxphp_locale_floor_names_own : oxphp_locale_base_names;
+}
+
 static const oxphp_locale_names *oxphp_locale_current_names(void)
 {
-    return oxphp_locale_own_names ? oxphp_locale_own_names : oxphp_locale_base_names;
+    return oxphp_locale_own_names ? oxphp_locale_own_names : oxphp_locale_floor_names();
 }
 
 static int oxphp_locale_index(int cat)
@@ -9314,12 +9345,14 @@ static locale_t oxphp_locale_apply_all(locale_t loc, const char *name)
 }
 #endif
 
-/* By category: on musl a category's name can hold a ';', so categories that all
- * carry the server's LC_ALL name as their own make up that same LC_ALL name. */
+/* Whether names are the thread's floor. By category: on musl a category's name
+ * can hold a ';', so categories that all carry the floor's LC_ALL name as their
+ * own make up that same LC_ALL name. */
 static bool oxphp_locale_is_base(const oxphp_locale_names *names)
 {
+    const oxphp_locale_names *floor = oxphp_locale_floor_names();
     for (size_t i = 0; i < OXPHP_LOCALE_NCAT; i++) {
-        if (strcmp(names->cat[i], oxphp_locale_base_names->cat[i]) != 0) {
+        if (strcmp(names->cat[i], floor->cat[i]) != 0) {
             return false;
         }
     }
@@ -9327,7 +9360,7 @@ static bool oxphp_locale_is_base(const oxphp_locale_names *names)
 }
 
 /* Puts this thread under loc, whose names are names, and takes ownership of
- * both; with neither, or with the server's names, under oxphp_locale_base. */
+ * both; with neither, or with the floor's names, under its floor. */
 static void oxphp_locale_adopt(locale_t loc, oxphp_locale_names *names)
 {
     if (names && oxphp_locale_is_base(names)) {
@@ -9338,7 +9371,7 @@ static void oxphp_locale_adopt(locale_t loc, oxphp_locale_names *names)
     }
     /* Before the free: freeing the locale a thread is running under is
      * undefined. */
-    uselocale(loc ? loc : oxphp_locale_base);
+    uselocale(loc ? loc : oxphp_locale_floor());
     if (oxphp_locale_own) {
         freelocale(oxphp_locale_own);
     }
@@ -9390,7 +9423,7 @@ static bool oxphp_locale_change(int cat, const char *name)
      * putenv() can race. libc reads the environment elsewhere too; this removes
      * only that read. */
     locale_t loc = all ? newlocale(LC_ALL_MASK, "C", (locale_t) 0)
-                       : duplocale(oxphp_locale_own ? oxphp_locale_own : oxphp_locale_base);
+                       : duplocale(oxphp_locale_own ? oxphp_locale_own : oxphp_locale_floor());
     if (!loc) {
         return false;
     }
@@ -9648,6 +9681,108 @@ static void oxphp_locale_request_end(void)
         BG(ctype_string) = NULL;
     }
     zend_update_current_locale();
+}
+
+/* ─── The locale per request on a thread that runs several ─── */
+
+/* BG(ctype_string) is the PCRE cache's key for the character tables of the
+ * LC_CTYPE they were built under, and the engine keeps what it derives from
+ * LC_CTYPE in CG(): both go with the locale.
+ * SYNC: php-src/ext/pcre/php_pcre.c pcre_get_compiled_regex_cache_ex();
+ *       php-src/Zend/zend_operators.c zend_update_current_locale() */
+struct oxphp_locale_parked {
+    locale_t loc;
+    oxphp_locale_names *names;
+    zend_string *ctype;
+};
+
+static void oxphp_locale_ctype_put(zend_string *ctype)
+{
+    if (BG(ctype_string)) {
+        zend_string_release_ex(BG(ctype_string), 0);
+    }
+    BG(ctype_string) = ctype;
+    zend_update_current_locale();
+}
+
+void oxphp_locale_floor_take(void)
+{
+    ZEND_ASSERT(!oxphp_locale_floor_loc && !oxphp_locale_floor_names_own
+                && !oxphp_locale_floor_ctype);
+    oxphp_locale_floor_loc = oxphp_locale_own;
+    oxphp_locale_floor_names_own = oxphp_locale_own_names;
+    oxphp_locale_own = (locale_t) 0;
+    oxphp_locale_own_names = NULL;
+    oxphp_locale_floor_ctype = BG(ctype_string) ? zend_string_copy(BG(ctype_string)) : NULL;
+}
+
+void oxphp_locale_enter_new(void)
+{
+    if (!oxphp_locale_own_names) {
+        return;
+    }
+    oxphp_locale_adopt((locale_t) 0, NULL);
+    oxphp_locale_ctype_put(oxphp_locale_floor_ctype ? zend_string_copy(oxphp_locale_floor_ctype)
+                                                    : NULL);
+}
+
+void oxphp_locale_floor_leave(void)
+{
+    oxphp_locale_enter_new();
+    /* The script past the loop goes on under what its boot set, as a locale of
+     * its own, which its request shutdown puts back. */
+    oxphp_locale_own = oxphp_locale_floor_loc;
+    oxphp_locale_own_names = oxphp_locale_floor_names_own;
+    oxphp_locale_floor_loc = (locale_t) 0;
+    oxphp_locale_floor_names_own = NULL;
+    if (oxphp_locale_floor_ctype) {
+        zend_string_release_ex(oxphp_locale_floor_ctype, 0);
+        oxphp_locale_floor_ctype = NULL;
+    }
+}
+
+oxphp_locale_parked *oxphp_locale_park(void)
+{
+    if (!oxphp_locale_own_names) {
+        return NULL;
+    }
+    oxphp_locale_parked *parked = pemalloc(sizeof(*parked), 1);
+    parked->loc = oxphp_locale_own;
+    parked->names = oxphp_locale_own_names;
+    parked->ctype = BG(ctype_string);
+    BG(ctype_string) = NULL;
+    oxphp_locale_own = (locale_t) 0;
+    oxphp_locale_own_names = NULL;
+    uselocale(oxphp_locale_floor());
+    oxphp_locale_ctype_put(oxphp_locale_floor_ctype ? zend_string_copy(oxphp_locale_floor_ctype)
+                                                    : NULL);
+    return parked;
+}
+
+void oxphp_locale_unpark(oxphp_locale_parked *parked)
+{
+    oxphp_locale_enter_new();
+    if (!parked) {
+        return;
+    }
+    uselocale(parked->loc);
+    oxphp_locale_own = parked->loc;
+    oxphp_locale_own_names = parked->names;
+    oxphp_locale_ctype_put(parked->ctype);
+    pefree(parked, 1);
+}
+
+void oxphp_locale_parked_free(oxphp_locale_parked *parked)
+{
+    if (!parked) {
+        return;
+    }
+    freelocale(parked->loc);
+    free(parked->names);
+    if (parked->ctype) {
+        zend_string_release_ex(parked->ctype, 0);
+    }
+    pefree(parked, 1);
 }
 
 /* define() on an async worker, whose constants outlive the requests whose code
@@ -12056,6 +12191,9 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
      * mask the boot set is the one every request's is put back to. */
     oxphp_cwd_own();
     oxphp_umask_own();
+    /* And the locale, the mbstring settings and the time zone it set are what
+     * every request starts under and puts back. */
+    oxphp_regional_floor_take();
 
     #define WORKER_GC_INTERVAL 100
     #define WORKER_MAX_CONSECUTIVE_ERRORS 3
@@ -12543,6 +12681,8 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
         oxphp_scheduler_release_registrations(&sched);
         oxphp_cwd_leave();
         oxphp_umask_end();
+        oxphp_regional_floor_leave();
+        oxphp_scheduler_release_regional(&sched);
         oxphp_scheduler_return_session_holder(&sched);
         oxphp_scheduler_release_thread(&sched);
         oxphp_stream_waiters_abandon();
@@ -12557,6 +12697,7 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
     oxphp_scheduler_release_registrations(&sched);
     oxphp_cwd_leave();
     oxphp_umask_end();
+    oxphp_regional_floor_leave();
 }
 
 /* ─── Native plugin function dispatch ─────────────────────── */
@@ -16803,6 +16944,8 @@ PHP_MINIT_FUNCTION(oxphp_sapi)
                     oxphp_unregister_tick_function_hook, &oxphp_orig_unregister_tick_function);
     oxphp_umask_minit();
     oxphp_hook_swap("umask", sizeof("umask") - 1, oxphp_umask_replacement, &oxphp_orig_umask);
+    oxphp_hook_swap(ZEND_STRL("mb_regex_encoding"), oxphp_mb_regex_encoding_hook,
+                    &oxphp_orig_mb_regex_encoding);
     oxphp_setlocale_hook_install();
     oxphp_define_hook_install();
     oxphp_curl_hooks_install();
@@ -16846,6 +16989,8 @@ PHP_MSHUTDOWN_FUNCTION(oxphp_sapi)
     oxphp_orig_unregister_tick_function = NULL;
     oxphp_hook_restore("umask", sizeof("umask") - 1, oxphp_orig_umask);
     oxphp_orig_umask = NULL;
+    oxphp_hook_restore(ZEND_STRL("mb_regex_encoding"), oxphp_orig_mb_regex_encoding);
+    oxphp_orig_mb_regex_encoding = NULL;
 #ifdef HAVE_PUTENV
     oxphp_putenv_hook_restore();
 #endif

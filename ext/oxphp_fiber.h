@@ -191,6 +191,14 @@ typedef struct {
     size_t count;
 } oxphp_tick_chain;
 
+/* An encoding a request set in mbstring, taken off the thread: `set` as mbstring
+ * marks one set rather than derived from default_charset. */
+typedef struct {
+    bool parked;
+    bool set;
+    const void *current;                   /* const mbfl_encoding * */
+} oxphp_mb_encoding;
+
 /* Written on suspend only (oxphp_fiber_save_php_state) and read only while that
  * fiber is suspended — see oxphp_scheduler_start_fiber for why handing a fiber a
  * NEW request restores none of it. Holds no Zend VM state: zend_fiber_switch_context
@@ -479,6 +487,28 @@ typedef struct {
      * See oxphp_fiber_park_umask. `umask_parked` is false when it set none. */
     bool umask_parked;
     int umask_parked_mask;
+
+    /* The locale this request or task set with setlocale(), the mbstring
+     * settings it made with mb_internal_encoding(), mb_http_output(),
+     * mb_substitute_character(), mb_detect_order() and mb_regex_encoding(),
+     * where mb_output_handler() is in its output, the time zone it set with
+     * date_default_timezone_set() and the errors of the last date it parsed,
+     * taken off the thread while it is parked: PHP keeps each per thread. See
+     * oxphp_fiber_park_regional. Empty where it set none, which is the common
+     * case; owned while parked. */
+    struct oxphp_locale_parked *locale_parked;
+    oxphp_mb_encoding internal_encoding_parked;
+    oxphp_mb_encoding http_output_parked;
+    bool outconv_enabled_parked;
+    unsigned int outconv_state_parked;
+    zend_string *mb_regex_parked;
+    bool substitute_parked;
+    int substitute_mode_parked;
+    uint32_t substitute_char_parked;
+    const void **detect_order_parked;      /* const mbfl_encoding **, emalloc */
+    size_t detect_order_size_parked;
+    char *timezone_parked;
+    struct _timelib_error_container *date_errors_parked;
 
     /* CG(unclean_shutdown) as a fatal that PHP caught itself left it: see
      * oxphp_swallowed_fatal_park(). */
@@ -1322,6 +1352,37 @@ void oxphp_umask_own(void);
 /* Give the process the server's mask back if what ran on this thread set one:
  * as a request or task ends, and as the thread stops running them. */
 void oxphp_umask_end(void);
+
+/* ─── Locale, mbstring settings and time zone per request ─── */
+
+/* The locale, the mbstring settings and the default time zone each request or
+ * task on this thread starts under are the ones it has here: taken once the
+ * worker's boot or a pool thread's first task is past, given back as the thread
+ * stops running them. */
+void oxphp_regional_floor_take(void);
+void oxphp_regional_floor_leave(void);
+/* mb_regex_encoding() has just been given an encoding. */
+void oxphp_fiber_note_mb_regex_encoding(void);
+
+/* Free what the requests still parked on `sched` took off the thread, for a
+ * serve loop left by a long jump: it abandons them with the worker's heap, which
+ * does not hold the locale objects. */
+void oxphp_scheduler_release_regional(oxphp_fiber_scheduler *sched);
+
+/* The locale's part of the above, kept with setlocale()'s state. Defined in
+ * oxphp_sapi.c. */
+typedef struct oxphp_locale_parked oxphp_locale_parked;
+void oxphp_locale_floor_take(void);
+void oxphp_locale_floor_leave(void);
+/* Put the thread back under its floor if what ran set a locale of its own. */
+void oxphp_locale_enter_new(void);
+/* Take the locale a request set off the thread and put the thread under its
+ * floor; NULL, with nothing done, where it set none. */
+oxphp_locale_parked *oxphp_locale_park(void);
+/* Put the thread under the locale park took, or under its floor for NULL; owns
+ * what it is given. */
+void oxphp_locale_unpark(oxphp_locale_parked *parked);
+void oxphp_locale_parked_free(oxphp_locale_parked *parked);
 /* umask(), each request's own; installed over the builtin's handler. */
 ZEND_NAMED_FUNCTION(oxphp_umask_replacement);
 /* max_execution_time has been changed on a serving worker — set_time_limit(),
