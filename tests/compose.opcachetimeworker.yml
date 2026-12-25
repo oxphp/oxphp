@@ -1,0 +1,46 @@
+# OPcache's file-time settings in worker mode: OPcache reads the time once per
+# PHP request, so a worker's clock stands at the moment it started. The suite
+# asserts the warnings the server writes about that at startup and shows what
+# each setting then does, on a worker and on the one that replaces it.
+#
+# A profile of its own because the settings it needs are not what any other
+# profile runs with, and because it recycles its only worker twice.
+#
+# opcachetimeworker.ini sets revalidate_freq and file_update_protection to 1.
+#
+# Standalone usage:
+#   docker compose -f compose.yml -f compose.opcachetimeworker.yml up
+services:
+  oxphp-opcachetimeworker:
+    build:
+      context: ..
+      dockerfile: docker/dev/Dockerfile
+      args:
+        PHP_VERSION:
+        BASE_IMAGE:
+    ports:
+      - "80"
+    networks: [test-net]
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9090/health"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+      start_period: 5s
+    environment:
+      LOG_LEVEL: warn
+      INTERNAL_ADDR: 0.0.0.0:9090
+      WORKER_MODE_ENABLED: "true"
+      ENTRY_FILE: /var/www/html/worker/worker_entry.php
+      # One worker, so the request after a recycle is answered by the
+      # replacement, which booted after the request before it ran.
+      PHP_WORKERS: "1"
+      # The replacement boots while the next request waits; the 1 s default
+      # would refuse it.
+      QUEUE_WAIT_TIMEOUT_MS: "10000"
+    volumes:
+      - ../www:/var/www/html
+      - ./php:/var/www/html/public/tests
+      - ./fixtures/worker:/var/www/html/worker
+      - ./opcachetimeworker.ini:/usr/local/etc/php/conf.d/zz-opcachetimeworker.ini:ro

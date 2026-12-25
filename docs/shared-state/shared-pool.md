@@ -278,7 +278,7 @@ Code OPcache does not keep in its shared memory is in the memory of the request 
 
 - every script with `opcache.enable=0` or `opcache.file_cache_only=1`;
 - code passed to `eval()`;
-- a script OPcache compiles without caching it — a blacklisted one, say, one changed too recently for OPcache to cache it, under `opcache.file_update_protection`, or one compiled while OPcache's shared memory is full;
+- a script OPcache compiles without caching it — a blacklisted one, say, one changed too recently for OPcache to cache it, under `opcache.file_update_protection` (in Worker Mode, one changed after the worker started: see [File Times in Worker Mode](../php/opcache.md#file-times-in-worker-mode)), or one compiled while OPcache's shared memory is full;
 - a script OPcache reads from `opcache.file_cache` into the request's own memory, which it does while its shared memory is full or restarting.
 
 A factory or destroy callback whose code is in such memory runs only on the thread that created the pool. On every other thread it is refused before its first statement runs, the same way as under [What a callback may reach on another thread](#what-a-callback-may-reach-on-another-thread): an acquire that would run the factory throws an `Error` — saying that the code is not in OPcache's shared memory, unless [that check](#what-the-check-covers) refuses it first — and the destroy callback is skipped. So without OPcache's shared memory a pool whose factory is written in PHP makes slots only on the thread that created it.

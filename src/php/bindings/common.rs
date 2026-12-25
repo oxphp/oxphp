@@ -151,6 +151,10 @@ extern "C" {
     /// The current value of an INI entry as a `zend_long`; 0 when there is no
     /// such entry. `name_length` excludes the terminator.
     pub fn zend_ini_long(name: *const c_char, name_length: usize, orig: c_int) -> i64;
+    /// The current value of an INI entry; NULL when there is no such entry.
+    pub fn zend_ini_str(name: *const c_char, name_length: usize, orig: bool) -> *mut zend_string;
+    /// An INI value read as a boolean, as PHP's `OnUpdateBool` reads it.
+    pub fn zend_ini_parse_bool(value: *const zend_string) -> bool;
 
     // Script execution
     pub fn php_execute_script(primary_file: *mut zend_file_handle) -> zend_result;
