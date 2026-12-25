@@ -8996,29 +8996,210 @@ static void oxphp_error_handler_hooks_restore(void)
 }
 
 #ifdef HAVE_PUTENV
-/* putenv(), with the request that called it recorded against the name it set,
- * so that a worker can put the variable back when that request ends — see
- * oxphp_scheduler_own_putenv(). Outside the serve loop it records nothing. The
- * builtin does all of the work; the argument is read after it, once its
- * parameter parsing has turned it into the string it used, and only when it
- * answered — an exception leaves the return value null. */
-static zif_handler oxphp_orig_putenv = NULL;
+/* ─── putenv() across the threads of the process ──────── */
 
+/* PHP's putenv() keeps, per thread, the string environ held for the name before
+ * it — a pointer into environ, not a copy — and its destructor puts that string
+ * back. environ is the process's, so with two threads on one name the one that
+ * set it first, letting go first, puts back the value from before both while the
+ * other still has it set, and frees its own string, which the other one's entry
+ * holds as the value it will put back. So the strings are tracked here for the whole process instead,
+ * and a thread letting go of a name changes environ only where it shows that
+ * thread's own setting.
+ *
+ * One record per name some thread holds: the strings of every live entry for
+ * it, oldest first, and what environ held for the name before the first of them,
+ * which is not ours to free. Guarded by tsrm_env_lock(), which every putenv(),
+ * and every destruction of a thread's table, runs under. */
+typedef struct oxphp_env_name {
+    struct oxphp_env_name *next;
+    char *before;
+    char **held;
+    uint32_t held_count;
+    uint32_t held_size;
+    size_t name_len;
+    char name[];
+} oxphp_env_name;
+
+static oxphp_env_name *oxphp_env_names = NULL;
+
+/* An entry of BG(putenv_ht). Only this file's putenv() makes them, and only
+ * oxphp_putenv_entry_dtor() frees them: what PHP keeps there besides, the value
+ * replaced, is what the records above stand in for. */
+typedef struct {
+    char *putenv_string;
+    zend_string *key;
+} oxphp_putenv_entry;
+
+/* environ's string for the name, matched as PHP's putenv() matches it. */
+static char *oxphp_environ_string(const zend_string *key)
+{
+    for (char **env = environ; env != NULL && *env != NULL; env++) {
+        if (!strncmp(*env, ZSTR_VAL(key), ZSTR_LEN(key)) && (*env)[ZSTR_LEN(key)] == '=') {
+            return *env;
+        }
+    }
+    return NULL;
+}
+
+static oxphp_env_name **oxphp_env_name_link(const zend_string *key)
+{
+    oxphp_env_name **link = &oxphp_env_names;
+    while (*link != NULL && !zend_string_equals_cstr(key, (*link)->name, (*link)->name_len)) {
+        link = &(*link)->next;
+    }
+    return link;
+}
+
+/* The name's record, made on the first hold. No thread holds the name then, so
+ * what environ shows for it is no thread's setting. */
+static oxphp_env_name *oxphp_env_name_hold(const zend_string *key)
+{
+    oxphp_env_name **link = oxphp_env_name_link(key);
+    if (*link == NULL) {
+        oxphp_env_name *name = pemalloc(sizeof(*name) + ZSTR_LEN(key) + 1, 1);
+        memcpy(name->name, ZSTR_VAL(key), ZSTR_LEN(key) + 1);
+        name->name_len = ZSTR_LEN(key);
+        name->before = oxphp_environ_string(key);
+        name->held = NULL;
+        name->held_count = 0;
+        name->held_size = 0;
+        name->next = NULL;
+        *link = name;
+    }
+    return *link;
+}
+
+static void oxphp_env_name_add(oxphp_env_name *name, char *string)
+{
+    if (name->held_count == name->held_size) {
+        name->held_size = name->held_size ? name->held_size * 2 : 2;
+        name->held = perealloc(name->held, name->held_size * sizeof(*name->held), 1);
+    }
+    name->held[name->held_count++] = string;
+}
+
+static void oxphp_env_name_forget_if_unheld(const zend_string *key)
+{
+    oxphp_env_name **link = oxphp_env_name_link(key);
+    oxphp_env_name *name = *link;
+    if (name != NULL && name->held_count == 0) {
+        *link = name->next;
+        pefree(name->held, 1);
+        pefree(name, 1);
+    }
+}
+
+/* What an entry's destructor does to environ: where environ shows the setting of
+ * the entry going — its string, or no string for the unsetting form — it shows
+ * the newest setting still held instead, or else what it held before them all.
+ * Elsewhere it already shows another thread's, which stays. */
+static void oxphp_env_name_drop(const zend_string *key, const char *string)
+{
+    oxphp_env_name *name = *oxphp_env_name_link(key);
+    ZEND_ASSERT(name != NULL);
+    for (uint32_t i = name->held_count; i-- > 0;) {
+        if (name->held[i] == string) {
+            memmove(&name->held[i], &name->held[i + 1],
+                    (name->held_count - i - 1) * sizeof(*name->held));
+            name->held_count--;
+            break;
+        }
+    }
+    const char *shown = oxphp_environ_string(key);
+    if (strchr(string, '=') ? shown == string : shown == NULL) {
+        char *next = name->held_count ? name->held[name->held_count - 1] : name->before;
+        if (next != NULL && strchr(next, '=') != NULL) {
+            putenv(next);
+        } else {
+            unsetenv(ZSTR_VAL(key));
+        }
+    }
+    oxphp_env_name_forget_if_unheld(key);
+}
+
+/* SYNC: php-src/ext/standard/basic_functions.c php_putenv_destructor() */
+static void oxphp_putenv_entry_dtor(zval *zv)
+{
+    oxphp_putenv_entry *pe = Z_PTR_P(zv);
+    oxphp_env_name_drop(pe->key, pe->putenv_string);
+#ifdef HAVE_TZSET
+    if (zend_string_equals_literal_ci(pe->key, "TZ")) {
+        tzset();
+    }
+#endif
+    free(pe->putenv_string);
+    zend_string_release(pe->key);
+    efree(pe);
+}
+
+/* putenv() in full rather than around the builtin, for the record above to be
+ * taken under the lock the change to environ is made under: taken after it, a
+ * thread setting the same name in between would be read as what environ held
+ * before both. The request that called it is recorded against the name, so that
+ * a worker can put the variable back when that request ends — see
+ * oxphp_scheduler_own_putenv(); outside the serve loop and the task scheduler
+ * that records nothing.
+ *
+ * SYNC: php-src/ext/standard/basic_functions.c PHP_FUNCTION(putenv), the
+ *       branch built with unsetenv(); its argument is a path from 8.6 on */
 static ZEND_NAMED_FUNCTION(oxphp_putenv_hook)
 {
-    oxphp_orig_putenv(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+    char *setting;
+    size_t setting_len;
 
-    if (ZEND_NUM_ARGS() < 1 || (Z_TYPE_P(return_value) != IS_TRUE
-                                && Z_TYPE_P(return_value) != IS_FALSE)) {
-        return;
+    ZEND_PARSE_PARAMETERS_START(1, 1)
+#if PHP_VERSION_ID >= 80600
+        Z_PARAM_PATH(setting, setting_len)
+#else
+        Z_PARAM_STRING(setting, setting_len)
+#endif
+    ZEND_PARSE_PARAMETERS_END();
+
+    if (setting_len == 0 || setting[0] == '=') {
+        zend_argument_value_error(1, "must have a valid syntax");
+        RETURN_THROWS();
     }
-    zval *setting = ZEND_CALL_ARG(execute_data, 1);
-    if (Z_TYPE_P(setting) != IS_STRING) {
-        return;
+
+    oxphp_putenv_entry pe;
+    const char *eq = strchr(setting, '=');
+    pe.putenv_string = zend_strndup(setting, setting_len);
+    pe.key = zend_string_init(setting, eq ? (size_t)(eq - setting) : setting_len, 0);
+
+    tsrm_env_lock();
+    /* Before anything is put in: RINIT makes the table anew with PHP's. */
+    BG(putenv_ht).pDestructor = oxphp_putenv_entry_dtor;
+    /* The thread's own entry for the name goes first, as in PHP, and may take
+     * the name's record with it. */
+    zend_hash_del(&BG(putenv_ht), pe.key);
+    oxphp_env_name *name = oxphp_env_name_hold(pe.key);
+    if (!eq) {
+        unsetenv(pe.putenv_string);
     }
-    oxphp_fiber_note_putenv(Z_STRVAL_P(setting), Z_STRLEN_P(setting),
-                            Z_TYPE_P(return_value) == IS_TRUE);
+    const bool set = !eq || putenv(pe.putenv_string) == 0;
+    if (set) {
+        zend_hash_add_mem(&BG(putenv_ht), pe.key, &pe, sizeof(pe));
+        oxphp_env_name_add(name, pe.putenv_string);
+#ifdef HAVE_TZSET
+        if (zend_string_equals_literal_ci(pe.key, "TZ")) {
+            tzset();
+        }
+#endif
+    } else {
+        oxphp_env_name_forget_if_unheld(pe.key);
+    }
+    tsrm_env_unlock();
+
+    if (!set) {
+        free(pe.putenv_string);
+        zend_string_release(pe.key);
+    }
+    oxphp_fiber_note_putenv(setting, setting_len, set);
+    RETURN_BOOL(set);
 }
+
+/* The builtin, put back at shutdown. */
+static zif_handler oxphp_orig_putenv = NULL;
 
 /* Swapped on the startup thread, as the session gate is. */
 static void oxphp_putenv_hook_install(void)

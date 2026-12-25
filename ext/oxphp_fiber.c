@@ -10240,17 +10240,18 @@ void oxphp_ini_take_set_quietly(void (*take)(zend_ini_entry *entry)) {
 /* ─── putenv() per request ─────────────────────────────── */
 
 #ifdef HAVE_PUTENV
-/* The scheduler whose requests putenv() is tracked for, from
- * oxphp_scheduler_own_putenv() to its release; NULL outside the serve loop.
- * What the putenv() hook asks rather than the calling fiber's owner_sched,
- * because a bailout out of the loop leaves that scheduler on a stack frame that
- * is gone, and the worker script's shutdown runs user code after it. The end of
+/* The scheduler whose requests or tasks putenv() is tracked for, from
+ * oxphp_scheduler_own_putenv() to its release: a worker's serve loop, or the
+ * task scheduler of an async thread; NULL elsewhere. What the putenv() hook
+ * asks rather than the calling fiber's owner_sched, because a bailout out of
+ * the loop leaves that scheduler on a stack frame that is gone, and the worker script's shutdown runs user code after it. The end of
  * a request compares its own scheduler against it before touching anything. */
 static __thread oxphp_fiber_scheduler *oxphp_putenv_sched = NULL;
 
-/* putenv() writes the process environment and records what it replaced in
- * BG(putenv_ht), whose destructor puts that back; the engine destroys the table
- * at request shutdown, which a worker reaches once in its life. So the table is
+/* putenv() writes the process environment and keeps an entry per name in
+ * BG(putenv_ht), whose destructor ends that setting (oxphp_putenv_entry_dtor());
+ * the engine destroys the table at request shutdown, which a worker reaches once
+ * in its life. So the table is
  * split here: what the boot left in it moves out for as long as the scheduler
  * serves, as what every request's putenv() is put back to, and each name a
  * request puts in from then on is recorded against that request and destroyed
@@ -10262,8 +10263,7 @@ static __thread oxphp_fiber_scheduler *oxphp_putenv_sched = NULL;
  * destructor puts back what the process had before the boot, so a request that
  * overwrote a name the boot set would end it back to that.
  *
- * SYNC: php-src/ext/standard/basic_functions.c PHP_FUNCTION(putenv),
- *       php_putenv_destructor(), PHP_RINIT_FUNCTION(basic) */
+ * SYNC: php-src/ext/standard/basic_functions.c PHP_RINIT_FUNCTION(basic) */
 void oxphp_scheduler_own_putenv(oxphp_fiber_scheduler *sched) {
     sched->putenv_boot = BG(putenv_ht);
     zend_hash_init(&BG(putenv_ht), 1, NULL, sched->putenv_boot.pDestructor, 0);
@@ -10318,13 +10318,13 @@ static bool oxphp_fiber_id_in_flight(const oxphp_fiber_scheduler *sched, zend_lo
     return false;
 }
 
-/* End the environment variables a request set with putenv(), as the engine's
- * request shutdown ends them, which a worker does not run per request: the
- * request's entries are destroyed, and the destructor puts back what each
- * variable was before.
+/* End the environment variables a request or task set with putenv(), as the
+ * engine's request shutdown ends them, which a worker or an async thread does
+ * not run per request or task: its entries are destroyed, and the destructor
+ * ends each setting (oxphp_putenv_entry_dtor()).
  *
- * The one entry kept is another request's, while that request is still in
- * flight on this worker — parked, its variables still its own. An entry with
+ * The one entry kept is another request's or task's, while it is still in
+ * flight on this scheduler — parked, its variables still its own. An entry with
  * no owner goes too, set outside every request, and so does one whose owner
  * finished without getting here: nothing else would ever put either back.
  *
@@ -11176,8 +11176,10 @@ static ZEND_NAMED_FUNCTION(oxphp_fiber_loop_handler) {
              * only there. */
             oxphp_fiber_heap_back_under_limit();
 
-            /* The file mode mask it set ends with it, past the last point above
-             * that runs user code for it, and before its awaiter is woken. */
+            /* The environment variables it set with putenv() and the file mode
+             * mask it set end with it, past the last point above that runs user
+             * code for it, and before its awaiter is woken. */
+            oxphp_fiber_end_request_putenv(fiber);
             oxphp_umask_end();
 
             oxphp_current_fiber = NULL;
@@ -15893,6 +15895,7 @@ static void oxphp_fiber_dtor_obj(zend_object *object) {
 static inline oxphp_fiber_scheduler *oxphp_task_sched_get(void) {
     if (!oxphp_task_sched_inited) {
         oxphp_scheduler_init(&oxphp_task_sched);
+        oxphp_scheduler_own_putenv(&oxphp_task_sched);
         oxphp_cwd_own();
         oxphp_umask_own();
         oxphp_task_sched_inited = true;
@@ -16584,6 +16587,7 @@ void oxphp_async_sched_shutdown(void) {
         return;
     }
     oxphp_scheduler_destroy(&oxphp_task_sched);
+    oxphp_scheduler_release_putenv(&oxphp_task_sched);
     oxphp_cwd_release();
     oxphp_umask_end();
     oxphp_task_sched_inited = false;
