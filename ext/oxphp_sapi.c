@@ -9046,13 +9046,15 @@ static void oxphp_putenv_hook_restore(void)
 }
 #endif
 
-/* unregister_tick_function(), with the scheduler told an entry may have left
- * the list, so that the worker script's ones it keeps apart are known by
+/* unregister_tick_function(), made to take off a request's entry before the
+ * worker script's of the same callable, and with the scheduler told an entry may
+ * have left the list, so that the script's ones it keeps apart are known by
  * entries still on it — see oxphp_scheduler_own_registrations(). */
 static zif_handler oxphp_orig_unregister_tick_function = NULL;
 
 static ZEND_NAMED_FUNCTION(oxphp_unregister_tick_function_hook)
 {
+    oxphp_fiber_note_tick_function_unregistering();
     oxphp_orig_unregister_tick_function(INTERNAL_FUNCTION_PARAM_PASSTHRU);
     oxphp_fiber_note_tick_function_unregistered();
 }
@@ -11896,23 +11898,7 @@ static void oxphp_soft_reset(void) {
     }
 
     /* 4. Clear error state */
-    if (PG(last_error_message)) {
-        zend_string_release(PG(last_error_message));
-        PG(last_error_message) = NULL;
-    }
-    if (PG(last_error_file)) {
-        zend_string_release(PG(last_error_file));
-        PG(last_error_file) = NULL;
-    }
-    PG(last_error_type) = 0;
-    PG(last_error_lineno) = 0;
-    PG(connection_status) = PHP_CONNECTION_NORMAL;
-    /* As oxphp_fiber_init_request_state() does on the event-loop path. */
-    zend_replace_error_handling(EH_NORMAL, NULL, NULL);
-#if PHP_VERSION_ID >= 80600
-    /* As oxphp_fiber_init_request_state() does on the event-loop path. */
-    php_stream_error_state_cleanup();
-#endif
+    oxphp_error_state_clear();
 
 #ifndef ZEND_MAX_EXECUTION_TIMERS
     /* 5. Reset execution timer (max_execution_time) to prevent timeout across
@@ -12484,6 +12470,10 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
         oxphp_stream_waiters_abandon();
         zend_bailout();
     } zend_end_try();
+    /* What the requests left of their error state is not the script's: the code
+     * after the loop, and the shutdown functions it registered at boot, would
+     * read the last request's error as their own. */
+    oxphp_error_state_clear();
     oxphp_scheduler_release_execution_timer(&sched);
     oxphp_scheduler_release_putenv(&sched);
     oxphp_scheduler_release_registrations(&sched);

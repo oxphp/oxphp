@@ -667,6 +667,7 @@ fibers/test_late_output_buffer_ends_with_its_request >> ?action=check
 # A shutdown function and a tick function the bootstrap registers are the
 # worker's. The first and third lines retire the worker they run on.
 fibers/test_boot_registrations_belong_to_the_worker
+fibers/test_boot_registrations_belong_to_the_worker >> ?action=pair
 fibers/test_boot_registrations_belong_to_the_worker >> ?action=first
 fibers/test_boot_registrations_belong_to_the_worker >> ?action=second
 fibers/test_boot_registrations_belong_to_the_worker >> ?action=probe

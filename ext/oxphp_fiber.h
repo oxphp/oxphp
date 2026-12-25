@@ -1252,6 +1252,9 @@ void oxphp_scheduler_own_registrations(oxphp_fiber_scheduler *sched);
 /* Give the shutdown functions back as the serve loop ends, ahead of any left on
  * the thread, for the script's own end to run. */
 void oxphp_scheduler_release_registrations(oxphp_fiber_scheduler *sched);
+/* unregister_tick_function() is about to look for the entry to take off, which
+ * is to be one of the request's before one of the worker script's. */
+void oxphp_fiber_note_tick_function_unregistering(void);
 /* unregister_tick_function() has just returned, whether or not it took an
  * entry off the list. */
 void oxphp_fiber_note_tick_function_unregistered(void);
@@ -1578,6 +1581,9 @@ void oxphp_release_classic_parse_files(void);
  * Unlike oxphp_soft_reset(), this does not tear down the output layer: it resets
  * only the per-request cells standing on the thread. */
 void oxphp_fiber_init_request_state(void);
+/* Clear what a request left of its error state on the thread: the last error,
+ * the connection status, the error mode and, from 8.6, the stream errors. */
+void oxphp_error_state_clear(void);
 
 /* Let go of what stands on the thread ahead of a request, before the response of a
  * new one is set up or a parked one's is put back. Runs PHP; a fatal in there is
