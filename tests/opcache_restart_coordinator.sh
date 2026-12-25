@@ -1,0 +1,266 @@
+#!/usr/bin/env bash
+#
+# OPcache restarts and the server's coordination of them, against a built image.
+# Standalone, outside run_all.sh: scenario B needs a seccomp profile and a tmpfs
+# that no compose profile carries, and every scenario resets OPcache for the
+# whole server.
+#
+# Scenario A (idle workers leave in turn): Worker mode, four workers whose
+# bootstrap takes 1.5 s, under a light steady load. One opcache_reset() makes
+# every worker due for replacement; they must leave one at a time, each once
+# the replacement of the last is ready, so that no request is refused with 529
+# while the replacements boot. A second reset with no load at all must replace
+# them as well: a worker refused its turn is asleep, and only a wake tells it
+# the turn is free.
+#
+# Scenario B (a lock file the server cannot find): with memfd_create denied and
+# /tmp on a tmpfs, OPcache takes its lock in an unnamed O_TMPFILE file. The
+# server must say at warn that it does not coordinate restarts. With the usual
+# memfd lock (scenario A's server), or with OPcache off, it must not.
+#
+# Scenario C (a restart run by a startup that then fails): session.auto_start
+# decodes a session whose preloaded object's __wakeup() ends in a fatal error,
+# in the startup that runs a pending restart. Where session's request startup
+# comes after OPcache's (PHP 8.5 and 8.6 images), the restart has run by then:
+# the server must count it as run, so that a request that started without the
+# cache while it waited holds the next one. Where it comes before (8.4 images,
+# OPcache last), the startup fails first: the restart must stay pending and the
+# next startup run it.
+#
+# Scenario D (a turn no replacement frees): a dynamic pool grown above its
+# minimum, then one opcache_reset() with no load. A worker that leaves above the
+# minimum is not replaced, so the turn it took runs out after 5 s with no worker
+# ready to free it, and nothing else wakes the workers waiting for it: all three
+# must still leave, one turn apart.
+#
+# Usage: tests/opcache_restart_coordinator.sh <image> [scenarios, default ABCD]
+
+set -u
+
+IMAGE=${1:?usage: $0 <image> [ABCD]}
+SCENARIOS=${2:-ABCD}
+FIXTURES="$(cd "$(dirname "$0")/fixtures/opcache_restart_coordinator" && pwd)"
+PREFIX="opcache-restart-coord-$$"
+FAILED=0
+
+pass() { echo "  PASS: $*"; }
+fail() { echo "  FAIL: $*"; FAILED=1; }
+
+cleanup() { docker rm -f "$PREFIX-a" "$PREFIX-b" "$PREFIX-c" "$PREFIX-d" >/dev/null 2>&1; }
+trap cleanup EXIT
+
+# run <name> [docker run args...] — start a server, print its host port once
+# it answers.
+run() {
+    local name=$1; shift
+    docker rm -f "$name" >/dev/null 2>&1
+    docker run -d --name "$name" -p 127.0.0.1::80 -e LOG_LEVEL=info \
+        -v "$FIXTURES:/fixtures:ro" "$@" "$IMAGE" >/dev/null || return 1
+    local port i
+    for i in $(seq 1 100); do
+        port=$(docker port "$name" 80/tcp 2>/dev/null | head -1 | sed 's/.*://')
+        [ -n "$port" ] && [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/" 2>/dev/null)" != 000 ] && break
+        sleep 0.2
+    done
+    echo "$port"
+}
+
+# marks <name> <regex> — the log's messages matching <regex>, one per line,
+# each prefixed with its time in milliseconds.
+marks() {
+    docker logs "$1" 2>&1 | grep -E "$2" | python3 -c '
+import sys, json, datetime
+for line in sys.stdin:
+    try:
+        j = json.loads(line)
+    except ValueError:
+        continue
+    f = j.get("fields", {})
+    t = datetime.datetime.strptime(j["timestamp"][:23], "%Y-%m-%dT%H:%M:%S.%f")
+    ms = int(t.timestamp() * 1000)
+    print(ms, f.get("php_message") or f.get("message", ""))
+'
+}
+
+# gaps_ok <n> — stdin holds exactly <n> marks, each at least a second after
+# the one before; prints the gaps.
+gaps_ok() {
+    python3 -c '
+import sys
+ts = [int(l.split()[0]) for l in sys.stdin if l.strip()]
+gaps = [b - a for a, b in zip(ts, ts[1:])]
+print(" ".join(map(str, gaps)))
+sys.exit(0 if len(ts) == int(sys.argv[1]) and all(g >= 1000 for g in gaps) else 1)
+' "$1"
+}
+
+if [[ $SCENARIOS == *A* ]]; then
+echo "== Scenario A: idle workers leave in turn"
+A_PORT=$(run "$PREFIX-a" -e DOCUMENT_ROOT=/fixtures/www -e WORKER_MODE_ENABLED=true \
+    -e ENTRY_FILE=/fixtures/worker/worker.php -e PHP_WORKERS=4)
+for _ in $(seq 1 60); do
+    [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$A_PORT/x")" = 200 ] && break
+    sleep 0.25
+done
+sleep 2
+CODES=$(mktemp)
+load() {
+    local end=$(( $(date +%s) + 16 ))
+    while [ "$(date +%s)" -lt "$end" ]; do
+        curl -s -o /dev/null -w '%{http_code}\n' "http://127.0.0.1:$A_PORT/x" >> "$CODES"
+        sleep 0.08
+    done
+}
+load & load &
+sleep 3
+curl -s -o /dev/null "http://127.0.0.1:$A_PORT/x?do=reset"
+wait
+TOTAL=$(wc -l < "$CODES" | tr -d ' ')
+NOT_OK=$(grep -cv '^200$' "$CODES")
+if [ "$NOT_OK" -eq 0 ] && [ "$TOTAL" -gt 100 ]; then
+    pass "$TOTAL requests under the restart, all 200"
+else
+    fail "$NOT_OK of $TOTAL requests under the restart were not 200: $(sort "$CODES" | uniq -c | tr '\n' ' ')"
+fi
+rm -f "$CODES"
+
+# Holding retires of the first reset, then the replacements that ran without
+# the cache, all logged by now: the gaps between the holding ones must be about
+# a bootstrap long.
+HOLDING=$(marks "$PREFIX-a" 'Worker retiring: an OPcache restart is waiting for it')
+if G=$(echo "$HOLDING" | gaps_ok 4); then
+    pass "four workers left one at a time (gaps ms: $G)"
+else
+    fail "workers did not leave one at a time (gaps ms: $G): $HOLDING"
+fi
+DONE_AT=$(marks "$PREFIX-a" 'OPcache restart done' | head -1 | cut -d' ' -f1)
+LAST_HOLDING=$(echo "$HOLDING" | tail -1 | cut -d' ' -f1)
+if [ -n "$DONE_AT" ] && [ -n "$LAST_HOLDING" ] && [ "$DONE_AT" -ge "$LAST_HOLDING" ]; then
+    pass "the restart ran after the last of them left"
+else
+    fail "the restart ran at $DONE_AT, before the last worker holding it left at $LAST_HOLDING"
+fi
+
+# Let the replacements that booted while the restart waited be replaced in
+# turn too, then reset with no load at all.
+sleep 8
+BEFORE=$(marks "$PREFIX-a" 'Worker retiring: an OPcache restart is waiting for it' | wc -l | tr -d ' ')
+curl -s -o /dev/null "http://127.0.0.1:$A_PORT/x?do=reset"
+sleep 12
+AFTER=$(marks "$PREFIX-a" 'Worker retiring: an OPcache restart is waiting for it' | wc -l | tr -d ' ')
+if [ $((AFTER - BEFORE)) -eq 4 ]; then
+    pass "with no load, a second reset replaced all four workers"
+else
+    fail "with no load, a second reset replaced $((AFTER - BEFORE)) of four workers in 12 s"
+fi
+
+fi
+
+if [[ $SCENARIOS == *B* ]]; then
+echo "== Scenario B: a lock file the server cannot find"
+if [[ $SCENARIOS == *A* ]]; then
+    if docker logs "$PREFIX-a" 2>&1 | grep -q 'OPcache restarts not coordinated'; then
+        fail "the server with OPcache's memfd lock said restarts are not coordinated"
+    else
+        pass "no warning with OPcache's memfd lock"
+    fi
+fi
+B_PORT=$(run "$PREFIX-b" -e DOCUMENT_ROOT=/fixtures/www --tmpfs /tmp \
+    --security-opt "seccomp=$FIXTURES/no-memfd.json")
+LOCK=$(docker exec "$PREFIX-b" sh -c 'for f in /proc/$(pgrep -o oxphp)/fd/*; do readlink "$f"; done' 2>/dev/null | grep -E 'memfd:opcache|ZendSem|^/tmp/#')
+case "$LOCK" in
+    /tmp/\#*) pass "OPcache fell back to an unnamed file ($LOCK)" ;;
+    *) fail "OPcache's lock is not an unnamed file: '$LOCK'; the scenario does not apply" ;;
+esac
+if docker logs "$PREFIX-b" 2>&1 | grep '"level":"WARN"' | grep -q 'OPcache restarts not coordinated: OPcache runs with shared memory'; then
+    pass "the server warned that it does not coordinate restarts"
+else
+    fail "no warning that restarts are not coordinated (port $B_PORT)"
+fi
+docker rm -f "$PREFIX-b" >/dev/null 2>&1
+OFF_PORT=$(run "$PREFIX-b" -e DOCUMENT_ROOT=/fixtures/www \
+    -v "$FIXTURES/opcache_off.ini:/usr/local/etc/php/conf.d/zz-opcache-restart-coordinator.ini:ro")
+OFF_CODE=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$OFF_PORT/r.php")
+OFF_INI=$(docker exec "$PREFIX-b" php -r 'echo ini_get("opcache.enable");')
+if [ "$OFF_CODE" != 200 ] || [ "$OFF_INI" != 0 ]; then
+    fail "the server with OPcache off did not come up as such (HTTP $OFF_CODE, opcache.enable '$OFF_INI')"
+elif docker logs "$PREFIX-b" 2>&1 | grep -q 'OPcache restarts not coordinated: OPcache runs with shared memory'; then
+    fail "with OPcache off, the server warned that it does not coordinate restarts"
+else
+    pass "no warning with OPcache off"
+fi
+
+fi
+
+if [[ $SCENARIOS == *C* ]]; then
+echo "== Scenario C: a restart run by a startup that then fails"
+C_PORT=$(run "$PREFIX-c" -e DOCUMENT_ROOT=/fixtures/www -e PHP_WORKERS=6 \
+    -v "$FIXTURES/auto_start.ini:/usr/local/etc/php/conf.d/zz-opcache-restart-coordinator.ini:ro")
+C="http://127.0.0.1:$C_PORT/r.php"
+VERNUM=$(docker exec "$PREFIX-c" php-config --vernum)
+docker exec "$PREFIX-c" sh -c 'printf "p|O:20:\"OpcacheRestartPoison\":0:{}" > /tmp/sess_poison0123456789abcdef'
+curl -s -o /dev/null "$C"
+curl -s -o /dev/null "$C?op=sleep&s=3&tag=holder" &
+sleep 0.5
+curl -s -o /dev/null "$C?op=reset"
+# Both start without the cache, while the holder keeps the restart waiting.
+curl -s -o /dev/null "$C?op=sleep&s=9&tag=uncached" &
+curl -s -o /dev/null "$C?op=sleep_reset&s=5" &
+sleep 3.3
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -b PHPSESSID=poison0123456789abcdef "$C")
+[ "$CODE" = 500 ] && pass "the poisoned startup failed (500)" || fail "the poisoned startup answered $CODE"
+sleep 3
+curl -s -o /dev/null "$C"
+wait
+sleep 0.5
+curl -s -o /dev/null "$C"
+ORDER=$(marks "$PREFIX-c" 'OPcache restart (done|scheduled)|MARK-|poisoned session' \
+    | sed -E 's/^[0-9]+ //; s/OPcache restart scheduled.*/scheduled/; s/OPcache restart done.*/done/; s/^PHP: //' \
+    | tr '\n' ',' | sed 's/,$//')
+if [ "$VERNUM" -ge 80500 ]; then
+    # The poisoned startup ran the first restart; the reset after it schedules
+    # a second, which the request that started without the cache holds.
+    WANT="scheduled,MARK-END holder,poisoned session,done,MARK-RESET true,scheduled,MARK-END uncached,done"
+else
+    # OPcache's startup comes last: the poisoned one failed before it, and the
+    # next startup ran the restart. opcache_reset() refuses while one is pending.
+    WANT="scheduled,MARK-END holder,poisoned session,MARK-RESET false,done,MARK-END uncached"
+fi
+if [ "$ORDER" = "$WANT" ]; then
+    pass "PHP $VERNUM: $ORDER"
+else
+    fail "PHP $VERNUM: got  $ORDER"
+    echo "        want $WANT"
+fi
+fi
+
+if [[ $SCENARIOS == *D* ]]; then
+echo "== Scenario D: a turn no replacement frees"
+D_PORT=$(run "$PREFIX-d" -e DOCUMENT_ROOT=/fixtures/www -e WORKER_MODE_ENABLED=true \
+    -e ENTRY_FILE=/fixtures/worker/worker.php -e PHP_WORKERS=1:3 -e PHP_WORKERS_IDLE_SECONDS=300 -e QUEUE_WAIT_TIMEOUT_MS=30000)
+for _ in $(seq 1 60); do
+    [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$D_PORT/x")" = 200 ] && break
+    sleep 0.25
+done
+for _ in $(seq 1 8); do
+    curl -s -o /dev/null --max-time 30 "http://127.0.0.1:$D_PORT/x?do=busy" &
+done
+wait
+sleep 2
+GROWN=$(docker logs "$PREFIX-d" 2>&1 | grep -c 'Scale-up: spawned worker')
+if [ "$GROWN" -eq 2 ]; then
+    curl -s -o /dev/null "http://127.0.0.1:$D_PORT/x?do=reset"
+    sleep 16
+    HOLDING=$(marks "$PREFIX-d" 'Worker retiring: an OPcache restart is waiting for it')
+    if G=$(echo "$HOLDING" | gaps_ok 3); then
+        pass "three workers left with no load and no replacement between them (gaps ms: $G)"
+    else
+        fail "workers above the minimum did not all leave (gaps ms: $G): $HOLDING"
+    fi
+else
+    fail "the pool grew by $GROWN workers, not 2; the scenario does not apply"
+fi
+fi
+
+[ "$FAILED" -eq 0 ] && echo "ALL PASSED" || echo "SOME FAILED"
+exit "$FAILED"
