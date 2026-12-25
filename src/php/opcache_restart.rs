@@ -455,20 +455,20 @@ impl Coordinator {
     }
 
     /// The turn of `kind` for a thread that leaves now, with nothing in flight,
-    /// as [`next_drain`](Self::next_drain) gives it to one that goes without
-    /// new work; `held` is a turn the thread took that way. `None` while
-    /// another thread has it.
+    /// held for [`DRAIN_WINDOW_MS`] from now; `held` is a turn the thread took
+    /// to go without new work, which it keeps. `None` while another thread has
+    /// it.
     fn take_turn(&self, kind: ThreadKind, held: Option<u64>, now_ms: u64) -> Option<u64> {
         let turn = &self.drain_until_ms[kind as usize];
         // Before the turn is read, so that a holder freeing it either sees the
         // wish or has freed it for the read: see `turn_freed`.
         self.turn_wanted[kind as usize].store(true, SeqCst);
         let current = turn.load(SeqCst);
-        if held.is_some_and(|until_ms| until_ms == current && now_ms < until_ms) {
-            return held;
-        }
+        // A turn kept until the end of the window it began with would free the
+        // next thread while the replacement of this one boots, however little
+        // of that window is left when it goes.
         let until_ms = now_ms + DRAIN_WINDOW_MS;
-        (current <= now_ms
+        ((held == Some(current) || current <= now_ms)
             && turn
                 .compare_exchange(current, until_ms, SeqCst, SeqCst)
                 .is_ok())
@@ -2013,8 +2013,22 @@ mod tests {
         let Drain::Draining { until_ms } = drain else {
             panic!("took the turn: {drain:?}");
         };
-        assert_eq!(c.take_turn(W, Some(until_ms), 200), Some(until_ms));
-        assert_eq!(c.take_turn(W, None, 200), None);
+        let left = until_ms - 100;
+        assert_eq!(
+            c.take_turn(W, Some(until_ms), left),
+            Some(left + DRAIN_WINDOW_MS),
+            "the turn runs from the leave, not from the start of the window"
+        );
+        assert_eq!(c.take_turn(W, None, until_ms), None);
+        assert!(!c.turn_freed(W, left + DRAIN_WINDOW_MS - 1));
+        assert!(c.turn_freed(W, left + DRAIN_WINDOW_MS));
+
+        let c = coordinator();
+        c.publish(1);
+        let drain = c.next_drain(W, Drain::Accepting, true, 100);
+        let Drain::Draining { until_ms } = drain else {
+            panic!("took the turn: {drain:?}");
+        };
         assert_eq!(
             c.take_turn(W, Some(until_ms), until_ms),
             Some(until_ms + DRAIN_WINDOW_MS),
