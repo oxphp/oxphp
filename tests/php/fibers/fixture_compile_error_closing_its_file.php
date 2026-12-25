@@ -96,7 +96,6 @@ register_shutdown_function(static function (): void {
 
 if ($_GET['close'] === 'suspend') {
     (new \Fiber(static function (): void {
-        error_reporting(E_ALL); // PHP 8.6 starts a Fiber at none where php.ini sets no level
         OxphpClosing::load();
     }))->start();
 } else {

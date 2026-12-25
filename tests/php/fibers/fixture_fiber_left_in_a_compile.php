@@ -71,7 +71,6 @@ if (!class_exists('OxphpLeftInACompile', false)) {
         public static function fiber(bool $file): \Fiber
         {
             $fiber = new \Fiber(static function () use ($file): void {
-                error_reporting(E_ALL);
                 set_error_handler(static function (): bool {
                     \Fiber::suspend();
                     return true;

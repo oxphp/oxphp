@@ -29,7 +29,7 @@ $t = new TestCase('fatal_while_an_attribute_is_instantiated_keeps_the_server', '
 
 $ends = [
     'constructor' => 'OxphpAttributeFatal',
-    'fiber' => '500 Internal Server Error', // PHP 8.6 displays no compile error raised in a Fiber
+    'fiber' => 'OxphpAttributeFatal',
     'argument' => 'OxphpAttributeFatal',
     'limit' => 'Maximum execution time',
     'async' => 'OxphpAttributeFatal',
