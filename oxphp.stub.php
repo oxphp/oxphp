@@ -3042,13 +3042,15 @@ namespace OxPHP\Server {
         // ── Graceful exit ──
 
         /**
-         * Mark this worker for graceful exit after the current request
-         * completes. The supervisor brings a fresh worker up in its place,
-         * re-running the outer scope of the entry script — as soon as the old
-         * worker's thread has ended for a static pool, unless the pool is
-         * holding replacements back for worker scripts that end before their
-         * serve loop, and on a dynamic one only while the pool is at or below
-         * its minimum.
+         * Mark this worker for graceful exit. The worker takes no further
+         * request, and leaves once the requests in flight on it, the calling
+         * one included, have finished, ending those still suspended a second
+         * later; a response it is streaming is ended at once. The supervisor
+         * brings a fresh worker up in its place, re-running the outer scope of
+         * the entry script — as soon as the old worker's thread has ended for a
+         * static pool, unless the pool is holding replacements back for worker
+         * scripts that end before their serve loop, and on a dynamic one only
+         * while the pool is at or below its minimum.
          *
          * Idempotent: subsequent calls are no-ops. exitReason() reports
          * 'scheduled' from here on, unless the worker stops for its

@@ -95,9 +95,14 @@ static __thread bool oxphp_serve_in_progress = false;
 
 /* Whether the serve loop running or last run on this thread has left: after
  * settling the reason it left with, or by a long jump that sets none. Until
- * then Worker::exitReason() reads an exit asked for and not yet taken as
- * 'scheduled'. */
+ * then Worker::exitReason() reads an exit asked for and not yet taken from
+ * the two below. */
 static __thread bool oxphp_serve_loop_left = false;
+
+/* The exit_reason the serve loop on this thread is to leave with once the
+ * requests in flight have finished (1 scheduled, 2 max memory), 0 while it is
+ * not retiring. */
+static __thread uint8_t oxphp_serve_loop_retire_for = 0;
 
 /* HTTP Object API supporting classes */
 static zend_class_entry *oxphp_http_session_ce = NULL;
@@ -2150,7 +2155,9 @@ static bool oxphp_fiber_owns_current_context(oxphp_request_fiber *self)
  * or a comparison of array_multisort(). A switch there would return into a frame
  * the engine is in the middle of running, which is why the userland Fiber
  * methods refuse outright. oxphp_park_blocked is the server's own "do not park
- * here", which leaves userland fibers alone. Every suspend point has a correct
+ * here", which leaves userland fibers alone; so is a heap the running request's
+ * own error left past memory_limit, until its end has tried to put the limit
+ * back (oxphp_fiber_heap_refuses_park()). Every suspend point has a correct
  * non-suspending fallback, so taking it keeps the program's meaning.
  *
  * The refusal is answered before the context is looked at, because a context
@@ -2170,7 +2177,7 @@ int oxphp_in_oxphp_fiber(void) {
     if (oxphp_current_fiber == NULL) {
         return oxphp_schedulers_on_thread > 0 ? OXPHP_IN_FIBER_PARK_REFUSED : OXPHP_IN_FIBER_NO;
     }
-    if (zend_fiber_switch_blocked() || oxphp_park_blocked) {
+    if (zend_fiber_switch_blocked() || oxphp_park_blocked || oxphp_fiber_heap_refuses_park()) {
         return OXPHP_IN_FIBER_PARK_REFUSED;
     }
     if (!oxphp_fiber_owns_current_context(oxphp_current_fiber)) {
@@ -11995,6 +12002,7 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
     /* The reason an earlier loop on this thread left with is not this one's. */
     ctx->exit_reason = 0;
     oxphp_serve_loop_left = false;
+    oxphp_serve_loop_retire_for = 0;
 
     /* Worker mode keeps $_ENV for the life of the worker so that values a .env
      * loader wrote at boot survive — it does that by disarming the _ENV
@@ -12043,6 +12051,11 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
 
     #define WORKER_GC_INTERVAL 100
     #define WORKER_MAX_CONSECUTIVE_ERRORS 3
+    /* How long a worker that retires with requests in flight lets them run before
+     * the rest are ended. Short, because the worker keeps its place in the pool
+     * meanwhile and takes no request: a pool of one serves nothing until it is
+     * gone. */
+    #define OXPHP_RETIRE_GRACE_NS (1000ULL * 1000 * 1000)
     /* How much the heap may grow, over the windows between two moments with no
      * request in flight in which a request was ended by a bailout, before the
      * worker is taken to hold what those requests left behind. Below what a sort
@@ -12084,6 +12097,8 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
     int64_t left_behind = 0;
     int64_t collected_heap = 0;
     bool shut_down = false;
+    /* Until when the requests in flight of a retiring worker may run. */
+    uint64_t retire_until_ns = 0;
 
     zend_try {
         while (1) {
@@ -12238,18 +12253,65 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
                 ctx->exit_reason = 3;
                 break;
             }
-            if (ctx->exit_scheduled) {
+            /* An exit the runtime scheduled is taken at once: the thread's state
+             * is broken, and the cleanup below ends what is parked here rather
+             * than run it on that state any longer. */
+            if (ctx->exit_scheduled && !ctx->exit_planned) {
+                if (oxphp_serve_loop_retire_for == 2) {
+                    ctx->exit_reason = 2;
+                }
                 break;
             }
-            if (ctx->max_memory_bytes > 0) {
+            /* The application's exit and the memory cap let the requests in flight
+             * finish, for OXPHP_RETIRE_GRACE_NS at most; the cleanup below ends the
+             * rest. The first of the two is the reason recorded. So does
+             * memory_limit that cannot be put back in force, under which every
+             * request the worker took would fail as soon as it needs a new chunk;
+             * with nothing in flight the check further down tries once more. */
+            if (oxphp_serve_loop_retire_for == 0 && ctx->exit_scheduled) {
+                oxphp_serve_loop_retire_for = 1;
+            }
+            if (oxphp_serve_loop_retire_for == 0 && ctx->max_memory_bytes > 0) {
                 /* Kept for the worker's exit line: the usage the cap was compared
                  * with, not whatever the heap holds once the loop has unwound. */
                 uint64_t usage = zend_memory_usage(0);
                 if (usage > ctx->max_memory_bytes) {
                     ctx->exit_memory_bytes = usage;
-                    ctx->exit_reason = 2;
-                    break;
+                    oxphp_serve_loop_retire_for = 2;
                 }
+            }
+            bool limit_lost = oxphp_fiber_heap_limit_lost();
+            if (oxphp_serve_loop_retire_for != 0 || limit_lost) {
+                struct timespec ts;
+                clock_gettime(CLOCK_MONOTONIC, &ts);
+                uint64_t now_ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+                if (!sched.retiring) {
+                    sched.retiring = true;
+                    retire_until_ns = now_ns + OXPHP_RETIRE_GRACE_NS;
+                }
+                if (sched.fiber_count == 0 || now_ns >= retire_until_ns) {
+                    if (oxphp_serve_loop_retire_for != 0) {
+                        if (oxphp_serve_loop_retire_for == 2) {
+                            ctx->exit_reason = 2;
+                        }
+                        break;
+                    }
+                    if (sched.fiber_count > 0) {
+                        char msg[256];
+                        snprintf(msg, sizeof(msg),
+                                 "oxphp: worker %d retiring: more than memory_limit is still "
+                                 "in use after an error reported past the limit, so the "
+                                 "limit cannot be put back in force",
+                                 oxphp_bridge_get_worker_id());
+                        if (sapi_module.log_message != NULL) {
+                            sapi_module.log_message(msg, OXPHP_LOG_SERVER);
+                        }
+                        oxphp_bridge_schedule_exit();
+                        break;
+                    }
+                }
+            } else {
+                sched.retiring = false;
             }
 
             /* GC every N requests, in the window the collection below runs in
@@ -12432,10 +12494,11 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
          * script enters a serve loop again. */
         oxphp_bridge_worker_loop_ended();
 
-        /* Cleanup. The loop above leaves the moment it sees an exit condition, so
-         * requests this worker was multiplexing can still be parked here: end them
-         * first, each into its own response, while the state they parked with is
-         * still theirs to be given back. Then finalize whatever is left. */
+        /* Cleanup. The loop above can leave with requests this worker was
+         * multiplexing still parked — at once on an exit of the runtime's own,
+         * at the end of the retire grace on any other: end them first, each
+         * into its own response, while the state they parked with is still
+         * theirs to be given back. Then finalize whatever is left. */
         oxphp_scheduler_retire_fibers(&sched);
         oxphp_scheduler_destroy(&sched);
         zend_fcc_dtor(fcc);
@@ -13983,36 +14046,41 @@ ZEND_METHOD(OxPHP_Server_Worker, maxMemoryBytes) {
 /* }}} */
 
 /* {{{ OxPHP\Server\Worker::scheduleExit(): void
- * Mark the worker for graceful exit after the current request completes.
+ * Mark the worker for graceful exit: see the serve loop's retire grace.
  * No-op outside worker mode (script is exiting anyway). Idempotent. */
 ZEND_METHOD(OxPHP_Server_Worker, scheduleExit) {
     ZEND_PARSE_PARAMETERS_NONE();
     if (!oxphp_bridge_is_worker_mode()) {
         return;
     }
-    oxphp_bridge_schedule_exit();
+    oxphp_bridge_schedule_planned_exit();
 }
 /* }}} */
 
 /* {{{ OxPHP\Server\Worker::isExitScheduled(): bool
- * True iff scheduleExit() has been called for the current worker.
+ * True once an exit is scheduled for the current worker, the cap's included
+ * while the loop retires for it: exitReason() names that one already.
  * Always false in traditional mode. */
 ZEND_METHOD(OxPHP_Server_Worker, isExitScheduled) {
     ZEND_PARSE_PARAMETERS_NONE();
-    RETURN_BOOL(oxphp_bridge_is_exit_scheduled());
+    RETURN_BOOL(oxphp_bridge_is_exit_scheduled()
+                || (!oxphp_serve_loop_left && oxphp_serve_loop_retire_for != 0));
 }
 /* }}} */
 
 /* {{{ OxPHP\Server\Worker::exitReason(): ?string
  * Returns null when no exit pending; otherwise one of
  * 'scheduled' | 'max_memory' | 'error'. Always null in traditional mode.
- * An exit scheduled and not yet taken reads 'scheduled': the loop records the
- * reason only as it leaves. */
+ * An exit not yet taken reads as the reason the loop is to leave with: the
+ * loop records the reason only as it leaves. */
 ZEND_METHOD(OxPHP_Server_Worker, exitReason) {
     ZEND_PARSE_PARAMETERS_NONE();
     uint8_t r = oxphp_bridge_get_exit_reason();
-    if (r == 0 && !oxphp_serve_loop_left && oxphp_bridge_is_exit_scheduled()) {
-        r = 1;
+    if (r == 0 && !oxphp_serve_loop_left) {
+        r = oxphp_serve_loop_retire_for;
+        if (r == 0 && oxphp_bridge_is_exit_scheduled()) {
+            r = 1;
+        }
     }
     switch (r) {
         case 1: RETURN_STRING("scheduled");

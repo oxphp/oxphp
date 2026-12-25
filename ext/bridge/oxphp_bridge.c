@@ -2555,6 +2555,7 @@ void oxphp_bridge_set_worker_mode(uint64_t max_memory_mib) {
     ctx.exit_reason = 0;
     ctx.exit_memory_bytes = 0;
     ctx.exit_scheduled = false;
+    ctx.exit_planned = false;
 }
 
 bool oxphp_bridge_is_worker_mode(void) {
@@ -2747,6 +2748,14 @@ void oxphp_bridge_request_interrupt_at(void* addr) {
 
 void oxphp_bridge_schedule_exit(void) {
     ctx.exit_scheduled = true;
+    ctx.exit_planned = false;
+}
+
+void oxphp_bridge_schedule_planned_exit(void) {
+    if (!ctx.exit_scheduled) {
+        ctx.exit_scheduled = true;
+        ctx.exit_planned = true;
+    }
 }
 
 bool oxphp_bridge_is_exit_scheduled(void) {

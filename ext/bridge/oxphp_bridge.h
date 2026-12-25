@@ -99,15 +99,20 @@ typedef struct {
      *  with it. */
     uint8_t exit_reason;
 
-    /** PHP memory usage the serve loop measured when it ended the worker for
-     *  passing max_memory_bytes. Set together with exit_reason 2 and meaningful
-     *  only alongside it. */
+    /** PHP memory usage the serve loop measured when it found the worker past
+     *  max_memory_bytes. Meaningful only alongside exit_reason 2. */
     uint64_t exit_memory_bytes;
 
     /** Whether an exit has been scheduled for this worker, by
-     *  Worker::scheduleExit() or by the runtime. Once true, the worker loop
-     *  exits after the current request completes. */
+     *  Worker::scheduleExit() or by the runtime. Once true, the worker takes no
+     *  new request; exit_planned says when its loop leaves. */
     bool exit_scheduled;
+
+    /** Whether every exit scheduled so far was the application's own
+     *  (Worker::scheduleExit()), which lets the requests in flight finish. One the
+     *  runtime schedules clears it: the thread's state is broken, and what is
+     *  parked on it is ended at once. */
+    bool exit_planned;
 
     /** Whether the current handler invocation failed (bailout/fatal error). */
     bool handler_failed;
@@ -1645,10 +1650,15 @@ const char *oxphp_bridge_take_interrupted_request_shutdown(void);
 
 /* ─── Worker Mode Metrics Getters ─────────────────────────── */
 
-/** Set the exit flag. Idempotent. Called from PHP via Worker::scheduleExit()
- *  and by the runtime's own retires. The reason is not set here: the serve
- *  loop records 'scheduled' (1) when the flag is what it exits on. */
+/** Set the exit flag, for a retire of the runtime's own: the serve loop takes
+ *  it at once. Idempotent. The reason is not set here: the serve loop records
+ *  'scheduled' (1) when the flag is what it exits on. */
 void oxphp_bridge_schedule_exit(void);
+
+/** Set the exit flag for Worker::scheduleExit(): the serve loop stops taking
+ *  requests and lets those in flight finish first. Leaves an exit the runtime
+ *  scheduled as it is. */
+void oxphp_bridge_schedule_planned_exit(void);
 
 /** True once an exit has been scheduled for the current worker. */
 bool oxphp_bridge_is_exit_scheduled(void);

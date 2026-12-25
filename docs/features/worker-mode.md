@@ -25,7 +25,7 @@ Worker mode runs persistent PHP workers that bootstrap once and handle multiple 
 | `ENTRY_FILE` | *(unset)* | Path to the worker bootstrap script. Resolved against `DOCUMENT_ROOT` when relative; `..` segments and absolute paths are allowed (worker bootstraps living outside the public document root are a supported layout). A worker that serves no static files can run with `DOCUMENT_ROOT=false` and an absolute `ENTRY_FILE` — see [No Document Root](routing.md#no-document-root) |
 | `WORKER_MAX_MEMORY_MIB` | `0` | Maximum PHP memory per worker in MiB before recycling. `0` = unlimited |
 
-For application-driven recycling, call [`OxPHP\Server\Worker::scheduleExit()`](../php/worker-class.md#scheduleexit) from inside a request handler. The worker exits cleanly after the current request completes.
+For application-driven recycling, call [`OxPHP\Server\Worker::scheduleExit()`](../php/worker-class.md#scheduleexit) from inside a request handler. The worker takes no further request, and it exits once the requests in flight on it, the calling one included, have finished, or a second later.
 
 ## Writing a Worker Script
 
@@ -81,7 +81,7 @@ Every request a worker serves is bounded by `max_execution_time` on its own, whe
   - `session_start()` waiting for another request's session to close (see [Worker State Between Requests](worker-state.md#a-worker-has-one-session-open-at-a-time)) is resumed every quarter of a second, and returns, without opening the session, the first time it is resumed out of time.
   - a streaming response's flush that waits for its client to make room (see [Server-Sent Events](sse.md#how-it-works)) is resumed whenever the client takes a chunk and otherwise at least every 16 milliseconds, and returns the first time it is resumed out of time, having sent what it was waiting to send only if the client made room for it by then.
 
-  A server shutdown that passes its drain deadline, and a recycle of the worker, cancel every request suspended at that moment, and one whose limit had already passed is ended by that cancellation like the others: a `503`, with its shutdown functions run and not cut short by the spent limit.
+  A server shutdown that passes its drain deadline, and a recycle of the worker once the requests in flight have had their time to finish (see [What happens when a worker is recycled](worker-recycling.md#what-happens-when-a-worker-is-recycled)), cancel every request suspended at that moment, and one whose limit had already passed is ended by that cancellation like the others: a `503`, with its shutdown functions run and not cut short by the spent limit.
 
 - **What a worker runs between requests is under no limit.** The destructors of objects the worker's periodic garbage collection frees run outside any request, and a time limit bounds none of that.
 
