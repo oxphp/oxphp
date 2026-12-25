@@ -3,8 +3,8 @@
 # Integration test for a Worker-mode recycle with requests still in flight on
 # the worker. A recycle the application asks for (Worker::scheduleExit()), one
 # for WORKER_MAX_MEMORY_MIB, and one for memory_limit that cannot be put back in
-# force stop the worker taking requests and give those it has in flight up to a
-# second to finish; an open stream is ended at once. An async pool thread that
+# force stop the worker taking requests and give those it has in flight up to
+# 250 ms to finish; an open stream is ended at once. An async pool thread that
 # cannot put memory_limit back stops taking tasks and is replaced. And a request
 # that ran out of memory does not park, before its end puts the limit back, to
 # let another request run on a heap still past it.
@@ -25,12 +25,14 @@ PASS=0
 FAIL=0
 NAME=""
 BASE=""
+# QUEUE_WAIT_TIMEOUT_MS for the next container; empty leaves the server default.
+QWAIT=10000
 
 ok()  { printf '  \033[32mPASS\033[0m %s\n' "$1"; PASS=$((PASS + 1)); }
 bad() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; FAIL=$((FAIL + 1)); }
 
 cleanup() {
-	docker rm -f "graceful_retire_$$" "graceful_retire_cap_$$" >/dev/null 2>&1
+	docker rm -f "graceful_retire_$$" "graceful_retire_cap_$$" "graceful_retire_budget_$$" >/dev/null 2>&1
 	rm -rf "$OUT"
 }
 trap cleanup EXIT
@@ -44,7 +46,7 @@ start() {
 		-e WORKER_MODE_ENABLED=true \
 		-e ENTRY_FILE=/var/www/html/graceful_retire/worker.php \
 		-e PHP_WORKERS=1 -e ASYNC_WORKERS=1 -e RUNTIME_HOOKS=1 \
-		-e QUEUE_WAIT_TIMEOUT_MS=10000 -e LOG_LEVEL=info \
+		${QWAIT:+-e QUEUE_WAIT_TIMEOUT_MS=$QWAIT} -e LOG_LEVEL=info \
 		-v "$FIX:/var/www/html/graceful_retire:ro" \
 		"$@" "$IMAGE" >/dev/null || return 1
 	BASE="http://$(docker port "$NAME" 80/tcp | head -1)"
@@ -70,12 +72,12 @@ echo "── one worker, no memory cap"
 start "graceful_retire_$$" || { bad "container started"; exit 1; }
 
 # An open stream does not end on its own, so the recycle ends it at once rather
-# than at the end of the second.
+# than at the end of the grace.
 fire stream 'do=stream&ms=5000'
 sleep 0.3
 fire exit1 'do=exit'
 wait
-if awk -v t="$(elapsed stream)" 'BEGIN { exit !(t < 0.9) }' && ! grep -q 'stream done' "$OUT/stream.body"; then
+if awk -v t="$(elapsed stream)" 'BEGIN { exit !(t < 0.45) }' && ! grep -q 'stream done' "$OUT/stream.body"; then
 	ok "an open stream is ended at once ($(elapsed stream)s)"
 else
 	bad "an open stream is ended at once (took $(elapsed stream)s: $(body stream | cut -c1-120))"
@@ -83,7 +85,7 @@ fi
 
 # A request parked when its worker is asked to exit finishes on that worker,
 # and one that arrives meanwhile waits for the replacement.
-fire parked 'do=park&ms=600'
+fire parked 'do=park_until&key=exit&ms=3000'
 sleep 0.1
 fire exit2 'do=exit'
 sleep 0.1
@@ -102,7 +104,7 @@ fi
 
 # An exit scheduled by a request taken in the same turn as the next one keeps
 # that next one off the worker too.
-fire parked2 'do=park&ms=800'
+fire parked2 'do=park_until&key=exit&ms=3000'
 sleep 0.1
 fire spin 'do=spin&ms=200'
 sleep 0.05
@@ -122,21 +124,21 @@ fire victim 'do=park&ms=800'
 sleep 0.1
 fire broken 'do=broken'
 wait
-if [ "$(code victim)" = 503 ] && awk -v t="$(elapsed victim)" 'BEGIN { exit !(t < 0.6) }'; then
+if [ "$(code victim)" = 503 ] && awk -v t="$(elapsed victim)" 'BEGIN { exit !(t < 0.25) }'; then
 	ok "a runtime retire ends what is parked at once ($(elapsed victim)s)"
 else
 	bad "a runtime retire ends what is parked at once (got $(code victim) after $(elapsed victim)s)"
 fi
 
-# A request still parked a second later is ended as before.
+# A request still parked when the grace is up is ended as before.
 fire long 'do=park&ms=3000'
 sleep 0.1
 fire exit3 'do=exit'
 wait
-if [ "$(code long)" = 503 ] && awk -v t="$(elapsed long)" 'BEGIN { exit !(t >= 0.9 && t < 2.5) }'; then
-	ok "a request parked past the second is ended at it ($(elapsed long)s)"
+if [ "$(code long)" = 503 ] && awk -v t="$(elapsed long)" 'BEGIN { exit !(t >= 0.3 && t < 1) }'; then
+	ok "a request parked past the grace is ended at its end ($(elapsed long)s)"
 else
-	bad "a request parked past the second is ended at it (got $(code long) after $(elapsed long)s)"
+	bad "a request parked past the grace is ended at its end (got $(code long) after $(elapsed long)s)"
 fi
 
 # The request that ran out of memory holds more than memory_limit until it ends,
@@ -153,12 +155,18 @@ else
 fi
 
 # Where the memory went with the frames the error unwound, the request that ran
-# out of it parks as any other, and the next request runs meanwhile.
+# out of it parks as any other, and the next request runs meanwhile. Sent once
+# the error is in the log, so that it lands in the shutdown function's sleep
+# however long the run up to the limit took.
+ooms=$(docker logs "$NAME" 2>&1 | grep -c 'Allowed memory size')
 fire plain 'do=oom_plain'
-sleep 0.3
+for _ in $(seq 1 100); do
+	[ "$(docker logs "$NAME" 2>&1 | grep -c 'Allowed memory size')" -gt "$ooms" ] && break
+	sleep 0.02
+done
 fire beside 'do=who'
 wait
-if [ "$(code beside)" = 200 ] && awk -v b="$(elapsed beside)" 'BEGIN { exit !(b < 0.4) }'; then
+if [ "$(code beside)" = 200 ] && awk -v b="$(elapsed beside)" 'BEGIN { exit !(b < 0.3) }'; then
 	ok "a request that ran out of memory still parks once the limit is back ($(elapsed beside)s)"
 else
 	bad "a request that ran out of memory still parks once the limit is back (got $(code beside) after $(elapsed beside)s)"
@@ -168,7 +176,7 @@ wait
 
 # Worker state grown past memory_limit while another request is parked: the
 # worker stops taking requests and is replaced once the parked one is done.
-fire busy 'do=park&ms=800'
+fire busy 'do=park_until&key=hold&ms=3000'
 sleep 0.1
 fire hold 'do=hold'
 sleep 0.2
@@ -185,7 +193,7 @@ else
 	bad "and the request in flight finishes (got $(code busy): $(body busy))"
 fi
 
-# And where what is in flight outlasts the second, it is ended then, rather
+# And where what is in flight outlasts the grace, it is ended then, rather
 # than the worker taking nothing for as long as it lasts.
 fire busy2 'do=park&ms=3000'
 sleep 0.1
@@ -194,9 +202,9 @@ sleep 0.2
 fire probe2 'do=probe'
 wait
 if [ "$(code probe2)" = 200 ] && awk -v t="$(elapsed probe2)" 'BEGIN { exit !(t < 2) }'; then
-	ok "a worker over memory_limit ends what outlasts the second and is replaced ($(elapsed probe2)s)"
+	ok "a worker over memory_limit ends what outlasts the grace and is replaced ($(elapsed probe2)s)"
 else
-	bad "a worker over memory_limit ends what outlasts the second and is replaced (probe $(code probe2) after $(elapsed probe2)s)"
+	bad "a worker over memory_limit ends what outlasts the grace and is replaced (probe $(code probe2) after $(elapsed probe2)s)"
 fi
 fire reset2 'do=who'
 wait
@@ -204,7 +212,7 @@ wait
 # A request that runs out of memory where the worker took it in the same turn
 # as the next one: the next one is not taken. The parked request keeps the
 # scheduler turning, and the spin queues both behind it.
-fire keep 'do=park&ms=800'
+fire keep 'do=park_until&key=hold&ms=3000'
 sleep 0.1
 fire spin2 'do=spin&ms=300'
 sleep 0.05
@@ -219,6 +227,20 @@ else
 fi
 fire reset3 'do=who'
 wait
+
+# Where what kept the heap past memory_limit is let go of while the grace runs,
+# the limit is tried again at its end, and the worker stays.
+fire freer 'do=free_hold&ms=500'
+sleep 0.1
+fire hold4 'do=hold'
+wait
+fire after4 'do=who'
+wait
+if [ "$(code freer)" = 200 ] && [ -n "$(worker after4)" ] && [ "$(worker after4)" = "$(worker freer)" ]; then
+	ok "a worker whose memory goes back under memory_limit during the grace is kept"
+else
+	bad "a worker whose memory goes back under memory_limit during the grace is kept (freer $(code freer): $(body freer | cut -c1-120); after: $(worker after4))"
+fi
 
 # The same on the async thread.
 fire async 'do=async'
@@ -245,9 +267,21 @@ else
 	bad "a task waiting on one queued behind the stop gets it a second later (got $(code nested) after $(elapsed nested)s: $(body nested))"
 fi
 
+# A task that runs out of memory in its closure's own static variable leaves
+# nothing past the limit once the closure is let go of: the thread stays.
+sleep 0.3
+fire statics 'do=async_static'
+wait
+sb=$(sed -n 's/^before: //p' "$OUT/statics.body")
+if [ -n "$sb" ] && grep -q "^after: probe ok on $sb\$" "$OUT/statics.body"; then
+	ok "an async thread whose task ran out of memory in its closure's static variable is kept"
+else
+	bad "an async thread whose task ran out of memory in its closure's static variable is kept ($(body statics))"
+fi
+
 echo "── one worker, WORKER_MAX_MEMORY_MIB=48"
 start "graceful_retire_cap_$$" -e WORKER_MAX_MEMORY_MIB=48 || { bad "container started"; exit 1; }
-fire capped 'do=park&ms=600'
+fire capped 'do=park_until&key=stash&ms=3000'
 sleep 0.1
 fire stash 'do=stash&mb=64&ms=300'
 sleep 0.1
@@ -271,17 +305,55 @@ fi
 
 # Memory the worker gives back below the cap while it retires does not have it
 # take requests again.
-fire unstash 'do=park_unstash&ms=300'
+fire unstash 'do=park_unstash&ms=1000'
 sleep 0.1
 fire stash2 'do=stash&mb=64'
-sleep 0.4
+sleep 0.18
 fire next2 'do=who'
 wait
-if [ "$(code unstash)" = 200 ] && grep -q '^unstashed, exit max_memory$' "$OUT/unstash.body" \
-	&& [ -n "$(worker next2)" ] && [ "$(worker next2)" != "$(worker unstash)" ]; then
+if docker logs "$NAME" 2>&1 | grep -qF 'graceful-retire unstashed, exit max_memory' \
+	&& [ -n "$(worker next2)" ] && [ "$(worker next2)" != "$(worker stash2)" ]; then
 	ok "a worker back under WORKER_MAX_MEMORY_MIB while it retires still takes no request"
 else
-	bad "a worker back under WORKER_MAX_MEMORY_MIB while it retires still takes no request (unstash $(code unstash): $(body unstash); next: $(worker next2))"
+	bad "a worker back under WORKER_MAX_MEMORY_MIB while it retires still takes no request (unstash $(code unstash); next: $(worker next2), stashed on: $(worker stash2))"
+fi
+
+# A request the recycle ends still reads the exit as scheduled in its shutdown
+# functions, which run once the loop has left.
+fire capcut 'do=park_report&ms=3000'
+sleep 0.1
+fire stash3 'do=stash&mb=64'
+wait
+if [ "$(code capcut)" = 503 ] \
+	&& docker logs "$NAME" 2>&1 | grep -qF 'graceful-retire shutdown: scheduled yes, exit max_memory'; then
+	ok "isExitScheduled() stays true for a request the WORKER_MAX_MEMORY_MIB recycle ends"
+else
+	bad "isExitScheduled() stays true for a request the WORKER_MAX_MEMORY_MIB recycle ends (got $(code capcut); $(docker logs "$NAME" 2>&1 | grep -o 'graceful-retire shutdown: [^"]*' | tail -1))"
+fi
+
+echo "── one worker, QUEUE_WAIT_TIMEOUT_MS at its default, a 200 ms bootstrap"
+QWAIT=""
+start "graceful_retire_budget_$$" -e GRACEFUL_BOOT_MS=200 || { bad "container started"; exit 1; }
+# With no other worker, what arrives behind a recycle waits out the grace and
+# the replacement's bootstrap in the queue, on its wait budget.
+fire blong 'do=park&ms=3000'
+sleep 0.1
+fire bexit 'do=exit'
+sleep 0.05
+for i in 1 2 3 4 5; do
+	fire "q$i" 'do=who'
+done
+wait
+served=0
+codes=""
+for i in 1 2 3 4 5; do
+	codes="$codes $(code "q$i")"
+	[ "$(code "q$i")" = 200 ] && served=$((served + 1))
+done
+if [ "$served" = 5 ] && [ "$(code blong)" = 503 ]; then
+	ok "requests queued behind a recycle on a pool of one are served within the default wait budget"
+else
+	bad "requests queued behind a recycle on a pool of one are served within the default wait budget (queued:$codes; parked $(code blong))"
 fi
 
 echo

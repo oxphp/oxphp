@@ -8,6 +8,11 @@ declare(strict_types=1);
 
 static $shared = [];
 
+// A bootstrap that takes a while, as a framework's does.
+if (($bootMs = (int) getenv('GRACEFUL_BOOT_MS')) > 0) {
+    usleep($bootMs * 1000);
+}
+
 // A destructor that ends in a fatal error.
 if (!class_exists('GracefulRetireBroken', false)) {
     final class GracefulRetireBroken
@@ -30,6 +35,44 @@ oxphp_worker(static function () use (&$shared): void {
             oxphp_sleep($ms / 1000);
             $w = OxPHP\Server\Worker::current();
             echo 'park done, exit ', $w->exitReason() ?? 'none', ', scheduled ', $w->isExitScheduled() ? 'yes' : 'no', "\n";
+            break;
+
+        case 'park_until':
+            // Parks in short steps until an exit is scheduled (key=exit) or the
+            // worker state under key is set, then a little longer, so that the
+            // serve loop has looked at the worker in between.
+            $key = $_GET['key'] ?? 'exit';
+            $w = OxPHP\Server\Worker::current();
+            $until = hrtime(true) + $ms * 1_000_000;
+            while (hrtime(true) < $until && !($key === 'exit' ? $w->isExitScheduled() : isset($shared[$key]))) {
+                oxphp_sleep(0.02);
+            }
+            oxphp_sleep(0.05);
+            echo 'park done, exit ', $w->exitReason() ?? 'none', ', scheduled ', $w->isExitScheduled() ? 'yes' : 'no', "\n";
+            break;
+
+        case 'park_report':
+            // Parks for ms; a shutdown function logs what the worker reports
+            // then, which for a request the recycle ends is after its loop left.
+            register_shutdown_function(static function (): void {
+                $w = OxPHP\Server\Worker::current();
+                error_log('graceful-retire shutdown: scheduled ' . ($w->isExitScheduled() ? 'yes' : 'no')
+                    . ', exit ' . ($w->exitReason() ?? 'none'));
+            });
+            oxphp_sleep($ms / 1000);
+            echo "reported\n";
+            break;
+
+        case 'free_hold':
+            // Waits for the worker state 'hold' grows past memory_limit, lets it
+            // go, and parks on for ms.
+            $until = hrtime(true) + 3_000_000_000;
+            while (hrtime(true) < $until && !isset($shared['hold'])) {
+                oxphp_sleep(0.02);
+            }
+            unset($shared['hold']);
+            oxphp_sleep($ms / 1000);
+            echo "freed\n";
             break;
 
         case 'spin':
@@ -78,11 +121,19 @@ oxphp_worker(static function () use (&$shared): void {
             break;
 
         case 'park_unstash':
-            // Parks, lets the stash go, and parks again.
-            oxphp_sleep($ms / 1000);
+            // Waits for the stash, and a little longer, so that the serve loop
+            // has looked at the worker in between; lets it go, logs what the
+            // worker reports, and parks for ms, past the end of the recycle's
+            // grace.
+            $until = hrtime(true) + 3_000_000_000;
+            while (hrtime(true) < $until && !isset($shared['stash'])) {
+                oxphp_sleep(0.02);
+            }
+            oxphp_sleep(0.05);
             unset($shared['stash']);
+            error_log('graceful-retire unstashed, exit ' . (OxPHP\Server\Worker::current()->exitReason() ?? 'none'));
             oxphp_sleep($ms / 1000);
-            echo 'unstashed, exit ', OxPHP\Server\Worker::current()->exitReason() ?? 'none', "\n";
+            echo "unstashed\n";
             break;
 
         case 'hold':
@@ -138,17 +189,16 @@ oxphp_worker(static function () use (&$shared): void {
             echo async_nested_case(), "\n";
             break;
 
+        case 'async_static':
+            echo async_static_case(), "\n";
+            break;
+
         default:
             echo "who\n";
     }
     echo "worker: $worker\n";
 });
 
-/**
- * One async thread: a task holds the thread past memory_limit while another
- * is still parked on it, and a third comes after. Each answers with a token
- * that is new on a new thread.
- */
 /**
  * A task in flight that waits on a task only the same thread can take, queued
  * after that thread has stopped taking tasks to be replaced.
@@ -175,6 +225,11 @@ function async_nested_case(): string
     return 'outer: ' . oxphp_async_await($outer);
 }
 
+/**
+ * One async thread: a task holds the thread past memory_limit while another
+ * is still parked on it, and a third comes after. Each answers with a token
+ * that is new on a new thread.
+ */
 function async_holder_case(): string
 {
     // Closures sent to the pool carry no captured closures, so each task
@@ -212,4 +267,38 @@ function async_holder_case(): string
     }
     $longResult = oxphp_async_await($long);
     return "before: $before\nhold: $hold\nprobe: $probe\nlong: $longResult";
+}
+
+/**
+ * A task that runs out of memory in its closure's own static variable, which
+ * goes with the closure once the task has ended, and a probe after it: on the
+ * same thread, with memory_limit back in force.
+ */
+function async_static_case(): string
+{
+    $before = oxphp_async_await(oxphp_async(static function (): string {
+        return $GLOBALS['graceful_retire_thread'] ??= bin2hex(random_bytes(4));
+    }));
+    try {
+        oxphp_async_await(oxphp_async(static function (): void {
+            static $rows = [];
+            for ($i = 0;; $i++) {
+                $rows[] = $i;
+            }
+        }));
+    } catch (Throwable $e) {
+    }
+    try {
+        $after = oxphp_async_await(oxphp_async(static function (): string {
+            $piece = str_repeat('p', 1 << 20);
+            $grown = '';
+            for ($i = 0; $i < 8; $i++) {
+                $grown .= $piece;
+            }
+            return 'probe ok on ' . ($GLOBALS['graceful_retire_thread'] ??= bin2hex(random_bytes(4)));
+        }));
+    } catch (Throwable $e) {
+        $after = 'probe failed: ' . $e->getMessage();
+    }
+    return "before: $before\nafter: $after";
 }

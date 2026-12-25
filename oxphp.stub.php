@@ -3044,7 +3044,7 @@ namespace OxPHP\Server {
         /**
          * Mark this worker for graceful exit. The worker takes no further
          * request, and leaves once the requests in flight on it, the calling
-         * one included, have finished, ending those still suspended a second
+         * one included, have finished, ending those still suspended 250 ms
          * later; a response it is streaming is ended at once. The supervisor
          * brings a fresh worker up in its place, re-running the outer scope of
          * the entry script — as soon as the old worker's thread has ended for a

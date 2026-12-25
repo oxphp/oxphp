@@ -100,8 +100,9 @@ static __thread bool oxphp_serve_in_progress = false;
 static __thread bool oxphp_serve_loop_left = false;
 
 /* The exit_reason the serve loop on this thread is to leave with once the
- * requests in flight have finished (1 scheduled, 2 max memory), 0 while it is
- * not retiring. */
+ * requests in flight have finished (1 scheduled, 2 max memory), 0 until it
+ * begins retiring. Kept once the loop has left, until a serve loop starts
+ * again: Worker::isExitScheduled() reads it. */
 static __thread uint8_t oxphp_serve_loop_retire_for = 0;
 
 /* HTTP Object API supporting classes */
@@ -12053,9 +12054,10 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
     #define WORKER_MAX_CONSECUTIVE_ERRORS 3
     /* How long a worker that retires with requests in flight lets them run before
      * the rest are ended. Short, because the worker keeps its place in the pool
-     * meanwhile and takes no request: a pool of one serves nothing until it is
-     * gone. */
-    #define OXPHP_RETIRE_GRACE_NS (1000ULL * 1000 * 1000)
+     * meanwhile and takes no request: what no other worker takes waits in the
+     * queue, and its QUEUE_WAIT_TIMEOUT_MS budget, 1000 ms by default, has to
+     * cover this and the replacement's bootstrap after it. */
+    #define OXPHP_RETIRE_GRACE_NS (250ULL * 1000 * 1000)
     /* How much the heap may grow, over the windows between two moments with no
      * request in flight in which a request was ended by a bailout, before the
      * worker is taken to hold what those requests left behind. Below what a sort
@@ -12267,7 +12269,9 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
              * rest. The first of the two is the reason recorded. So does
              * memory_limit that cannot be put back in force, under which every
              * request the worker took would fail as soon as it needs a new chunk;
-             * with nothing in flight the check further down tries once more. */
+             * it is tried once more before the worker is retired for it, by the
+             * check further down with nothing in flight and here at the end of
+             * the grace: what held the memory can have let go of it since. */
             if (oxphp_serve_loop_retire_for == 0 && ctx->exit_scheduled) {
                 oxphp_serve_loop_retire_for = 1;
             }
@@ -12296,7 +12300,7 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
                         }
                         break;
                     }
-                    if (sched.fiber_count > 0) {
+                    if (sched.fiber_count > 0 && !oxphp_fiber_heap_back_under_limit()) {
                         char msg[256];
                         snprintf(msg, sizeof(msg),
                                  "oxphp: worker %d retiring: more than memory_limit is still "
@@ -14059,12 +14063,12 @@ ZEND_METHOD(OxPHP_Server_Worker, scheduleExit) {
 
 /* {{{ OxPHP\Server\Worker::isExitScheduled(): bool
  * True once an exit is scheduled for the current worker, the cap's included
- * while the loop retires for it: exitReason() names that one already.
+ * from the moment the loop begins retiring for it, which exitReason() names
+ * already: through the shutdown functions of the requests the retire ends too.
  * Always false in traditional mode. */
 ZEND_METHOD(OxPHP_Server_Worker, isExitScheduled) {
     ZEND_PARSE_PARAMETERS_NONE();
-    RETURN_BOOL(oxphp_bridge_is_exit_scheduled()
-                || (!oxphp_serve_loop_left && oxphp_serve_loop_retire_for != 0));
+    RETURN_BOOL(oxphp_bridge_is_exit_scheduled() || oxphp_serve_loop_retire_for != 0);
 }
 /* }}} */
 

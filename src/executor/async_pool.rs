@@ -309,8 +309,10 @@ impl Drop for WorkerPermitGuard {
 /// has in hand ends and it reaches the idle moment it retires at. Bounded: a
 /// task in flight can be waiting on one still queued, which this thread may be
 /// the only one to take, and past this the thread takes tasks again and retires
-/// at the next idle moment it reaches. The same second a worker gives the
-/// requests it has in flight when it retires.
+/// at the next idle moment it reaches. Longer than the grace a retiring worker
+/// gives its requests: nothing waiting on this queue has a deadline the server
+/// set, while a thread that takes tasks again before it is idle goes on running
+/// them on the state it is to be replaced for.
 #[cfg(feature = "php")]
 const RETIRE_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -528,7 +530,8 @@ fn async_worker_thread(
         }
 
         // Tasks left on the queue here are taken by the other threads, or by
-        // this one once its wait for an OPcache restart ends.
+        // this one once its wait for an OPcache restart ends or `RETIRE_GRACE`
+        // runs out.
         let stop_taking = !shutting_down
             && (crate::php::opcache_restart::stop_taking_work(
                 crate::php::opcache_restart::ThreadKind::AsyncPool,
