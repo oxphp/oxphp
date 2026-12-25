@@ -12,7 +12,7 @@ OPcache works out of the box with OxPHP. All PHP worker threads share a single O
 OxPHP registers itself as a named SAPI, and OPcache treats it identically to other server SAPIs. The key characteristics are:
 
 - **Shared cache across workers**: all PHP worker threads use the same compiled opcode cache. One worker compiles a file; all workers benefit.
-- **No per-request compilation**: after the first request for each script, subsequent requests skip the parse and compile step entirely.
+- **No per-request compilation**: after the first request for each script, subsequent requests skip the parse and compile step entirely. In Worker Mode with `file_update_protection` above `0`, a script modified after the worker started is the exception: see [File Times in Worker Mode](#file-times-in-worker-mode).
 - `opcache.enable_cli` does not affect the OxPHP server — that setting applies only to SAPIs named `cli` and `phpdbg`. The server registers with the SAPI name `cli-server`, so OPcache is controlled solely via `opcache.enable`. [`oxphp run`](../getting-started/cli.md) registers as `cli`, so a script run that way is cached only with `opcache.enable_cli=1`. The `opcache.enable_cli` setting is useful if you run PHP CLI in the same container (e.g., for migrations or Artisan commands). The official OxPHP image ships PHP CLI alongside the server binary, so you can set `opcache.enable_cli=1` if your CLI scripts benefit from caching.
 
 To enable OPcache, at minimum:
@@ -47,8 +47,8 @@ opcache.jit=tracing
 | `interned_strings_buffer` | `16` | Memory in MB for interned strings shared across all workers. |
 | `max_accelerated_files` | `10000` | Maximum number of cached scripts. Set this higher than your total `.php` file count. |
 | `validate_timestamps` | `0` | When `0`, OPcache never checks the filesystem for changes. Restart the container to pick up code changes. `opcache_reset()` picks them up too, at the cost described in [OPcache Restarts](#opcache-restarts). |
-| `revalidate_freq` | `0` | Seconds between filesystem checks. Has no effect when `validate_timestamps=0`. |
-| `file_update_protection` | `0` | Seconds after file modification before the file is eligible for caching. Set to `0` to cache immediately at startup. |
+| `revalidate_freq` | `0` | Seconds between filesystem checks. Has no effect when `validate_timestamps=0`. In Worker Mode, see [File Times in Worker Mode](#file-times-in-worker-mode). |
+| `file_update_protection` | `0` | Seconds after file modification before the file is eligible for caching. Set to `0` to cache immediately at startup. In Worker Mode, see [File Times in Worker Mode](#file-times-in-worker-mode). |
 
 ### File Checks Answered From the Cache
 
@@ -56,7 +56,7 @@ With `opcache.enable_file_override=1`, `file_exists()`, `is_file()` and `is_read
 
 The OxPHP production image sets it in its `php.ini`. The price is that these three functions answer `true` for what OPcache holds, where PHP would look at the file:
 
-- A cached script that is deleted still exists for them until OPcache next checks it — up to `revalidate_freq` seconds with `validate_timestamps=1`, and until a restart or `opcache_reset()` with `validate_timestamps=0`.
+- A cached script that is deleted still exists for them until OPcache next checks it — up to `revalidate_freq` seconds with `validate_timestamps=1` (in Worker Mode, see [File Times in Worker Mode](#file-times-in-worker-mode) for when that is), and until a restart or `opcache_reset()` with `validate_timestamps=0`.
 - A cached script whose read permission is taken away stays readable for `is_readable()` as long as OPcache keeps it, whatever `validate_timestamps` says: OPcache compares only the modification time, and `chmod` leaves it as it was.
 - A relative name that a script included through `include_path` exists for them in that script too, while PHP's own functions look for a relative name in the current directory only.
 
@@ -73,14 +73,27 @@ opcache.memory_consumption=128
 opcache.interned_strings_buffer=16
 opcache.max_accelerated_files=10000
 opcache.validate_timestamps=1
-opcache.revalidate_freq=2
+opcache.revalidate_freq=0
 opcache.jit_buffer_size=0
 opcache.jit=disable
 ```
 
-With `validate_timestamps=1`, OPcache checks file modification times every `revalidate_freq` seconds. This adds a small per-request overhead but lets you edit PHP files and see changes on the next request.
+With `validate_timestamps=1` and `revalidate_freq=0`, OPcache checks a file's modification time each time the file is included. This adds a small per-request overhead but lets you edit PHP files and see changes on the next request.
 
-**This is the recommended development-mode reload strategy for OxPHP.** OPcache performs the check inline on every include, so code edits are picked up at the next request with no container restart and no external file-watcher daemon. Use `revalidate_freq=0` for immediate stat-per-include (highest accuracy, slightly more I/O), or `revalidate_freq=2` to amortize the stat cost — the default shown above is a good balance, especially if your `DOCUMENT_ROOT` is on a slow bind-mount (Docker on macOS/Windows).
+**This is the recommended development-mode reload strategy for OxPHP.** OPcache performs the check inline on every include, so code edits are picked up at the next request with no container restart and no external file-watcher daemon. In Traditional, Framework and SPA modes, `revalidate_freq=2` checks a file at most every two seconds instead, which saves file checks when your `DOCUMENT_ROOT` is on a slow bind mount (Docker on macOS/Windows). In Worker Mode keep `revalidate_freq` at `0` (see [File Times in Worker Mode](#file-times-in-worker-mode)), and expect an edit on the next request only in a file each request includes again: a worker keeps [the classes it has loaded](#what-is-not-reloaded-by-validate_timestamps).
+
+Leave `file_update_protection` at PHP's default of `2` for development, in every mode. OPcache compares modification times in whole seconds, so with `0` a file saved twice within one second, with a request in between, keeps running its first version until it is saved again.
+
+### File Times in Worker Mode
+
+OPcache reads the time once per PHP request, as the request starts, and compares file modification times with it. In Traditional, Framework and SPA modes every HTTP request starts a PHP request of its own, so that clock is current. A worker starts its PHP request once and serves every HTTP request inside it, so for OPcache a worker's clock stands at the moment the worker started. Two settings compare against it:
+
+- **`revalidate_freq` above `0`** (PHP's default is `2`), with `validate_timestamps=1`. Checking a script, or caching it, puts its next check `revalidate_freq` seconds past the clock of the thread that did it. Only a thread whose clock is past that point checks the script, so a running worker checks a script for changes at most once, and never one it cached itself. An edit shows once a worker that started more than `revalidate_freq` seconds after the one that last checked or cached the script includes it: that worker drops the old version from the shared cache, and every worker runs the new one from then on. On a pool whose workers all started together, that takes a worker being replaced. Set `revalidate_freq=0` for OPcache to check on every include, or `validate_timestamps=0` when files do not change.
+- **`file_update_protection` above `0`** (PHP's default is `2`). OPcache does not cache a script modified less than that many seconds before its clock — for a worker, a script modified after the worker started, such as a template a framework compiles at run time. The worker compiles it again on every include until a worker started later caches it, and its code is in the memory of the request that compiled it, which limits what [`oxphp_async()`](../features/async-promises.md#limitations) and [`Shared\Pool`](../shared-state/shared-pool.md#callbacks-whose-code-is-outside-opcaches-shared-memory) can do with it. Set `file_update_protection=0` to have such scripts cached. The setting is OPcache's guard against caching a file it reads while the file is still being written, and against missing a second change made within the same second. Without it, have the application write the PHP files it generates under another name, rename them into place and then call `opcache_invalidate($file, true)`.
+
+The threads that run `oxphp_async()` tasks start their PHP request once too, in every mode. In Traditional, Framework and SPA modes that matters only for a script no HTTP request includes: a task finds a script that a request has cached.
+
+In Worker Mode the server logs a warning at startup for each of these two settings that is in effect. With the development settings above, the one about `file_update_protection` is expected: a script you edit is compiled on every include, which is also why its edits always show.
 
 ### What is NOT reloaded by `validate_timestamps`
 
@@ -88,6 +101,7 @@ A few classes of changes still require a container restart (or worker recycle) e
 
 - **Preloaded files** (`opcache.preload`) are linked into the server at startup and are never revalidated. Edit a preloaded file — restart the container.
 - **Worker Mode bootstrap state** — in [Worker Mode](../features/worker-mode.md), the autoloader, DI container, and any objects built in the outer scope live in worker memory. OPcache will recompile changed class files, but the worker will not re-run its bootstrap. For dev worker loops, call [`Worker::scheduleExit()`](worker-class.md#scheduleexit) at the end of each request (e.g. behind an `OXPHP_DEV` env flag) to recycle the worker, which re-executes the outer scope and picks up all changes.
+- **Classes, functions and `require_once` files a worker has loaded** — in Worker Mode they stay as they were loaded for the life of the worker, whether the outer scope or a request loaded them. An edit to a controller or a service the autoloader has loaded shows once the worker is replaced; an edit to a file the handler includes on every request, such as a template, shows on the next one.
 - **Framework-level caches** — compiled Symfony container, Laravel route/config/view cache, Composer optimized classmap. These are `.php` files OPcache revalidates, but the values inside them reference stale class paths or container IDs. Run the framework's `cache:clear` command; OPcache alone is not enough.
 - **Non-PHP files** — `.env`, `composer.json`, YAML/JSON config, template files compiled outside OPcache. OPcache tracks only files it compiled; everything else needs a restart.
 

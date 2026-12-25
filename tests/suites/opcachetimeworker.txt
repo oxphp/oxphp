@@ -1,0 +1,22 @@
+# profile: opcachetimeworker
+# description: OPcache's file-time settings in worker mode — warned about at startup; a worker's clock stands at its start
+
+# Written at startup, before the first request.
+log ~Worker mode: OPcache checks a script for changes at most once in a worker's life
+log ~"revalidate_freq":1
+log ~Worker mode: OPcache does not cache a script modified after the worker that compiles it started
+log ~"file_update_protection":1
+
+# Order is the test. Each line is one request to the only worker. OPcache reads
+# its clock once per PHP request, so each effect is written in one request and
+# read in the next on the same worker, whose clock has not moved in between; a
+# test that schedules the worker's exit hands the next to a worker that booted
+# after the scripts were written.
+opcachetimeworker/test_new_script_written
+opcachetimeworker/test_new_script_uncached
+opcachetimeworker/test_new_script_cached_by_a_later_worker
+
+opcachetimeworker/test_edit_made
+opcachetimeworker/test_edit_missed
+opcachetimeworker/test_edit_seen_by_a_later_worker
+opcachetimeworker/test_next_edit_missed
