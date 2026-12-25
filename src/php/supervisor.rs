@@ -580,6 +580,7 @@ impl Supervisor {
             let _ = self.report_admission_stall(&mut stall);
             let _ = self.report_shedding(&mut shed);
             crate::php::opcache_restart::report_waiting();
+            crate::php::opcache_restart::wake_for_a_free_turn();
         });
     }
 

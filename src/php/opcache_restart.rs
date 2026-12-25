@@ -31,7 +31,7 @@
 
 use crate::plugin::PhpThreadWaker;
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Mutex, OnceLock, PoisonError, RwLock};
 use std::time::Instant;
 
@@ -109,9 +109,13 @@ pub(crate) struct Coordinator {
     /// it exclusively, so no other startup runs during the restart.
     window: RwLock<()>,
     /// By [`ThreadKind`], the [`now_ms`] until which a thread of that kind has
-    /// the turn to go without new work; past it, the turn is free. It expires
-    /// by itself because the thread holding it can end without a replacement.
+    /// the turn to go without new work or to leave; past it, the turn is free.
+    /// It expires by itself because the thread holding it can end without a
+    /// replacement.
     drain_until_ms: [AtomicU64; 2],
+    /// By [`ThreadKind`], whether a thread asked for the turn since it was last
+    /// found free: one that was refused it waits to be woken for it.
+    turn_wanted: [AtomicBool; 2],
 }
 
 /// What a request was opened with, kept for as long as it is open.
@@ -136,6 +140,8 @@ pub(crate) trait RestartLock {
     fn release(&self) -> bool;
     /// Keep restarts from running again.
     fn reacquire(&self);
+    /// Whether OPcache has a restart pending; `None` when that cannot be read.
+    fn restart_pending(&self) -> Option<bool>;
 }
 
 /// Why a thread whose request lasts as long as the thread should be replaced.
@@ -180,20 +186,23 @@ impl Coordinator {
             stuck: AtomicU64::new(0),
             window: RwLock::new(()),
             drain_until_ms: [AtomicU64::new(0), AtomicU64::new(0)],
+            turn_wanted: [AtomicBool::new(false), AtomicBool::new(false)],
         }
     }
 
     /// Run `startup`, the startup of a request, and say what the request was
-    /// opened with and whether its startup ran a pending restart; `None` when
-    /// the startup failed.
+    /// opened with and whether its startup ran a pending restart; when the
+    /// startup failed, only whether it ran one.
     ///
     /// The restart runs in the startup that finds it pending and nothing
-    /// holding it, with `lock` let go for that startup only.
+    /// holding it, with `lock` let go for that startup only. OPcache can still
+    /// keep it pending there, for a thread it counts as running cached code:
+    /// that startup then runs without the cache, and the next tries again.
     pub(crate) fn open(
         &self,
         lock: &dyn RestartLock,
         startup: impl FnOnce() -> bool,
-    ) -> Option<(Opened, bool)> {
+    ) -> Result<(Opened, bool), bool> {
         {
             let _starting = self.window.read().unwrap_or_else(PoisonError::into_inner);
             let seen = self.scheduled.load(SeqCst);
@@ -222,20 +231,40 @@ impl Coordinator {
             self.release();
             return self.open_uncached(seen, startup).map(|o| (o, false));
         }
+        let asked = self.asked.load(SeqCst);
         let started = startup();
         lock.reacquire();
-        if !started {
-            // `done` stays: the next startup runs the restart, or finds it
-            // already run and only records it.
-            self.release();
-            return None;
+        // OPcache runs the restart in its RINIT: a module whose RINIT comes
+        // later can fail a startup that ran it, and a reader OPcache still
+        // counts keeps it pending in one that succeeds. It asks for no restart
+        // while one is pending, so a hook call since the lock was let go also
+        // says it ran. Unreadable, a startup's success is taken for it.
+        let ran = lock.restart_pending().map_or(started, |pending| !pending)
+            || self.asked.load(SeqCst) != asked;
+        if ran {
+            // The requests opened without the cache while it waited run on, in
+            // memory the restart has just reset.
+            self.holders
+                .fetch_add(self.uncached.swap(0, SeqCst), SeqCst);
+            self.done.store(seen, SeqCst);
         }
-        // The requests opened without the cache while it waited run on, in
-        // memory the restart has just reset.
-        self.holders
-            .fetch_add(self.uncached.swap(0, SeqCst), SeqCst);
-        self.done.store(seen, SeqCst);
-        Some((
+        if !started {
+            self.release();
+            return Err(ran);
+        }
+        if !ran {
+            self.uncached.fetch_add(1, SeqCst);
+            self.release();
+            return Ok((
+                Opened {
+                    holds: false,
+                    cached: false,
+                    seen,
+                },
+                false,
+            ));
+        }
+        Ok((
             Opened {
                 holds: true,
                 cached: true,
@@ -245,33 +274,33 @@ impl Coordinator {
         ))
     }
 
-    fn open_cached(&self, seen: u64, startup: impl FnOnce() -> bool) -> Option<Opened> {
+    fn open_cached(&self, seen: u64, startup: impl FnOnce() -> bool) -> Result<Opened, bool> {
         self.holders.fetch_add(1, SeqCst);
         if startup() {
-            Some(Opened {
+            Ok(Opened {
                 holds: true,
                 cached: true,
                 seen,
             })
         } else {
             self.release();
-            None
+            Err(false)
         }
     }
 
     /// Called inside the startup window, which keeps the count apart from a
     /// restart's taking it.
-    fn open_uncached(&self, seen: u64, startup: impl FnOnce() -> bool) -> Option<Opened> {
+    fn open_uncached(&self, seen: u64, startup: impl FnOnce() -> bool) -> Result<Opened, bool> {
         self.uncached.fetch_add(1, SeqCst);
         if startup() {
-            Some(Opened {
+            Ok(Opened {
                 holds: false,
                 cached: false,
                 seen,
             })
         } else {
             self.drop_uncached();
-            None
+            Err(false)
         }
     }
 
@@ -423,6 +452,34 @@ impl Coordinator {
                 }
             }
         }
+    }
+
+    /// The turn of `kind` for a thread that leaves now, with nothing in flight,
+    /// as [`next_drain`](Self::next_drain) gives it to one that goes without
+    /// new work; `held` is a turn the thread took that way. `None` while
+    /// another thread has it.
+    fn take_turn(&self, kind: ThreadKind, held: Option<u64>, now_ms: u64) -> Option<u64> {
+        let turn = &self.drain_until_ms[kind as usize];
+        // Before the turn is read, so that a holder freeing it either sees the
+        // wish or has freed it for the read: see `turn_freed`.
+        self.turn_wanted[kind as usize].store(true, SeqCst);
+        let current = turn.load(SeqCst);
+        if held.is_some_and(|until_ms| until_ms == current && now_ms < until_ms) {
+            return held;
+        }
+        let until_ms = now_ms + DRAIN_WINDOW_MS;
+        (current <= now_ms
+            && turn
+                .compare_exchange(current, until_ms, SeqCst, SeqCst)
+                .is_ok())
+        .then_some(until_ms)
+    }
+
+    /// Whether the turn of `kind` is free and a thread asked for it since the
+    /// last call: the threads waiting for it are to be woken.
+    fn turn_freed(&self, kind: ThreadKind, now_ms: u64) -> bool {
+        self.drain_until_ms[kind as usize].load(SeqCst) <= now_ms
+            && self.turn_wanted[kind as usize].swap(false, SeqCst)
     }
 
     /// A thread of `kind` is about to take work, which ends the turn in progress:
@@ -589,18 +646,18 @@ pub(crate) fn start_request(startup: impl FnOnce() -> bool) -> bool {
         return startup();
     };
     match COORDINATOR.open(lock.as_ref(), startup) {
-        Some((opened, restarted)) => {
+        Ok((opened, restarted)) => {
             OPENED.with(|o| o.set(Some(opened)));
             if restarted {
-                tracing::info!(
-                    waited_ms = COORDINATOR.waited_ms(now_ms()),
-                    "OPcache restart done"
-                );
+                log_restart_done();
                 wake_all();
             }
             true
         }
-        None => {
+        Err(restarted) => {
+            if restarted {
+                log_restart_done();
+            }
             // No close follows a failed startup: what OPcache scheduled in it
             // is published here, and a thread waiting for the holder this
             // startup gave back is told.
@@ -609,6 +666,13 @@ pub(crate) fn start_request(startup: impl FnOnce() -> bool) -> bool {
             false
         }
     }
+}
+
+fn log_restart_done() {
+    tracing::info!(
+        waited_ms = COORDINATOR.waited_ms(now_ms()),
+        "OPcache restart done"
+    );
 }
 
 /// The request open on this thread has shut down. Called after
@@ -695,6 +759,9 @@ pub(crate) fn stop_taking_work(kind: ThreadKind) -> bool {
     });
     let after = COORDINATOR.next_drain(kind, before, due, now);
     DRAIN.with(|d| d.set(after));
+    if COORDINATOR.turn_freed(kind, now) {
+        wake_all();
+    }
     let thread = std::thread::current();
     let worker = thread.name().unwrap_or("?");
     match (before, after) {
@@ -724,11 +791,40 @@ pub(crate) fn stop_taking_work(kind: ThreadKind) -> bool {
     matches!(after, Drain::Draining { .. })
 }
 
+/// Whether the calling thread of `kind`, to be replaced and with nothing in
+/// flight, may leave now. Threads of a kind leave in turn with those that go
+/// without new work, and hold the turn until the replacement is ready: the
+/// others serve meanwhile. One refused stays, and is woken once the turn is
+/// free.
+pub(crate) fn take_retire_turn(kind: ThreadKind) -> bool {
+    let held = match DRAIN.with(Cell::get) {
+        Drain::Draining { until_ms } => Some(until_ms),
+        _ => None,
+    };
+    let Some(until_ms) = COORDINATOR.take_turn(kind, held, now_ms()) else {
+        return false;
+    };
+    DRAIN.with(|d| d.set(Drain::Draining { until_ms }));
+    true
+}
+
 /// The calling thread of `kind` is about to take work for the first time. Only
 /// the first call on a thread acts, so a caller may repeat it.
 pub(crate) fn thread_ready(kind: ThreadKind) {
     if !READY.with(|r| r.replace(true)) {
         COORDINATOR.thread_ready(kind);
+        if COORDINATOR.turn_freed(kind, now_ms()) {
+            wake_all();
+        }
+    }
+}
+
+/// Wake the workers waiting for the turn to leave when it has expired with
+/// nobody to free it: its holder left with no replacement. Called on the
+/// supervisor's tick.
+pub(crate) fn wake_for_a_free_turn() {
+    if COORDINATOR.turn_freed(ThreadKind::Worker, now_ms()) {
+        wake_all();
     }
 }
 
@@ -758,12 +854,13 @@ mod ofd {
     /// description of its own: OPcache's `F_GETLK` reports it to this process,
     /// and the whole-file unlock OPcache does at the end of each request
     /// (`accel_unlock_all`) releases only the process's own locks.
-    pub(super) struct OfdLock(File);
+    pub(super) struct OfdLock(File, Option<super::shm::Shm>);
 
     impl OfdLock {
         /// Find OPcache's lock file among this process's descriptors and take
-        /// the lock. `Ok(None)` when there is no such file.
-        pub(super) fn take() -> Result<Option<Self>, String> {
+        /// the lock; `shm` is where OPcache's restart state is read, when it
+        /// can be. `Ok(None)` when there is no such file.
+        pub(super) fn take(shm: Option<super::shm::Shm>) -> Result<Option<Self>, String> {
             let mut found = Vec::new();
             for entry in std::fs::read_dir("/proc/self/fd").map_err(|e| e.to_string())? {
                 let Ok(entry) = entry else { continue };
@@ -783,7 +880,7 @@ mod ofd {
             // the description, and the lock with it, with OPcache's own
             // descriptor.
             let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let lock = OfdLock(file);
+            let lock = OfdLock(file, shm);
             lock.set(libc::F_OFD_SETLK, libc::F_RDLCK)
                 .map_err(|e| format!("F_OFD_SETLK: {e}"))?;
             Ok(Some(lock))
@@ -834,6 +931,128 @@ mod ofd {
                 tracing::error!(error = %e, "could not take the OPcache restart lock back; OPcache restarts are no longer held while requests run cached code");
             }
         }
+
+        fn restart_pending(&self) -> Option<bool> {
+            self.1.as_ref().map(super::shm::Shm::restart_pending)
+        }
+    }
+}
+
+/// OPcache's restart state, read from its shared memory. OPcache exports no
+/// call for it, and of its globals only `smm_shared_globals`, through which
+/// `app_shared_globals` reaches `zend_accel_shared_globals`.
+#[cfg(all(feature = "php", target_os = "linux"))]
+mod shm {
+    use std::ffi::c_void;
+
+    // SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 ext/opcache/zend_shared_alloc.h
+    // (`zend_smm_shared_globals`, `zend_shared_memory_state`),
+    // zend_accelerator_hash.h (`zend_accel_hash`) and ZendAccelerator.h
+    // (`zend_accel_shared_globals` up to `restart_pending`): the same in all
+    // three. `Shm::find` refuses a head that does not read as these.
+    #[repr(C)]
+    struct SmmSharedGlobals {
+        shared_segments: *mut c_void,
+        shared_segments_count: libc::c_int,
+        shared_free: usize,
+        wasted_shared_memory: usize,
+        memory_exhausted: bool,
+        shared_memory_state: [usize; 2],
+        app_shared_globals: *const AccelSharedGlobals,
+    }
+
+    #[repr(C)]
+    struct AccelHash {
+        hash_table: *mut c_void,
+        hash_entries: *mut c_void,
+        num_entries: u32,
+        max_num_entries: u32,
+        num_direct_entries: u32,
+    }
+
+    #[repr(C)]
+    struct AccelSharedGlobals {
+        /// hits, misses, blacklist_misses and the three restart counters.
+        counters: [u64; 6],
+        hash: AccelHash,
+        map_ptr_last: usize,
+        map_ptr_static_last: usize,
+        /// `time_t`, 64 bits on the Linux targets this module builds for.
+        start_time: i64,
+        last_restart_time: i64,
+        force_restart_time: i64,
+        accelerator_enabled: u8,
+        restart_pending: u8,
+    }
+
+    /// OPcache's shared globals, read as the layout above.
+    pub(super) struct Shm(*const AccelSharedGlobals);
+
+    // SAFETY: the pointer is to OPcache's shared memory, mapped for the life
+    // of the process; `restart_pending` only reads one byte of it.
+    unsafe impl Send for Shm {}
+    // SAFETY: as for `Send`.
+    unsafe impl Sync for Shm {}
+
+    /// Whether OPcache runs with shared memory.
+    pub(super) fn present() -> bool {
+        !smm().is_null()
+    }
+
+    fn smm() -> *const SmmSharedGlobals {
+        // SAFETY: a NUL-terminated name; RTLD_DEFAULT searches the global
+        // scope, which libphp.so and a shared OPcache are loaded into.
+        let symbol = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"smm_shared_globals".as_ptr()) };
+        if symbol.is_null() {
+            return std::ptr::null();
+        }
+        // SAFETY: `symbol` is OPcache's `zend_smm_shared_globals *` variable,
+        // set during module startup, which has finished.
+        unsafe { *symbol.cast::<*const SmmSharedGlobals>() }
+    }
+
+    impl Shm {
+        /// Called once, after module startup and before any request: then
+        /// OPcache's shared globals hold what its startup wrote, which is
+        /// what tells their layout apart. `None` when OPcache runs without
+        /// shared memory or the head does not read as expected.
+        pub(super) fn find() -> Option<Self> {
+            let smm = smm();
+            if smm.is_null() {
+                return None;
+            }
+            // SAFETY: `smm` points to OPcache's live `zend_smm_shared_globals`.
+            let globals = unsafe { (*smm).app_shared_globals };
+            if globals.is_null() {
+                return None;
+            }
+            // SAFETY: OPcache's shared globals, mapped for the life of the
+            // process; nothing writes them before the first request.
+            let head = unsafe { &*globals };
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64);
+            // zend_accel_init_shm: start_time = time(NULL), last_restart_time = 0,
+            // accelerator_enabled = true, and no restart scheduled yet.
+            let recognised = head.start_time > now - 3600
+                && head.start_time <= now
+                && head.last_restart_time == 0
+                && head.accelerator_enabled == 1
+                && head.restart_pending == 0;
+            if !recognised {
+                tracing::debug!(
+                    "OPcache shared memory not recognised: whether a request startup ran a restart is taken from its success"
+                );
+                return None;
+            }
+            Some(Shm(globals))
+        }
+
+        pub(super) fn restart_pending(&self) -> bool {
+            // SAFETY: `find` checked the layout; the byte stays mapped. OPcache
+            // writes it under its own lock, and one byte reads whole.
+            unsafe { std::ptr::read_volatile(std::ptr::addr_of!((*self.0).restart_pending)) != 0 }
+        }
     }
 }
 
@@ -859,6 +1078,14 @@ type RestartHook = Option<unsafe extern "C" fn(std::os::raw::c_int)>;
 #[cfg(all(feature = "php", target_os = "linux"))]
 static PREVIOUS_HOOK: OnceLock<RestartHook> = OnceLock::new();
 
+/// What becomes of restarts the server does not hold. OPcache counts a thread
+/// as using its memory from a request startup with the cache to that request's
+/// end (8.4.29, 8.5.14, 8.6.1), and nothing replaces a thread for a restart.
+#[cfg(all(feature = "php", target_os = "linux"))]
+const UNCOORDINATED: &str = "a worker or async pool thread that started with the cache keeps a \
+     restart waiting until it is replaced for another reason, and a restart can run under an \
+     async task or a Shared\\Pool callback running code from the cache";
+
 /// Take the restart lock and hook OPcache's restart scheduling. Called once,
 /// after `php_module_startup` (which creates the lock file) and before any
 /// request starts.
@@ -867,14 +1094,23 @@ pub(crate) fn install() {
     EPOCH.get_or_init(Instant::now);
     #[cfg(target_os = "linux")]
     {
-        let lock = match ofd::OfdLock::take() {
+        let lock = match ofd::OfdLock::take(shm::Shm::find()) {
             Ok(Some(lock)) => lock,
+            Ok(None) if shm::present() => {
+                tracing::warn!(
+                    "OPcache restarts not coordinated: OPcache runs with shared memory, \
+                     but its lock file is not one this server can find (with \
+                     memfd_create unavailable, OPcache falls back to an unnamed file); \
+                     {UNCOORDINATED}"
+                );
+                return;
+            }
             Ok(None) => {
                 tracing::debug!("OPcache restarts not coordinated: no OPcache lock file");
                 return;
             }
             Err(e) => {
-                tracing::warn!(error = %e, "OPcache restarts not coordinated: a restart may reset the shared memory under running requests");
+                tracing::warn!(error = %e, "OPcache restarts not coordinated: {UNCOORDINATED}");
                 return;
             }
         };
@@ -929,6 +1165,11 @@ mod tests {
         stuck: AtomicBool,
         /// Taken back while it was never let go of.
         reacquired_held: AtomicU64,
+        /// OPcache kept the restart pending in the startup the lock was let
+        /// go for.
+        kept_pending: AtomicBool,
+        /// OPcache's state cannot be read.
+        unreadable: AtomicBool,
     }
 
     impl RestartLock for FakeLock {
@@ -946,6 +1187,9 @@ mod tests {
                 return;
             }
             assert!(self.released.swap(false, SeqCst), "reacquired unreleased");
+        }
+        fn restart_pending(&self) -> Option<bool> {
+            (!self.unreadable.load(SeqCst)).then(|| self.kept_pending.load(SeqCst))
         }
     }
 
@@ -1032,13 +1276,116 @@ mod tests {
         let lock = FakeLock::default();
         c.ask(0);
         c.publish(1);
-        assert!(c.open(&lock, || false).is_none());
+        lock.kept_pending.store(true, SeqCst);
+        assert_eq!(c.open(&lock, || false), Err(false));
         assert!(!lock.released.load(SeqCst));
         assert_eq!(c.done.load(SeqCst), 0);
         assert_eq!(c.holders.load(SeqCst), 0);
 
+        lock.unreadable.store(true, SeqCst);
+        assert_eq!(
+            c.open(&lock, || false),
+            Err(false),
+            "nothing says it ran: it stays pending"
+        );
+        assert_eq!(c.done.load(SeqCst), 0);
+
+        lock.unreadable.store(false, SeqCst);
+        lock.kept_pending.store(false, SeqCst);
         let (_, restarted, released) = open(c, &lock);
         assert!(restarted && released, "the next startup tries again");
+    }
+
+    /// An open request without the cache, opened while `holder` held the
+    /// restart `c` has pending; `holder` is closed.
+    fn uncached_while_held(c: &Coordinator, lock: &FakeLock, holder: Opened) -> Opened {
+        let (u, ..) = open(c, lock);
+        assert!(!u.holds && !u.cached);
+        assert!(c.close(holder));
+        u
+    }
+
+    #[test]
+    fn failed_restarting_startup_that_ran_the_restart_records_it() {
+        let c = coordinator();
+        let lock = FakeLock::default();
+        let (a, ..) = open(c, &lock);
+        c.ask(0);
+        c.publish(1);
+        let u = uncached_while_held(c, &lock, a);
+
+        assert_eq!(c.open(&lock, || false), Err(true));
+        assert_eq!(c.done.load(SeqCst), 1, "the restart ran");
+        assert_eq!(
+            c.holders.load(SeqCst),
+            1,
+            "the request without the cache runs on in the memory it reset"
+        );
+
+        c.ask(0);
+        c.publish(1);
+        let (next, restarted, released) = open(c, &lock);
+        assert!(
+            !restarted && !released && !next.holds,
+            "the next restart waits for that request"
+        );
+        assert!(c.close(u), "its close frees the next restart");
+        assert!(!c.close(next));
+        let (_, restarted, _) = open(c, &lock);
+        assert!(restarted);
+    }
+
+    #[test]
+    fn a_restart_asked_for_during_a_failed_startup_says_the_pending_one_ran() {
+        let c = coordinator();
+        let lock = FakeLock::default();
+        let (a, ..) = open(c, &lock);
+        c.ask(0);
+        c.publish(1);
+        let u = uncached_while_held(c, &lock, a);
+
+        lock.unreadable.store(true, SeqCst);
+        assert_eq!(
+            c.open(&lock, || {
+                c.ask(0);
+                false
+            }),
+            Err(true)
+        );
+        assert_eq!(c.done.load(SeqCst), 1);
+        assert_eq!(c.holders.load(SeqCst), 1);
+        assert!(!c.close(u), "the restart asked for is not published yet");
+        assert_eq!(c.holders.load(SeqCst), 0);
+    }
+
+    #[test]
+    fn a_restart_opcache_keeps_pending_through_a_startup_is_tried_again() {
+        let c = coordinator();
+        let lock = FakeLock::default();
+        let (a, ..) = open(c, &lock);
+        c.ask(0);
+        c.publish(1);
+        let u = uncached_while_held(c, &lock, a);
+
+        lock.kept_pending.store(true, SeqCst);
+        let (b, restarted, released) = open(c, &lock);
+        assert!(released && !restarted);
+        assert!(!b.holds && !b.cached, "OPcache ran it without the cache");
+        assert_eq!(c.done.load(SeqCst), 0);
+        assert_eq!(c.holders.load(SeqCst), 0);
+        assert_eq!(c.uncached.load(SeqCst), 2);
+
+        lock.kept_pending.store(false, SeqCst);
+        let (_, restarted, released) = open(c, &lock);
+        assert!(restarted && released, "the next startup tries again");
+        assert_eq!(c.done.load(SeqCst), 1);
+        assert_eq!(
+            c.holders.load(SeqCst),
+            3,
+            "both requests without the cache hold the next restart"
+        );
+        assert!(!c.close(u));
+        assert!(!c.close(b));
     }
 
     #[test]
@@ -1095,7 +1442,7 @@ mod tests {
     fn failed_cached_startup_gives_its_holder_back() {
         let c = coordinator();
         let lock = FakeLock::default();
-        assert!(c.open(&lock, || false).is_none());
+        assert_eq!(c.open(&lock, || false), Err(false));
         assert_eq!(c.holders.load(SeqCst), 0);
     }
 
@@ -1315,7 +1662,7 @@ mod tests {
         c.ask(0);
         c.publish(1);
         let (u, ..) = open(c, &lock);
-        assert!(c.open(&lock, || false).is_none());
+        assert_eq!(c.open(&lock, || false), Err(false));
         assert_eq!(
             c.uncached.load(SeqCst),
             1,
@@ -1637,6 +1984,59 @@ mod tests {
         assert_eq!(
             c.next_drain(W, Drain::Accepting, true, 100 + DRAIN_WINDOW_MS),
             draining_from(100 + DRAIN_WINDOW_MS)
+        );
+    }
+
+    #[test]
+    fn idle_threads_leave_one_at_a_time_until_the_replacement_is_ready() {
+        let c = coordinator();
+        assert_eq!(c.take_turn(W, None, 100), Some(100 + DRAIN_WINDOW_MS));
+        assert_eq!(c.take_turn(W, None, 200), None, "the turn is taken");
+        assert!(!c.turn_freed(W, 200), "nobody to wake while it is taken");
+        assert_eq!(
+            c.next_drain(W, Drain::Accepting, true, 200),
+            Drain::Accepting,
+            "nor does a thread go without work meanwhile"
+        );
+
+        c.thread_ready(W);
+        assert!(c.turn_freed(W, 300), "the refused thread is woken");
+        assert!(!c.turn_freed(W, 300), "once");
+        assert_eq!(c.take_turn(W, None, 300), Some(300 + DRAIN_WINDOW_MS));
+    }
+
+    #[test]
+    fn a_thread_that_went_without_work_leaves_on_its_own_turn() {
+        let c = coordinator();
+        c.publish(1);
+        let drain = c.next_drain(W, Drain::Accepting, true, 100);
+        let Drain::Draining { until_ms } = drain else {
+            panic!("took the turn: {drain:?}");
+        };
+        assert_eq!(c.take_turn(W, Some(until_ms), 200), Some(until_ms));
+        assert_eq!(c.take_turn(W, None, 200), None);
+        assert_eq!(
+            c.take_turn(W, Some(until_ms), until_ms),
+            Some(until_ms + DRAIN_WINDOW_MS),
+            "one whose window ran out takes the free turn again"
+        );
+    }
+
+    #[test]
+    fn a_turn_freed_without_a_replacement_wakes_who_waits_for_it() {
+        let c = coordinator();
+        c.publish(1);
+        let drain = c.next_drain(W, Drain::Accepting, true, 100);
+        assert_eq!(c.take_turn(W, None, 200), None);
+        assert_eq!(c.next_drain(W, drain, false, 300), Drain::Accepting);
+        assert!(c.turn_freed(W, 300), "a turn given back wakes the waiter");
+
+        assert_eq!(c.take_turn(W, None, 400), Some(400 + DRAIN_WINDOW_MS));
+        assert_eq!(c.take_turn(W, None, 500), None);
+        assert!(!c.turn_freed(W, 400 + DRAIN_WINDOW_MS - 1));
+        assert!(
+            c.turn_freed(W, 400 + DRAIN_WINDOW_MS),
+            "a turn left to expire wakes the waiter"
         );
     }
 

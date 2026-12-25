@@ -3732,7 +3732,9 @@ unsafe extern "C" fn worker_wait_callback() -> std::os::raw::c_int {
 /// request in flight; the serve loop takes the exit at its wake branch, and
 /// the pool replaces the worker. Not during the drain, for the reason the
 /// serve loop retires no worker then: a drain that begins before the wake
-/// branch takes back an exit scheduled here.
+/// branch takes back an exit scheduled here. Workers leave one at a time, so
+/// that a restart does not empty the pool while the replacements boot: one
+/// that is refused its turn serves on and is woken once the turn is free.
 fn retire_for_opcache_restart() -> std::os::raw::c_int {
     let Some(why) = crate::php::opcache_restart::retire_reason() else {
         return 0;
@@ -3745,6 +3747,11 @@ fn retire_for_opcache_restart() -> std::os::raw::c_int {
         }
         if bindings::oxphp_bridge_is_exit_scheduled() {
             return 1;
+        }
+        if !crate::php::opcache_restart::take_retire_turn(
+            crate::php::opcache_restart::ThreadKind::Worker,
+        ) {
+            return 0;
         }
         tracing::info!(
             worker = bindings::oxphp_bridge_get_worker_id(),
