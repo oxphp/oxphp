@@ -125,6 +125,20 @@ function kind_outer(): \Closure
 $nested = kind_outer();
 $check('nested declaration', $nested(4), 8, 'b(4) a=8');
 
+// A body whose jumps were miscounted would be left with no decorator.
+foreach ([
+    'switch' => 'switch ($n) { case 1: $n++; break; case 2: $n = 9; }',
+    'for' => 'for (;;) { $n++; break; }',
+    'foreach' => 'foreach ([1, 2] as $i) { $n++; break; }',
+    'while' => 'while (true) { $n++; break; }',
+    'do while' => 'do { $n++; if ($n < 9) { break; } } while (true);',
+    'two levels' => 'while (true) { switch ($n) { case 1: $n++; break 2; } }',
+    'continue two levels' => 'foreach ([1, 1] as $i) { switch ($i) { case 1: $n += 0.5; continue 2; } $n = 9; } $n = (int) $n;',
+] as $name => $code) {
+    $f = eval("return #[KindProbe] function (\$n) { {$code} return \$n; };");
+    $check("jump out of: {$name}", $f(1), 2, 'b(1) a=2');
+}
+
 // ── Closures and arrow functions ──
 
 $by = 10;
@@ -144,6 +158,50 @@ try {
     $caught = $e->getMessage();
 }
 $check('arrow function that throws', $caught, 'arrow', 'b() a');
+
+// The result is the one the caller gets: checked and converted by the return
+// type. The code of an eval() is not under this file's strict_types.
+$weak = eval('return #[KindProbe] fn(mixed $v): int => $v;');
+$check('arrow function whose result is converted', $weak('5'), 5, 'b("5") a=5');
+$check('arrow function returning an object as a string', (eval(
+    'return #[KindProbe] fn(): string => new class { function __toString() { return "s"; } };'))(), 's', 'b() a="s"');
+
+class KindTypes
+{
+    public function same(): \Closure
+    {
+        return #[KindProbe] fn(bool $same): static => $same ? $this : new self();
+    }
+}
+class KindSubtypes extends KindTypes
+{
+}
+$error = static function (\Closure $f): string {
+    try {
+        return 'returned ' . get_debug_type($f());
+    } catch (\TypeError $e) {
+        return preg_replace('/^.*\(\): /', '', $e->getMessage());
+    }
+};
+$two = #[KindProbe] fn(mixed $v): (\Countable&\Traversable)|KindTypes|null => $v;
+$same = (new KindSubtypes())->same();
+foreach ([
+    'a number for a string' => [#[KindProbe] fn(): string => 5,
+        'Return value must be of type string, int returned', 'b() a'],
+    'text for a number' => [static fn() => $weak('abc'),
+        'Return value must be of type int, string returned', 'b("abc") a'],
+    'a class in a union' => [static fn() => $two(new KindTypes()), 'returned KindTypes', 'b({}) a={}'],
+    'an intersection in a union' => [static fn() => $two(new \ArrayObject()), 'returned ArrayObject', 'b({}) a={}'],
+    'another class for a union' => [static fn() => $two(new \stdClass()),
+        'Return value must be of type (Countable&Traversable)|KindTypes|null, stdClass returned', 'b({}) a'],
+    'static' => [static fn() => $same(true), 'returned KindSubtypes', 'b(true) a={}'],
+    'the parent for static' => [static fn() => $same(false),
+        'Return value must be of type KindSubtypes, KindTypes returned', 'b(false) a'],
+    'a return from never' => [#[KindProbe] fn(): never => strlen('x'),
+        'never-returning function must not implicitly return', 'b() a'],
+] as $name => [$f, $want, $log]) {
+    $check("arrow function, {$name}", $error($f), $want, $log);
+}
 
 // ── References ──
 
@@ -196,6 +254,13 @@ $arrowRef = $store->arrow();
 $ref = &$arrowRef('a');
 $ref = 7;
 $check('arrow function returning by reference', $store->items['a'], 7, 'b("a") a=5');
+$count = '5';
+$weakRef = eval('return #[KindProbe] fn &(array $of): int => $of[0];');
+$ref = &$weakRef([&$count]);
+$ref++;
+// The logged argument holds the same reference: it reads as the variable is now.
+$check('arrow function converting what it returns by reference', $count, 6, 'b([6]) a=5');
+unset($ref);
 unset($ref);
 
 // ── Generators ──
@@ -271,6 +336,11 @@ restore_error_handler();
 
 $g = (#[KindProbe] fn() => yield 3)();
 $check('arrow function that is a generator', $g->current(), 3, 'b() a=3');
+unset($g);
+$g = (#[KindProbe] fn(): \Generator => yield 3)();
+$g->current();
+$g->send('s');
+$check('arrow function that is a generator with a type', $g->getReturn(), 's', 'b() a=3 b() a="s"');
 unset($g);
 
 // Only the call of the generator changes, not what a yield is to the code around it.

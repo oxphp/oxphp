@@ -34,6 +34,15 @@ decorators/test_context_params_from_a_fiber
 decorators/test_context_params_extra_and_unset
 decorators/test_every_kind_of_function
 decorators/test_which_functions_are_compiled_for_decorators
+decorators/test_errors_of_the_compiler_are_kept >> ?code=break
+decorators/test_errors_of_the_compiler_are_kept >> ?code=continue
+decorators/test_errors_of_the_compiler_are_kept >> ?code=break_by_ref
+decorators/test_errors_of_the_compiler_are_kept >> ?code=break_no_loop
+decorators/test_errors_of_the_compiler_are_kept >> ?code=break_in_a_nested_function
+decorators/test_errors_of_the_compiler_are_kept >> ?code=deep
+decorators/test_errors_of_the_compiler_are_kept >> ?code=deep_decorated
+decorators/test_errors_of_the_compiler_are_kept >> ?code=deep_fiber
+decorators/test_errors_of_the_compiler_are_kept >> ?code=deep_decorated_fiber
 decorators/test_results_of_hot_functions
 decorators/test_parameter_attribute_is_not_the_functions
 decorators/test_one_instance_per_function

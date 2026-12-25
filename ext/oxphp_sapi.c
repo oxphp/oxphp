@@ -13607,6 +13607,54 @@ static zend_always_inline void oxphp_dec_guard_done(zval *guard)
     }
 }
 
+/* Checks and converts what an arrow function returns against its return type, as
+ * ZEND_VERIFY_RETURN_TYPE does. The engine's own check comes after leave(), too
+ * late for after(), and finds nothing left to do. False with an exception
+ * thrown. */
+static bool oxphp_dec_check_return_type(zend_execute_data *frame, zval *result)
+{
+    zend_function *func = frame->func;
+    if (!(func->common.fn_flags & ZEND_ACC_HAS_RETURN_TYPE) || (func->common.fn_flags & ZEND_ACC_GENERATOR)) {
+        return true;
+    }
+    zend_type *type = &(func->common.arg_info - 1)->type;
+    zend_reference *ref = Z_ISREF_P(result) ? Z_REF_P(result) : NULL;
+    ZVAL_DEREF(result);
+    if (EXPECTED(ZEND_TYPE_CONTAINS_CODE(*type, Z_TYPE_P(result)))) {
+        return true;
+    }
+    /* `static` and strict_types are taken from the current frame, which is
+     * leave()'s own where the call is not frameless. */
+    zend_execute_data *current = EG(current_execute_data);
+    EG(current_execute_data) = frame;
+    if (ZEND_TYPE_CONTAINS_CODE(*type, IS_NEVER)) {
+        zend_verify_never_error(func);
+    } else {
+#if PHP_VERSION_ID < 80500
+        /* A slot for each class the type names, required in a release build
+         * (HAVE_CACHE_SLOT, zend_execute.c, 8.4.29). */
+        uint32_t classes = 1;
+        if (ZEND_TYPE_HAS_LIST(*type)) {
+            zend_type *part;
+            classes = 0;
+            ZEND_TYPE_LIST_FOREACH(ZEND_TYPE_LIST(*type), part) {
+                classes += ZEND_TYPE_HAS_LIST(*part) ? ZEND_TYPE_LIST(*part)->num_types : 1;
+            } ZEND_TYPE_LIST_FOREACH_END();
+        }
+        void **slots = ecalloc(classes, sizeof(void *));
+        const bool valid = zend_check_user_type_slow(type, result, ref, slots, true);
+        efree(slots);
+#else
+        const bool valid = zend_check_user_type_slow(type, result, ref, true);
+#endif
+        if (!valid) {
+            zend_verify_return_error(func, result);
+        }
+    }
+    EG(current_execute_data) = current;
+    return EG(exception) == NULL;
+}
+
 /* An arrow function's body is an expression: `fn() => EXPR` becomes
  * `fn() => \oxphp_decorator_leave(\oxphp_decorator_enter(), EXPR)`. The first
  * argument is held, and freed when EXPR throws, as a switch's subject is. */
@@ -13615,7 +13663,7 @@ static zend_always_inline void oxphp_dec_leave(zend_execute_data *frame, zval *g
     oxphp_dec_guard_done(guard);
     ZVAL_COPY_DEREF(return_value, value);
     if (UNEXPECTED(oxphp_dec_decorated(frame, false) != 0)) {
-        oxphp_dec_end(frame, return_value);
+        oxphp_dec_end(frame, oxphp_dec_check_return_type(frame, return_value) ? return_value : NULL);
     }
 }
 
@@ -13764,9 +13812,10 @@ static void oxphp_dec_end_by_ref(zend_execute_data *frame, zval *value, zval *re
 {
     ZVAL_COPY(return_value, value);
     if (oxphp_dec_decorated(frame, false) != 0) {
-        zval *result = value;
+        const bool valid = oxphp_dec_check_return_type(frame, return_value);
+        zval *result = return_value;
         ZVAL_DEREF(result);
-        oxphp_dec_end(frame, result);
+        oxphp_dec_end(frame, valid ? result : NULL);
     }
 }
 
@@ -13827,6 +13876,22 @@ typedef struct {
     /* The statements of the file. */
     zend_ast *file;
 } oxphp_dec_scope;
+
+/* The compiler's own check, with its message (zend_check_stack_limit(), 8.4.29,
+ * 8.5.14, 8.6.1). It comes too late: the hook runs first, and an expression too
+ * deep for the stack would end the process here. */
+static zend_always_inline void oxphp_dec_check_stack(zend_ast *ast)
+{
+#ifdef ZEND_CHECK_STACK_LIMIT
+    if (UNEXPECTED(zend_call_stack_overflowed(EG(stack_limit)))) {
+        CG(zend_lineno) = zend_ast_get_lineno(ast);
+        const uintptr_t base = (uintptr_t)EG(stack_base), limit = (uintptr_t)EG(stack_limit);
+        zend_error_noreturn(E_COMPILE_ERROR,
+            "Maximum call stack size of %zu bytes (zend.max_allowed_stack_size - zend.reserved_stack_size) "
+            "reached during compilation. Try splitting expression", (size_t)(base > limit ? base - limit : 0));
+    }
+#endif
+}
 
 static zend_ast *oxphp_dec_str_ast(const char *str, zend_ast_attr attr)
 {
@@ -13952,35 +14017,58 @@ static bool oxphp_dec_is_literal(const zend_ast *ast)
         || zend_string_equals_literal_ci(name, "false");
 }
 
+/* What oxphp_dec_rewrite() is told of a body, and what it finds. */
+typedef struct {
+    /* Not where the function returns by reference. A generator returns by value
+     * always: there `yields_by_ref` is what the flag means. */
+    bool copy_returns;
+    bool yields_by_ref;
+    /* The loops and switches around the current node. */
+    uint32_t loops;
+    /* A `break` or `continue` leaves more of them than there are. */
+    bool stray_jump;
+} oxphp_dec_body;
+
 /* Rewrites the yields and the returns of a body, not those of functions declared
- * in it. `by_ref` is of the yields: a function that returns by reference has no
- * return rewritten, a generator returns by value always. */
-static void oxphp_dec_rewrite(zend_ast **ast_ptr, bool by_ref)
+ * in it. */
+static void oxphp_dec_rewrite(zend_ast **ast_ptr, oxphp_dec_body *body)
 {
     zend_ast *ast = *ast_ptr;
     if (ast == NULL || zend_ast_is_special(ast)) {
         return;
     }
+    oxphp_dec_check_stack(ast);
 #if PHP_VERSION_ID >= 80600
     if (ast->kind == ZEND_AST_CALLABLE_CONVERT) {
-        oxphp_dec_rewrite(&((zend_ast_fcc *)ast)->args, by_ref);
+        oxphp_dec_rewrite(&((zend_ast_fcc *)ast)->args, body);
         return;
     }
 #endif
     if (zend_ast_is_list(ast)) {
         zend_ast_list *list = zend_ast_get_list(ast);
         for (uint32_t i = 0; i < list->children; i++) {
-            oxphp_dec_rewrite(&list->child[i], by_ref);
+            oxphp_dec_rewrite(&list->child[i], body);
         }
         return;
     }
-    zend_ast **copied = ast->kind == ZEND_AST_RETURN ? &ast->child[0]
+    if (ast->kind == ZEND_AST_BREAK || ast->kind == ZEND_AST_CONTINUE) {
+        /* A level that is not a positive integer, the compiler rejects. */
+        const zval *level = ast->child[0] && ast->child[0]->kind == ZEND_AST_ZVAL
+            ? zend_ast_get_zval(ast->child[0]) : NULL;
+        body->stray_jump |= (level && Z_TYPE_P(level) == IS_LONG ? Z_LVAL_P(level) : 1) > (zend_long)body->loops;
+        return;
+    }
+    const bool loop = ast->kind == ZEND_AST_WHILE || ast->kind == ZEND_AST_DO_WHILE
+        || ast->kind == ZEND_AST_FOR || ast->kind == ZEND_AST_FOREACH || ast->kind == ZEND_AST_SWITCH;
+    zend_ast **copied = ast->kind == ZEND_AST_RETURN && body->copy_returns ? &ast->child[0]
         : ast->kind == ZEND_AST_YIELD ? &ast->child[1] : NULL;
     const bool copy = copied != NULL && *copied != NULL && !oxphp_dec_is_literal(*copied);
     uint32_t children = zend_ast_get_num_children(ast);
+    body->loops += loop;
     for (uint32_t i = 0; i < children; i++) {
-        oxphp_dec_rewrite(&ast->child[i], by_ref);
+        oxphp_dec_rewrite(&ast->child[i], body);
     }
+    body->loops -= loop;
     CG(zend_lineno) = zend_ast_get_lineno(ast);
     if (copy) {
         *copied = oxphp_dec_call_ast("oxphp_decorator_copy", *copied, NULL);
@@ -13989,7 +14077,7 @@ static void oxphp_dec_rewrite(zend_ast **ast_ptr, bool by_ref)
         return;
     }
     zend_ast *value = ast->child[0];
-    by_ref = by_ref && ast->kind == ZEND_AST_YIELD;
+    const bool by_ref = body->yields_by_ref && ast->kind == ZEND_AST_YIELD;
     if (value == NULL && !by_ref) {
         zval null_zv;
         ZVAL_NULL(&null_zv);
@@ -14009,6 +14097,7 @@ static void oxphp_dec_wrap(zend_ast_decl *decl, const oxphp_dec_scope *scope)
     const uint32_t lineno = CG(zend_lineno);
     const bool by_ref = decl->flags & ZEND_ACC_RETURN_REFERENCE;
     const bool generator = decl->flags & ZEND_ACC_GENERATOR;
+    oxphp_dec_body found = { .copy_returns = generator || !by_ref, .yields_by_ref = by_ref };
 
     CG(zend_lineno) = decl->start_lineno;
     const bool closure = decl->kind == ZEND_AST_CLOSURE || decl->kind == ZEND_AST_ARROW_FUNC;
@@ -14016,7 +14105,7 @@ static void oxphp_dec_wrap(zend_ast_decl *decl, const oxphp_dec_scope *scope)
         ? "oxphp_decorator_enter_own" : "oxphp_decorator_enter", NULL, NULL);
 
     if (decl->kind == ZEND_AST_ARROW_FUNC) {
-        oxphp_dec_rewrite(&body, by_ref);
+        oxphp_dec_rewrite(&body, &found);
         decl->child[2] = oxphp_dec_call_ast(by_ref && !generator
             ? "oxphp_decorator_leave_ref" : "oxphp_decorator_leave", enter, body);
         CG(zend_lineno) = lineno;
@@ -14042,10 +14131,15 @@ static void oxphp_dec_wrap(zend_ast_decl *decl, const oxphp_dec_scope *scope)
         body = zend_ast_create_list(1, ZEND_AST_STMT_LIST, body);
         CG(zend_lineno) = decl->start_lineno;
     }
-    if (generator || !by_ref) {
-        oxphp_dec_rewrite(&body, by_ref);
-        CG(zend_lineno) = decl->start_lineno;
-    } else {
+    oxphp_dec_rewrite(&body, &found);
+    if (found.stray_jump) {
+        /* It would find the switch below, and leave the function. Without that
+         * switch the compiler rejects it. */
+        CG(zend_lineno) = lineno;
+        return;
+    }
+    CG(zend_lineno) = decl->start_lineno;
+    if (by_ref && !generator) {
         /* A return by reference holds a pointer into the variable it returns
          * from, which after() can reallocate. Inside a try with a finally the
          * compiler makes a reference of it first (zend_compile_return()). */
@@ -14068,45 +14162,72 @@ static void oxphp_dec_wrap(zend_ast_decl *decl, const oxphp_dec_scope *scope)
     CG(zend_lineno) = lineno;
 }
 
-static void oxphp_dec_walk(zend_ast *ast, oxphp_dec_scope scope)
+static void oxphp_dec_walk(zend_ast *ast, const oxphp_dec_scope *scope);
+
+static void oxphp_dec_walk_children(zend_ast *ast, const oxphp_dec_scope *scope)
 {
-    if (ast == NULL) {
-        return;
+    uint32_t children = zend_ast_get_num_children(ast);
+    for (uint32_t i = 0; i < children; i++) {
+        oxphp_dec_walk(ast->child[i], scope);
     }
+}
+
+/* What changes the scope. Apart from oxphp_dec_walk() to keep the frame of that
+ * one small, see there. */
+static zend_never_inline void oxphp_dec_walk_scope(zend_ast *ast, oxphp_dec_scope scope)
+{
+    zend_ast_decl *decl = (zend_ast_decl *)ast;
     switch (ast->kind) {
-        case ZEND_AST_CLASS: {
-            zend_ast_decl *decl = (zend_ast_decl *)ast;
+        case ZEND_AST_PROP_ELEM:
+            scope.property = zend_ast_get_str(ast->child[0]);
+            oxphp_dec_walk_children(ast, &scope);
+            return;
+        case ZEND_AST_PARAM:
+            scope.property = zend_ast_get_str(ast->child[1]);
+            oxphp_dec_walk_children(ast, &scope);
+            return;
+        case ZEND_AST_CLASS:
             /* A trait's methods are compiled once, before it is known which
              * classes use them, and are decorated through those. */
             scope.in_decorated_class = (decl->flags & ZEND_ACC_TRAIT)
                 || oxphp_dec_attributes_candidate(decl->child[3], scope.file);
-            oxphp_dec_walk(decl->child[2], scope);
-            oxphp_dec_walk(decl->child[3], scope);
+            oxphp_dec_walk(decl->child[2], &scope);
+            oxphp_dec_walk(decl->child[3], &scope);
             return;
-        }
-        case ZEND_AST_FUNC_DECL:
-        case ZEND_AST_CLOSURE:
-        case ZEND_AST_METHOD:
-        case ZEND_AST_ARROW_FUNC:
-        case ZEND_AST_PROPERTY_HOOK: {
-            zend_ast_decl *decl = (zend_ast_decl *)ast;
+        default:
             if (ast->kind == ZEND_AST_FUNC_DECL) {
                 scope.in_decorated_class = false;
             }
-            oxphp_dec_walk(decl->child[0], scope);
-            oxphp_dec_walk(decl->child[2], scope);
-            oxphp_dec_walk(decl->child[4], scope);
+            oxphp_dec_walk(decl->child[0], &scope);
+            oxphp_dec_walk(decl->child[2], &scope);
+            oxphp_dec_walk(decl->child[4], &scope);
             if (scope.in_decorated_class || oxphp_dec_attributes_candidate(decl->child[4], scope.file)) {
                 oxphp_dec_wrap(decl, &scope);
             }
             return;
-        }
+    }
+}
+
+/* Runs over all code, decorated or not. A level must take no more of the stack
+ * than it does in the compiler, or code that compiles without this hook would
+ * be refused with it. */
+static void oxphp_dec_walk(zend_ast *ast, const oxphp_dec_scope *scope)
+{
+    if (ast == NULL) {
+        return;
+    }
+    oxphp_dec_check_stack(ast);
+    switch (ast->kind) {
+        case ZEND_AST_CLASS:
+        case ZEND_AST_FUNC_DECL:
+        case ZEND_AST_CLOSURE:
+        case ZEND_AST_METHOD:
+        case ZEND_AST_ARROW_FUNC:
+        case ZEND_AST_PROPERTY_HOOK:
         case ZEND_AST_PROP_ELEM:
-            scope.property = zend_ast_get_str(ast->child[0]);
-            break;
         case ZEND_AST_PARAM:
-            scope.property = zend_ast_get_str(ast->child[1]);
-            break;
+            oxphp_dec_walk_scope(ast, *scope);
+            return;
         default:
             break;
     }
@@ -14127,15 +14248,12 @@ static void oxphp_dec_walk(zend_ast *ast, oxphp_dec_scope scope)
         }
         return;
     }
-    uint32_t children = zend_ast_get_num_children(ast);
-    for (uint32_t i = 0; i < children; i++) {
-        oxphp_dec_walk(ast->child[i], scope);
-    }
+    oxphp_dec_walk_children(ast, scope);
 }
 
 static void oxphp_dec_ast_process(zend_ast *ast)
 {
-    oxphp_dec_walk(ast, (oxphp_dec_scope){ .file = ast });
+    oxphp_dec_walk(ast, &(oxphp_dec_scope){ .file = ast });
     if (oxphp_dec_prev_ast_process) {
         oxphp_dec_prev_ast_process(ast);
     }
