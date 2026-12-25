@@ -2447,38 +2447,66 @@ unsafe extern "C" fn mark_request_failed_callback() {
     RESPONSE.with(|r| r.borrow_mut().failed = true);
 }
 
+/// What a fatal's stamp replaced, for [`fatal_converted_callback`] to give back.
+#[derive(Clone, Copy)]
+struct FatalStamp {
+    status_code: u16,
+    failed: bool,
+    /// The fatal was `max_execution_time` running out and recorded the
+    /// request's timeout in its cancel cell.
+    recorded_timeout: bool,
+}
+
 thread_local! {
-    /// The response's status and failure as they stood before the fatal this
-    /// thread reported last stamped them. `None` once given back, and while
-    /// `oxphp_error_cb` is out of the chain (Xdebug's `develop` and `debug`
-    /// modes take it out), so a conversion it did not stamp restores nothing.
-    static BEFORE_FATAL_STAMP: std::cell::Cell<Option<(u16, bool)>> = const { std::cell::Cell::new(None) };
+    /// What the fatal this thread reported last stamped over. `None` once
+    /// given back, and while `oxphp_error_cb` is out of the chain (Xdebug's
+    /// `develop` and `debug` modes take it out), so a conversion it did not
+    /// stamp restores nothing.
+    static BEFORE_FATAL_STAMP: std::cell::Cell<Option<FatalStamp>> = const { std::cell::Cell::new(None) };
 }
 
 /// Stamp the fatal-error status, keeping what it replaces for
 /// [`fatal_converted_callback`]. Only from the error callback, ahead of the
 /// callbacks below it: one of them can turn the fatal into an exception.
-fn stamp_fatal_status() {
+fn stamp_fatal_status(recorded_timeout: bool) {
     BEFORE_FATAL_STAMP.with(|before| {
         before.set(Some(RESPONSE.with(|r| {
             let r = r.borrow();
-            (r.status_code, r.failed)
+            FatalStamp {
+                status_code: r.status_code,
+                failed: r.failed,
+                recorded_timeout,
+            }
         })))
     });
     set_fatal_error_status_if_default();
 }
 
 /// FFI callback: the fatal reported last on this thread became an exception
-/// below `oxphp_error_cb`, which the application can catch, so the response
-/// gets back what that fatal's stamp replaced.
+/// below `oxphp_error_cb`, which the application can catch. A timeout that
+/// fatal recorded is taken back, since the request goes on, and the response
+/// gets back what the stamp replaced. A cancellation recorded before the fatal
+/// stands, and so does the status the stamp mapped it to.
 unsafe extern "C" fn fatal_converted_callback() {
-    let Some((status_code, failed)) = BEFORE_FATAL_STAMP.with(std::cell::Cell::take) else {
+    let Some(before) = BEFORE_FATAL_STAMP.with(std::cell::Cell::take) else {
         return;
     };
+    // SAFETY: on the thread whose fatal this was; the cancel cell is the one
+    // the bridge holds for its request, which the request keeps alive while
+    // its code runs, and a null cell reads as no reason.
+    let cancelled = unsafe {
+        if before.recorded_timeout {
+            let _ = bindings::oxphp_bridge_clear_cancel_reason(2 /* Timeout */);
+        }
+        bindings::oxphp_bridge_get_cancel_reason() != 0
+    };
+    if cancelled {
+        return;
+    }
     RESPONSE.with(|r| {
         let mut r = r.borrow_mut();
-        r.status_code = status_code;
-        r.failed = failed;
+        r.status_code = before.status_code;
+        r.failed = before.failed;
     });
 }
 
@@ -2528,10 +2556,9 @@ unsafe extern "C" fn oxphp_error_cb(
         // `set_fatal_error_status_if_default` can still surface 504 for the
         // PHP-native timeout path. The message format is stable across
         // PHP 8.4 / 8.5 (Zend/zend_execute_API.c::zend_timeout).
-        if msg.starts_with("Maximum execution time of") {
-            let _ = bindings::oxphp_bridge_set_cancel_reason(2 /* Timeout */);
-        }
-        stamp_fatal_status();
+        let recorded_timeout = msg.starts_with("Maximum execution time of")
+            && bindings::oxphp_bridge_set_cancel_reason(2 /* Timeout */);
+        stamp_fatal_status(recorded_timeout);
 
         // On async worker threads, capture the error message for exception propagation.
         // When an uncaught exception triggers zend_exception_error → zend_bailout,
@@ -6929,9 +6956,10 @@ mod tests {
             r.status_code = 200;
             r.failed = false;
         });
-        stamp_fatal_status();
+        stamp_fatal_status(false);
         RESPONSE.with(|r| assert_eq!((r.borrow().status_code, r.borrow().failed), (500, true)));
-        // SAFETY: touches only this thread's Rust thread-locals; no PHP state.
+        // SAFETY: touches this thread's Rust thread-locals and reads the null
+        // cancel cell set above, which the bridge reads as no reason.
         unsafe { fatal_converted_callback() };
         RESPONSE.with(|r| assert_eq!((r.borrow().status_code, r.borrow().failed), (200, false)));
 
@@ -6942,6 +6970,58 @@ mod tests {
         unsafe { fatal_converted_callback() };
         RESPONSE.with(|r| assert!(r.borrow().failed));
         RESPONSE.with(|r| r.borrow_mut().failed = false);
+    }
+
+    #[test]
+    fn a_converted_fatal_takes_back_only_the_timeout_it_recorded() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _g = FATAL_STATUS_LOCK.lock().unwrap();
+        let cell = std::sync::atomic::AtomicU8::new(0);
+        // SAFETY: `cell` outlives every read below, and the pointer is put
+        // back to null before it goes; FATAL_STATUS_LOCK keeps the other tests
+        // that set it out.
+        unsafe { bindings::oxphp_bridge_set_cancel_ptr(&cell as *const _) };
+        let reset = || {
+            RESPONSE.with(|r| {
+                let mut r = r.borrow_mut();
+                r.status_code = 200;
+                r.failed = false;
+            })
+        };
+
+        // The timeout this fatal recorded: the cell is cleared, and the
+        // response is the application's again.
+        reset();
+        cell.store(2, Relaxed);
+        stamp_fatal_status(true);
+        RESPONSE.with(|r| assert_eq!((r.borrow().status_code, r.borrow().failed), (504, true)));
+        // SAFETY: on this thread, with the cell above installed.
+        unsafe { fatal_converted_callback() };
+        assert_eq!(cell.load(Relaxed), 0);
+        RESPONSE.with(|r| assert_eq!((r.borrow().status_code, r.borrow().failed), (200, false)));
+
+        // A timeout recorded before this fatal, and any other cancellation,
+        // stands: the cell keeps it and the response keeps the stamp.
+        for reason in [2u8, 1, 3] {
+            reset();
+            cell.store(reason, Relaxed);
+            stamp_fatal_status(false);
+            let stamped = RESPONSE.with(|r| r.borrow().status_code);
+            // SAFETY: as above.
+            unsafe { fatal_converted_callback() };
+            assert_eq!(cell.load(Relaxed), reason);
+            RESPONSE.with(|r| {
+                assert_eq!(
+                    (r.borrow().status_code, r.borrow().failed),
+                    (stamped, true),
+                    "reason {reason}"
+                )
+            });
+        }
+
+        reset();
+        // SAFETY: null is the bridge's "no request" cell.
+        unsafe { bindings::oxphp_bridge_set_cancel_ptr(std::ptr::null()) };
     }
 
     #[test]

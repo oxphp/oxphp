@@ -38,6 +38,8 @@ PHP execution timing is delegated entirely to PHP. When `max_execution_time` is 
 - All `register_shutdown_function()` callbacks run, exactly as under PHP-FPM, and without a time limit of their own. What they write goes to the client after what the script had written, and the error message where `display_errors` is on. A `504.html` in `ERROR_PAGES_DIR` replaces all of it. If the client leaves meanwhile, they learn of it as the script would: see [Detecting client disconnects](sse.md#detecting-client-disconnects).
 - OxPHP returns HTTP `504 Gateway Timeout` in place of any status the script had set, unless the response's headers had already gone out — a streamed response is then cut short instead (see [When a stream fails](sse.md#when-a-stream-fails)) — and the fatal error is written to the error log.
 
+Inside a `SoapClient` call whose `exceptions` option is on, ext/soap turns that fatal error into a `SoapFault` instead, and the script goes on. Where ext/soap is loaded before OxPHP's extension, as `docker-php-ext-install soap` loads it, a request that catches the `SoapFault` answers with the status it sets; see [Which failed requests count](worker-recycling.md#which-failed-requests-count).
+
 ### Wall-clock, not CPU time
 
 `max_execution_time` measures how long the request has been alive, not how much CPU it has burned. Every second spent waiting counts: a slow database query, an HTTP call to another service, a blocking `fread()` on a socket, a `sleep()`.

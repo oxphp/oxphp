@@ -5,7 +5,9 @@
 # to a catch of its own. No fatal reaches PHP, so the request answers what the
 # application makes of it, in either mode; and in worker mode the bailout left
 # behind is no failure of the request, so a run of them must not retire the
-# worker through the consecutive-error breaker.
+# worker through the consecutive-error breaker. The same holds for the fatal of
+# a max_execution_time that runs out inside the call: the application's catch
+# answers 502, in either mode, and the worker serves on.
 #
 # The images carry no ext/soap, so this builds one that does on top of IMAGE,
 # and removes it afterwards. NOT wired into run_all.sh or CI for that reason.
@@ -71,6 +73,21 @@ else
 	bad "every request handled its SoapFault on the same worker (counts:$counts)"
 fi
 
+resp=$(curl -s -w '|%{http_code}' "http://127.0.0.1:${port}/timeout" | tr -d '\n')
+echo "  timeout: $resp"
+if [ "$resp" = "timeout-fault|502" ]; then
+	ok "a request that handled the SoapFault of its timeout answers its own 502"
+else
+	bad "a request that handled the SoapFault of its timeout answers its own 502 (got: $resp)"
+fi
+resp=$(curl -s -w '|%{http_code}' "http://127.0.0.1:${port}/r5" | tr -d '\n')
+echo "  request 5: $resp"
+if [ "$(printf '%s' "$resp" | sed -n 's/^fault \([0-9]*\)|200$/\1/p')" = "$((${4:-0} + 2))" ]; then
+	ok "the worker that handled the timeout serves on"
+else
+	bad "the worker that handled the timeout serves on (got: $resp after count ${4:-none})"
+fi
+
 logs=$(docker logs "$NAME" 2>&1)
 if printf '%s\n' "$logs" | grep -qF 'request failed'; then
 	bad "no request was filed as failed"
@@ -95,6 +112,12 @@ if [ "$resp" = "fault|200" ]; then
 	ok "a classic request that handled its SoapFault answers 200"
 else
 	bad "a classic request that handled its SoapFault answers 200 (got: $resp)"
+fi
+resp=$(curl -s -w '|%{http_code}' "http://127.0.0.1:${port}/timeout.php" | tr -d '\n')
+if [ "$resp" = "timeout-fault|502" ]; then
+	ok "a classic request that handled the SoapFault of its timeout answers its own 502"
+else
+	bad "a classic request that handled the SoapFault of its timeout answers its own 502 (got: $resp)"
 fi
 
 echo
