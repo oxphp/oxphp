@@ -44,6 +44,7 @@ decorators/test_errors_of_the_compiler_are_kept >> ?code=deep_decorated
 decorators/test_errors_of_the_compiler_are_kept >> ?code=deep_fiber
 decorators/test_errors_of_the_compiler_are_kept >> ?code=deep_decorated_fiber
 decorators/test_results_of_hot_functions
+decorators/test_results_under_ticks
 decorators/test_parameter_attribute_is_not_the_functions
 decorators/test_one_instance_per_function
 
