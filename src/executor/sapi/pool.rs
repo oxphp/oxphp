@@ -382,7 +382,10 @@ fn saturated(workers: &[ManagedWorker], queued: usize, busy: impl Fn(usize) -> b
 /// How many of the `short` missing workers a pass spawns. A pass woken by an
 /// exit replaces only the workers that recycled; one that died waits for the
 /// tick, or a worker whose bootstrap always fails would be restarted as fast as
-/// it can fail.
+/// it can fail. A pass while [`BootRetry`] holds replacements back replaces only
+/// those too: a recycled worker reached its serve loop and chose to go, and
+/// held back with the deaths, the last one serving in a pool whose other
+/// workers cannot boot would leave it empty until the hold ran out.
 ///
 /// Once the drain has begun, one worker is booted, and only into a pool with
 /// none left `alive`: a boot then runs the application's bootstrap for a
@@ -392,10 +395,11 @@ fn to_respawn(
     short: usize,
     recycled: usize,
     woke_on_exit: bool,
+    boot_held: bool,
     alive: usize,
     draining: bool,
 ) -> usize {
-    let wanted = if woke_on_exit {
+    let wanted = if woke_on_exit || boot_held {
         short.min(recycled)
     } else {
         short
@@ -652,17 +656,14 @@ pub(super) async fn run_worker_monitor(
 
         // Compute how many to spawn, then drop the Mutex — pthread_create
         // (~10-50μs per thread) must not run under the lock.
-        let to_spawn = if boot_retry.holds(now) {
-            0
-        } else {
-            to_respawn(
-                target.saturating_sub(guard.len()),
-                recycled,
-                woke_on_exit,
-                guard.len(),
-                draining.load(Ordering::Relaxed),
-            )
-        };
+        let to_spawn = to_respawn(
+            target.saturating_sub(guard.len()),
+            recycled,
+            woke_on_exit,
+            boot_retry.holds(now),
+            guard.len(),
+            draining.load(Ordering::Relaxed),
+        );
         drop(guard);
 
         // The initial pool occupies 0..target and every worker that ended gave
@@ -744,17 +745,14 @@ pub(super) async fn run_scale_manager(
         // Respawn to maintain minimum, after dead and recycled workers alike.
         // Compute the count, drop the Mutex, spawn OS threads outside the lock,
         // then re-acquire — pthread_create must not run under `workers`.
-        let to_spawn_min = if boot_held {
-            0
-        } else {
-            to_respawn(
-                min.saturating_sub(total),
-                recycled,
-                woke_on_exit,
-                total,
-                draining.load(Ordering::Relaxed),
-            )
-        };
+        let to_spawn_min = to_respawn(
+            min.saturating_sub(total),
+            recycled,
+            woke_on_exit,
+            boot_held,
+            total,
+            draining.load(Ordering::Relaxed),
+        );
         drop(workers_guard);
 
         let new = spawn_workers(
@@ -1228,39 +1226,75 @@ mod tests {
     #[test]
     fn a_pass_woken_by_an_exit_replaces_only_recycled_workers() {
         assert_eq!(
-            to_respawn(3, 1, true, 0, false),
+            to_respawn(3, 1, true, false, 0, false),
             1,
             "the recycled one is replaced"
         );
         assert_eq!(
-            to_respawn(3, 0, true, 0, false),
+            to_respawn(3, 0, true, false, 0, false),
             0,
             "a death waits for the tick"
         );
         assert_eq!(
-            to_respawn(3, 1, false, 0, false),
+            to_respawn(3, 1, false, false, 0, false),
             3,
             "a tick refills the pool"
         );
         assert_eq!(
-            to_respawn(0, 2, true, 2, false),
+            to_respawn(0, 2, true, false, 2, false),
             0,
             "never past the shortfall"
         );
     }
 
     #[test]
+    fn a_pass_inside_a_boot_hold_replaces_only_recycled_workers() {
+        assert_eq!(
+            to_respawn(2, 1, false, true, 0, false),
+            1,
+            "the worker that recycled is replaced"
+        );
+        assert_eq!(
+            to_respawn(2, 0, false, true, 0, false),
+            0,
+            "a death waits for the hold to run out"
+        );
+        assert_eq!(
+            to_respawn(2, 1, true, true, 0, false),
+            1,
+            "on the exit's own pass as well"
+        );
+        assert_eq!(
+            to_respawn(2, 0, false, false, 0, false),
+            2,
+            "once it has, the pool is refilled"
+        );
+    }
+
+    #[test]
     fn a_drain_boots_one_worker_and_only_into_an_empty_pool() {
         assert_eq!(
-            to_respawn(1, 1, true, 1, true),
+            to_respawn(1, 1, true, false, 1, true),
             0,
             "a worker still up serves the queue"
         );
-        assert_eq!(to_respawn(1, 0, false, 1, true), 0, "on the tick as well");
-        assert_eq!(to_respawn(3, 3, true, 0, true), 1, "an empty pool gets one");
-        assert_eq!(to_respawn(3, 0, false, 0, true), 1, "on the tick as well");
         assert_eq!(
-            to_respawn(3, 0, true, 0, true),
+            to_respawn(1, 0, false, false, 1, true),
+            0,
+            "on the tick as well"
+        );
+        assert_eq!(
+            to_respawn(3, 3, true, false, 0, true),
+            1,
+            "an empty pool gets one"
+        );
+        assert_eq!(
+            to_respawn(3, 0, false, false, 0, true),
+            1,
+            "on the tick as well"
+        );
+        assert_eq!(
+            to_respawn(3, 0, true, false, 0, true),
             0,
             "a death still waits for the tick"
         );
