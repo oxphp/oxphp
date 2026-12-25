@@ -97,6 +97,20 @@ hooks/test_filter_input_not_shared >> ?mode=callback&oxfilter_token=callback-que
 worker/test_ini_reset_between_requests >> ?phase=set
 worker/test_ini_reset_between_requests >> ?phase=check
 
+# An encoding a request sets ends back to the one default_charset names once the
+# request's own default_charset is put back, not the one the request's named.
+# Paired the same way: adjacent, one worker, a bootstrap that sets no encoding.
+workerlocale/test_encoding_follows_default_charset_again >> ?phase=set
+workerlocale/test_encoding_follows_default_charset_again >> ?phase=check
+
+# The same for the encodings a request sets with mbstring.internal_encoding and
+# mbstring.http_output. Adjacent and in this order: each line first checks what
+# the one before it left.
+workerlocale/test_encoding_directive_is_request_state >> ?mode=directive
+workerlocale/test_encoding_directive_is_request_state >> ?mode=ended
+workerlocale/test_encoding_directive_is_request_state >> ?mode=regex
+workerlocale/test_encoding_directive_is_request_state >> ?mode=check
+
 # And for the environment putenv() writes: a variable a request sets ends with
 # that request, one the worker entry script set before oxphp_worker() is what the
 # request's overwrite of it ends back to. The first line sets both, the next three

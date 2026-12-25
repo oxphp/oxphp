@@ -1,0 +1,25 @@
+# profile: workerlocale
+# description: Worker mode whose boot sets the locale, mbstring's settings and the time zone — a request's own setting of them ends with it and is off the worker while it is paused
+
+# The locale setlocale() sets, the mbstring settings mb_internal_encoding(),
+# mb_http_output(), mb_substitute_character(), mb_detect_order() and
+# mb_regex_encoding() make, the time zone date_default_timezone_set() sets and
+# the errors DateTime::getLastErrors() returns are a request's or a task's:
+# they end with it, and are off the thread while it is paused. What the worker
+# entry script set (OXPHP_TEST_LOCALE_BOOT) is what a request's ends back to.
+# The boot line comes first, before any request here has set one.
+workerlocale/test_locale_is_request_state >> ?mode=boot
+workerlocale/test_locale_is_request_state >> ?mode=seed
+workerlocale/test_locale_is_request_state >> ?mode=expect
+workerlocale/test_locale_is_request_state >> ?mode=expect
+workerlocale/test_locale_is_request_state >> ?mode=park
+workerlocale/test_locale_is_request_state >> ?mode=expect
+workerlocale/test_locale_is_request_state >> ?mode=directive
+workerlocale/test_locale_is_request_state >> ?mode=expect
+workerlocale/test_locale_is_request_state >> ?mode=task
+workerlocale/test_locale_is_request_state >> ?mode=task_park
+workerlocale/test_locale_is_request_state >> ?mode=session
+workerlocale/test_locale_is_request_state >> ?mode=session_check
+
+# Whether mb_output_handler() is converting a response is that response's.
+workerlocale/test_output_conversion_is_request_state

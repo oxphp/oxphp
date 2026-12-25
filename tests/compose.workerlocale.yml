@@ -1,0 +1,40 @@
+# Worker mode whose boot sets the locale, mbstring's encodings, substitute
+# character and detection order, and the default time zone
+# (OXPHP_TEST_LOCALE_BOOT), each to other than PHP's default, so that a
+# request's setting put back to the default instead of the boot's fails a test.
+#
+# A profile of its own because those values apply to every test the worker runs.
+# One PHP worker with runtime hooks, so a test can put a request on the worker
+# next to itself, and one async worker, so that two tasks share its thread.
+services:
+  oxphp-workerlocale:
+    build:
+      context: ..
+      dockerfile: docker/dev/Dockerfile
+      args:
+        PHP_VERSION:
+        BASE_IMAGE:
+    ports:
+      - "80"
+    networks: [test-net]
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9090/health"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+      start_period: 5s
+    environment:
+      LOG_LEVEL: warn
+      INTERNAL_ADDR: 0.0.0.0:9090
+      WORKER_MODE_ENABLED: "true"
+      ENTRY_FILE: /var/www/html/worker/worker_entry.php
+      PHP_WORKERS: "1"
+      ASYNC_WORKERS: 1
+      RUNTIME_HOOKS: "1"
+      QUEUE_WAIT_TIMEOUT_MS: "10000"
+      OXPHP_TEST_LOCALE_BOOT: "1"
+    volumes:
+      - ../www:/var/www/html
+      - ./php:/var/www/html/public/tests
+      - ./fixtures/worker:/var/www/html/worker
