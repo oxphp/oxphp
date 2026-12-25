@@ -13516,6 +13516,37 @@ typedef struct {
     zend_execute_data *frame;
 } oxphp_dec_guard;
 
+/* An exception after() throws at a yield is for whoever resumed the generator,
+ * but is thrown inside the body, where a try around the yield would catch it.
+ * A GracefulExit goes through the body in its place: no catch matches it, and
+ * `finally` blocks run (zend_dispatch_try_catch_finally_helper, 8.4.29, 8.5.14,
+ * 8.6.1). It owns the exception, which is released with it where a `finally`
+ * replaces it, and which oxphp_dec_exception_restore() puts back. */
+static void oxphp_dec_exception_past_body(void)
+{
+    zend_object *ex = EG(exception);
+    if (EXPECTED(ex == NULL) || oxphp_dec_is_exit(ex)) {
+        return;
+    }
+    zval zv;
+    ZVAL_OBJ(&zv, ex);
+    EG(exception) = zend_create_graceful_exit();
+    EG(exception)->properties = zend_new_array(1);
+    zend_hash_next_index_insert_new(EG(exception)->properties, &zv);
+}
+
+/* The engine's own GracefulExit, of a destroyed fiber, has no properties. */
+static void oxphp_dec_exception_restore(void)
+{
+    zend_object *exit = EG(exception);
+    if (exit == NULL || !zend_is_graceful_exit(exit) || exit->properties == NULL) {
+        return;
+    }
+    EG(exception) = Z_OBJ_P(zend_hash_index_find(exit->properties, 0));
+    GC_ADDREF(EG(exception));
+    OBJ_RELEASE(exit);
+}
+
 /* The value the frame is about to return. A return frees the subjects of the
  * switches around it once its value is computed and checked, right before the
  * RETURN (zend_compile_return(), 8.4.29, 8.5.14, 8.6.1); a function that
@@ -13568,6 +13599,7 @@ static void oxphp_dec_guard_free(zend_object *obj)
     if (guard->frame != NULL && EG(current_execute_data) == guard->frame) {
         zend_execute_data *frame = guard->frame;
         guard->frame = NULL;
+        oxphp_dec_exception_restore();
         oxphp_dec_end(frame, EG(exception) ? NULL : oxphp_dec_pending_return(frame, &null_zv));
     }
     zend_object_std_dtor(obj);
@@ -13684,6 +13716,7 @@ static zend_always_inline void oxphp_dec_suspend(zend_execute_data *frame, zval 
             next++;
         }
         oxphp_dec_end(frame, next->opcode == ZEND_YIELD_FROM ? NULL : return_value);
+        oxphp_dec_exception_past_body();
     }
 }
 
@@ -13846,6 +13879,7 @@ PHP_FUNCTION(oxphp_decorator_suspend_ref)
         value = &nothing;
     }
     oxphp_dec_end_by_ref(EX(prev_execute_data), value, return_value);
+    oxphp_dec_exception_past_body();
     zval_ptr_dtor(&nothing);
 }
 
