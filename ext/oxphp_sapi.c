@@ -13563,7 +13563,12 @@ static zval *oxphp_dec_pending_return(const zend_execute_data *frame, zval *null
         return NULL;
     }
     op++;
-    /* Where a debugger asked for it, ahead of the return a body ends with. */
+    /* Ahead of the return a body ends with: under declare(ticks), and where a
+     * debugger asked for it, in this order (zend_compile_stmt() and
+     * zend_compile_func_decl_ex(), 8.4.29, 8.5.14, 8.6.1). */
+    if (op->opcode == ZEND_TICKS) {
+        op++;
+    }
     if (op->opcode == ZEND_EXT_STMT) {
         op++;
     }
@@ -14001,7 +14006,10 @@ static bool oxphp_dec_is_engine_attribute(zend_ast *name, zend_ast *file)
 {
     static const char *const engine[] = {
         "Attribute", "Override", "Deprecated", "ReturnTypeWillChange", "AllowDynamicProperties",
-        "SensitiveParameter", "NoDiscard", "DelayedTargetValidation",
+        "SensitiveParameter",
+#if PHP_VERSION_ID >= 80500
+        "NoDiscard", "DelayedTargetValidation",
+#endif
     };
     bool known = false;
     for (size_t e = 0; !known && e < sizeof(engine) / sizeof(*engine); e++) {

@@ -37,6 +37,9 @@ foreach ([
     'the name of another class' => ['use Foo\Deprecated;', 'Deprecated', false],
     'the name of another class, by an alias' => ['use Foo\Bar as Deprecated;', 'Deprecated', false],
     'the name of another class, in a group' => ['use Foo\{Bar, Deprecated};', 'Deprecated', false],
+    'PHP 8.5\'s NoDiscard' => ['', 'NoDiscard', PHP_VERSION_ID >= 80500],
+    'PHP 8.5\'s NoDiscard, fully qualified' => ['', '\NoDiscard', PHP_VERSION_ID >= 80500],
+    'PHP 8.5\'s DelayedTargetValidation' => ['', 'DelayedTargetValidation', PHP_VERSION_ID >= 80500],
     'not an attribute of PHP' => ['', 'WhichOther', false],
     'one of PHP and one not' => ['', 'Deprecated, WhichOther', false],
 ] as $name => [$header, $attribute, $want]) {
@@ -48,5 +51,27 @@ foreach ([
 $t->assertSame('two namespaces in a file', which_is_left_alone(
     'namespace WhichE { use Deprecated; }
     namespace WhichF { \assert(!#[Deprecated] function () { return $x; }); }'), false);
+
+// Where PHP has no class of the name, an application can give it to a decorator.
+foreach (PHP_VERSION_ID < 80500 ? ['NoDiscard', 'DelayedTargetValidation'] : [] as $name) {
+    eval("#[Attribute(Attribute::TARGET_FUNCTION)]
+    final class {$name} implements OxPHP\\Decorator\\AttributeInterface
+    {
+        public function before(OxPHP\\Decorator\\Context \$ctx): void
+        {
+            throw new DomainException('refused');
+        }
+
+        public function after(OxPHP\\Decorator\\Context \$ctx): void {}
+    }");
+    oxphp_register_decorator($name);
+    $call = eval("return #[{$name}] static fn(): string => 'ran';");
+    try {
+        $got = $call();
+    } catch (\DomainException $e) {
+        $got = $e->getMessage();
+    }
+    $t->assertSame("a decorator named {$name}", $got, 'refused');
+}
 
 $t->done();

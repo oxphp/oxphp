@@ -6,5 +6,6 @@ decorators/test_after_does_not_reach_the_result
 decorators/test_after_throws_at_a_yield
 decorators/test_exit_in_after_at_a_yield
 decorators/test_results_of_hot_functions
+decorators/test_results_under_ticks
 decorators/test_dispatch_order
 decorators/test_rejection_is_a_veto
