@@ -1320,7 +1320,8 @@ void oxphp_umask_minit(void);
  * once, before the first. */
 void oxphp_umask_own(void);
 /* Give the process the server's mask back if what ran on this thread set one:
- * as a request or task ends, and as the thread stops running them. */
+ * as a request or task ends or parks, before the thread waits with none
+ * running, and as it stops running them. */
 void oxphp_umask_end(void);
 /* umask(), each request's own; installed over the builtin's handler. */
 ZEND_NAMED_FUNCTION(oxphp_umask_replacement);
