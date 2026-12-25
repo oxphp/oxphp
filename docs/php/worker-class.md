@@ -21,7 +21,7 @@ description: Reference for the OxPHP\Server\Worker class — a unified runtime h
 | `memoryUsage(): int` | Live PHP memory usage in bytes (`zend_memory_usage(0)`). |
 | `rss(): int` | Process resident set size in bytes. Uncached — call at most once per request. |
 | `maxMemoryBytes(): int` | Configured memory cap in bytes. `0` means unlimited. |
-| `scheduleExit(): void` | Marks the worker for graceful exit after the current request completes. No-op in traditional mode. |
+| `scheduleExit(): void` | Marks the worker for graceful exit: it takes no further request and leaves once the requests in flight on it have finished, or a second later. No-op in traditional mode. |
 | `isExitScheduled(): bool` | Returns `true` once an exit has been scheduled for the current worker, by `scheduleExit()` or by the worker itself. Always `false` in traditional mode. |
 | `exitReason(): ?string` | Pending exit reason: `'scheduled'` (an exit was scheduled, by `scheduleExit()` or by the worker itself in one of the cases listed under [Recycling](../features/worker-recycling.md#recycling)), `'max_memory'`, `'error'`, or `null` when no exit is pending. Always `null` in traditional mode. |
 | `serve(callable $h): void` | Enters the request loop. Throws `InvalidServeContextException` outside worker mode. |
@@ -38,7 +38,7 @@ description: Reference for the OxPHP\Server\Worker class — a unified runtime h
 | `memoryUsage()` | Live PHP memory at the moment of the call. | Live PHP memory at the moment of the call. |
 | `rss()` | Live process RSS. | Live process RSS. |
 | `maxMemoryBytes()` | `0` (no recycle cap applies). | Value of `WORKER_MAX_MEMORY_MIB` × 1 MiB, or `0` if unset. |
-| `scheduleExit()` | No-op (the script is exiting anyway). | Sets the exit flag; the request loop stops after the current handler returns. |
+| `scheduleExit()` | No-op (the script is exiting anyway). | Sets the exit flag; the worker takes no further request, and its loop stops once the requests in flight on it have finished, or a second later. |
 | `isExitScheduled()` | Always `false`. | `true` once an exit has been scheduled for this worker, by `scheduleExit()` or by the worker itself. |
 | `exitReason()` | Always `null`. | `null` until an exit is pending; then one of `'scheduled'`, `'max_memory'`, `'error'`. |
 | `serve(callable)` | Throws `OxPHP\Server\Exception\InvalidServeContextException`. | Enters the request loop. |
@@ -76,7 +76,7 @@ The count goes up as a request starts, so if `bootstrap()` can suspend (`oxphp_s
 
 ### scheduleExit
 
-Application-driven worker recycling. The current request completes normally; the loop checks `isExitScheduled()` afterwards and breaks out. The supervisor brings a fresh worker up in its place, re-running the outer scope of the worker file — as soon as the old worker's thread has ended for a static pool, even while it holds back the replacements of worker scripts that end before their serve loop, and on a dynamic one only while the pool is at or below its minimum; see [Recycling](../features/worker-recycling.md#recycling).
+Application-driven worker recycling. The worker takes no further request, and the requests in flight on it, the one that called `scheduleExit()` included, get up to a second to finish; a response it is streaming is ended at once, and a request still suspended when the second is up is answered with `503` — see [What happens when a worker is recycled](../features/worker-recycling.md#what-happens-when-a-worker-is-recycled). The supervisor brings a fresh worker up in its place, re-running the outer scope of the worker file — as soon as the old worker's thread has ended for a static pool, even while it holds back the replacements of worker scripts that end before their serve loop, and on a dynamic one only while the pool is at or below its minimum; see [Recycling](../features/worker-recycling.md#recycling).
 
 ```php
 <?php

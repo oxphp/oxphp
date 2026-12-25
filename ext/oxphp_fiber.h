@@ -982,6 +982,11 @@ typedef struct _oxphp_fiber_scheduler {
     oxphp_request_fiber *first_alone;
     /* When first_alone stops holding the others back; 0 until it first waits. */
     uint64_t first_alone_until_ns;
+
+    /* Set by the serve loop while the worker retires with requests in flight:
+     * the tick takes no request, and ends an open stream at once, as a drain
+     * does. */
+    bool retiring;
     /* Whether this loop has started a request yet. */
     bool first_started;
 
@@ -1157,6 +1162,17 @@ oxphp_recovery_kind oxphp_fiber_take_recovery(void);
  * allocator's caches were handed back — memory something still holds. See
  * the definition in oxphp_fiber.c. */
 bool oxphp_fiber_heap_back_under_limit(void);
+
+/* Whether oxphp_fiber_heap_back_under_limit() has failed since the error that
+ * took the limit out: what holds the memory outlives the request, and the thread
+ * is to be retired. Not while the server drains, when a worker that retires is
+ * booted again in the middle of the drain (see the serve loop's quiet check). */
+bool oxphp_fiber_heap_limit_lost(void);
+
+/* Whether the request or task running now is not to park: its own error took
+ * the heap past memory_limit, and its end has not tried to put the limit back
+ * yet. Puts it back first where it can. See the definition in oxphp_fiber.c. */
+bool oxphp_fiber_heap_refuses_park(void);
 
 /* How much heap the fibers this thread has created hold for as long as the
  * scheduler lives: a stack, a structure and an object each. Only goes up. What

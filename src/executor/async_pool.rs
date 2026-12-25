@@ -305,6 +305,30 @@ impl Drop for WorkerPermitGuard {
     }
 }
 
+/// How long a thread whose exit is scheduled takes no new task so that what it
+/// has in hand ends and it reaches the idle moment it retires at. Bounded: a
+/// task in flight can be waiting on one still queued, which this thread may be
+/// the only one to take, and past this the thread takes tasks again and retires
+/// at the next idle moment it reaches. The same second a worker gives the
+/// requests it has in flight when it retires.
+#[cfg(feature = "php")]
+const RETIRE_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Whether the calling async thread should take no new task this turn because
+/// its exit is scheduled; `seen_at` keeps when it first was.
+#[cfg(feature = "php")]
+fn exit_wants_idle(seen_at: &mut Option<std::time::Instant>) -> bool {
+    // SAFETY: on an async pool thread, whose bridge context `PhpThread::enter`
+    // initialised before its loop began.
+    if !unsafe { crate::php::bindings::oxphp_bridge_is_exit_scheduled() } {
+        return false;
+    }
+    seen_at
+        .get_or_insert_with(std::time::Instant::now)
+        .elapsed()
+        < RETIRE_GRACE
+}
+
 /// Main loop for each async worker thread.
 ///
 /// Each worker initialises TSRM, performs a single `php_request_startup()`,
@@ -430,6 +454,8 @@ fn async_worker_thread(
     // turn of the loop.
     let mut carried: Option<AsyncTask> = None;
     let mut replace = false;
+    // When this thread first found its exit scheduled with tasks in hand.
+    let mut exit_seen_at: Option<std::time::Instant> = None;
 
     crate::php::opcache_restart::thread_ready(crate::php::opcache_restart::ThreadKind::AsyncPool);
 
@@ -449,10 +475,11 @@ fn async_worker_thread(
                 replace = true;
                 break;
             }
-            // Raised by the extension when a bailout left the thread in a state
-            // only a fresh one puts right; it logs the cause itself. Taken at an
-            // idle moment like the restart above, never by refusing work: a task
-            // in flight can be waiting on one still queued.
+            // Raised by the extension when a bailout, or memory_limit it could
+            // not put back, left the thread in a state only a fresh one puts
+            // right; it logs the cause itself. Taken at an idle moment like the
+            // restart above, which the thread reaches by taking no new task
+            // for a while — see `RETIRE_GRACE` below.
             // SAFETY: reads this thread's bridge context, which
             // `PhpThread::enter` initialised at the top of this function.
             if unsafe { bindings::oxphp_bridge_is_exit_scheduled() } {
@@ -503,9 +530,9 @@ fn async_worker_thread(
         // Tasks left on the queue here are taken by the other threads, or by
         // this one once its wait for an OPcache restart ends.
         let stop_taking = !shutting_down
-            && crate::php::opcache_restart::stop_taking_work(
+            && (crate::php::opcache_restart::stop_taking_work(
                 crate::php::opcache_restart::ThreadKind::AsyncPool,
-            );
+            ) || exit_wants_idle(&mut exit_seen_at));
 
         // Block for new work only when idle; when fibers are in flight, poll
         // non-blocking so we keep driving them to completion.

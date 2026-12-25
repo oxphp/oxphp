@@ -797,7 +797,7 @@ bool oxphp_callback_stack_abandon(const oxphp_callback_stack *s, zend_execute_da
 
 /* Raised by an error reported while the allocator has memory_limit set aside to
  * report one — "Allowed memory size ... exhausted", or "Out of memory" when the
- * system refuses — and lowered by oxphp_fiber_heap_back_under_limit() once the
+ * system refuses — and lowered by oxphp_heap_limit_put_back() once the
  * limit is in force again. Per thread, as the heap is.
  *
  * Everything the engine allocates to report that error is allocated with the
@@ -817,10 +817,17 @@ bool oxphp_callback_stack_abandon(const oxphp_callback_stack *s, zend_execute_da
  *       from 8.4.27 / 8.5.12 zend_mm_check_limit() */
 static __thread bool oxphp_heap_past_limit = false;
 
-bool oxphp_fiber_heap_back_under_limit(void) {
-    if (!oxphp_heap_past_limit) {
-        return true;
-    }
+/* Whether the end of a request or a task has failed to put the limit back since
+ * the flag above was raised: what holds the memory then outlives the request
+ * that used it, and the thread is retired for it. */
+static __thread bool oxphp_heap_limit_tried = false;
+
+/* The fiber_id of the request or task the error was raised in, 0 for one raised
+ * between slices. An id rather than the fiber: a fiber is reused for the next
+ * request, and the refusal below must not outlive the one it is for. */
+static __thread uint64_t oxphp_heap_limit_owner = 0;
+
+static bool oxphp_heap_limit_put_back(void) {
     /* Collect the allocator's caches — pages and chunks nothing uses any more —
      * which lowers the count, then set the limit again, which also hands back
      * the chunks the allocator keeps in reserve where that is enough, and is
@@ -844,6 +851,40 @@ bool oxphp_fiber_heap_back_under_limit(void) {
     zend_set_memory_limit((size_t)PG(memory_limit));
     oxphp_heap_past_limit = false;
     return true;
+}
+
+bool oxphp_fiber_heap_back_under_limit(void) {
+    if (!oxphp_heap_past_limit || oxphp_heap_limit_put_back()) {
+        return true;
+    }
+    oxphp_heap_limit_tried = true;
+    return false;
+}
+
+bool oxphp_fiber_heap_limit_lost(void) {
+    return oxphp_heap_past_limit && oxphp_heap_limit_tried && !oxphp_bridge_is_draining();
+}
+
+/* Until the end of the request or task that ran out of memory has tried to put
+ * the limit back, what keeps the heap past it can be that request's own: a value
+ * its shutdown function holds, let go of at its end. Parked meanwhile, it would
+ * hand the thread to another request, which fails as soon as it needs a new
+ * chunk, for memory it does not hold. The limit is put back first if it can be,
+ * as it can once the memory went with the frames the error unwound. Only that
+ * request's waits are held: its end is on its way, where another request — a
+ * stream that never ends, under an error raised between slices — holding its
+ * waits on the thread would never give the loop the turn that retires it. */
+bool oxphp_fiber_heap_refuses_park(void) {
+#ifdef ZEND_HAS_OOM
+    /* Once the engine has taken the error up, parking is left to what handles
+     * it: oxphp_park_refused_for_oom() at the suspend point ends a wait at once
+     * that a refusal here would hold on the thread. */
+    if (EG(delayed_oom).state != ZEND_OOM_STATE_NONE) {
+        return false;
+    }
+#endif
+    return oxphp_heap_past_limit && !oxphp_heap_limit_tried && oxphp_current_fiber != NULL &&
+           oxphp_current_fiber->fiber_id == oxphp_heap_limit_owner && !oxphp_heap_limit_put_back();
 }
 
 static void oxphp_open_compile_take_note(void);
@@ -940,6 +981,8 @@ static bool oxphp_in_soap_client_call(void) {
 static void oxphp_bailout_frame_cb(int type, zend_string *file, const uint32_t line, zend_string *message) {
     if (zend_alloc_in_memory_limit_error_reporting()) {
         oxphp_heap_past_limit = true;
+        oxphp_heap_limit_tried = false;
+        oxphp_heap_limit_owner = oxphp_current_fiber != NULL ? oxphp_current_fiber->fiber_id : 0;
     }
     /* Not for an error of another type, of which a script can raise a great many. */
     if ((type & OXPHP_BAILOUT_ERROR_TYPES) && oxphp_compile_is_open()) {
@@ -10709,12 +10752,6 @@ static ZEND_NAMED_FUNCTION(oxphp_fiber_loop_handler) {
             }
 #endif
 
-            /* And memory_limit put back in force if an error reported past it
-             * took it out, as the request branch below does at its own end. A
-             * task thread has no serve loop to retire it when that cannot be
-             * done; the end of its next task tries again. */
-            oxphp_fiber_heap_back_under_limit();
-
             /* An output handler, or a destructor run by what was let go of since,
              * can leave an exception standing as well. Nothing catches
              * it on the way — the loop's frame is no user code, so the engine
@@ -10742,6 +10779,19 @@ static ZEND_NAMED_FUNCTION(oxphp_fiber_loop_handler) {
              * its outcome. */
             if (oxphp_late_oom_reported()) {
                 oxphp_recover_from_bailout(&mark);
+            }
+
+            /* And memory_limit put back in force if an error reported past it
+             * took it out — that one included — as the request branch below does
+             * at its own end. Where that cannot be done, every task the thread
+             * runs next fails as soon as it needs a new chunk, and only a fresh
+             * thread starts without what holds the memory: the pool replaces
+             * this one. */
+            if (!oxphp_fiber_heap_back_under_limit() && !oxphp_bridge_is_exit_scheduled()) {
+                oxphp_log_server("oxphp: async worker retiring: more than memory_limit is still "
+                                 "in use after an error reported past the limit, so the limit "
+                                 "cannot be put back in force");
+                oxphp_bridge_schedule_exit();
             }
 
             /* The file mode mask it set ends with it, past the last point above
@@ -11256,17 +11306,6 @@ static ZEND_NAMED_FUNCTION(oxphp_fiber_loop_handler) {
         }
 #endif
 
-        /* With that backtrace gone, memory_limit can be put back in force if an
-         * error reported past it took it out — see oxphp_heap_past_limit. At the
-         * end of every request, not once the worker has nothing in flight: the
-         * requests it serves in between would run with no limit at all. One that
-         * ends while the request that failed is still ending — parked in one of
-         * its shutdown functions, say — finds that backtrace still held and
-         * cannot; the failing request's own end is the one that can. Where even
-         * that cannot, the serve loop retires the worker once it has nothing in
-         * flight. */
-        oxphp_fiber_heap_back_under_limit();
-
         /* The request is over, so any socket stream this fiber claimed is free
          * for the next fiber that wants it. Here rather than in finalize because
          * this point is past every zend_try above and inside none of them: it is
@@ -11305,6 +11344,18 @@ static ZEND_NAMED_FUNCTION(oxphp_fiber_loop_handler) {
          * whatever runs next on the thread. */
         oxphp_file_late_oom(fiber, &mark);
         oxphp_file_late_swallowed(fiber, &mark);
+
+        /* With that backtrace gone and what the steps above can still raise
+         * filed, memory_limit can be put back in force if an error reported past
+         * it took it out — see oxphp_heap_past_limit. At the end of every
+         * request, not once the worker has nothing in flight: each request it
+         * serves in between would fail as soon as it needs a new chunk. The
+         * request that failed does not park before this point while the limit
+         * is out (oxphp_fiber_heap_refuses_park()), so what only it held is gone
+         * by now. Where the limit still cannot be put back, something that
+         * outlives the request holds the memory, and the serve loop stops taking
+         * requests and retires the worker. */
+        oxphp_fiber_heap_back_under_limit();
 
         /* And the copies of the error handler once more, past the last point
          * above that runs user code: a destructor the release of a fatal's
@@ -15090,6 +15141,13 @@ static uint32_t oxphp_io_collect_ready(oxphp_fiber_scheduler *sched,
  * briefly after such work ends within the budget and would be overlapped. */
 #define OXPHP_FIRST_REQUEST_ALONE_NS (250ULL * 1000000ULL)
 
+/* The serve loop's WORKER_MAX_MEMORY_MIB check, for the intake between two of
+ * its turns. */
+static bool oxphp_worker_past_max_memory(void) {
+    uint64_t cap = oxphp_bridge_get_max_memory_bytes();
+    return cap > 0 && zend_memory_usage(0) > cap;
+}
+
 int oxphp_scheduler_tick(oxphp_fiber_scheduler *sched) {
     int work_done = 0;
 
@@ -15119,9 +15177,13 @@ int oxphp_scheduler_tick(oxphp_fiber_scheduler *sched) {
      * open on the worker, including one opened by a request admitted in this
      * loop, nor beside a worker's first request while it runs alone: the queue
      * is shared, so what is not taken here waits for another worker or for this
-     * one to take requests again. */
+     * one to take requests again. Nor once the worker is to retire, which a
+     * request admitted in this loop can decide: its exit scheduled, the worker
+     * past WORKER_MAX_MEMORY_MIB, or memory_limit it could not put back. */
     while (sched->fiber_count < OXPHP_MAX_FIBERS && sched->session_holder == NULL
-           && sched->first_alone == NULL) {
+           && sched->first_alone == NULL && !sched->retiring
+           && !oxphp_bridge_is_exit_scheduled() && !oxphp_worker_past_max_memory()
+           && !oxphp_fiber_heap_limit_lost()) {
         int rc = oxphp_bridge_worker_try_recv();
         if (rc == -1) return -1; /* shutdown */
         if (rc == 1) break;     /* empty */
@@ -15213,8 +15275,8 @@ int oxphp_scheduler_tick(oxphp_fiber_scheduler *sched) {
         }
     }
 
-    /* 2b. Drain sweep, two phases. Soft phase (is_draining): unwind only
-     * fibers whose request holds an OPEN stream — their response never
+    /* 2b. Drain sweep, two phases. Soft phase (is_draining, or the worker
+     * retiring): unwind only fibers whose request holds an OPEN stream — their response never
      * finishes on its own, and the client is built to reconnect. A streaming
      * request inside or past oxphp_finish_request() is not open: its response
      * is being completed or is complete, and its remaining background work is
@@ -15235,7 +15297,7 @@ int oxphp_scheduler_tick(oxphp_fiber_scheduler *sched) {
      * must not depend on it — the cell can already hold ClientAbort/Timeout,
      * and a resume that fell through would block forever in await_dispatch on
      * an unsettled promise. */
-    if (oxphp_bridge_is_draining()) {
+    if (oxphp_bridge_is_draining() || sched->retiring) {
         bool drain_hard = oxphp_bridge_is_drain_hard();
         oxphp_request_fiber *fiber = sched->fibers_head;
         while (fiber) {
