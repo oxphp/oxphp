@@ -91,6 +91,18 @@ alice sees bob
 
 To check a real application, add a route that sets the user or locale through the framework, calls `oxphp_sleep(1.0)` and reads it back, and send the same two requests.
 
+## Waiting Inside a Method PHP Calls
+
+While PHP runs some methods itself, it marks the object it is working on, and only the call that set the mark is meant to see it. The marks belong to the worker thread, not to the request. A request that waits inside such a method leaves the mark standing for every request the worker runs meanwhile, and on an object the worker keeps between requests those requests read it:
+
+- `__get()`, `__set()`, `__isset()` and `__unset()`: PHP marks the property for the length of the call, so that the method can reach the property itself. Another request that reads the same property while `__get()` waits gets the property read directly instead of the method's value: `null` and an "Undefined property" warning for a property the class does not declare.
+- `jsonSerialize()`: `json_encode()` marks the object while it calls the method. Another request that encodes the same object meanwhile gets `false`, with "Recursion detected" from `json_last_error_msg()`, or a `JsonException` under `JSON_THROW_ON_ERROR`.
+- `__debugInfo()`: `var_dump()` marks the object while it calls the method, and another request's `var_dump()` or `print_r()` of it prints `*RECURSION*`.
+
+Each mark goes as the method returns. OxPHP does not lift them while a request waits: the engine keeps hold of where a mark is in the middle of the call that set it, and a mark lifted and put back while that call waits can end up where nothing takes it off again. So a method like these, on an object the worker shares between requests, should not wait — no hooked query, HTTP call or `sleep()` inside it. A lazy loader in `__get()` on an object each request creates for itself is not affected.
+
+A comparison function passed to `usort()`, `uasort()` or `uksort()` that returns a bool rather than an integer gets one "Returning bool from comparison function is deprecated" notice per sort. PHP records that the notice was given per thread, and every sort starts by clearing the record, as does `array_udiff()`, `array_uintersect()` and the rest of their family: a sort whose comparison function waits while another request runs one of these can miss its notice or get it twice.
+
 ## Transactions on a Shared Connection
 
 A connection opened before `oxphp_worker()`, or kept by the framework's database layer for the life of the worker, is one connection for every request on that worker. A transaction on it belongs to the connection, not to the request that began it.

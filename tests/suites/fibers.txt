@@ -283,6 +283,21 @@ fibers/test_exception_between_slices_stays_out_of_requests
 fibers/test_url_session_id_stays_with_its_request
 fibers/test_url_rewrite_var_stays_with_its_request
 fibers/test_url_rewriter_is_given_back_when_its_request_ends
+# A request parked in the middle of a tag the rewriter scans resumes with the tags as
+# they are by then: a request in the window that sets them frees the table the scan
+# pointed into.
+fibers/test_url_rewriter_mid_tag_follows_the_tags_set_while_it_waits
+# User code run in the middle of a scan does not park: another request's scan in the
+# window would leave each to end with the other's text.
+fibers/test_a_scan_that_waits_holds_the_thread >> ?kind=eval
+fibers/test_a_scan_that_waits_holds_the_thread >> ?kind=highlight
+fibers/test_a_scan_that_waits_holds_the_thread >> ?kind=highlight_file
+fibers/test_a_scan_that_waits_holds_the_thread >> ?kind=show_source
+fibers/test_a_scan_that_waits_holds_the_thread >> ?kind=tokens
+fibers/test_a_scan_that_waits_holds_the_thread >> ?kind=tokenize
+fibers/test_a_scan_that_waits_holds_the_thread >> ?kind=ini
+fibers/test_a_scan_that_waits_holds_the_thread >> ?kind=ini_string
+fibers/test_a_scan_that_fails_leaves_the_worker_free_to_wait
 fibers/test_cancel_runs_userland_cleanup
 fibers/test_stream_cancel_still_ends_the_request
 fibers/test_ini_is_the_requests_own
