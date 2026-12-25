@@ -1625,6 +1625,19 @@ void oxphp_fiber_release_between_requests(const oxphp_fiber_scheduler *sched);
 /* The same for one release of the caller's, which takes each thing off the thread
  * before letting go of it: after a fatal it is run again for the rest. */
 void oxphp_fiber_release_unowned(void (*release)(void));
+/* Put back every ini directive still changed, with nothing in flight on the
+ * worker. Reports nothing to the application's error handler; a bailout on the
+ * way retires the worker, and the answer is then true. */
+bool oxphp_fiber_put_back_ini_when_idle(void);
+/* Hand each entry of the set of changed ini directives to `take`, and empty the
+ * set, with nothing a handler reports reaching the application's error handler.
+ * The set is off the thread while it is walked: a directive a handler changes on
+ * the way goes into a new one, as a change made after the walk, once it has been
+ * taken; one still waiting takes the change with it. */
+void oxphp_ini_take_set_quietly(void (*take)(zend_ini_entry *entry));
+/* Keep the module SessionHandler's methods call as the boot left it, for putting
+ * session.save_handler back. Called once the baseline has been taken. */
+void oxphp_session_own_default_mod(void);
 
 /* Give back the request cells a worker would otherwise carry from one request
  * into the next: thread state PHP resets as a request starts up or empties as

@@ -11627,7 +11627,11 @@ static bool oxphp_ini_handler_reads_startup_as_floor(const zend_ini_entry *entry
  * handler for its cached state and nothing else, where the runtime stage would
  * also re-arm the execution timer around a worker that has no request yet. The
  * handlers that read that stage as something other than a refresh are the
- * exception, and are left out of it. */
+ * exception, and are left out of it. So is assert.callback's: it holds a
+ * reference to the string of its own, and run again it would let go of the
+ * callback the boot put over the value with assert_options().
+ *
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 ext/standard/assert.c OnChangeCallback() */
 static void oxphp_ini_persist_value(zend_ini_entry *entry) {
     zend_string *value = entry->value;
 
@@ -11642,13 +11646,31 @@ static void oxphp_ini_persist_value(zend_ini_entry *entry) {
      * SYNC: php-src/Zend/zend_types.h ZEND_RC_MOD_CHECK() */
     GC_MAKE_PERSISTENT_LOCAL(persistent);
 
-    if (entry->on_modify && !oxphp_ini_handler_reads_startup_as_floor(entry)) {
+    /* A handler can refuse the copy, and then its global still names the
+     * original: most session.* handlers — session.name's and save_path's among
+     * them — refuse at any stage but deactivation once headers have gone out,
+     * as output from the boot can have sent them.
+     * The original is then left on the request heap, which the worker frees as
+     * it ends. So is it after a bailout out of the handler, which leaves the
+     * global wherever the handler had got to. */
+    volatile bool taken = true;
+    if (entry->on_modify && !oxphp_ini_handler_reads_startup_as_floor(entry)
+            && !zend_string_equals_literal(entry->name, "assert.callback")) {
+        taken = false;
         zend_try {
-            entry->on_modify(entry, persistent, entry->mh_arg1, entry->mh_arg2,
-                             entry->mh_arg3, ZEND_INI_STAGE_STARTUP);
+            taken = entry->on_modify(entry, persistent, entry->mh_arg1, entry->mh_arg2,
+                                     entry->mh_arg3, ZEND_INI_STAGE_STARTUP) == SUCCESS;
         } zend_end_try();
     }
 
+    /* PHP a handler runs — the destructor of something it lets go of — can set
+     * the directive again. That change stands, as one made after the baseline,
+     * and goes back to the copy rather than to the original, which stays on the
+     * request heap as above. */
+    if (entry->modified) {
+        entry->orig_value = persistent;
+        return;
+    }
     /* A handler may put a value of its own in place, which the engine leaves
      * standing from 8.5: PHP 8.5's memory_limit handler does, clamped to
      * max_memory_limit.
@@ -11658,7 +11680,9 @@ static void oxphp_ini_persist_value(zend_ini_entry *entry) {
     } else {
         zend_string_release(persistent);
     }
-    zend_string_release(value);
+    if (taken) {
+        zend_string_release(value);
+    }
 }
 
 /* Let an entry keep the value it is holding: drop what it would otherwise be
@@ -11708,25 +11732,13 @@ static void oxphp_ini_adopt_value(zend_ini_entry *entry) {
  * there the unwind between requests restores exactly what a request changed and
  * nothing the boot script did.
  *
+ * Quietly: adopting a value re-runs its handler, which can diagnose it again
+ * (see oxphp_fiber_put_back_ini_when_idle()), and the boot is over by now.
+ *
  * SYNC: php-src/Zend/zend_ini.c zend_ini_deactivate() */
 static void oxphp_ini_take_baseline(void) {
-    if (!EG(modified_ini_directives)) {
-        return;
-    }
-
-    zend_ini_entry *entry;
-    ZEND_HASH_MAP_FOREACH_PTR(EG(modified_ini_directives), entry) {
-        if (entry->modified) {
-            oxphp_ini_adopt_value(entry);
-        }
-    } ZEND_HASH_FOREACH_END();
-
-    /* Emptied the way the engine empties it — the set owns neither its keys nor
-     * its values, and everything that adds to it allocates it again when it
-     * finds it gone. */
-    zend_hash_destroy(EG(modified_ini_directives));
-    FREE_HASHTABLE(EG(modified_ini_directives));
-    EG(modified_ini_directives) = NULL;
+    oxphp_ini_take_set_quietly(oxphp_ini_adopt_value);
+    oxphp_session_own_default_mod();
 }
 
 /* Keep opcache.enable where the request left it, because putting it back would
@@ -11800,8 +11812,9 @@ static void oxphp_ini_keep_opcache_disabled(void) {
 /* Let go of what the requests before and the PHP the worker ran since left on the
  * thread, with nothing in flight. Ahead of the wait for the next request rather
  * than in the reset after it, because letting go of it runs PHP, and the wait
- * sets that request's response up: see oxphp_fiber_release_between_requests(). */
-static void oxphp_release_before_wait(const oxphp_fiber_scheduler *sched) {
+ * sets that request's response up: see oxphp_fiber_release_between_requests().
+ * True when putting the ini back bailed out, which retires the worker. */
+static bool oxphp_release_before_wait(const oxphp_fiber_scheduler *sched) {
     oxphp_session_release_orphan();
 
     /* Undo the ini directives changed since the last request put its own back.
@@ -11810,16 +11823,16 @@ static void oxphp_release_before_wait(const oxphp_fiber_scheduler *sched) {
      * worker runs once. What the boot script set is not in that set any more;
      * oxphp_ini_take_baseline() took it out before the first request.
      *
-     * Ahead of the releases below, since a directive's on_modify handler can
-     * diagnose — session.sid_length and session.use_trans_sid deprecate any
-     * value but their own, and every quantity directive warns on a malformed one
-     * — which reaches the error handler the application installed, and so can
-     * leave behind what they release. One directive is taken out of the set
-     * first rather than restored, for a reason given where that is done. */
+     * Ahead of the releases below, since putting a directive back can run PHP —
+     * putting assert.callback back lets go of the callback it held, and of what
+     * that held — which can leave behind what they release. One directive is
+     * taken out of the set first rather than restored, for a reason given where
+     * that is done. */
     oxphp_ini_keep_opcache_disabled();
-    oxphp_fiber_release_unowned(zend_ini_deactivate);
+    bool bailed = oxphp_fiber_put_back_ini_when_idle();
 
     oxphp_fiber_release_between_requests(sched);
+    return bailed;
 }
 
 /**
@@ -12114,7 +12127,11 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
                  * by the last request is reclaimed without waiting for the next
                  * one to arrive. ──────────────────────────────────────────── */
 
-                oxphp_release_before_wait(&sched);
+                /* A bailout putting the ini back retires the worker with the
+                 * directives part-way back: no request is to start under them. */
+                if (oxphp_release_before_wait(&sched)) {
+                    break;
+                }
                 int wait_rc = oxphp_bridge_worker_wait();
                 if (wait_rc < 0) {
                     ctx->exit_reason = 0;
