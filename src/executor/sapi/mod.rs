@@ -305,6 +305,9 @@ impl SapiExecutor {
         let max_waiting_bytes = config.queue_max_waiting_bytes;
 
         php_startup();
+        if config.worker_mode_enabled {
+            crate::php::opcache_clock::warn_for_worker_mode();
+        }
 
         let (request_tx, request_rx) = handoff::bounded(queue_capacity);
 
