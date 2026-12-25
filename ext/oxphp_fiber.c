@@ -10783,16 +10783,12 @@ static ZEND_NAMED_FUNCTION(oxphp_fiber_loop_handler) {
 
             /* And memory_limit put back in force if an error reported past it
              * took it out — that one included — as the request branch below does
-             * at its own end. Where that cannot be done, every task the thread
-             * runs next fails as soon as it needs a new chunk, and only a fresh
-             * thread starts without what holds the memory: the pool replaces
-             * this one. */
-            if (!oxphp_fiber_heap_back_under_limit() && !oxphp_bridge_is_exit_scheduled()) {
-                oxphp_log_server("oxphp: async worker retiring: more than memory_limit is still "
-                                 "in use after an error reported past the limit, so the limit "
-                                 "cannot be put back in force");
-                oxphp_bridge_schedule_exit();
-            }
+             * at its own end, for the tasks that run before this one is released.
+             * Whether the thread is replaced where it cannot be is decided at the
+             * release (oxphp_async_sched_release()): the closure and its static
+             * variables, which can hold what took the task past the limit, go
+             * only there. */
+            oxphp_fiber_heap_back_under_limit();
 
             /* The file mode mask it set ends with it, past the last point above
              * that runs user code for it, and before its awaiter is woken. */
@@ -15276,13 +15272,13 @@ int oxphp_scheduler_tick(oxphp_fiber_scheduler *sched) {
     }
 
     /* 2b. Drain sweep, two phases. Soft phase (is_draining, or the worker
-     * retiring): unwind only fibers whose request holds an OPEN stream — their response never
-     * finishes on its own, and the client is built to reconnect. A streaming
-     * request inside or past oxphp_finish_request() is not open: its response
-     * is being completed or is complete, and its remaining background work is
-     * ordinary. An ordinary request
-     * suspended in a short await/sleep is left alone; it resumes normally and
-     * gets the whole drain window to finish with a real response. So is a
+     * retiring): unwind only fibers whose request holds an OPEN stream — their
+     * response never finishes on its own, and the client is built to reconnect.
+     * A streaming request inside or past oxphp_finish_request() is not open: its
+     * response is being completed or is complete, and its remaining background
+     * work is ordinary. An ordinary request suspended in a short await/sleep is
+     * left alone; it resumes normally and has what is left of the drain window,
+     * or of the worker's retire grace, to finish with a real response. So is a
      * stream already unwound for a cancellation, this sweep's or any other:
      * what parks then is its shutdown functions, which end on their own.
      * Hard phase (is_drain_hard, latched at the drain deadline): unwind EVERY
@@ -16117,6 +16113,17 @@ void oxphp_async_sched_release(int64_t fiber_id) {
 
     oxphp_task_end_orphans_guarded(fiber);
     oxphp_task_recycle_fiber(sched, fiber);
+
+    /* With the last of what the task held gone, memory_limit that still cannot
+     * be put back in force is held by something that outlives it, every task
+     * the thread runs next fails as soon as it needs a new chunk, and only a
+     * fresh thread starts without that: the pool replaces this one. */
+    if (!oxphp_fiber_heap_back_under_limit() && !oxphp_bridge_is_exit_scheduled()) {
+        oxphp_log_server("oxphp: async worker retiring: more than memory_limit is still "
+                         "in use after an error reported past the limit, so the limit "
+                         "cannot be put back in force");
+        oxphp_bridge_schedule_exit();
+    }
 }
 
 int oxphp_async_sched_cancel(int64_t fiber_id) {
