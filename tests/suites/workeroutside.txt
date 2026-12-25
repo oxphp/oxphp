@@ -1,0 +1,39 @@
+# profile: workeroutside
+# description: a worker with an error handler and session settings from its boot — ini put back outside every request reaches no handler, leaves no directive out of the set and frees no value a handler still names, keeps the assert callback the bootstrap set over the directive, puts the bootstrap's save handler back with the module beneath it, puts back over a refusal with nothing in flight, and ends no more than the worker with a fatal in what it runs; $_REQUEST rebuilt for a request started while another is parked, and built from nothing of a parked one between slices
+
+# First, on a worker no script has named $_REQUEST yet; the first line leaves it
+# so for the second.
+workeroutside/test_parked_slots_feed_no_request_superglobal_built_between_slices >> ?ox_slot=outer | GET | -H "Cookie: ox_slot_cookie=outer" | |
+workeroutside/test_request_superglobal_rebuilt_while_another_request_is_parked >> ?ox_req=outer
+
+# What the bootstrap set over a directive stands after the baseline is taken.
+workeroutside/test_boot_assert_callback_outlives_the_baseline
+
+# Each pair lowers error_reporting and changes the deprecated setting, then checks
+# the next request finds both back. The first check is about the baseline taken
+# before the first request, the second about putting the setting back after one.
+workeroutside/test_ini_put_back_outside_requests_reaches_no_handler >> ?step=lower
+workeroutside/test_ini_put_back_outside_requests_reaches_no_handler >> ?step=check
+workeroutside/test_ini_put_back_outside_requests_reaches_no_handler >> ?step=lower
+workeroutside/test_ini_put_back_outside_requests_reaches_no_handler >> ?step=check
+
+# The bootstrap's save handler is the baseline: switched by a request, it is
+# put back with nothing in flight, on the same worker.
+workeroutside/test_ini_user_save_handler_is_put_back_when_idle >> ?step=switch
+workeroutside/test_ini_user_save_handler_is_put_back_when_idle >> ?step=check
+workeroutside/test_ini_user_save_handler_is_put_back_when_idle >> ?step=register
+workeroutside/test_ini_user_save_handler_is_put_back_when_idle >> ?step=check
+
+# A fatal in what putting a directive back runs, with nothing in flight: each
+# pair ends one worker, and the check runs on the next. The second has its fatal
+# deep enough to be on another page of the VM stack.
+workeroutside/test_fatal_in_an_idle_ini_put_back >> ?step=leave
+workeroutside/test_fatal_in_an_idle_ini_put_back >> ?step=check
+log ~oxphp: a bailout interrupted moving a request's ini directives
+
+workeroutside/test_fatal_in_an_idle_ini_put_back >> ?step=leave&depth=8000
+workeroutside/test_fatal_in_an_idle_ini_put_back >> ?step=check
+
+# Last: the JIT stays off on this worker once the first line has run.
+workeroutside/test_ini_refused_put_back_is_overridden_when_idle >> ?step=disable
+workeroutside/test_ini_refused_put_back_is_overridden_when_idle >> ?step=check

@@ -8916,17 +8916,8 @@ static void oxphp_fiber_free_task_payload(oxphp_request_fiber *fiber) {
      * list and IS_UNDEF slots, which these leave as they are. */
     zend_llist_destroy(&fiber->php_state.sapi_headers);
     for (int i = 0; i < 6; i++) {
-        zval *parked = &fiber->php_state.http_globals[i];
-        /* The park left the thread's slot IS_UNDEF yet still naming this array,
-         * and the engine merges GET, POST and COOKIE into $_REQUEST without
-         * asking their type: emptied, as a request's end leaves it, before the
-         * array goes. */
-        if (Z_TYPE_P(parked) == IS_ARRAY && Z_ISUNDEF(PG(http_globals)[i])
-                && Z_ARR(PG(http_globals)[i]) == Z_ARR_P(parked)) {
-            ZVAL_EMPTY_ARRAY(&PG(http_globals)[i]);
-        }
-        zval_ptr_dtor_nogc(parked);
-        ZVAL_UNDEF(parked);
+        zval_ptr_dtor_nogc(&fiber->php_state.http_globals[i]);
+        ZVAL_UNDEF(&fiber->php_state.http_globals[i]);
     }
     /* And the output buffers it parked, with everything written into them and
      * any handler a script installed over them. A fiber torn down while parked
@@ -9632,6 +9623,13 @@ static void oxphp_ini_drop_assert_callback(bool *bailed) {
     } zend_end_try();
 }
 
+/* The module SessionHandler's methods call, as the boot left it. */
+static __thread const ps_module *oxphp_session_boot_default_mod = NULL;
+
+void oxphp_session_own_default_mod(void) {
+    oxphp_session_boot_default_mod = PS(default_mod);
+}
+
 /* Put an entry back to the value it had before the request changed it, at the
  * stage the engine itself uses for that — the deactivate stage its request
  * shutdown restores every changed directive at. Handlers are written to accept a
@@ -9647,20 +9645,32 @@ static void oxphp_ini_drop_assert_callback(bool *bailed) {
  * the handler was protecting ends with it. Here that state goes on — once
  * opcache.jit has been set to disable, for one, the JIT refuses every later
  * value — so overriding it would leave ini_get() naming one value while the
- * extension goes on using another.
+ * extension goes on using another. Unless `force`: with nothing in flight the
+ * worker overrides it as the engine does, since otherwise every pass after
+ * would try again, and say so, for the life of the worker.
  *
  * SYNC: php-src/Zend/zend_ini.c zend_restore_ini_entry_cb();
  *       php-src/main/fopen_wrappers.c OnUpdateBaseDir();
  *       php-src/ext/zlib/zlib.c OnUpdate_zlib_output_compression() */
-static zend_result oxphp_ini_put_back(zend_ini_entry *entry, bool *bailed) {
+static zend_result oxphp_ini_put_back(zend_ini_entry *entry, bool force, bool *bailed) {
     if (zend_string_equals_literal(entry->name, "assert.callback")) {
         oxphp_ini_drop_assert_callback(bailed);
     }
     if (entry->on_modify) {
+        /* The baseline can be "user", which session_set_save_handler() in the
+         * boot sets. The handler takes "user" from that function only, and
+         * answers it from anywhere else with E_ERROR at every stage but
+         * runtime: put back the way that function sets it.
+         * SYNC: php-src/ext/session/session.c OnUpdateSaveHandler(),
+         *       PHP_FUNCTION(session_set_save_handler) */
+        bool save_handler = zend_string_equals_literal(entry->name, "session.save_handler");
         volatile zend_result result = FAILURE;
         oxphp_ini_engine_state engine;
         oxphp_ini_engine_save(&engine);
         zend_try {
+            if (save_handler) {
+                PS(set_handler) = 1;
+            }
             result = entry->on_modify(entry, entry->orig_value, entry->mh_arg1,
                                       entry->mh_arg2, entry->mh_arg3,
                                       ZEND_INI_STAGE_DEACTIVATE);
@@ -9668,7 +9678,19 @@ static zend_result oxphp_ini_put_back(zend_ini_entry *entry, bool *bailed) {
             oxphp_ini_engine_restore(&engine);
             *bailed = true;
         } zend_end_try();
-        if (result == FAILURE) {
+        if (save_handler) {
+            PS(set_handler) = 0;
+            /* The handler makes the module it replaces the one SessionHandler's
+             * methods call. That is "user" once a request has registered a
+             * handler, and a handler that extends SessionHandler would then call
+             * itself; or another store, where the request switched to one.
+             * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 ext/session/session.c
+             *       OnUpdateSaveHandler(); ext/session/mod_user_class.c */
+            if (result == SUCCESS) {
+                PS(default_mod) = oxphp_session_boot_default_mod;
+            }
+        }
+        if (result == FAILURE && (!force || *bailed)) {
             return FAILURE;
         }
         /* The handler can run user code, and user code can ini_restore() this
@@ -9695,9 +9717,13 @@ typedef struct {
     /* Keep each value moved, for the request to take with it. */
     bool keeping;
     /* The request whose end this pass is, which also moves the directives that
-     * do not travel (see oxphp_ini_goes_back_with()); NULL for a pass that
-     * moves only those that do (oxphp_ini_travels()). */
+     * do not travel (see oxphp_ini_goes_back_with()); NULL for any other pass,
+     * which moves only those that do (oxphp_ini_travels()) unless `idle`. */
     const oxphp_request_fiber *ending;
+    /* Nothing is in flight: move every directive, those that wait for it
+     * included (oxphp_ini_waits_for_idle()), and over a refusal
+     * (oxphp_ini_put_back()). */
+    bool idle;
     /* These two change under the pass's zend_try and are read after its
      * catch, which is only defined for a volatile object. */
     HashTable *volatile kept;
@@ -9786,7 +9812,7 @@ static bool oxphp_ini_goes_back_with(const zend_ini_entry *entry,
  * without giving it a new value, and lowers the level through the engine's own
  * per-fiber copy instead, which the switch carries by itself. */
 static bool oxphp_ini_take_entry(zend_ini_entry *entry, oxphp_ini_pass *pass) {
-    if (!oxphp_ini_travels(entry)
+    if (!pass->idle && !oxphp_ini_travels(entry)
         && (pass->ending == NULL || !oxphp_ini_goes_back_with(entry, pass->ending))) {
         return false;
     }
@@ -9806,7 +9832,7 @@ static bool oxphp_ini_take_entry(zend_ini_entry *entry, oxphp_ini_pass *pass) {
     }
 
     bool bailed = false;
-    zend_result put_back = oxphp_ini_put_back(entry, &bailed);
+    zend_result put_back = oxphp_ini_put_back(entry, pass->idle, &bailed);
     oxphp_ini_quiet_hold();
     if (bailed) {
         pass->bailed = true;
@@ -9859,8 +9885,8 @@ static void oxphp_ini_retire_after_bailout(void) {
  * SYNC: php-src/Zend/zend_ini.c zend_alter_ini_entry_ex();
  *       php-src/Zend/zend_hash.c zend_hash_iterator_add(), zend_hash_rehash() */
 static HashTable *oxphp_ini_run_pass(bool keeping, const oxphp_request_fiber *ending,
-                                     bool *bailed) {
-    oxphp_ini_pass pass = { keeping, ending, NULL, false };
+                                     bool idle, bool *bailed) {
+    oxphp_ini_pass pass = { keeping, ending, idle, NULL, false };
     HashTable *set = EG(modified_ini_directives);
     if (!set || zend_hash_num_elements(set) == 0) {
         return NULL;
@@ -9929,7 +9955,7 @@ static HashTable *oxphp_ini_run_pass(bool keeping, const oxphp_request_fiber *en
  * is why a request parked inside `@` resumes still silenced. */
 static void oxphp_fiber_park_ini(oxphp_request_fiber *fiber) {
     ZEND_ASSERT(fiber->php_state.ini_parked == NULL);
-    fiber->php_state.ini_parked = oxphp_ini_run_pass(true, NULL, NULL);
+    fiber->php_state.ini_parked = oxphp_ini_run_pass(true, NULL, false, NULL);
 }
 
 /* Put back whatever travelling directive is standing on the thread as a request
@@ -9940,7 +9966,7 @@ static void oxphp_fiber_park_ini(oxphp_request_fiber *fiber) {
  * a session through, or a destructor it ran — and would otherwise be taken for
  * the next request that parks, and carried by it from then on. */
 static void oxphp_ini_sweep(void) {
-    oxphp_ini_run_pass(false, NULL, NULL);
+    oxphp_ini_run_pass(false, NULL, false, NULL);
 }
 
 /* True when the handler bailed out. */
@@ -10033,7 +10059,7 @@ static void oxphp_fiber_unpark_ini(oxphp_request_fiber *fiber) {
  *       php-src/main/main.c OnChangeMemoryLimit() */
 static bool oxphp_fiber_end_request_ini(oxphp_request_fiber *fiber) {
     bool bailed = false;
-    oxphp_ini_run_pass(false, fiber, &bailed);
+    oxphp_ini_run_pass(false, fiber, false, &bailed);
     oxphp_ini_changes_forget(fiber);
     zend_set_memory_limit((size_t) PG(memory_limit));
     return bailed;
@@ -10143,6 +10169,72 @@ void oxphp_ini_watch_changes(void) {
             entry->on_modify = oxphp_ini_watched_handler;
         }
     } ZEND_HASH_FOREACH_END();
+}
+
+/* Put back every directive still changed, the worker-scoped ones included, as
+ * the engine's request shutdown does — by the pass above, in its quiet window,
+ * rather than by zend_ini_deactivate(). Putting a directive back can raise a
+ * diagnostic: session.sid_length and session.sid_bits_per_character deprecate
+ * every value but their default, and a quantity directive warns on a malformed
+ * one. The engine's walk would hand it to the application's error handler,
+ * outside every request, and holds a bucket of the set across the handler: a
+ * handler that silences an error of its own with `@` adds error_reporting to the
+ * set, past where the walk ends, and the set is freed with the entry still
+ * marked changed — so no later change to it is put back.
+ *
+ * SYNC: php-src/Zend/zend_ini.c zend_ini_deactivate();
+ *       php-src/Zend/zend_vm_def.h ZEND_BEGIN_SILENCE;
+ *       php-src/ext/session/session.c OnUpdateSidLength() / OnUpdateSidBits() */
+bool oxphp_fiber_put_back_ini_when_idle(void) {
+    oxphp_vm_stack_mark mark;
+    oxphp_window_mark(&mark);
+    /* By name: EG(error_reporting_ini_entry) is filled in only by the first
+     * error_reporting() or `@`. */
+    zend_ini_entry *level = zend_hash_find_ptr(EG(ini_directives),
+                                               ZSTR_KNOWN(ZEND_STR_ERROR_REPORTING));
+    bool level_changed = level != NULL && level->modified;
+    bool bailed = false;
+    oxphp_ini_run_pass(false, NULL, true, &bailed);
+    /* No request's end recovers from this one. The worker retires, but runs PHP
+     * as it stops: the destructors of what the boot made, which the fatal marked
+     * as run, and calls that would start from a stack top left on a page that is
+     * not current. The pass lowered the flag the recovery goes by. */
+    if (bailed) {
+        CG(unclean_shutdown) = 1;
+        oxphp_recover_from_bailout(&mark);
+    }
+    /* The quiet window hands back the level it found, which is the one PHP run
+     * between requests set if it changed error_reporting. Put back, the
+     * directive sets the level from its own value again; its handler runs no
+     * PHP. SYNC: php-src/Zend/zend.c OnUpdateErrorReporting() */
+    if (level_changed && !level->modified) {
+        level->on_modify(level, level->value, level->mh_arg1, level->mh_arg2,
+                         level->mh_arg3, ZEND_INI_STAGE_DEACTIVATE);
+    }
+    return bailed;
+}
+
+void oxphp_ini_take_set_quietly(void (*take)(zend_ini_entry *entry)) {
+    HashTable *set = EG(modified_ini_directives);
+    if (!set) {
+        return;
+    }
+    EG(modified_ini_directives) = NULL;
+
+    oxphp_ini_quiet q;
+    oxphp_ini_quiet_begin(&q);
+    zend_ini_entry *entry;
+    ZEND_HASH_MAP_FOREACH_PTR(set, entry) {
+        if (entry->modified) {
+            take(entry);
+            oxphp_ini_quiet_hold();
+        }
+    } ZEND_HASH_FOREACH_END();
+    oxphp_ini_quiet_end(&q);
+
+    /* The set owns neither its keys nor its values. */
+    zend_hash_destroy(set);
+    FREE_HASHTABLE(set);
 }
 
 /* ─── putenv() per request ─────────────────────────────── */
@@ -10692,6 +10784,8 @@ static void oxphp_report_late_exception(oxphp_request_fiber *fiber,
 
 /* Defined with the scheduler's finalize, which drops them too. */
 static void oxphp_end_request_superglobals(void);
+/* Defined with the per-request superglobal rebuild. */
+static void oxphp_latch_request_autoglobal(void);
 
 static void oxphp_release_request_promises(oxphp_request_fiber *fiber) {
     oxphp_bridge_cleanup_promises_for_fiber(fiber->fiber_id);
@@ -12141,19 +12235,31 @@ void oxphp_fiber_save_php_state(oxphp_request_fiber *fiber) {
             continue;
         }
         ZVAL_COPY_VALUE(&fiber->php_state.http_globals[i], &PG(http_globals)[i]);
-        ZVAL_UNDEF(&PG(http_globals)[i]); /* prevent double-free */
+        /* Left at rest as between two requests, for the reason
+         * oxphp_end_request_superglobals() gives: IS_UNDEF would rewrite only
+         * the type word, and php_auto_globals_create_request() merges GET, POST
+         * and COOKIE without asking it — so a $_REQUEST built while this request
+         * is parked would be built from its arrays. */
+        ZVAL_EMPTY_ARRAY(&PG(http_globals)[i]);
     }
 
     /* Step 3b: save what userland reads. The slots above are the engine's own
      * copies; a script reads EG(symbol_table), and the two part company the
      * moment the script writes — `$_GET['x'] = 1` finds the array shared with
      * the slot and separates it by COW, leaving the written copy in the table
-     * only. The next request's reset then overwrites that entry, so without a
-     * reference of our own this request's array (writes included) would drop to
-     * refcount zero while it is still parked. Whatever wrapper the entry
-     * carries is preserved as-is: `global $_GET` inside a function turns it into
-     * an IS_REFERENCE, and handing the same reference back on resume keeps the
-     * aliasing the function set up. */
+     * only. Whatever wrapper the entry carries is preserved as-is: `global
+     * $_GET` inside a function turns it into an IS_REFERENCE, and handing the
+     * same reference back on resume keeps the aliasing the function set up.
+     *
+     * The entry then leaves the table, as at the end of a request: until this
+     * request resumes, the worker runs PHP that is no request's — the
+     * destructors of what an ended request's async task held, the cycle
+     * collector's — and that must not read this request's query, cookies and
+     * headers. The reference taken here is what keeps the array alive, so
+     * deleting the entry runs no destructor. $_REQUEST's entry is what says it
+     * has been built on this worker, so the latch reads it first (see
+     * oxphp_reset_request_body_globals()). */
+    oxphp_latch_request_autoglobal();
     for (size_t i = 0; i < OXPHP_SYMBOL_GLOBAL_COUNT; i++) {
         zval_ptr_dtor(&fiber->php_state.symbol_globals[i]);
         ZVAL_UNDEF(&fiber->php_state.symbol_globals[i]);
@@ -12161,9 +12267,14 @@ void oxphp_fiber_save_php_state(oxphp_request_fiber *fiber) {
         zval *entry = zend_hash_str_find(&EG(symbol_table),
                                          oxphp_symbol_global_names[i].name,
                                          oxphp_symbol_global_names[i].len);
-        if (entry != NULL && !Z_ISUNDEF_P(entry)) {
+        if (entry == NULL) {
+            continue;
+        }
+        if (!Z_ISUNDEF_P(entry)) {
             ZVAL_COPY(&fiber->php_state.symbol_globals[i], entry);
         }
+        zend_hash_str_del(&EG(symbol_table), oxphp_symbol_global_names[i].name,
+                          oxphp_symbol_global_names[i].len);
     }
 
     /* Step 4: Save SAPI header state (move, not copy) */

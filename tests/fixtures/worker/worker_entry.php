@@ -141,6 +141,11 @@ $serve = function () use (&$requestCount, &$previousHeaders, &$sharedState, $boo
     echo json_encode($response, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
 };
 
+// For the workeroutside profile, last before the loop: see the file.
+if (getenv('OXPHP_TEST_INI_IDLE_BOOT') === '1') {
+    include __DIR__ . '/ini_idle_boot.php';
+}
+
 // For fibers/test_loop_in_a_tick_function_outlives_a_caught_fatal: the loop
 // entered from inside a declare(ticks) function. Armed by that test ahead of this
 // worker's start.

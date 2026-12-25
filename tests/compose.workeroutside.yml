@@ -1,0 +1,47 @@
+# PHP a worker runs outside every request: what a script it compiles between two
+# slices of a parked request finds in $_REQUEST, and the ini directives it puts
+# back, with an error handler and session settings from the boot
+# (OXPHP_TEST_INI_IDLE_BOOT) and a deprecated session setting in php.ini
+# (workeroutside.ini), so that putting the setting back raises a deprecation. One
+# PHP worker, so every line of the suite reaches the thread the one before left.
+#
+# A profile of its own because the setting and the handler apply to every request
+# the worker serves, and because its worker starts with no script having named
+# $_REQUEST, which the first two lines of the suite need.
+#
+# Standalone usage:
+#   docker compose -f compose.yml -f compose.workeroutside.yml up
+services:
+  oxphp-workeroutside:
+    build:
+      context: ..
+      dockerfile: docker/dev/Dockerfile
+      args:
+        PHP_VERSION:
+        BASE_IMAGE:
+    ports:
+      - "80"
+    networks: [test-net]
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9090/health"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+      start_period: 5s
+    environment:
+      INTERNAL_ADDR: 0.0.0.0:9090
+      WORKER_MODE_ENABLED: "true"
+      ENTRY_FILE: /var/www/html/worker/worker_entry.php
+      PHP_WORKERS: "1"
+      # The first line of the suite parks on a socket read to a request of its
+      # own, which the worker then takes beside it.
+      RUNTIME_HOOKS: "1"
+      # The PHP run between slices is what an ended request's async task held.
+      ASYNC_WORKERS: 1
+      OXPHP_TEST_INI_IDLE_BOOT: "1"
+    volumes:
+      - ../www:/var/www/html
+      - ./php:/var/www/html/public/tests
+      - ./fixtures/worker:/var/www/html/worker
+      - ./workeroutside.ini:/usr/local/etc/php/conf.d/zz-workeroutside.ini:ro
