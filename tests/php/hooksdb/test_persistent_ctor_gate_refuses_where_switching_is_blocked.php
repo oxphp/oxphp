@@ -100,12 +100,7 @@ $t->assertSame(
 );
 $t->assertLessThan(sprintf('and the refusal spent no wait budget (%.3fs)', (float) $elapsed), (float) $elapsed, 0.2);
 
-// PHP 8.6.0 starts a Fiber at error_reporting 0 when php.ini does not set it,
-// and at 0 a deprecation that skipped the handler is not printed either: the
-// constructor would pass there whichever mode it ran in.
 $fiber = new Fiber(static function () use ($construct): array {
-    error_reporting(E_ALL);
-
     return $construct('ctor-userland');
 });
 [$outcome, $elapsed, $holderInside] = $fiber->start() ?? $fiber->getReturn();

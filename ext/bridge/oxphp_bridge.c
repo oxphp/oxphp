@@ -1906,6 +1906,24 @@ void oxphp_bridge_set_cli_args(int argc, char **argv) {
     SG(request_info).argv = argv;
 }
 
+void oxphp_bridge_server_ini_defaults(void *configuration_hash) {
+#if PHP_VERSION_ID >= 80600
+    /* The level PHP already applies to a request when the directive is unset. PHP 8.6
+     * seeds a new Fiber from the directive alone, so with nothing set every Fiber the
+     * application starts runs at level 0 and reports no error, fatal ones included.
+     * The string is persistent: the configuration hash frees it with config_zval_dtor.
+     * SYNC: php-src 8.6.1 Zend/zend_fibers.c zend_fiber_execute(), main/php_ini.c php_init_config() */
+    char level[16];
+    const int len = snprintf(level, sizeof(level), "%d", E_ALL);
+    zval tmp;
+    ZVAL_NEW_STR(&tmp, zend_string_init(level, (size_t)len, 1));
+    zend_hash_str_update((HashTable *)configuration_hash, "error_reporting",
+                         sizeof("error_reporting") - 1, &tmp);
+#else
+    (void)configuration_hash;
+#endif
+}
+
 void oxphp_bridge_cli_ini_defaults(void *configuration_hash) {
     /* php-cli's INI_DEFAULT (sapi/cli/php_cli.c). The string is persistent:
      * the configuration hash frees it with config_zval_dtor. */
@@ -1913,6 +1931,7 @@ void oxphp_bridge_cli_ini_defaults(void *configuration_hash) {
     ZVAL_NEW_STR(&tmp, zend_string_init("stderr", sizeof("stderr") - 1, 1));
     zend_hash_str_update((HashTable *)configuration_hash, "display_errors",
                          sizeof("display_errors") - 1, &tmp);
+    oxphp_bridge_server_ini_defaults(configuration_hash);
 }
 
 int oxphp_bridge_get_exit_status(void) {

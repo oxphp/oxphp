@@ -87,8 +87,7 @@ foreach ($lefts as $how) {
     $places = OxphpFinallyProbe::places();
     $reporting = OxphpFinallyProbe::$reporting;
     $after = (string) $get('fixture_finally_fatal.php');
-    // PHP 8.6 shows no message for a fatal inside a Fiber.
-    $t->assertContains("{$how}: the request fataled", $resp, str_ends_with($how, 'fiber') ? ' 500 ' : 'OxphpFinallyFatal');
+    $t->assertContains("{$how}: the request fataled", $resp, 'OxphpFinallyFatal');
     $t->assertSame("{$how}: the array belongs to both properties, and to the call that counts", $refcount, 3);
     $t->assertSame("{$how}: and so does the piece of a string", $pieceRefcount, 3);
     $t->assertSame("{$how}: iterators that had nothing to do with it keep their place", $places, [2, 2, 2, 2]);

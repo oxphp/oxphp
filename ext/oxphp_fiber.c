@@ -10984,23 +10984,16 @@ static ZEND_NAMED_FUNCTION(oxphp_fiber_loop_handler) {
          * directive once on entry, for the same reason; this repeats that. */
         {
 #if PHP_VERSION_ID >= 80600
-            /* PHP 8.6 removed the INI_*() macros for these. Not
-             * zend_ini_str_literal(): it maps an unset value to an empty
-             * string rather than NULL, so the E_ALL default below would
-             * never apply and every request would start at level 0.
-             * zend_ini_str_ex() keeps the NULL that INI_STR() returned.
-             * PHP's own fiber start has no such default as of 8.6.0RC5, so
-             * a userland `new Fiber` inside a request starts at level 0 when
-             * the directive is unset. */
+            /* Never unset: oxphp_bridge_server_ini_defaults() gives the
+             * directive a value, because PHP's own fiber start has no E_ALL
+             * fallback either (8.6.1). */
             zend_long error_reporting = zend_ini_long_literal("error_reporting");
-            if (!error_reporting
-                && !zend_ini_str_ex("error_reporting", sizeof("error_reporting") - 1, false, NULL)) {
 #else
             zend_long error_reporting = INI_INT("error_reporting");
             if (!error_reporting && !INI_STR("error_reporting")) {
-#endif
                 error_reporting = E_ALL;
             }
+#endif
             EG(error_reporting) = (int) error_reporting;
         }
 
