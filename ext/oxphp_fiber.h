@@ -460,6 +460,14 @@ typedef struct {
      * nothing that travels with it, which is the common case. */
     HashTable *ini_parked;
 
+    /* The directives that go back as the request that changed them ends (see
+     * oxphp_ini_follows_its_request()) that this request has changed, and that
+     * have not stood at their baseline value since, keyed by the entry's
+     * address. While it is in
+     * flight, the end of another request leaves them standing. Owned until the
+     * request ends; NULL while it has changed none, which is the common case. */
+    HashTable *ini_changed;
+
     /* The directory this request or task moved to with chdir(), taken off the
      * thread while it is parked: PHP keeps the working directory per thread.
      * See oxphp_fiber_park_cwd. Owned (emalloc) while parked; NULL when it
@@ -1248,6 +1256,11 @@ void oxphp_scheduler_finalize_fiber(oxphp_fiber_scheduler *sched, oxphp_request_
  * becomes the limit every request starts with, and the timer the boot was
  * running under is stopped. Called once, before the first request. */
 void oxphp_scheduler_own_execution_timer(oxphp_fiber_scheduler *sched);
+
+/* From here on, note which request changes each ini directive that goes back
+ * as the request that changed it ends (see php_state.ini_changed). Called on
+ * the thread that serves, once the boot script's ini has become the baseline. */
+void oxphp_ini_watch_changes(void);
 /* Give it back as the serve loop ends, armed for what follows as for a script. */
 void oxphp_scheduler_release_execution_timer(const oxphp_fiber_scheduler *sched);
 /* Take putenv()'s record of what it replaced for the requests the scheduler
@@ -1315,6 +1328,10 @@ ZEND_NAMED_FUNCTION(oxphp_umask_replacement);
  * ini_set(), ini_restore(). Inside a request, it is that request's limit and
  * deadline that change; outside every request the timer is stopped again. */
 void oxphp_fiber_time_limit_changed(void);
+/* max_execution_time has been put back at the deactivate stage on a serving
+ * worker, which stops the timer: the request putting it back, if any, has its
+ * own deadline armed again for the rest of its end. */
+void oxphp_fiber_time_limit_put_back(void);
 
 /* Start watching a fiber's descriptors, so the scheduler can resolve their
  * readiness while the fiber is suspended. Returns false when the set cannot be
