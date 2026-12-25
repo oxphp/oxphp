@@ -572,8 +572,9 @@ unsafe extern "C" fn before_callback(
         }
     }
 
-    let local_id = crate::profiling::PROFILING_CONTEXT
-        .with(|stack| stack.borrow_mut().push(Arc::from(span_name), attributes));
+    let local_id = crate::profiling::with_drained_context(|stack| {
+        stack.push(Arc::from(span_name), attributes)
+    });
 
     push_frame(HookFrame {
         span_local_id: local_id,
@@ -611,9 +612,7 @@ unsafe extern "C" fn after_callback(
         }
     }
 
-    crate::profiling::PROFILING_CONTEXT.with(|stack| {
-        stack.borrow_mut().pop(frame.span_local_id);
-    });
+    crate::profiling::with_drained_context(|stack| stack.pop(frame.span_local_id));
 }
 
 // ---------------------------------------------------------------------------

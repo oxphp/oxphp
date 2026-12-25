@@ -16,7 +16,7 @@ use crate::bridge::call::{CallableOutcome, NativeCall};
 use crate::plugin::types::{PhpType, PhpValue};
 use crate::plugin::PluginContext;
 
-use crate::profiling::{now_ns, SpanEvent, SpanEventKind, PROFILING_CONTEXT};
+use crate::profiling::{now_ns, with_drained_context, SpanEvent, SpanEventKind, PROFILING_CONTEXT};
 
 /// Register all `oxphp_apm_*` PHP functions.
 ///
@@ -56,8 +56,8 @@ pub fn register_functions(
             // Push, then drop the borrow before the callback runs: the callback
             // is free to call oxphp_apm_attribute() / _event() / _span_id(),
             // all of which borrow PROFILING_CONTEXT again.
-            let span_id = PROFILING_CONTEXT
-                .with(|stack| stack.borrow_mut().push(std::sync::Arc::from(name), attrs));
+            let span_id =
+                with_drained_context(|stack| stack.push(std::sync::Arc::from(name), attrs));
 
             let outcome = call.call_arg_callable(1, 1, |b| b.long(span_id as i64));
 
@@ -70,8 +70,7 @@ pub fn register_functions(
             };
 
             // Close the span on every path — returned, threw, or refused.
-            PROFILING_CONTEXT.with(|stack| {
-                let mut stack = stack.borrow_mut();
+            with_drained_context(|stack| {
                 if let Some((class, message)) = &captured {
                     if let Some(span) = stack.get_mut(span_id) {
                         span.status_code = 2; // Error
@@ -116,8 +115,8 @@ pub fn register_functions(
 
             let attrs = collect_attributes(call, 1);
 
-            let local_id = PROFILING_CONTEXT
-                .with(|stack| stack.borrow_mut().push(std::sync::Arc::from(name), attrs));
+            let local_id =
+                with_drained_context(|stack| stack.push(std::sync::Arc::from(name), attrs));
             call.ret_long(local_id as i64);
             Ok(())
         })?;
@@ -134,8 +133,8 @@ pub fn register_functions(
 
             let span_id = call.arg_long(0)? as u32;
 
-            PROFILING_CONTEXT.with(|stack| {
-                stack.borrow_mut().pop(span_id);
+            with_drained_context(|stack| {
+                stack.pop(span_id);
             });
             Ok(())
         })?;
@@ -163,8 +162,7 @@ pub fn register_functions(
             // Determine target span: explicit span_id or current
             let explicit_id = span_id_arg(call, 2)?;
 
-            PROFILING_CONTEXT.with(|stack| {
-                let mut stack = stack.borrow_mut();
+            with_drained_context(|stack| {
                 let span = if let Some(id) = explicit_id {
                     stack.get_mut(id)
                 } else {
@@ -205,8 +203,7 @@ pub fn register_functions(
                 kind: SpanEventKind::Custom,
             };
 
-            PROFILING_CONTEXT.with(|stack| {
-                let mut stack = stack.borrow_mut();
+            with_drained_context(|stack| {
                 let span = if let Some(id) = explicit_id {
                     stack.get_mut(id)
                 } else {
@@ -268,8 +265,7 @@ pub fn register_functions(
 
             // Resolve the target span once, mark it errored, and record the
             // captured exception (if any) on that same span.
-            PROFILING_CONTEXT.with(|stack| {
-                let mut stack = stack.borrow_mut();
+            with_drained_context(|stack| {
                 let span = if let Some(id) = explicit_id {
                     stack.get_mut(id)
                 } else {
@@ -320,8 +316,7 @@ pub fn register_functions(
 
             let explicit_id = span_id_arg(call, 2)?;
 
-            PROFILING_CONTEXT.with(|stack| {
-                let mut stack = stack.borrow_mut();
+            with_drained_context(|stack| {
                 let span = if let Some(id) = explicit_id {
                     stack.get_mut(id)
                 } else {
@@ -367,8 +362,7 @@ pub fn register_functions(
                 return Ok(());
             }
 
-            PROFILING_CONTEXT.with(|stack| {
-                let stack = stack.borrow();
+            with_drained_context(|stack| {
                 let span_id = stack.current().map(|s| s.span_id.as_ref()).unwrap_or("");
                 call.ret_str(span_id);
             });
@@ -385,8 +379,7 @@ pub fn register_functions(
                 return Ok(());
             }
 
-            PROFILING_CONTEXT.with(|stack| {
-                let stack = stack.borrow();
+            with_drained_context(|stack| {
                 let trace_id = stack.trace_id();
                 if trace_id.is_empty() {
                     call.ret_str("");

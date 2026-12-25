@@ -78,8 +78,9 @@ fn slow_decorator_emits_slow_event_with_elapsed_attribute() {
         drop(ctx);
 
         let dec = SlowThresholdDecorator { ms: 0 };
-        dec.on_begin(&dummy_ctx("expensive"), &mut 0);
-        dec.on_end(&dummy_ctx("expensive"), &result_after_ms(2), 0);
+        let mut call = 0;
+        dec.on_begin(&dummy_ctx("expensive"), &mut call);
+        dec.on_end(&dummy_ctx("expensive"), &result_after_ms(2), call);
 
         let mut ctx = cell.borrow_mut();
         let span = ctx.get_mut(id).expect("open");
@@ -97,6 +98,52 @@ fn slow_decorator_emits_slow_event_with_elapsed_attribute() {
     });
 }
 
+/// A function that throws has its span closed before `on_end`: the event still
+/// goes to that span, not to the caller's, which is on top by then.
+#[test]
+fn slow_event_reaches_a_span_closed_before_on_end() {
+    PROFILING_CONTEXT.with(|cell| {
+        cell.borrow_mut()
+            .reset(ProfilingMode::ProfileAll, "t".into(), "r".into(), true);
+        cell.borrow_mut().push("caller".into(), vec![]);
+        let own = cell.borrow_mut().push("throws".into(), vec![]);
+
+        let dec = SlowThresholdDecorator { ms: 0 };
+        let mut call = 0;
+        dec.on_begin(&dummy_ctx("throws"), &mut call);
+        cell.borrow_mut().pop(own);
+        dec.on_end(&dummy_ctx("throws"), &result_after_ms(2), call);
+
+        let mut ctx = cell.borrow_mut();
+        assert!(ctx.current().expect("caller is open").events.is_empty());
+        let finished = ctx.take_finished();
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0].events.len(), 1);
+        assert_eq!(finished[0].events[0].kind, SpanEventKind::Slow);
+    });
+}
+
+/// A call a suspended fiber keeps past its request ends in the context of
+/// another request, whose spans have the same local ids.
+#[test]
+fn slow_event_of_another_context_is_dropped() {
+    PROFILING_CONTEXT.with(|cell| {
+        cell.borrow_mut()
+            .reset(ProfilingMode::ProfileAll, "t".into(), "r".into(), true);
+        cell.borrow_mut().push("first".into(), vec![]);
+        let dec = SlowThresholdDecorator { ms: 0 };
+        let mut call = 0;
+        dec.on_begin(&dummy_ctx("first"), &mut call);
+
+        cell.borrow_mut()
+            .reset(ProfilingMode::ProfileAll, "t2".into(), "r2".into(), true);
+        cell.borrow_mut().push("second".into(), vec![]);
+        dec.on_end(&dummy_ctx("first"), &result_after_ms(2), call);
+
+        assert!(cell.borrow().current().expect("open").events.is_empty());
+    });
+}
+
 #[test]
 fn slow_decorator_emits_nothing_under_threshold() {
     PROFILING_CONTEXT.with(|cell| {
@@ -106,8 +153,9 @@ fn slow_decorator_emits_nothing_under_threshold() {
         drop(ctx);
 
         let dec = SlowThresholdDecorator { ms: 1_000_000 };
-        dec.on_begin(&dummy_ctx("fast"), &mut 0);
-        dec.on_end(&dummy_ctx("fast"), &dummy_result_ok(), 0);
+        let mut call = 0;
+        dec.on_begin(&dummy_ctx("fast"), &mut call);
+        dec.on_end(&dummy_ctx("fast"), &dummy_result_ok(), call);
 
         let mut ctx = cell.borrow_mut();
         let span = ctx.get_mut(id).expect("open");
@@ -184,8 +232,9 @@ fn slow_threshold_honours_per_attribute_ms() {
         cell.borrow_mut()
             .reset(ProfilingMode::ProfileAll, "t".into(), "r".into(), true);
         let id = cell.borrow_mut().push("op".into(), vec![]);
-        strict.on_begin(&dummy_ctx("op"), &mut 0);
-        strict.on_end(&dummy_ctx("op"), &result_after_ms(2), 0);
+        let mut call = 0;
+        strict.on_begin(&dummy_ctx("op"), &mut call);
+        strict.on_end(&dummy_ctx("op"), &result_after_ms(2), call);
 
         let mut ctx = cell.borrow_mut();
         let span = ctx.get_mut(id).expect("open");
@@ -215,8 +264,9 @@ fn slow_threshold_honours_per_attribute_ms() {
         cell.borrow_mut()
             .reset(ProfilingMode::ProfileAll, "t".into(), "r".into(), true);
         let id = cell.borrow_mut().push("op".into(), vec![]);
-        lenient.on_begin(&dummy_ctx("op"), &mut 0);
-        lenient.on_end(&dummy_ctx("op"), &result_after_ms(2), 0);
+        let mut call = 0;
+        lenient.on_begin(&dummy_ctx("op"), &mut call);
+        lenient.on_end(&dummy_ctx("op"), &result_after_ms(2), call);
 
         let mut ctx = cell.borrow_mut();
         let span = ctx.get_mut(id).expect("open");

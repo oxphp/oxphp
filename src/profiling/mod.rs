@@ -561,6 +561,30 @@ impl ProfilingContext {
         (token >> 32 == u64::from(self.number)).then_some(token as u32)
     }
 
+    /// The [`Self::span_token`] of the topmost open span; with none open, one
+    /// that names no span.
+    pub fn current_token(&self) -> u64 {
+        self.span_token(self.current().map_or(0, |span| span.local_id))
+    }
+
+    /// Add `event` to the span `token` names, open or finished. Dropped when
+    /// that span is of another context.
+    pub fn add_event(&mut self, token: u64, event: SpanEvent) {
+        let Some(local_id) = self.local_id_of(token) else {
+            return;
+        };
+        if let Some(span) = self.get_mut(local_id) {
+            span.events.push(event);
+        } else if let Some(span) = self
+            .finished
+            .iter_mut()
+            .rev()
+            .find(|span| span.local_id == local_id)
+        {
+            span.events.push(event);
+        }
+    }
+
     /// Find a specific open span by local ID.
     pub fn get_mut(&mut self, local_id: SpanLocalId) -> Option<&mut PendingSpan> {
         self.spans.iter_mut().find(|s| s.local_id == local_id)
@@ -980,20 +1004,26 @@ fn next_context_number() -> u32 {
     })
 }
 
-/// Attach a `Mark` event to the topmost open span, for `OxPHP\Profile\mark()`
-/// and `#[Mark]`. The observer buffers its events, so it is drained first:
-/// otherwise the top of the stack is the last call it flushed, not the
-/// innermost one open now. Not to be called with [`PROFILING_CONTEXT`] borrowed,
-/// as the drain borrows it.
-pub fn attach_mark(name: String, attributes: Vec<(Arc<str>, Arc<str>)>) {
+/// Runs `f` on the running request's context, for code that opens or closes a
+/// span or reads which one is on top. The observer buffers its events, so it is
+/// drained first: otherwise the top of the stack is the last call it flushed,
+/// not the innermost one open now, and a call still in the buffer hangs under
+/// whatever is on top when it leaves it. Not to be called with
+/// [`PROFILING_CONTEXT`] borrowed, as the drain borrows it.
+pub fn with_drained_context<R>(f: impl FnOnce(&mut ProfilingContext) -> R) -> R {
     profiler_rshutdown_flush();
-    PROFILING_CONTEXT.with(|cell| cell.borrow_mut().attach_mark_on_current(name, attributes));
+    PROFILING_CONTEXT.with(|cell| f(&mut cell.borrow_mut()))
+}
+
+/// Attach a `Mark` event to the topmost open span, for `OxPHP\Profile\mark()`
+/// and `#[Mark]`.
+pub fn attach_mark(name: String, attributes: Vec<(Arc<str>, Arc<str>)>) {
+    with_drained_context(|ctx| ctx.attach_mark_on_current(name, attributes));
 }
 
 /// [`attach_mark`]'s counterpart for `OxPHP\Profile\metric()`.
 pub fn attach_metric(name: &str, value: f64) {
-    profiler_rshutdown_flush();
-    PROFILING_CONTEXT.with(|cell| cell.borrow_mut().attach_metric_on_current(name, value));
+    with_drained_context(|ctx| ctx.attach_metric_on_current(name, value));
 }
 
 thread_local! {

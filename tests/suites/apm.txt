@@ -11,6 +11,7 @@ apm/test_trace_id_format
 apm/test_span_id_format
 apm/test_header_format
 apm/test_nested_spans
+apm/test_trace_generator_catch
 apm/test_argument_errors
 apm/test_trace_capture_out_of_memory_ends_the_request
 apm/test_request_trace_context >> ?case=fresh

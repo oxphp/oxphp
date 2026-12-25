@@ -25,7 +25,7 @@ use crate::plugin::{
     RequestScope,
 };
 
-use crate::profiling::{now_ns, CompletedSpanTree, SpanEvent, SpanEventKind, PROFILING_CONTEXT};
+use crate::profiling::{now_ns, with_drained_context, CompletedSpanTree, SpanEvent, SpanEventKind};
 use crate::trace_context::{flags_sampled, metadata as keys};
 
 // The per-attribute truncation helper is owned by the OTel plugin (which this
@@ -107,8 +107,7 @@ impl crate::decorator::Decorator for TraceDecorator {
     /// The call's value is the token of the span it opened: a call suspended in
     /// a fiber that outlives the request ends in another request's context.
     fn on_begin(&self, ctx: &DecoratorCallContext, call: &mut u64) -> DecoratorAction {
-        PROFILING_CONTEXT.with(|stack| {
-            let mut stack = stack.borrow_mut();
+        with_drained_context(|stack| {
             let name = self.name.as_ref().unwrap_or(&ctx.target);
             let local_id = stack.push(Arc::clone(name), vec![]);
             *call = stack.span_token(local_id);
@@ -118,8 +117,7 @@ impl crate::decorator::Decorator for TraceDecorator {
     }
 
     fn on_end(&self, _ctx: &DecoratorCallContext, result: &DecoratorCallResult, call: u64) {
-        PROFILING_CONTEXT.with(|stack| {
-            let mut stack = stack.borrow_mut();
+        with_drained_context(|stack| {
             let Some(local_id) = stack.local_id_of(call) else {
                 return;
             };
@@ -669,6 +667,7 @@ mod tests {
     use crate::plugin::context::PluginDecoratorDef;
     use crate::plugin::handler::{PluginInternalHandler, PluginMetricsCollector};
     use crate::plugin::php::PluginNativeFunctionDef;
+    use crate::profiling::PROFILING_CONTEXT;
     use std::collections::HashMap;
 
     fn trace_ctx(target: &str) -> DecoratorCallContext {
