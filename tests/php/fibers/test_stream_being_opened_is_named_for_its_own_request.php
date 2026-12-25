@@ -45,11 +45,12 @@ foreach (['fatal', 'construct'] as $do) {
 }
 
 // The open that parks, and what it is refused itself: its own stream, until an open
-// inside it has ended, and under an include every remote one.
+// inside it has ended, and under an include every remote one. Under include_once: an
+// include opens its file in the middle of the compile, where nothing parks.
 $parks = [
     ['park', 'open', 'same refused, remote opened'],
-    ['park', 'include', 'same refused, remote refused'],
-    ['nest', 'include', 'same opened, remote refused'],
+    ['park', 'include_once', 'same refused, remote refused'],
+    ['nest', 'include_once', 'same opened, remote refused'],
 ];
 foreach ($parks as [$do, $as, $inside]) {
     OxphpStreamOpenWrapper::$inside = '';
@@ -66,6 +67,17 @@ foreach ($parks as [$do, $as, $inside]) {
     $t->assertContains("{$do}, {$as}: and its own open ends", $read($sock), "OPENED\n");
     $t->assertSame("{$do}, {$as}: which was refused what it was before", OxphpStreamOpenWrapper::$inside, $inside);
 }
+
+// The open of an include holds the thread instead, and is refused the same.
+OxphpStreamOpenWrapper::$inside = '';
+$sock = $send('?do=park&as=include');
+$until = hrtime(true) + 1_500_000_000;
+while (!OxphpStreamOpenWrapper::$parked && hrtime(true) < $until) {
+    oxphp_usleep(5_000);
+}
+$t->assertFalse('park, include: the request does not park inside its open', OxphpStreamOpenWrapper::$parked);
+$t->assertContains('park, include: its open ends', $read($sock), "OPENED\n");
+$t->assertSame('park, include: refused what an include is', OxphpStreamOpenWrapper::$inside, 'same refused, remote refused');
 
 // In a Fiber started inside the open, the mark of an include holds as well.
 foreach (['open' => 'same opened, remote opened', 'include' => 'same opened, remote refused'] as $as => $inside) {
