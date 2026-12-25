@@ -2507,28 +2507,15 @@ static bool oxphp_tick_function_is_boot(const oxphp_tick_function *function) {
     return false;
 }
 
-void oxphp_fiber_note_tick_function_unregistered(void) {
-    zend_llist *functions = oxphp_tick_functions_here();
-    uint32_t kept = 0;
-    for (uint32_t i = 0; i < oxphp_tick_functions_boot.count; i++) {
-        bool listed = false;
-        for (zend_llist_element *el = functions != NULL ? functions->head : NULL;
-             el != NULL && !listed; el = el->next) {
-            listed = (const oxphp_tick_function *) el->data == oxphp_tick_functions_boot.items[i];
-        }
-        if (listed) {
-            oxphp_tick_functions_boot.items[kept++] = oxphp_tick_functions_boot.items[i];
-        }
-    }
-    oxphp_tick_functions_boot.count = kept;
-}
-
 /* Unlink every entry that is not the worker script's onto the end of `chain`.
  * Lets go of nothing, so runs no PHP. A walk of the list the engine has under
- * way here can only be the one the serve loop was entered from, out of one of
- * the script's tick functions — fiber switching is blocked inside any other, so
- * no request parks or ends in it. That walk stands on the script's entry, which
- * stays, and goes on through links this keeps whole. */
+ * way here stands on an entry that stays allocated, and reads its link to the
+ * next only once the function it calls returns. As a request parks or ends,
+ * that can only be the walk the serve loop was entered from, out of one of the
+ * script's tick functions — fiber switching is blocked inside any other — which
+ * stands on the script's entry, which stays. Inside unregister_tick_function(),
+ * called from a tick function, the entries are linked again in the order they
+ * had before that call returns. */
 static void oxphp_tick_functions_take(oxphp_tick_chain *chain) {
     zend_llist *functions = oxphp_tick_functions_here();
     if (functions == NULL) {
@@ -2579,6 +2566,58 @@ static void oxphp_tick_functions_put(oxphp_tick_chain *chain) {
     functions->tail = chain->tail;
     functions->count += chain->count;
     memset(chain, 0, sizeof(*chain));
+}
+
+/* Link `chain` in ahead of the entries left on the list. */
+static void oxphp_tick_functions_put_ahead(oxphp_tick_chain *chain) {
+    zend_llist *functions = oxphp_tick_functions_here();
+    if (chain->head == NULL || functions == NULL) {
+        return;
+    }
+    chain->tail->next = functions->head;
+    if (functions->head != NULL) {
+        functions->head->prev = chain->tail;
+    } else {
+        functions->tail = chain->tail;
+    }
+    functions->head = chain->head;
+    functions->count += chain->count;
+    memset(chain, 0, sizeof(*chain));
+}
+
+/* unregister_tick_function() takes off the first entry equal to its callable,
+ * and the worker script's come first on the list: a request that registered the
+ * script's own callable and unregisters it would take the script's entry off for
+ * the worker's life, and keep its own, to be let go of with it. So the call is
+ * made with every other entry linked in ahead of the script's, and the script's
+ * are linked in ahead again after it, whatever the destructors of what it let go
+ * of registered or unregistered meanwhile.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 ext/standard/basic_functions.c
+ *       PHP_FUNCTION(unregister_tick_function); Zend/zend_llist.c
+ *       zend_llist_del_element() */
+void oxphp_fiber_note_tick_function_unregistering(void) {
+    oxphp_tick_chain others = {0};
+    oxphp_tick_functions_take(&others);
+    oxphp_tick_functions_put_ahead(&others);
+}
+
+void oxphp_fiber_note_tick_function_unregistered(void) {
+    zend_llist *functions = oxphp_tick_functions_here();
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < oxphp_tick_functions_boot.count; i++) {
+        bool listed = false;
+        for (zend_llist_element *el = functions != NULL ? functions->head : NULL;
+             el != NULL && !listed; el = el->next) {
+            listed = (const oxphp_tick_function *) el->data == oxphp_tick_functions_boot.items[i];
+        }
+        if (listed) {
+            oxphp_tick_functions_boot.items[kept++] = oxphp_tick_functions_boot.items[i];
+        }
+    }
+    oxphp_tick_functions_boot.count = kept;
+    oxphp_tick_chain others = {0};
+    oxphp_tick_functions_take(&others);
+    oxphp_tick_functions_put(&others);
 }
 
 /* Let go of the entries on `chain` through the list's destructor, which
@@ -13041,11 +13080,21 @@ void oxphp_fiber_init_request_state(void) {
      * of oxphp_bridge_prepare_request(), is such PHP too. */
     oxphp_reset_request_cells();
 
-    /* Reset error state. The last error is part of it: error_get_last() is what
-     * a shutdown function reads to decide whether the request it is closing died,
-     * so a new request must not start able to read the one before it. The fast
-     * path's reset clears it for the same reason; on this path nothing did, so a
-     * request served after one that fataled reported that fatal as its own. */
+    oxphp_error_state_clear();
+}
+
+/* Clear the error state the request before left on the thread, so that what
+ * runs next does not read it as its own: the last error, which error_get_last()
+ * hands a shutdown function deciding whether what it closes died; the connection
+ * status; the error mode, which a fatal inside `new PDO()` or the like leaves
+ * raised, never reaching the restore that ends its window; and from 8.6 what
+ * stream_last_errors() reports, with the operations a bailout left open. PHP
+ * clears these as a request starts or ends, neither of which a worker reaches
+ * between requests.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 main/main.c php_request_startup(),
+ *       php_request_shutdown(); Zend/zend_execute_API.c init_executor();
+ *       8.6.1 main/streams/streams.c php_shutdown_stream_hashes() */
+void oxphp_error_state_clear(void) {
     PG(connection_status) = PHP_CONNECTION_NORMAL;
     if (PG(last_error_message)) {
         zend_string_release(PG(last_error_message));
@@ -13057,14 +13106,8 @@ void oxphp_fiber_init_request_state(void) {
     }
     PG(last_error_type) = 0;
     PG(last_error_lineno) = 0;
-    /* And the error mode, which init_executor() resets for every request a PHP
-     * that ends them starts: a fatal inside `new PDO()` or the like never
-     * reaches the restore that ends its window. */
     zend_replace_error_handling(EH_NORMAL, NULL, NULL);
 #if PHP_VERSION_ID >= 80600
-    /* As for stream_last_errors(), and for the operations a bailout left open.
-     * The engine only clears these in php_request_shutdown(), which a worker
-     * does not reach between requests. */
     php_stream_error_state_cleanup();
 #endif
 }

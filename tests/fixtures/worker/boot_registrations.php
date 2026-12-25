@@ -6,11 +6,16 @@ declare(strict_types=1);
 // fibers/test_boot_registrations_belong_to_the_worker has armed it: a shutdown
 // function and a declare(ticks) function the bootstrap registers, as an
 // application that flushes its logs at exit or keeps a watchdog on ticks does.
+// The shutdown function records error_get_last(), as one that reports a crash
+// at exit reads it.
 
 register_shutdown_function(static function (): void {
     file_put_contents(
         sys_get_temp_dir() . '/oxphp-entry-boot-registrations.ran',
-        json_encode(['uri' => $_SERVER['REQUEST_URI'] ?? null]) . "\n",
+        json_encode([
+            'uri' => $_SERVER['REQUEST_URI'] ?? null,
+            'error' => error_get_last()['message'] ?? null,
+        ]) . "\n",
         FILE_APPEND
     );
     echo '[boot shutdown output]';
