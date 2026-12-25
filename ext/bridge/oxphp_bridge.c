@@ -2663,6 +2663,14 @@ bool oxphp_bridge_set_cancel_reason(oxphp_cancel_reason_t reason) {
     return oxphp_bridge_set_cancel_reason_at(ctx.cancel_ptr, reason);
 }
 
+bool oxphp_bridge_clear_cancel_reason(oxphp_cancel_reason_t reason) {
+    if (!ctx.cancel_ptr || reason == OXPHP_CANCEL_NONE) return false;
+    uint8_t expected = (uint8_t)reason;
+    return atomic_compare_exchange_strong_explicit(
+        ctx.cancel_ptr, &expected, (uint8_t)OXPHP_CANCEL_NONE,
+        memory_order_relaxed, memory_order_relaxed);
+}
+
 /* CAS a specific request's cancel cell to `reason` (first-writer-wins, so an
  * in-flight ClientAbort/Timeout is not clobbered). Used by the fiber
  * scheduler's drain sweep to mark each suspended fiber's OWN cell, rather than

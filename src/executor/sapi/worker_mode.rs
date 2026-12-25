@@ -341,8 +341,8 @@ mod tests {
 
     #[test]
     fn a_script_that_never_served_is_told_apart_whatever_its_reason() {
-        // A script can schedule an exit in its bootstrap and then return: the
-        // reason it leaves set is no recycle when no loop ever took it.
+        // Never reaching the loop decides alone. Only the loop writes the
+        // reason, so such a script leaves 0, but the answer must not rest on it.
         for reason in 0..=3 {
             assert!(matches!(
                 worker_exit_for(reason, true),

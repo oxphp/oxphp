@@ -1473,6 +1473,9 @@ void oxphp_bridge_set_cancel_ptr(_Atomic(uint8_t)* ptr);
 _Atomic(uint8_t)* oxphp_bridge_get_cancel_ptr(void);
 oxphp_cancel_reason_t oxphp_bridge_get_cancel_reason(void);
 bool oxphp_bridge_set_cancel_reason(oxphp_cancel_reason_t reason);
+/* Take `reason` back off the current request's cell, if the cell still holds
+ * it: for a cancellation that did not end the request after all. */
+bool oxphp_bridge_clear_cancel_reason(oxphp_cancel_reason_t reason);
 
 /* CAS a specific request's cancel cell to `reason` (first-writer-wins). Used by
  * the fiber scheduler's drain sweep to mark each suspended fiber's own cell. */
