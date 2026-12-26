@@ -3466,18 +3466,60 @@ int oxphp_execute_script_safe(void *file_handle) {
 #include "main/php_streams.h"  /* php_stream_*: the script's file is a PHP stream */
 
 /* The two stream callbacks php_stream_open_for_zend_ex() installs for a script
- * it opens itself; both are static in main.c, so these are their equivalents. */
+ * it opens itself; both are static in main.c, so these are their equivalents.
+ *
+ * The size differs from PHP's in one case. PHP allocates as many bytes as the
+ * stream says the file has, and takes only -1 for a failure. Any other negative
+ * size, which a userland wrapper's stream_stat() can return, is a huge one as a
+ * size_t: the allocation overflows or passes the hard memory limit, and PHP
+ * ends the process.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 main/main.c php_zend_stream_fsizer(),
+ *       Zend/zend_stream.c zend_stream_fixup() */
 static size_t oxphp_script_stream_fsizer(void *handle) {
+    php_stream *stream = (php_stream *)handle;
     php_stream_statbuf ssb;
 
-    if (php_stream_stat((php_stream *)handle, &ssb) == 0) {
-        return ssb.sb.st_size;
+    /* What a filter makes of the file can have another length. */
+    if (stream->readfilters.head != NULL || php_stream_stat(stream, &ssb) != 0) {
+        return 0;
     }
-    return 0;
+    return ssb.sb.st_size < 0 ? (size_t)-1 : (size_t)ssb.sb.st_size;
 }
 
 static void oxphp_script_stream_closer(void *handle) {
     php_stream_close((php_stream *)handle);
+}
+
+/* What reads a handle over a PHP stream; one that phar made has a reader of its own. */
+#if PHP_VERSION_ID >= 80600
+# define OXPHP_SCRIPT_STREAM_READER ((zend_stream_reader_t)php_stream_read)
+#else
+# define OXPHP_SCRIPT_STREAM_READER ((zend_stream_reader_t)_php_stream_read)
+#endif
+
+void oxphp_stream_size_guard(void *file_handle) {
+    zend_file_handle *handle = (zend_file_handle *)file_handle;
+
+    if (handle->type == ZEND_HANDLE_STREAM
+        && handle->handle.stream.reader == OXPHP_SCRIPT_STREAM_READER) {
+        handle->handle.stream.fsizer = oxphp_script_stream_fsizer;
+    }
+}
+
+static zend_result (*oxphp_prev_stream_open)(zend_file_handle *handle);
+
+static zend_result oxphp_size_guarded_stream_open(zend_file_handle *handle) {
+    zend_result opened = oxphp_prev_stream_open(handle);
+
+    if (opened == SUCCESS) {
+        oxphp_stream_size_guard(handle);
+    }
+    return opened;
+}
+
+void oxphp_stream_size_guard_install(void) {
+    oxphp_prev_stream_open = zend_stream_open_function;
+    zend_stream_open_function = oxphp_size_guarded_stream_open;
 }
 
 /* Initialises a primary script's handle from a file the caller already opened
@@ -3531,11 +3573,7 @@ int oxphp_file_handle_init_fd(void *file_handle, int fd, const char *path) {
     handle->filename = zend_string_init(path, strlen(path), 0);
     handle->opened_path = zend_string_init(path, strlen(path), 0);
     handle->handle.stream.handle = stream;
-#if PHP_VERSION_ID >= 80600
-    handle->handle.stream.reader = (zend_stream_reader_t)php_stream_read;
-#else
-    handle->handle.stream.reader = (zend_stream_reader_t)_php_stream_read;
-#endif
+    handle->handle.stream.reader = OXPHP_SCRIPT_STREAM_READER;
     handle->handle.stream.fsizer = oxphp_script_stream_fsizer;
     handle->handle.stream.closer = oxphp_script_stream_closer;
     handle->handle.stream.isatty = 0;

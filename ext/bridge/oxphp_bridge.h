@@ -1601,6 +1601,16 @@ void oxphp_bridge_settle_drain_interrupt(void);
  *  `opened_path` (`__FILE__`). Call inside a request. */
 int oxphp_file_handle_init_fd(void *file_handle, int fd, const char *path);
 
+/** Make a file PHP reads as source fail to open, as it does for a size of -1,
+ *  when the stream it is read from reports any other negative size, which would
+ *  otherwise end the process. For a zend_file_handle PHP has opened; one that
+ *  is not over a PHP stream is left as it is. */
+void oxphp_stream_size_guard(void *file_handle);
+
+/** Do that for every file opened through zend_stream_open_function. Once, at
+ *  MINIT: the pointer is the whole process's, and no other thread runs yet. */
+void oxphp_stream_size_guard_install(void);
+
 /** Apply open_basedir to a script handed over by oxphp_file_handle_init_fd() at
  *  the point the engine applies it to a script it opens by name: when the file
  *  is compiled, in front of OPcache. A refusal is reported the way the engine
