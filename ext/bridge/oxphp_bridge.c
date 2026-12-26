@@ -2170,6 +2170,15 @@ int oxphp_op_array_in_request_memory(const void *op_array) {
     return op->refcount != NULL || !oxphp_in_opcache_shm(op->opcodes);
 }
 
+/* PHP flags every function, method and closure it compiles while
+ * opcache.preload runs (zend_compile_func_decl), a closure keeps the flag of
+ * what it was made from (zend_create_closure_ex), and accel_preload() saves the
+ * state an OPcache restart goes back to only once the preloaded scripts are in
+ * shared memory (PHP 8.4.29, 8.5.14). */
+int oxphp_op_array_preloaded(const void *op_array) {
+    return (((const zend_op_array *)op_array)->fn_flags & ZEND_ACC_PRELOADED) != 0;
+}
+
 /* ─── Worker Mode ─────────────────────────────────────────── */
 
 /*
@@ -9757,6 +9766,17 @@ void oxphp_pool_statics_activate(void) {
  * given at the oxphp_shared_* declarations. */
 extern void oxphp_opcache_restart_adopt(void) __attribute__((weak));
 
+/* Whether `fn`, what a pool call runs first, is code opcache.preload loaded,
+ * which an OPcache restart keeps: the thread running it then need not hold
+ * restarts for it. What the call goes on to reach is this thread's own, built
+ * in or preloaded: oxphp_pool_invoke() checks what it can follow, and
+ * Shared\Pool's documentation asks the same of the rest. A trampoline for
+ * __call() or __callStatic() carries no flag, and counts as code a restart
+ * drops. */
+static bool oxphp_function_preloaded(const zend_function *fn) {
+    return fn->type == ZEND_USER_FUNCTION && oxphp_op_array_preloaded(&fn->op_array);
+}
+
 /* Run the factory or $destroy the pool stores. Returns NULL once it has run,
  * or the message saying why this thread does not run it, which the caller
  * throws or reports. An acquire can run it on a thread that never ran its
@@ -9775,7 +9795,9 @@ static zend_string *oxphp_pool_invoke(const oxphp_pool_fcc_t *heap,
         return zend_string_init(
             ZSTR_VAL(heap->refused_elsewhere), ZSTR_LEN(heap->refused_elsewhere), 0);
     }
-    if (elsewhere && oxphp_opcache_restart_adopt) {
+    const zend_function *runs = heap->rebuilt_from ? heap->rebuilt_from
+        : heap->made_from ? heap->made_from : heap->fcc.function_handler;
+    if (elsewhere && oxphp_opcache_restart_adopt && !oxphp_function_preloaded(runs)) {
         /* What runs from here is in OPcache's shared memory or built in, and
          * the request open here holds OPcache restarts until it closes. A
          * call refused above ran nothing, so it holds none. */

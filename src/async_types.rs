@@ -116,7 +116,8 @@ pub struct AsyncTask {
     pub code_in_request_memory: bool,
     /// Holds OPcache restarts back while the task's code is in OPcache's shared
     /// memory, which a restart resets; taken at dispatch. `None` for code in
-    /// request memory.
+    /// request memory, and for code `opcache.preload` loaded, which a restart
+    /// keeps.
     pub opcache_hold: Option<crate::php::opcache_restart::Hold>,
     /// Shared cancellation state — the cancel flag plus the running worker's
     /// `EG(vm_interrupt)` address. Checked by the async worker before/during
@@ -131,8 +132,9 @@ pub struct AsyncTask {
 
 // SAFETY: op_array_buf is a system-malloc'd buffer exclusively owned by this task,
 // containing a snapshot of the zend_op_array struct. Its internal pointers reference
-// the closure's body, which stays allocated while it is in OPcache's shared memory (whose
-// restart `opcache_hold` holds back until the task ends) or while the request whose
+// the closure's body, which stays allocated while it is in OPcache's shared memory (a
+// restart keeps the code `opcache.preload` loaded, and `opcache_hold` holds back one that
+// would drop any other until the task ends) or while the request whose
 // memory holds it keeps it alive; a body flagged as outside
 // shared memory is held by the dispatching request until the task ends. That covers its
 // lifetime only: outside shared memory the engine on the pool thread still writes into
