@@ -1160,8 +1160,8 @@ size_t oxphp_op_array_size(void);
  * OPcache's shared memory. */
 int oxphp_op_array_in_request_memory(const void *op_array);
 
-/** Return 1 when this op_array is code opcache.preload loaded, which an OPcache
- * restart keeps; 0 otherwise. */
+/** Return 1 when this op_array is code opcache.preload loaded, in a class it
+ * loaded, a built-in one or none, which an OPcache restart keeps; 0 otherwise. */
 int oxphp_op_array_preloaded(const void *op_array);
 
 /** Trigger zend_bailout() — safely abort PHP execution from SAPI callbacks. */

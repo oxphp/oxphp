@@ -12,11 +12,12 @@
 //! starts only once nothing runs code from the shared memory: each request
 //! opened with the cache, each `oxphp_async()` task whose code is there and
 //! each request that has run such code for another one (see [`adopt`]) counts
-//! as a holder. Code `opcache.preload` loaded is left out of the last two: the
-//! restart keeps it. A request that starts while the restart waits runs
-//! without the cache, as under PHP-FPM, and holds the next restart once this
-//! one has run: with `opcache.file_cache` it then loads scripts into the new
-//! shared memory.
+//! as a holder. Code `opcache.preload` loaded is left out of the last two, as
+//! the restart keeps it, unless its class may be one the restart drops (the
+//! bridge's `oxphp_op_array_preloaded` and `oxphp_pool_call_preloaded`). A
+//! request that starts while the restart waits runs without the cache, as
+//! under PHP-FPM, and holds the next restart once this one has run: with
+//! `opcache.file_cache` it then loads scripts into the new shared memory.
 //!
 //! A thread whose one request lasts as long as the thread (a worker, an
 //! `oxphp_async()` pool thread) would hold a restart for ever, or run without
@@ -373,7 +374,8 @@ impl Coordinator {
     /// that has it. The count does not rise from zero here, where it would race
     /// a restart that has found it at zero: code in the shared memory that a
     /// restart drops is reached only from what holds already, and a task whose
-    /// code `opcache.preload` loaded takes no holder.
+    /// code `opcache.preload` loaded, in a class it loaded or in none, takes no
+    /// holder.
     pub(crate) fn hold(&'static self) -> Hold {
         self.holders.fetch_add(1, SeqCst);
         Hold(self)
@@ -526,8 +528,8 @@ impl Coordinator {
 }
 
 /// A holder taken for an `oxphp_async()` task whose code is in the shared
-/// memory and is not code `opcache.preload` loaded: the restart waits until
-/// the task has ended and this is dropped.
+/// memory, unless `opcache.preload` loaded it in a class it loaded or in none:
+/// the restart waits until the task has ended and this is dropped.
 pub struct Hold(&'static Coordinator);
 
 impl Drop for Hold {
@@ -694,9 +696,9 @@ pub(crate) fn request_closed() {
     }
 }
 
-/// A holder for an `oxphp_async()` task whose code is in the shared memory and
-/// is not code `opcache.preload` loaded, taken by the request that dispatches
-/// it; `None` while the module is inert.
+/// A holder for an `oxphp_async()` task whose code is in the shared memory,
+/// unless `opcache.preload` loaded it in a class it loaded or in none, taken by
+/// the request that dispatches it; `None` while the module is inert.
 pub(crate) fn task_hold() -> Option<Hold> {
     LOCK.get()?;
     Some(COORDINATOR.hold())
@@ -708,9 +710,10 @@ pub(crate) fn task_hold() -> Option<Hold> {
 /// declares, its run-time cache) outlives the call, so the request holds
 /// restarts from here until it closes. Nothing while no request is open on
 /// the thread, as during a startup. Not called for code `opcache.preload`
-/// loaded, which a restart keeps: a thread that ran it would otherwise hold
-/// the restart in place of the one it replaced, and with threads replaced one
-/// at a time the restart would never run.
+/// loaded that runs in and is called on no class a restart drops, which it
+/// keeps: a thread that ran it would otherwise hold the restart in place of the
+/// one it replaced, and with threads replaced one at a time the restart would
+/// never run.
 pub(crate) fn adopt() {
     if LOCK.get().is_none() {
         return;
