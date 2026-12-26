@@ -16752,6 +16752,8 @@ PHP_MINIT_FUNCTION(oxphp_sapi)
      * fiber exists. */
     oxphp_fiber_minit();
 
+    oxphp_stream_size_guard_install();
+
     /* Register async-task scheduler callbacks: the Rust fiber-mode async
      * driver reaches the scheduler through these. */
     oxphp_bridge_set_async_sched_callbacks(

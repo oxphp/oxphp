@@ -411,6 +411,8 @@ The line number in it can be wrong: PHP gives the last line it recorded, and som
 
 One large allocation is enough — doubling a string that takes nearly all of `memory_limit` (`$s . $s`), say — and so is the last of many small ones made by an internal function that keeps allocating before PHP gets to report the error.
 
+A file PHP reads as source — with `include`, `highlight_file()` or `parse_ini_file()`, say — is one allocation too, of the size its stream reports, and PHP cannot refuse it. So a file too large for the hard limit ends the server, and so does a small one read through a userland stream wrapper whose `stream_stat()` gives too large a `size`. A wrapper that cannot tell the size should leave it out: PHP then reads the file to its end.
+
 To move the hard limit, set `memory_hard_limit_percent` (`100` or more, or `-1` for the default) in your own `.ini` file:
 
 ```ini

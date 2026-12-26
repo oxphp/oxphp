@@ -1637,6 +1637,9 @@ static ZEND_COLD void oxphp_compile_abandoned(oxphp_compile_mark *mark) {
 static zend_op_array *oxphp_compile_file(zend_file_handle *file_handle, int type) {
     oxphp_compile_mark mark;
     zend_op_array *op_array = NULL;
+    /* spl_autoload() opens its file itself, not through zend_stream_open_function.
+     * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 ext/spl/php_spl.c spl_autoload() */
+    oxphp_stream_size_guard(file_handle);
     oxphp_compile_begin(&mark, NULL, file_handle);
     zend_try {
         op_array = oxphp_next_compile_file(file_handle, type);
