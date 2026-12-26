@@ -1864,6 +1864,28 @@ static zend_class_entry *oxphp_class_linked_from(const zend_class_entry *half_bu
     return NULL;
 }
 
+static zend_class_entry *(*oxphp_next_inheritance_cache_add)(zend_class_entry *, zend_class_entry *,
+                                                             zend_class_entry *, zend_class_entry **,
+                                                             HashTable *) = NULL;
+
+/* A class opcache.preload compiled but could not link, its parent not loaded say, is linked
+ * by each request that loads it. OPcache would store the linked copy in memory a restart
+ * frees, and the copy's address in the class as compiled, which a restart keeps as it is: the
+ * next request to load the class would read whatever is at that address by then. The answer
+ * is the one OPcache gives a request that runs without the cache, whose copy stays in the
+ * memory of the request.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 ext/opcache/ZendAccelerator.c
+ *       zend_accel_inheritance_cache_add(), preload_restart() */
+static zend_class_entry *oxphp_inheritance_cache_add(zend_class_entry *ce, zend_class_entry *proto,
+                                                     zend_class_entry *parent,
+                                                     zend_class_entry **traits_and_interfaces,
+                                                     HashTable *dependencies) {
+    if (proto->ce_flags & ZEND_ACC_PRELOADED) {
+        return NULL;
+    }
+    return oxphp_next_inheritance_cache_add(ce, proto, parent, traits_and_interfaces, dependencies);
+}
+
 /* OPcache puts its hooks in as the last thing a module startup does. */
 static void oxphp_fiber_after_startup(void) {
     if (oxphp_code_slot >= 0) {
@@ -1875,6 +1897,10 @@ static void oxphp_fiber_after_startup(void) {
     if (zend_inheritance_cache_get != NULL) {
         oxphp_next_inheritance_cache_get = zend_inheritance_cache_get;
         zend_inheritance_cache_get = oxphp_inheritance_cache_get;
+    }
+    if (zend_inheritance_cache_add != NULL) {
+        oxphp_next_inheritance_cache_add = zend_inheritance_cache_add;
+        zend_inheritance_cache_add = oxphp_inheritance_cache_add;
     }
 }
 

@@ -55,14 +55,17 @@
 # dispatch: the dispatches overlap, and the restart would wait for the load to
 # end.
 #
-# Scenario H (a preloaded factory called on a class not preloaded): three
+# Scenario H (a preloaded factory called on a class not preloaded): four
 # workers, one of which binds a Shared\Pool whose factory is a preloaded
-# parent's static method called on a cached child class, stays busy for 4 s and
+# parent's static method called on a cached child class, stays busy for 10 s and
 # leaves; one opcache_reset() meanwhile. A replacement that runs that factory as
 # it boots, with the child as static, which the restart drops, must hold the
-# restart and leave before it runs. The worker that binds the pool next does so
-# with a child class of its own memory, which the restart leaves alone: the
-# replacements after it must not hold the restart, which would then never run.
+# restart and leave before it runs. While the busy worker holds the restart as
+# well, such a replacement must neither leave, as the next would only do the
+# same, nor keep the turn from the workers that booted with the cache. The
+# worker that binds the pool next does so with a child class of its own memory,
+# which the restart leaves alone: the replacements after it must not hold the
+# restart, which would then never run.
 #
 # Scenario I (a preloaded trait method in a class not preloaded): a task made
 # from a method that a class takes from a preloaded trait under a name of its
@@ -71,12 +74,21 @@
 # dispatched by a request without the cache while a request that started with
 # it holds the restart, and running on after that request has ended.
 #
-# Usage: tests/opcache_restart_coordinator.sh <image> [scenarios, default ABCDEFGHI]
+# Scenario J (a class opcache.preload compiled but could not link): the preload
+# script compiles a class without the file that declares its parent, so requests
+# link it. A request that loads the class after a restart, once other scripts
+# have taken the memory the restart freed, must find nothing there of how a
+# request before the restart linked it: PHP would crash the server reading it.
+# In Worker mode, a pool factory of such a class must be refused on a worker
+# other than the one that created the pool: the class is taken for one a restart
+# keeps, which is true only as long as none is in OPcache's shared memory.
+#
+# Usage: tests/opcache_restart_coordinator.sh <image> [scenarios, default ABCDEFGHIJ]
 
 set -u
 
-IMAGE=${1:?usage: $0 <image> [ABCDEFGHI]}
-SCENARIOS=${2:-ABCDEFGHI}
+IMAGE=${1:?usage: $0 <image> [ABCDEFGHIJ]}
+SCENARIOS=${2:-ABCDEFGHIJ}
 FIXTURES="$(cd "$(dirname "$0")/fixtures/opcache_restart_coordinator" && pwd)"
 PREFIX="opcache-restart-coord-$$"
 FAILED=0
@@ -84,7 +96,7 @@ FAILED=0
 pass() { echo "  PASS: $*"; }
 fail() { echo "  FAIL: $*"; FAILED=1; }
 
-cleanup() { docker rm -f "$PREFIX-a" "$PREFIX-b" "$PREFIX-c" "$PREFIX-d" "$PREFIX-e" "$PREFIX-f" "$PREFIX-g" "$PREFIX-h" "$PREFIX-i" >/dev/null 2>&1; }
+cleanup() { docker rm -f "$PREFIX-a" "$PREFIX-b" "$PREFIX-c" "$PREFIX-d" "$PREFIX-e" "$PREFIX-f" "$PREFIX-g" "$PREFIX-h" "$PREFIX-i" "$PREFIX-j" >/dev/null 2>&1; }
 trap cleanup EXIT
 
 # run <name> [docker run args...] — start a server, print its host port once
@@ -405,13 +417,13 @@ fi
 if [[ $SCENARIOS == *H* ]]; then
 echo "== Scenario H: a preloaded factory called on a class not preloaded"
 H_PORT=$(run "$PREFIX-h" -e DOCUMENT_ROOT=/fixtures/www -e WORKER_MODE_ENABLED=true \
-    -e ENTRY_FILE=/fixtures/worker/worker.php -e PHP_WORKERS=3 -e BOOT_MS=1000 -e POOL=child \
+    -e ENTRY_FILE=/fixtures/worker/worker.php -e PHP_WORKERS=4 -e BOOT_MS=1000 -e POOL=child \
     -v "$FIXTURES/callbacks_preload.ini:/usr/local/etc/php/conf.d/zz-opcache-restart-coordinator.ini:ro")
 for _ in $(seq 1 60); do
     [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$H_PORT/x")" = 200 ] && break
     sleep 0.25
 done
-curl -s -o /dev/null --max-time 30 "http://127.0.0.1:$H_PORT/x?do=bind" &
+curl -s -o /dev/null --max-time 30 "http://127.0.0.1:$H_PORT/x?do=bind&s=10" &
 sleep 1
 curl -s -o /dev/null "http://127.0.0.1:$H_PORT/x?do=reset"
 for _ in $(seq 1 45); do
@@ -421,16 +433,27 @@ done
 wait
 # While the worker that bound the pool is busy, the factory runs only for a
 # replacement, on that worker's pool. Workers that hold the restart leave with
-# this reason, the three that booted with the cache among them.
+# this reason, the four that booted with the cache among them.
 FACTORY=$(between "$PREFIX-h" 'OPcache restart scheduled' 'MARK-UNBUSY' 'MARK-FACTORY')
 HELD=$(marks "$PREFIX-h" 'Worker retiring: an OPcache restart is waiting for it' | wc -l | tr -d ' ')
+# Those that left while it was busy: the other three that booted with the cache,
+# each as soon as the replacement of the last was ready, and none of the
+# replacements.
+LEFT=$(marks "$PREFIX-h" 'Worker retiring: an OPcache restart is waiting for it|MARK-UNBUSY' | sed '/MARK-UNBUSY/,$d')
+if ! docker logs "$PREFIX-h" 2>&1 | grep -q 'MARK-UNBUSY'; then
+    fail "the worker that bound the pool never became free; the scenario does not apply"
+elif G=$(echo "$LEFT" | gaps_ok 3) && ! echo "$G" | tr ' ' '\n' | grep -qE '^([4-9]|[0-9]{2,})[0-9]{3}$'; then
+    pass "the three idle workers that booted with the cache left one after another, and no replacement did (gaps ms: $G)"
+else
+    fail "while a worker held the restart, others left other than the three that booted with the cache, one after another (gaps ms: $G): $LEFT"
+fi
 if ! docker logs "$PREFIX-h" 2>&1 | grep -q 'OPcache restart scheduled'; then
     fail "no restart was scheduled; the scenario does not apply"
 elif [ "$FACTORY" -lt 1 ]; then
     fail "no replacement ran the factory while the worker that bound the pool was busy; the scenario does not apply"
 elif ! docker logs "$PREFIX-h" 2>&1 | grep -q 'OPcache restart done'; then
     fail "the restart has not run in 45 s; $HELD workers left holding it"
-elif [ "$HELD" -gt 3 ]; then
+elif [ "$HELD" -gt 4 ]; then
     pass "$HELD workers left holding the restart: the replacements that ran the factory held it, and those after the pool was bound again did not"
 else
     fail "only the $HELD workers that booted with the cache held the restart; the replacements that ran the factory ($FACTORY times) did not"
@@ -466,6 +489,42 @@ elif [ $((DONE - HOLDER_END)) -ge 3000 ]; then
     pass "the task held the restart: it ran $((DONE - HOLDER_END)) ms after the request holding it ended, $((TASK_END - HOLDER_END)) ms after which the task did"
 else
     fail "the restart ran $((DONE - HOLDER_END)) ms after the request holding it ended, while the task still ran"
+fi
+fi
+
+if [[ $SCENARIOS == *J* ]]; then
+echo "== Scenario J: a class opcache.preload compiled but could not link"
+J_PORT=$(run "$PREFIX-j" -e DOCUMENT_ROOT=/fixtures/www -e PHP_WORKERS=2 \
+    -v "$FIXTURES/unlinked_preload.ini:/usr/local/etc/php/conf.d/zz-opcache-restart-coordinator.ini:ro")
+J="http://127.0.0.1:$J_PORT"
+WANT="OpcacheRestartUnlinkedChild parent"
+BEFORE="$(curl -s "$J/unlinked.php")|$(curl -s "$J/unlinked.php")"
+curl -s -o /dev/null "$J/r.php?op=reset"
+FILLED=$(curl -s --max-time 60 "$J/unlinked.php?op=fill")
+AFTER="$(curl -s "$J/unlinked.php")|$(curl -s "$J/unlinked.php")"
+STATE=$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$PREFIX-j")
+if ! docker logs "$PREFIX-j" 2>&1 | grep -q "Can't preload unlinked class OpcacheRestartUnlinkedChild"; then
+    fail "opcache.preload did not leave the class unlinked; the scenario does not apply"
+elif [ "$BEFORE" != "$WANT|$WANT" ]; then
+    fail "the class did not work before the restart: $BEFORE"
+elif ! docker logs "$PREFIX-j" 2>&1 | grep -q 'OPcache restart done' || [ "$FILLED" != filled ]; then
+    fail "the restart did not run, or the memory was not filled after it ('$FILLED'); the scenario does not apply"
+elif [ "$AFTER" = "$WANT|$WANT" ] && [ "$STATE" = "running 0" ]; then
+    pass "the class works after the restart"
+else
+    fail "after the restart the class gave '$AFTER' and the server is '$STATE'"
+fi
+docker rm -f "$PREFIX-j" >/dev/null 2>&1
+JW_PORT=$(run "$PREFIX-j" -e DOCUMENT_ROOT=/fixtures/www -e WORKER_MODE_ENABLED=true \
+    -e ENTRY_FILE=/fixtures/worker/unlinked_worker.php -e PHP_WORKERS=2 \
+    -v "$FIXTURES/unlinked_preload.ini:/usr/local/etc/php/conf.d/zz-opcache-restart-coordinator.ini:ro")
+sleep 1
+POOL=$( { curl -s "http://127.0.0.1:$JW_PORT/x?do=pool" & curl -s "http://127.0.0.1:$JW_PORT/x?do=pool" & wait; } | sort)
+if [ "$(echo "$POOL" | grep -c '^made OpcacheRestartUnlinkedChild$')" -eq 1 ] \
+    && [ "$(echo "$POOL" | grep -c '^Class OpcacheRestartUnlinkedChild was linked in the memory of the request')" -eq 1 ]; then
+    pass "each worker has the class in its own memory: a worker refused the factory of the other one's"
+else
+    fail "a worker ran the factory of the other one's class: $POOL"
 fi
 fi
 

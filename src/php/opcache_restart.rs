@@ -101,6 +101,10 @@ pub(crate) struct Coordinator {
     scheduled: AtomicU64,
     done: AtomicU64,
     holders: AtomicU64,
+    /// Of `holders`, those that only run code another request has: tasks, and
+    /// requests that adopted. Raised before `holders` and lowered before it,
+    /// for `lenders_open` and `release`.
+    borrowers: AtomicU64,
     uncached: AtomicU64,
     /// The `scheduled` whose restart the lock could not be let go for. OPcache
     /// keeps that restart pending and never runs it, so no startup tries it
@@ -185,6 +189,7 @@ impl Coordinator {
             scheduled: AtomicU64::new(0),
             done: AtomicU64::new(0),
             holders: AtomicU64::new(0),
+            borrowers: AtomicU64::new(0),
             uncached: AtomicU64::new(0),
             stuck: AtomicU64::new(0),
             window: RwLock::new(()),
@@ -323,10 +328,13 @@ impl Coordinator {
         self.done.load(SeqCst) >= opened.seen
     }
 
-    /// The request opened with `opened` has shut down. True when it was the
-    /// last holder of a pending restart.
+    /// The request opened with `opened` has shut down. True when a thread may
+    /// have become due for replacement by it: see `release`.
     pub(crate) fn close(&self, opened: Opened) -> bool {
         if opened.holds {
+            if !opened.cached {
+                self.borrowers.fetch_sub(1, SeqCst);
+            }
             return self.release();
         }
         let _closing = self.window.read().unwrap_or_else(PoisonError::into_inner);
@@ -345,6 +353,7 @@ impl Coordinator {
             return opened;
         }
         let _adopting = self.window.read().unwrap_or_else(PoisonError::into_inner);
+        self.borrowers.fetch_add(1, SeqCst);
         if !self.converted(opened) {
             self.drop_uncached();
             self.holders.fetch_add(1, SeqCst);
@@ -377,15 +386,28 @@ impl Coordinator {
     /// code `opcache.preload` loaded, in a class it loaded or in none, takes no
     /// holder.
     pub(crate) fn hold(&'static self) -> Hold {
+        self.borrowers.fetch_add(1, SeqCst);
         self.holders.fetch_add(1, SeqCst);
         Hold(self)
     }
 
-    /// True when this was the last holder of a pending restart.
+    /// True when a restart is pending and only borrowers hold it now, or
+    /// nothing does: the threads that waited for that are to be woken.
     fn release(&self) -> bool {
         let before = self.holders.fetch_sub(1, SeqCst);
         debug_assert!(before > 0, "OPcache restart holder released twice");
-        before == 1 && self.scheduled.load(SeqCst) != self.done.load(SeqCst)
+        before - 1 <= self.borrowers.load(SeqCst)
+            && self.scheduled.load(SeqCst) != self.done.load(SeqCst)
+    }
+
+    /// Whether a request is open that holds restarts for code it loaded itself.
+    /// `holders` is read first: a borrower that comes between the two reads can
+    /// then only hide such a request for a moment. The other order would show
+    /// one that is not there, and leave the caller waiting until that borrower
+    /// is gone.
+    fn lenders_open(&self) -> bool {
+        let holders = self.holders.load(SeqCst);
+        holders > self.borrowers.load(SeqCst)
     }
 
     /// Whether a thread whose open request is `opened` should be replaced at
@@ -400,7 +422,10 @@ impl Coordinator {
         }
         if opened.holds {
             if self.scheduled.load(SeqCst) != opened.seen {
-                return Some(Retire::Holding);
+                // While a request that lends its code is open, the restart
+                // waits for that one whatever this thread does, and the
+                // replacement could run such code in turn.
+                return (opened.cached || !self.lenders_open()).then_some(Retire::Holding);
             }
             // One that adopted still runs without the cache, and with no
             // restart pending, the one it opened during has run.
@@ -534,6 +559,7 @@ pub struct Hold(&'static Coordinator);
 
 impl Drop for Hold {
     fn drop(&mut self) {
+        self.0.borrowers.fetch_sub(1, SeqCst);
         if self.0.release() {
             wake_all();
         }
@@ -1274,14 +1300,19 @@ mod tests {
         let task = c.hold();
         c.ask(0);
         c.publish(1);
-        assert!(!c.close(a), "the task still holds the restart");
+        c.close(a);
 
         let (b, restarted, released) = open(c, &lock);
         assert!(!b.holds && !restarted && !released);
-        assert_eq!(c.holders.load(SeqCst), 1);
+        assert_eq!(
+            c.holders.load(SeqCst),
+            1,
+            "the task still holds the restart"
+        );
 
         drop(task);
         assert_eq!(c.holders.load(SeqCst), 0);
+        assert_eq!(c.borrowers.load(SeqCst), 0);
         let (_, restarted, _) = open(c, &lock);
         assert!(restarted);
     }
@@ -1704,9 +1735,14 @@ mod tests {
         let t = c.adopt(t);
         assert!(t.holds);
         assert_eq!(c.uncached.load(SeqCst), 0);
-        assert_eq!(c.retire(t, false), Some(Retire::Holding));
+        assert_eq!(c.retire(t, false), None, "A holds the restart anyway");
 
-        assert!(!c.close(a));
+        assert!(c.close(a), "T is due from here on, and is woken for it");
+        assert_eq!(
+            c.retire(t, false),
+            Some(Retire::Holding),
+            "whether or not a task still runs"
+        );
         drop(task);
         assert_eq!(
             c.holders.load(SeqCst),
@@ -1756,12 +1792,12 @@ mod tests {
             c.ask(0);
             c.publish(1);
             let threads: Vec<_> = (0..8)
-                .map(|_| {
+                .map(|i| {
                     let lock = Arc::clone(&lock);
                     std::thread::spawn(move || {
                         for _ in 0..20 {
                             let (o, _) = c.open(lock.as_ref(), || true).unwrap();
-                            c.close(o);
+                            c.close(if i % 2 == 0 { c.adopt(o) } else { o });
                         }
                     })
                 })
@@ -1774,6 +1810,7 @@ mod tests {
             c.close(o);
             assert_eq!(c.done.load(SeqCst), 1);
             assert_eq!(c.holders.load(SeqCst), 0);
+            assert_eq!(c.borrowers.load(SeqCst), 0);
             assert_eq!(c.uncached.load(SeqCst), 0);
         }
     }
@@ -2086,6 +2123,35 @@ mod tests {
             c.take_turn(W, None, b_left + DRAIN_WINDOW_MS),
             Some(b_left + 2 * DRAIN_WINDOW_MS)
         );
+    }
+
+    #[test]
+    fn a_replacement_that_adopts_leaves_the_turn_to_threads_with_the_cache() {
+        let c = coordinator();
+        let lock = FakeLock::default();
+        let (a, ..) = open(c, &lock);
+        let (b, ..) = open(c, &lock);
+        c.ask(0);
+        c.publish(1);
+
+        assert_eq!(c.take_turn(W, None, 0), Some(DRAIN_WINDOW_MS));
+        assert!(!c.close(a));
+        let (a2, ..) = open(c, &lock);
+        let a2 = c.adopt(a2);
+        let why = c.retire(a2, false);
+        assert_eq!(why, None, "its replacement could run B's code in turn");
+        c.thread_ready(W, why);
+
+        assert_eq!(
+            c.take_turn(W, None, 1_000),
+            Some(1_000 + DRAIN_WINDOW_MS),
+            "B leaves as soon as A's replacement serves"
+        );
+        assert!(
+            c.close(b),
+            "A's replacement is due now, and is woken for it"
+        );
+        assert_eq!(c.retire(a2, false), Some(Retire::Holding));
     }
 
     #[test]

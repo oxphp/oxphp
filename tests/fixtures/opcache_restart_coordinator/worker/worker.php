@@ -36,14 +36,14 @@ oxphp_worker(static function () use ($childPool): void {
         return;
     }
     if (($_GET['do'] ?? '') === 'bind') {
-        // Scenario H: this worker binds the pool, stays busy while another
-        // worker is replaced, then leaves.
+        // Scenario H: this worker binds the pool and stays busy while others
+        // are replaced. It booted with the cache, so the restart then makes it
+        // leave as well.
         OxPHP\Shared\Registry::pool('coordchild', $childPool)->with(static fn (): null => null);
         touch('/tmp/coord-bound');
-        $until = microtime(true) + 4;
+        $until = microtime(true) + (float) ($_GET['s'] ?? 4);
         while (microtime(true) < $until) {
         }
-        OxPHP\Worker::current()->scheduleExit();
         error_log('MARK-UNBUSY');
         echo "bound\n";
         return;
