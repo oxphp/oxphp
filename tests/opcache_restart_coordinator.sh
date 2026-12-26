@@ -42,12 +42,25 @@
 # second turn runs out, not free that turn and leave at once, which left the
 # pool empty until the second replacement had booted.
 #
-# Usage: tests/opcache_restart_coordinator.sh <image> [scenarios, default ABCDE]
+# Scenario F (a preloaded pool factory): four workers share a Shared\Pool by
+# name whose factory opcache.preload loaded, and each makes a slot as it boots;
+# one opcache_reset() with no load. A replacement that boots while the restart
+# waits runs the factory of another worker. The restart keeps preloaded code,
+# so that must not make it hold the restart: if it did, each replacement would
+# hold it in place of the worker it replaced, and the restart would never run.
+#
+# Scenario G (preloaded task closures): a steady load of requests that each
+# dispatch oxphp_async() tasks whose closure opcache.preload loaded, and one
+# opcache_reset() under it. Such a task must not hold the restart from its
+# dispatch: the dispatches overlap, and the restart would wait for the load to
+# end.
+#
+# Usage: tests/opcache_restart_coordinator.sh <image> [scenarios, default ABCDEFG]
 
 set -u
 
-IMAGE=${1:?usage: $0 <image> [ABCDE]}
-SCENARIOS=${2:-ABCDE}
+IMAGE=${1:?usage: $0 <image> [ABCDEFG]}
+SCENARIOS=${2:-ABCDEFG}
 FIXTURES="$(cd "$(dirname "$0")/fixtures/opcache_restart_coordinator" && pwd)"
 PREFIX="opcache-restart-coord-$$"
 FAILED=0
@@ -55,7 +68,7 @@ FAILED=0
 pass() { echo "  PASS: $*"; }
 fail() { echo "  FAIL: $*"; FAILED=1; }
 
-cleanup() { docker rm -f "$PREFIX-a" "$PREFIX-b" "$PREFIX-c" "$PREFIX-d" "$PREFIX-e" >/dev/null 2>&1; }
+cleanup() { docker rm -f "$PREFIX-a" "$PREFIX-b" "$PREFIX-c" "$PREFIX-d" "$PREFIX-e" "$PREFIX-f" "$PREFIX-g" >/dev/null 2>&1; }
 trap cleanup EXIT
 
 # run <name> [docker run args...] — start a server, print its host port once
@@ -290,6 +303,86 @@ if [ "$N" -eq 3 ] && echo "$LAST" | grep -q 'opened while an OPcache restart was
     pass "the first replacement, due itself, served on for $GAP ms after the second worker left"
 else
     fail "the first replacement left $GAP ms after the second worker ($N retires): $RETIRES"
+fi
+fi
+
+# between <name> <from regex> <to regex> <regex> — how many log messages
+# matching <regex> come after the first matching <from> and before the first
+# matching <to>, or the end of the log when there is none.
+between() {
+    marks "$1" "$2|$3|$4" | python3 -c '
+import re, sys
+start, stop, what = (re.compile(p) for p in sys.argv[1:])
+n, on = 0, False
+for line in sys.stdin:
+    msg = line.split(" ", 1)[1]
+    if not on and start.search(msg):
+        on = True
+    elif on and stop.search(msg):
+        break
+    elif on and what.search(msg):
+        n += 1
+print(n)
+' "$2" "$3" "$4"
+}
+
+if [[ $SCENARIOS == *F* ]]; then
+echo "== Scenario F: a preloaded pool factory"
+F_PORT=$(run "$PREFIX-f" -e DOCUMENT_ROOT=/fixtures/www -e WORKER_MODE_ENABLED=true \
+    -e ENTRY_FILE=/fixtures/worker/worker.php -e PHP_WORKERS=4 -e BOOT_MS=1000 -e POOL=1 \
+    -v "$FIXTURES/callbacks_preload.ini:/usr/local/etc/php/conf.d/zz-opcache-restart-coordinator.ini:ro")
+for _ in $(seq 1 60); do
+    [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$F_PORT/x")" = 200 ] && break
+    sleep 0.25
+done
+sleep 2
+curl -s -o /dev/null "http://127.0.0.1:$F_PORT/x?do=reset"
+sleep 20
+# At most one of the replacements that boot while the restart waits made the
+# pool's callbacks its own; the others ran another worker's factory.
+FACTORY=$(between "$PREFIX-f" 'OPcache restart scheduled' 'OPcache restart done' 'MARK-FACTORY')
+RETIRES=$(marks "$PREFIX-f" 'Worker retiring: ' | wc -l | tr -d ' ')
+if ! docker logs "$PREFIX-f" 2>&1 | grep -q 'OPcache restart scheduled'; then
+    fail "no restart was scheduled; the scenario does not apply"
+elif [ "$FACTORY" -lt 2 ]; then
+    fail "the factory ran $FACTORY times while the restart waited; the scenario does not apply"
+elif docker logs "$PREFIX-f" 2>&1 | grep -q 'OPcache restart done' && [ "$RETIRES" -le 7 ]; then
+    pass "the restart ran after $RETIRES replacements; the factory ran $FACTORY times while it waited"
+else
+    fail "the restart has not run in 20 s, after $RETIRES replacements; the factory ran $FACTORY times while it waited"
+fi
+fi
+
+if [[ $SCENARIOS == *G* ]]; then
+echo "== Scenario G: preloaded task closures"
+G_PORT=$(run "$PREFIX-g" -e DOCUMENT_ROOT=/fixtures/www -e PHP_WORKERS=4 -e ASYNC_WORKERS=2 \
+    -v "$FIXTURES/callbacks_preload.ini:/usr/local/etc/php/conf.d/zz-opcache-restart-coordinator.ini:ro")
+CODES=$(mktemp)
+G_END=$(( $(date +%s) + 25 ))
+gload() {
+    while [ "$(date +%s)" -lt "$G_END" ]; do
+        curl -s -o /dev/null --max-time 15 -w '%{http_code}\n' "http://127.0.0.1:$G_PORT/tasks.php" >> "$CODES"
+    done
+}
+gload & gload & gload &
+sleep 3
+curl -s -o /dev/null "http://127.0.0.1:$G_PORT/r.php?op=reset"
+wait
+# Requests of the load that ended once the restart had run: it ran with the
+# load still on.
+AFTER=$(between "$PREFIX-g" 'OPcache restart done' 'MARK-NEVER' 'MARK-LOAD')
+WAITED=$(between "$PREFIX-g" 'OPcache restart scheduled' 'OPcache restart done' 'MARK-LOAD')
+TOTAL=$(wc -l < "$CODES" | tr -d ' ')
+NOT_OK=$(grep -cv '^200$' "$CODES")
+rm -f "$CODES"
+if [ "$TOTAL" -lt 20 ] || [ "$NOT_OK" -ne 0 ]; then
+    fail "$NOT_OK of $TOTAL requests of the load were not 200; the scenario does not apply"
+elif ! docker logs "$PREFIX-g" 2>&1 | grep -q 'OPcache restart scheduled'; then
+    fail "no restart was scheduled; the scenario does not apply"
+elif docker logs "$PREFIX-g" 2>&1 | grep -q 'OPcache restart done' && [ "$AFTER" -ge 3 ]; then
+    pass "the restart ran under the load: $WAITED requests ended while it waited, $AFTER after it ran"
+else
+    fail "the restart did not run under the load: $WAITED requests ended while it waited, $AFTER after it ran"
 fi
 fi
 

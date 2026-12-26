@@ -6,6 +6,12 @@ declare(strict_types=1);
 // leave at once serves nothing for that long.
 usleep(1000 * (int) (getenv('BOOT_MS') ?: 1500));
 
+if (getenv('POOL')) {
+    // A slot of the pool every worker shares, made as the worker boots: a
+    // replacement runs the factory of the worker that bound the pool.
+    OxPHP\Shared\Registry::pool('coord', 'opcache_restart_coord_pool')->with(static fn (): null => null);
+}
+
 oxphp_worker(static function (): void {
     if (($_GET['do'] ?? '') === 'reset') {
         echo 'reset ', var_export(opcache_reset(), true), "\n";

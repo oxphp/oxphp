@@ -340,6 +340,9 @@ pub unsafe fn oxphp_op_array_size() -> usize {
 pub unsafe fn oxphp_op_array_in_request_memory(_op_array: *const c_void) -> c_int {
     0
 }
+pub unsafe fn oxphp_op_array_preloaded(_op_array: *const c_void) -> c_int {
+    0
+}
 
 // ── Async dispatch function pointer registration ──
 
