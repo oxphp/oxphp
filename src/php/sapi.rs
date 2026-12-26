@@ -4934,8 +4934,9 @@ pub unsafe extern "C" fn async_dispatch_callback(
         serialized_args: ser_buf,
         serialized_args_len: ser_len,
         code_in_request_memory: cleanup.code_in_request_memory,
-        // An OPcache restart keeps code opcache.preload loaded: such a task
-        // holds none, whichever request dispatches it.
+        // An OPcache restart keeps code opcache.preload loaded in a class it
+        // loaded or in none: such a task holds none, whichever request
+        // dispatches it.
         opcache_hold: if cleanup.code_in_request_memory
             || ffi::oxphp_op_array_preloaded(op_array) != 0
         {

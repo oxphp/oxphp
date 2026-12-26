@@ -6,15 +6,46 @@ declare(strict_types=1);
 // leave at once serves nothing for that long.
 usleep(1000 * (int) (getenv('BOOT_MS') ?: 1500));
 
-if (getenv('POOL')) {
+$childPool = null;
+if (getenv('POOL') === 'child') {
+    // Scenario H: once a request has bound the pool, a worker makes a slot as
+    // it boots, through the factory of the worker that bound it while that one
+    // runs. A worker that binds it again while the restart waits does so with
+    // a child class of its own memory.
+    require __DIR__ . '/child.php';
+    $childPool = static fn (): OxPHP\Shared\Pool => new OxPHP\Shared\Pool(
+        factory: [OpcacheRestartCoordChild::class, 'make'],
+        maxSize: 64,
+    );
+    if (is_file('/tmp/coord-bound')) {
+        try {
+            OxPHP\Shared\Registry::pool('coordchild', $childPool)->with(static fn (): null => null);
+        } catch (Throwable $e) {
+            error_log('MARK-REFUSED ' . $e->getMessage());
+        }
+    }
+} elseif (getenv('POOL')) {
     // A slot of the pool every worker shares, made as the worker boots: a
     // replacement runs the factory of the worker that bound the pool.
     OxPHP\Shared\Registry::pool('coord', 'opcache_restart_coord_pool')->with(static fn (): null => null);
 }
 
-oxphp_worker(static function (): void {
+oxphp_worker(static function () use ($childPool): void {
     if (($_GET['do'] ?? '') === 'reset') {
         echo 'reset ', var_export(opcache_reset(), true), "\n";
+        return;
+    }
+    if (($_GET['do'] ?? '') === 'bind') {
+        // Scenario H: this worker binds the pool, stays busy while another
+        // worker is replaced, then leaves.
+        OxPHP\Shared\Registry::pool('coordchild', $childPool)->with(static fn (): null => null);
+        touch('/tmp/coord-bound');
+        $until = microtime(true) + 4;
+        while (microtime(true) < $until) {
+        }
+        OxPHP\Worker::current()->scheduleExit();
+        error_log('MARK-UNBUSY');
+        echo "bound\n";
         return;
     }
     if (($_GET['do'] ?? '') === 'busy') {

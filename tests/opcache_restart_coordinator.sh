@@ -55,12 +55,28 @@
 # dispatch: the dispatches overlap, and the restart would wait for the load to
 # end.
 #
-# Usage: tests/opcache_restart_coordinator.sh <image> [scenarios, default ABCDEFG]
+# Scenario H (a preloaded factory called on a class not preloaded): three
+# workers, one of which binds a Shared\Pool whose factory is a preloaded
+# parent's static method called on a cached child class, stays busy for 4 s and
+# leaves; one opcache_reset() meanwhile. A replacement that runs that factory as
+# it boots, with the child as static, which the restart drops, must hold the
+# restart and leave before it runs. The worker that binds the pool next does so
+# with a child class of its own memory, which the restart leaves alone: the
+# replacements after it must not hold the restart, which would then never run.
+#
+# Scenario I (a preloaded trait method in a class not preloaded): a task made
+# from a method that a class takes from a preloaded trait under a name of its
+# own, which comes from the class's script and which a restart drops when that
+# script is cached. Such a task must hold the restart until it ends: here one
+# dispatched by a request without the cache while a request that started with
+# it holds the restart, and running on after that request has ended.
+#
+# Usage: tests/opcache_restart_coordinator.sh <image> [scenarios, default ABCDEFGHI]
 
 set -u
 
-IMAGE=${1:?usage: $0 <image> [ABCDEFG]}
-SCENARIOS=${2:-ABCDEFG}
+IMAGE=${1:?usage: $0 <image> [ABCDEFGHI]}
+SCENARIOS=${2:-ABCDEFGHI}
 FIXTURES="$(cd "$(dirname "$0")/fixtures/opcache_restart_coordinator" && pwd)"
 PREFIX="opcache-restart-coord-$$"
 FAILED=0
@@ -68,7 +84,7 @@ FAILED=0
 pass() { echo "  PASS: $*"; }
 fail() { echo "  FAIL: $*"; FAILED=1; }
 
-cleanup() { docker rm -f "$PREFIX-a" "$PREFIX-b" "$PREFIX-c" "$PREFIX-d" "$PREFIX-e" "$PREFIX-f" "$PREFIX-g" >/dev/null 2>&1; }
+cleanup() { docker rm -f "$PREFIX-a" "$PREFIX-b" "$PREFIX-c" "$PREFIX-d" "$PREFIX-e" "$PREFIX-f" "$PREFIX-g" "$PREFIX-h" "$PREFIX-i" >/dev/null 2>&1; }
 trap cleanup EXIT
 
 # run <name> [docker run args...] — start a server, print its host port once
@@ -383,6 +399,73 @@ elif docker logs "$PREFIX-g" 2>&1 | grep -q 'OPcache restart done' && [ "$AFTER"
     pass "the restart ran under the load: $WAITED requests ended while it waited, $AFTER after it ran"
 else
     fail "the restart did not run under the load: $WAITED requests ended while it waited, $AFTER after it ran"
+fi
+fi
+
+if [[ $SCENARIOS == *H* ]]; then
+echo "== Scenario H: a preloaded factory called on a class not preloaded"
+H_PORT=$(run "$PREFIX-h" -e DOCUMENT_ROOT=/fixtures/www -e WORKER_MODE_ENABLED=true \
+    -e ENTRY_FILE=/fixtures/worker/worker.php -e PHP_WORKERS=3 -e BOOT_MS=1000 -e POOL=child \
+    -v "$FIXTURES/callbacks_preload.ini:/usr/local/etc/php/conf.d/zz-opcache-restart-coordinator.ini:ro")
+for _ in $(seq 1 60); do
+    [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$H_PORT/x")" = 200 ] && break
+    sleep 0.25
+done
+curl -s -o /dev/null --max-time 30 "http://127.0.0.1:$H_PORT/x?do=bind" &
+sleep 1
+curl -s -o /dev/null "http://127.0.0.1:$H_PORT/x?do=reset"
+for _ in $(seq 1 45); do
+    sleep 1
+    docker logs "$PREFIX-h" 2>&1 | grep -q 'OPcache restart done' && break
+done
+wait
+# While the worker that bound the pool is busy, the factory runs only for a
+# replacement, on that worker's pool. Workers that hold the restart leave with
+# this reason, the three that booted with the cache among them.
+FACTORY=$(between "$PREFIX-h" 'OPcache restart scheduled' 'MARK-UNBUSY' 'MARK-FACTORY')
+HELD=$(marks "$PREFIX-h" 'Worker retiring: an OPcache restart is waiting for it' | wc -l | tr -d ' ')
+if ! docker logs "$PREFIX-h" 2>&1 | grep -q 'OPcache restart scheduled'; then
+    fail "no restart was scheduled; the scenario does not apply"
+elif [ "$FACTORY" -lt 1 ]; then
+    fail "no replacement ran the factory while the worker that bound the pool was busy; the scenario does not apply"
+elif ! docker logs "$PREFIX-h" 2>&1 | grep -q 'OPcache restart done'; then
+    fail "the restart has not run in 45 s; $HELD workers left holding it"
+elif [ "$HELD" -gt 3 ]; then
+    pass "$HELD workers left holding the restart: the replacements that ran the factory held it, and those after the pool was bound again did not"
+else
+    fail "only the $HELD workers that booted with the cache held the restart; the replacements that ran the factory ($FACTORY times) did not"
+fi
+fi
+
+if [[ $SCENARIOS == *I* ]]; then
+echo "== Scenario I: a preloaded trait method in a class not preloaded"
+I_PORT=$(run "$PREFIX-i" -e DOCUMENT_ROOT=/fixtures/www -e PHP_WORKERS=4 -e ASYNC_WORKERS=2 \
+    -v "$FIXTURES/callbacks_preload.ini:/usr/local/etc/php/conf.d/zz-opcache-restart-coordinator.ini:ro")
+# A request that started with the cache holds the restart for 4 s. A request
+# that starts without it meanwhile dispatches a task that parks for 8 s, and
+# requests keep starting, any of which can run the restart once nothing holds
+# it.
+curl -s -o /dev/null "http://127.0.0.1:$I_PORT/r.php?op=sleep&s=4&tag=holder" &
+sleep 0.5
+curl -s -o /dev/null "http://127.0.0.1:$I_PORT/r.php?op=reset"
+sleep 0.5
+curl -s -o /dev/null --max-time 30 "http://127.0.0.1:$I_PORT/trait_task.php?park=8" &
+for _ in $(seq 1 30); do
+    curl -s -o /dev/null "http://127.0.0.1:$I_PORT/r.php"
+    sleep 0.5
+done
+wait
+HOLDER_END=$(marks "$PREFIX-i" 'MARK-END holder' | head -1 | cut -d' ' -f1)
+TASK_END=$(marks "$PREFIX-i" 'MARK-TASK-END' | head -1 | cut -d' ' -f1)
+DONE=$(marks "$PREFIX-i" 'OPcache restart done' | head -1 | cut -d' ' -f1)
+if [ -z "$HOLDER_END" ] || [ -z "$TASK_END" ] || [ $((TASK_END - HOLDER_END)) -lt 3000 ]; then
+    fail "the task did not outlast the request holding the restart by 3 s; the scenario does not apply"
+elif [ -z "$DONE" ]; then
+    fail "the restart has not run once the task ended"
+elif [ $((DONE - HOLDER_END)) -ge 3000 ]; then
+    pass "the task held the restart: it ran $((DONE - HOLDER_END)) ms after the request holding it ended, $((TASK_END - HOLDER_END)) ms after which the task did"
+else
+    fail "the restart ran $((DONE - HOLDER_END)) ms after the request holding it ended, while the task still ran"
 fi
 fi
 
