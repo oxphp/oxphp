@@ -105,6 +105,33 @@ if (is_file($bootRegistrationsArmed)) {
     include __DIR__ . '/boot_registrations.php';
 }
 
+// The locale, mbstring's settings and the default time zone the bootstrap sets,
+// as an application serving one language does. workerlocale/
+// test_locale_is_request_state reads them as what a request's own setting ends
+// back to; the constant names them for it. Each is other than PHP's default.
+// The date the bootstrap fails to parse is no request's: one starts with no
+// errors for DateTime::getLastErrors().
+if (getenv('OXPHP_TEST_LOCALE_BOOT') === '1') {
+    define('OXPHP_TEST_LOCALE_BOOT', [
+        'locale' => 'de_DE.UTF-8',
+        'internal' => 'ISO-8859-1',
+        'http_output' => 'ISO-8859-15',
+        'substitute' => 'none',
+        'detect_order' => ['UTF-8', 'ISO-8859-1'],
+        'regex' => 'EUC-JP',
+        'timezone' => 'Europe/Berlin',
+        'date_errors' => 0,
+    ]);
+    setlocale(LC_ALL, OXPHP_TEST_LOCALE_BOOT['locale']);
+    mb_internal_encoding(OXPHP_TEST_LOCALE_BOOT['internal']);
+    mb_http_output(OXPHP_TEST_LOCALE_BOOT['http_output']);
+    mb_substitute_character(OXPHP_TEST_LOCALE_BOOT['substitute']);
+    mb_detect_order(OXPHP_TEST_LOCALE_BOOT['detect_order']);
+    @mb_regex_encoding(OXPHP_TEST_LOCALE_BOOT['regex']); // deprecated from PHP 8.6
+    date_default_timezone_set(OXPHP_TEST_LOCALE_BOOT['timezone']);
+    date_create_from_format('Y-m-d', 'x');
+}
+
 $serve = function () use (&$requestCount, &$previousHeaders, &$sharedState, $bootInfo, $iniBoot, $pharReadonlyPhpIni) {
     $requestCount++;
 

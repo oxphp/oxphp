@@ -285,6 +285,8 @@ oxphp_worker(function () {
         case '/asyncoutput': // leaves a task that waits in its own output handler and
                              // goes back to waiting whenever it is cancelled
             oxphp_async(static function (): void {
+                require_once '/var/www/html/settings.php';
+                drain_settings_set();
                 ob_start(static function (): string {
                     error_log('asyncoutput-waiting');
                     try {
@@ -296,6 +298,7 @@ oxphp_worker(function () {
                         }
                     } finally {
                         error_log('asyncoutput-level=' . ob_get_level());
+                        error_log('asyncoutput-settings=' . drain_settings());
                     }
                 });
                 echo 'x';
@@ -304,6 +307,26 @@ oxphp_worker(function () {
             oxphp_sleep(0.5);
             echo 'asyncoutput-done';
             return;
+
+        case '/unwindsettings': // ends its worker while it waits, and waits again in
+                                // each output handler its end comes to: more waits
+                                // than the worker resumes what it leaves for
+            require_once __DIR__ . '/settings.php';
+            drain_settings_set();
+            for ($i = 0; $i < 8; $i++) {
+                ob_start(static function (): string {
+                    error_log('unwindsettings-waiting');
+                    try {
+                        oxphp_sleep(60.0);
+                    } finally {
+                        error_log('unwindsettings-settings=' . drain_settings());
+                    }
+                    return '';
+                });
+            }
+            \OxPHP\Server\Worker::current()->scheduleExit();
+            oxphp_sleep(60.0);
+            // unreachable
 
         case '/spin': // CPU-bound loop: only a vm_interrupt kick can reach it
             for (;;) {
