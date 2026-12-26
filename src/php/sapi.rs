@@ -691,7 +691,10 @@ fn request_origin(req: &ScriptRequest) -> request_origin::Origin<'_> {
 
 /// Set minimal $_SERVER variables for the worker mode boot phase.
 /// Called once before php_request_startup() so the worker script
-/// sees SCRIPT_FILENAME, DOCUMENT_ROOT, etc. during bootstrap.
+/// sees SCRIPT_FILENAME, DOCUMENT_ROOT, etc. during bootstrap. Under
+/// `SUPERGLOBALS_ENABLED=false` it registers none of them and no process
+/// environment, as for a request; the request object's script fields are
+/// filled either way.
 pub fn set_boot_server_vars(script_path: &std::path::Path, document_root: &std::path::Path) {
     REQUEST_DATA.with(|rd| {
         let mut guard = rd.borrow_mut();
@@ -705,25 +708,29 @@ pub fn set_boot_server_vars(script_path: &std::path::Path, document_root: &std::
         data.script_filename_str
             .push_str(&script_path.to_string_lossy());
 
-        let vars = &mut data.server_vars;
+        // SAFETY: reads one process-wide flag, set before any worker thread runs.
+        data.sg_enabled = unsafe { bindings::oxphp_bridge_get_superglobals_enabled() };
+        if data.sg_enabled {
+            let vars = &mut data.server_vars;
 
-        // NOTE: Process environment variables are registered directly from the
-        // static snapshot in oxphp_register_server_variables() (zero-clone path).
+            // NOTE: Process environment variables are registered directly from the
+            // static snapshot in oxphp_register_server_variables() (zero-clone path).
 
-        push_server_var(vars, "SCRIPT_FILENAME", &data.script_filename_str);
-        push_server_var(vars, "DOCUMENT_ROOT", &document_root.to_string_lossy());
-        push_server_var(vars, "SERVER_SOFTWARE", SERVER_SOFTWARE);
-        push_server_var(vars, "SERVER_PROTOCOL", "HTTP/1.1");
-        push_server_var(vars, "REQUEST_METHOD", "GET");
-        push_server_var(vars, "REQUEST_URI", "/");
-        push_server_var(vars, "SCRIPT_NAME", &data.script_name_str);
-        push_server_var(vars, "PHP_SELF", &data.script_name_str);
-        push_server_var(vars, "SERVER_NAME", "localhost");
-        push_server_var(vars, "SERVER_PORT", "80");
-        push_server_var(vars, "REMOTE_ADDR", "127.0.0.1");
-        push_server_var(vars, "REMOTE_PORT", "0");
-        push_server_var(vars, "QUERY_STRING", "");
-        push_server_var(vars, "GATEWAY_INTERFACE", "CGI/1.1");
+            push_server_var(vars, "SCRIPT_FILENAME", &data.script_filename_str);
+            push_server_var(vars, "DOCUMENT_ROOT", &document_root.to_string_lossy());
+            push_server_var(vars, "SERVER_SOFTWARE", SERVER_SOFTWARE);
+            push_server_var(vars, "SERVER_PROTOCOL", "HTTP/1.1");
+            push_server_var(vars, "REQUEST_METHOD", "GET");
+            push_server_var(vars, "REQUEST_URI", "/");
+            push_server_var(vars, "SCRIPT_NAME", &data.script_name_str);
+            push_server_var(vars, "PHP_SELF", &data.script_name_str);
+            push_server_var(vars, "SERVER_NAME", "localhost");
+            push_server_var(vars, "SERVER_PORT", "80");
+            push_server_var(vars, "REMOTE_ADDR", "127.0.0.1");
+            push_server_var(vars, "REMOTE_PORT", "0");
+            push_server_var(vars, "QUERY_STRING", "");
+            push_server_var(vars, "GATEWAY_INTERFACE", "CGI/1.1");
+        }
 
         data.activate();
     });
@@ -7642,6 +7649,8 @@ mod tests {
     /// A `Request` built in the worker script before `oxphp_worker()` is live.
     #[test]
     fn boot_script_accessors_agree_with_server_vars() {
+        // SAFETY: writes one process-wide flag and touches nothing else.
+        unsafe { bindings::oxphp_bridge_set_superglobals_enabled(true) };
         set_boot_server_vars(
             std::path::Path::new("/var/www/html/worker.php"),
             std::path::Path::new("/var/www/html"),
