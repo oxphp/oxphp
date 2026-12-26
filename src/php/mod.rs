@@ -5,6 +5,7 @@ pub mod bootstrap;
 pub mod fiber;
 pub mod header_match;
 pub mod heartbeat;
+pub mod opcache_clock;
 pub mod opcache_restart;
 pub mod php_log;
 pub mod request_buffers;
