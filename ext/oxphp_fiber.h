@@ -1023,9 +1023,10 @@ typedef struct _oxphp_fiber_scheduler {
     size_t fiber_stack_size;
 
 #ifdef HAVE_PUTENV
-    /* What putenv() had recorded when the worker's boot returned, kept out of
-     * BG(putenv_ht) while the scheduler serves, and the fiber that set each name
-     * put into that table since. Taken by oxphp_scheduler_own_putenv(). */
+    /* The putenv() entries the thread had when the scheduler took over — what
+     * the worker's boot set, or an async thread before its first task — kept
+     * out of BG(putenv_ht) while the scheduler serves, and the fiber that set
+     * each name put into that table since. Taken by oxphp_scheduler_own_putenv(). */
     HashTable putenv_boot;
     HashTable putenv_owner;
 #endif
@@ -1263,10 +1264,10 @@ void oxphp_scheduler_own_execution_timer(oxphp_fiber_scheduler *sched);
 void oxphp_ini_watch_changes(void);
 /* Give it back as the serve loop ends, armed for what follows as for a script. */
 void oxphp_scheduler_release_execution_timer(const oxphp_fiber_scheduler *sched);
-/* Take putenv()'s record of what it replaced for the requests the scheduler
- * runs: what the boot set becomes what every request's putenv() is put back
- * to, and what a request sets is put back as it ends. Called once, before the
- * first request. */
+/* Take over putenv()'s entries for the requests or tasks the scheduler runs:
+ * what the boot set becomes what every request's putenv() is put back to, and
+ * what a request or task sets is put back as it ends. Called once, before the
+ * first request or task. */
 void oxphp_scheduler_own_putenv(oxphp_fiber_scheduler *sched);
 /* Give it back as the serve loop ends, with what requests still had set in it
  * put back first. */
