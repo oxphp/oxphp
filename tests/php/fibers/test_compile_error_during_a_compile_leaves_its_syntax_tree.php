@@ -8,8 +8,8 @@ require_once __DIR__ . '/../test_helper.php';
 
 // An error handler reached in the middle of a compile can have another compile
 // on the same thread fail, and the first one then goes on: opcache_compile_file()
-// catches the compile error and returns false, and a request parked in the
-// handler resumes after the worker has served one that failed to compile. The
+// catches the compile error and returns false, and a compile in a Fiber the handler
+// suspended goes on after the worker has served a request that failed to compile. The
 // compile that goes on destroys its syntax tree when it ends, so the failed one
 // must leave it pointing at that tree, not at its own, whose memory has been
 // given back and handed out again by then. Pointing at the wrong one, it frees
