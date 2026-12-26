@@ -383,6 +383,23 @@ out="$(observed)"
 out="$(observed -e ASYNC_WORKERS=1)"
 [ "$out" = "tmps=1" ] && ok "premise: an observer shows as a temporary" || bad "premise (got '$out')"
 
+# 8u. An abort() of PHP's ends a run with 134 as PID 1 too, where the kernel
+#     drops the signal it raises, and by that signal in any other process, which
+#     is when sh names it. `-n` leaves out the extension, which would refuse the
+#     size this wrapper gives; PHP itself aborts over it.
+aborting='class W { public $context;
+	function stream_open($p, $m, $o, &$n) { return true; }
+	function stream_stat() { return ["size" => -2]; } }
+stream_wrapper_register("sized", "W"); include "sized://x";'
+err="$(docker run --rm "$IMAGE" oxphp run -n -r "$aborting" 2>&1 >/dev/null)"; code=$?
+case "$err" in *'Possible integer overflow'*) ;; *) bad "premise: PHP does not abort (got '$err')" ;; esac
+[ $code -eq 134 ] && ok "abort as PID 1 exits with 134" || bad "abort as PID 1 (got $code)"
+err="$(docker run --rm "$IMAGE" sh -c 'oxphp run -n -r "$1"; echo "code=$?" >&2' sh "$aborting" 2>&1 >/dev/null)"
+case "$err" in
+	*Aborted*code=134*|*code=134*Aborted*) ok "abort below PID 1 ends by the signal" ;;
+	*) bad "abort below PID 1 (got '$err')" ;;
+esac
+
 # 9. regression: HTTP serve role still boots and answers, and still runs a
 #    script in the script's own directory, as PHP-FPM does.
 name="oxphp-serve-smoke-$$"
@@ -399,6 +416,25 @@ docker rm -f "$name" >/dev/null 2>&1
 [ -n "$served" ] && ok "HTTP serve role boots + responds" || bad "HTTP serve smoke (no response)"
 [ "$body" = "$probe/cwd.php|$probe" ] \
 	&& ok "serve runs a script in its own directory" || bad "serve cwd (got '$body')"
+
+# 10. SIGABRT ends the server with 134 as PID 1 too, and stderr names the signal.
+name="oxphp-abort-smoke-$$"
+docker run -d --name "$name" "$IMAGE" >/dev/null 2>&1
+for _ in $(seq 1 30); do
+	docker logs "$name" 2>&1 | grep -q 'Server listening' && break
+	sleep 0.5
+done
+docker kill -s ABRT "$name" >/dev/null 2>&1
+state=""
+for _ in $(seq 1 20); do
+	state="$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$name")"
+	[ "${state%% *}" = "exited" ] && break
+	sleep 0.5
+done
+err="$(docker logs "$name" 2>&1 >/dev/null)"
+docker rm -f "$name" >/dev/null 2>&1
+{ [ "$state" = "exited 134" ] && printf '%s' "$err" | grep -q '^\[CRASH\] SIGABRT'; } \
+	&& ok "SIGABRT as PID 1 ends the server with 134" || bad "SIGABRT as PID 1 (state='$state' stderr='$err')"
 
 echo "== $PASS passed, $FAIL failed =="
 [ $FAIL -eq 0 ]

@@ -54,6 +54,7 @@ fn main() -> Result<(), types::BoxError> {
                     std::process::exit(1);
                 }
             }
+            install_abort_exit_code();
             std::process::exit(oxphp::frontend::run_cli(opts))
         }
     };
@@ -935,6 +936,45 @@ async fn shutdown_signal() {
     }
 }
 
+/// Ends the process by `sig`, from the handler of that signal. The handler must
+/// be installed with `SA_RESETHAND`, for the raise to meet the default action.
+///
+/// The kernel drops a signal that a container's first process sends itself and
+/// has no handler for, so there the raise does nothing. A segmentation fault or
+/// a bus error then happens again once the handler returns, and ends the process
+/// as it should. abort() instead goes on to fault on purpose, and the exit code
+/// would name SIGSEGV; so the process exits with the code of an abort.
+#[cfg(unix)]
+extern "C" fn end_by_signal(sig: libc::c_int) {
+    // SAFETY: none of the three has a precondition, and each may be called in a
+    // signal handler.
+    unsafe {
+        if sig == libc::SIGABRT && libc::getpid() == 1 {
+            libc::_exit(128 + sig);
+        }
+        libc::raise(sig);
+    }
+}
+
+/// Makes the exit code of `oxphp run` right when it aborts as a container's
+/// first process. Only that: `run` prints nothing about a crash, as `php` does.
+#[cfg(unix)]
+fn install_abort_exit_code() {
+    // SAFETY: all zeroes is a valid sigaction, and the fields it needs are set
+    // before it is installed; the handler has the signature that goes without
+    // SA_SIGINFO and calls async-signal-safe functions only.
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_flags = libc::SA_RESETHAND;
+        sa.sa_sigaction = end_by_signal as *const () as usize;
+        libc::sigemptyset(&mut sa.sa_mask);
+        libc::sigaction(libc::SIGABRT, &sa, std::ptr::null_mut());
+    }
+}
+
+#[cfg(not(unix))]
+fn install_abort_exit_code() {}
+
 /// Install signal handlers for SIGSEGV, SIGBUS, SIGABRT that write a minimal
 /// diagnostic to stderr before re-raising. Fully signal-safe: only uses write(2),
 /// no allocations, no std library calls that could deadlock.
@@ -946,8 +986,9 @@ fn install_crash_handlers() {
     use std::mem::MaybeUninit;
 
     extern "C" fn crash_handler(sig: c_int, info: *mut libc::siginfo_t, _ctx: *mut libc::c_void) {
-        // STRICTLY signal-safe: only write(2) to stderr, then re-raise.
-        // No allocations, no locks, no std::thread::current().
+        // SAFETY: only async-signal-safe calls — no allocations, no locks, no
+        // std::thread::current() — on buffers of this frame and literals; `info`
+        // is the kernel's, valid while the handler runs, and checked for null.
         unsafe {
             let stderr = 2;
 
@@ -1054,7 +1095,7 @@ fn install_crash_handlers() {
                 libc::write(fd, b"\n" as *const _ as _, 1);
                 libc::close(fd);
             }
-            libc::raise(sig);
+            end_by_signal(sig);
         }
     }
 
