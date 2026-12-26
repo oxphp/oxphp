@@ -10551,7 +10551,8 @@ static void oxphp_fiber_unpark_cwd(oxphp_request_fiber *fiber) {
  *
  * So umask() is replaced and PHP's never runs: BG(umask) stays unset and
  * shutdown puts nothing back. A mask a request or task sets is held on its
- * thread and gives way to the server's at its end and its park. A read answers
+ * thread and gives way to the server's at its end and its park; one PHP sets
+ * outside every request or task, before the thread waits. A read answers
  * the calling request's mask, not the process's, which a request on another
  * thread may have changed.
  *
@@ -16243,9 +16244,9 @@ uint64_t oxphp_async_sched_next_deadline_ns(void) {
     } zend_end_try()
 
 /* The close drops what the steps left standing: an exception, the last error,
- * and on 8.5 the backtrace of the last fatal. That backtrace can also be a
- * sleeping task's, since tasks share it, which loses it here as it would to any
- * error raised meanwhile. No task is left to own what a step raised, and the
+ * on 8.5 the backtrace of the last fatal, and a file mode mask. That backtrace
+ * can also be a sleeping task's, since tasks share it, which loses it here as it
+ * would to any error raised meanwhile. No task is left to own what a step raised, and the
  * result of the task whose release raised it can be sent next, to the request
  * whose memory it may name (see oxphp_task_last_error_park). The backtrace goes
  * first and under a catch, since releasing it runs destructors; the exception
@@ -16257,6 +16258,7 @@ static void oxphp_task_window_close(oxphp_vm_stack_mark *mark) {
     oxphp_serve_loop_drop_exception(mark);
     oxphp_task_last_error_release();
     oxphp_recover_from_reported_oom();
+    oxphp_umask_end();
 }
 
 /* Release the promises of tasks that tasks on this thread dispatched and did

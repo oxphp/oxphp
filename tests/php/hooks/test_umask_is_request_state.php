@@ -35,6 +35,16 @@ require_once __DIR__ . '/../test_helper.php';
 //            request sets it and ends while this one awaits a task, which reads
 //            the process's mask after that end and before anything else starts
 //            or wakes on the worker.
+//   between — a umask() made outside every request, by a destructor the worker
+//            runs between two slices, gives way to the server's mask before the
+//            worker waits, not when it next starts or wakes a request: the inner
+//            request ends with a task running whose closure holds an object that
+//            calls umask(0) as it is destroyed. The worker lets go of the closure
+//            once that task stops, while this request is parked, and a task reads
+//            the process's mask well after that.
+//   task_release — the same on the async thread: a task returns a generator
+//            whose finally block calls umask(0), which runs as the thread lets
+//            go of what the task returned, after the task has ended.
 
 $t = new TestCase('umask_is_request_state', 'hooks');
 
@@ -194,6 +204,86 @@ if ($mode === 'window') {
             && $read['read_at'] - $inner['finished'] >= 0.5
     );
     $t->assertSame('the process had the server\'s mask once that request had ended', $read['kernel'] ?? null, $server);
+    $t->done();
+}
+
+/** What the umask(0) made outside every request recorded in $record: what it returned, and when. */
+$readRecord = static function (string $record): ?array {
+    $late = is_file($record) ? json_decode((string) file_get_contents($record), true) : null;
+    @unlink($record);
+    return is_array($late) ? $late : null;
+};
+
+if ($mode === 'between') {
+    $record = sys_get_temp_dir() . '/oxphp-umask-between-' . bin2hex(random_bytes(6));
+    $task = oxphp_async(static function (): array {
+        oxphp_sleep(1.0);
+        $status = (string) file_get_contents('/proc/thread-self/status');
+        return [
+            'kernel' => preg_match('/^Umask:\s+([0-7]+)$/m', $status, $m) === 1 ? (int) octdec($m[1]) : null,
+            'read_at' => microtime(true),
+        ];
+    });
+
+    // Served while this request is parked in the await below: one worker.
+    $sock = stream_socket_client('tcp://127.0.0.1:80', $errno, $errstr, 3.0);
+    $t->assertTrue('inner self-request socket connected', $sock !== false);
+    stream_set_timeout($sock, 5);
+    fwrite($sock, "GET /tests/hooks/fixture_inner_umask.php?late=" . rawurlencode($record) . " HTTP/1.0\r\n"
+        . "Host: 127.0.0.1\r\nConnection: close\r\n\r\n");
+
+    $read = oxphp_async_await($task, 10.0);
+    $resp = (string) stream_get_contents($sock);
+    fclose($sock);
+    $t->assertContains('inner request ran while this one was parked', $resp, 'INNER-OK ');
+    $inner = json_decode(trim(substr($resp, (int) strpos($resp, 'INNER-OK ') + strlen('INNER-OK '))), true);
+    $late = $readRecord($record);
+
+    $t->assertTrue('the inner request ended with its task started', ($inner['started'] ?? false) === true);
+    $t->assertTrue('the destructor that calls umask(0) ran', $late !== null);
+    $t->assertSame('its umask(0) replaced the server\'s mask', $late['was'] ?? null, $server);
+    $t->assertTrue(
+        'it ran after the inner request had ended, while this one was parked',
+        is_float($inner['finished'] ?? null) && is_float($late['at'] ?? null)
+            && $late['at'] - $inner['finished'] >= 0.2
+            && is_float($read['read_at'] ?? null) && $read['read_at'] - $late['at'] >= 0.3
+    );
+    $t->assertSame('the process had the server\'s mask once the worker had run it', $read['kernel'] ?? null, $server);
+    $t->done();
+}
+
+if ($mode === 'task_release') {
+    $record = sys_get_temp_dir() . '/oxphp-umask-task-release-' . bin2hex(random_bytes(6));
+    $p = oxphp_async(static function (string $record): \Generator {
+        $g = (static function () use ($record): \Generator {
+            try {
+                yield 1;
+            } finally {
+                $was = umask(0);
+                file_put_contents($record, json_encode(['was' => $was, 'at' => microtime(true)]));
+            }
+        })();
+        $g->current();
+
+        return $g;
+    }, $record);
+    try {
+        oxphp_async_await($p, 10.0);
+    } catch (\Throwable) {
+        // A generator cannot cross threads; the async thread lets go of it.
+    }
+    $readAt = microtime(true);
+    $kernel = $kernelMask();
+    $late = $readRecord($record);
+
+    $t->assertTrue('the finally block that calls umask(0) ran', $late !== null);
+    $t->assertTrue('it ran before the mask was read', is_float($late['at'] ?? null) && $late['at'] <= $readAt);
+    $t->assertSame('its umask(0) replaced the server\'s mask', $late['was'] ?? null, $server);
+    $t->assertSame('the process has the server\'s mask once the async thread let go of the generator', $kernel, $server);
+
+    // The thread's next task starts with the server's mask in any case, so a
+    // failure above does not carry into the tests after this one.
+    oxphp_async_await(oxphp_async(static fn (): int => 1), 10.0);
     $t->done();
 }
 

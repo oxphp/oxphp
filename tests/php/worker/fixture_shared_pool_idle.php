@@ -3,8 +3,9 @@
 declare(strict_types=1);
 
 // Driven by worker/test_shared_pool_idle_eviction,
-// worker/test_shared_pool_idle_eviction_oom and
-// worker/test_shared_pool_idle_eviction_after_oom. Parks slots in a pool with a
+// worker/test_shared_pool_idle_eviction_oom,
+// worker/test_shared_pool_idle_eviction_after_oom and
+// worker/test_umask_outside_a_request. Parks slots in a pool with a
 // short idle timeout and returns, which leaves the worker that ran it with
 // nothing to do but wait for its next request. Answers with that worker's id.
 
@@ -326,6 +327,21 @@ switch ($case) {
                 }
             }
         };
+        break;
+
+    case 'umask':
+        // $destroy sets the process's file mode mask with no request in flight,
+        // and records what umask(0) returned.
+        $p = Registry::pool("pool-idle-umask-$run", static fn (): Pool => new Pool(
+            factory: static fn (): \stdClass => new \stdClass(),
+            destroy: static function (\stdClass $r) use ($run): void {
+                $was = umask(0);
+                file_put_contents(sys_get_temp_dir() . "/oxphp-pool-idle-umask-$run", (string) $was);
+            },
+            maxSize: 1,
+            idleTimeoutMs: 300,
+        ));
+        $p->acquire()->release();
         break;
 
     case 'none':

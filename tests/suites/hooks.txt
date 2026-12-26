@@ -149,6 +149,8 @@ hooks/test_umask_is_request_state >> ?mode=task
 hooks/test_umask_is_request_state >> ?mode=park_window
 hooks/test_umask_is_request_state >> ?mode=task_park
 hooks/test_umask_is_request_state >> ?mode=window
+hooks/test_umask_is_request_state >> ?mode=between
+hooks/test_umask_is_request_state >> ?mode=task_release
 hooks/test_umask_is_request_state >> ?mode=expect
 
 # The directive that same rebasing must not re-announce: phar.readonly takes
