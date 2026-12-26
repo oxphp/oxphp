@@ -2171,8 +2171,10 @@ int oxphp_op_array_in_request_memory(const void *op_array) {
 }
 
 /* Whether an OPcache restart leaves `ce` in place: no class, a built-in one, or
- * one opcache.preload loaded, which links only against built-in classes and
- * others it loaded (preload_resolve_deps(), PHP 8.4.29, 8.5.14). */
+ * one opcache.preload loaded. Preloading links that one only against built-in
+ * classes and others it loaded (preload_resolve_deps(), PHP 8.4.29, 8.5.14), and
+ * one it left unlinked is linked in the memory of each request that loads it:
+ * the extension keeps it out of OPcache's inheritance cache. */
 static bool oxphp_class_preloaded(const zend_class_entry *ce) {
     return !ce || ce->type == ZEND_INTERNAL_CLASS || (ce->ce_flags & ZEND_ACC_PRELOADED);
 }
@@ -6263,8 +6265,10 @@ static zend_string *oxphp_class_data_missing_here(const zend_class_entry *ce, ui
  * opcache.preload did not load, which OPcache's inheritance cache leaves out, a
  * class whose parent, interface or trait is not in shared memory, one with a
  * method whose type was checked against a class like these
- * (track_class_dependency()), and one linked while that memory was full
- * (zend_do_link_class(), zend_lazy_class_load(), PHP 8.4, 8.5).
+ * (track_class_dependency()), one linked while that memory was full
+ * (zend_do_link_class(), zend_lazy_class_load(), PHP 8.4, 8.5), and one
+ * opcache.preload compiled but could not link, which the extension keeps out of
+ * that cache.
  * Such a class and the methods it declares keep static properties, `static`
  * variables and run-time caches in that request's memory, behind direct pointers
  * rather than the slots each thread has of its own (zend_lazy_method_load()),

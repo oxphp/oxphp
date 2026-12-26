@@ -227,6 +227,7 @@ Any other class each request links in its own memory is refused on such a thread
 Such a class can be:
 
 - one whose parent class, interface or trait OPcache does not keep in its shared memory — one declared in `eval()`, say;
+- one `opcache.preload` compiled but did not link, most of which PHP names at startup in a `Can't preload unlinked class` warning: have the preload script load it through the autoloader instead (see [Preloading](../php/opcache.md#preloading));
 - one with a method whose type PHP checks against such a class or against an enum `opcache.preload` does not load when it links the class — a method returning that enum where the interface declares `\UnitEnum`, say;
 - one linked while that memory is full.
 
