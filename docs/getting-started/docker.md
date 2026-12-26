@@ -297,6 +297,22 @@ A user namespace that does not map `www-data`'s UID and GID, such as a rootless 
 
 A server that stays root without `DAC_OVERRIDE` is bound by file permissions like any other user: it cannot read another user's `0600` file or write to a directory only `www-data` may write to. With [OPcache preloading](../php/opcache.md#preloading) it also needs `opcache.preload_user=root`, or PHP stops the start.
 
+### Core dumps
+
+A crash in the container usually leaves no core dump, even with `--ulimit core` set. Any of these is enough to lose it:
+
+- The kernel writes none for a process that has switched users, as the server does from root to `www-data`, unless `fs.suid_dumpable` on the host allows it.
+- After an abort (exit code [`134`](cli.md#exit-codes)) a container's first process ends without one.
+- Where `kernel.core_pattern` on the host is a bare file name, such as `core`, the dump goes to the working directory. In the image that is `/`, where `www-data` cannot write.
+
+To get a core dump, start the container as `www-data` from the beginning, with an init process as the first one and a working directory it can write to:
+
+```bash
+docker run --init --user www-data --ulimit core=-1 -w /tmp ghcr.io/oxphp/oxphp:0.18.0
+```
+
+With a bare file name in `kernel.core_pattern` the dump is then in `/tmp` of the stopped container, and `docker cp` gets it out. A pattern that starts with `|` passes the dump to a program on the host instead.
+
 ## Docker Compose
 
 ### Production
@@ -410,6 +426,8 @@ Hard memory limit of 134217728 bytes exhausted (tried to allocate 125833216 byte
 The line number in it can be wrong: PHP gives the last line it recorded, and some operations — a concatenation such as `$s . $s` among them — allocate without recording their own, so the line given can be that of a statement that ran earlier.
 
 One large allocation is enough — doubling a string that takes nearly all of `memory_limit` (`$s . $s`), say — and so is the last of many small ones made by an internal function that keeps allocating before PHP gets to report the error.
+
+A file PHP reads as source — with `include`, `highlight_file()` or `parse_ini_file()`, say — is one allocation too, of the size its stream reports, and PHP cannot refuse it. So a file too large for the hard limit ends the server, and so does a small one read through a userland stream wrapper whose `stream_stat()` gives too large a `size`. A wrapper that cannot tell the size should leave it out: PHP then reads the file to its end.
 
 To move the hard limit, set `memory_hard_limit_percent` (`100` or more, or `-1` for the default) in your own `.ini` file:
 
