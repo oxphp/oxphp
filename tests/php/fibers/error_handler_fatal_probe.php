@@ -28,9 +28,11 @@ if (!class_exists('OxphpErrorHandlerFatalProbe', false)) {
          * On "pair-$run" it has one named "temporary" hear an error and takes that
          * one off again, and then fatals. On "suspend-$run" it suspends the Fiber
          * it was called in.
-         * On "park-$run" it parks until the test lets it go on, and then raises
-         * "inside-$run". On "refused-$run" it leaves the error to PHP. The notice
-         * that PHP raises for trigger_error() with E_USER_ERROR goes unheard.
+         * On "park-$run" it returns, and the destructor of a variable of its own,
+         * which PHP runs before it puts the handler back, parks until the test lets
+         * it go on and then raises "inside-$run". On "refused-$run" it leaves the
+         * error to PHP. The notice that PHP raises for trigger_error() with
+         * E_USER_ERROR goes unheard.
          */
         public static function handler(string $name, string $run): \Closure
         {
@@ -64,11 +66,22 @@ if (!class_exists('OxphpErrorHandlerFatalProbe', false)) {
                     \Fiber::suspend();
                 }
                 if ($message === "park-$run") {
-                    OxphpDestructProbe::mark('handler_parked');
-                    for ($i = 0; $i < 300 && !OxphpDestructProbe::destructed('go_on_1'); $i++) {
-                        usleep(10_000);
-                    }
-                    trigger_error("inside-$run", E_USER_WARNING);
+                    $leaving = new class (static function () use ($run): void {
+                        OxphpDestructProbe::mark('handler_parked');
+                        for ($i = 0; $i < 300 && !OxphpDestructProbe::destructed('go_on_1'); $i++) {
+                            usleep(10_000);
+                        }
+                        trigger_error("inside-$run", E_USER_WARNING);
+                    }) {
+                        public function __construct(private readonly \Closure $then)
+                        {
+                        }
+
+                        public function __destruct()
+                        {
+                            ($this->then)();
+                        }
+                    };
                 }
                 if ($message === "none-$run") {
                     set_error_handler(null);

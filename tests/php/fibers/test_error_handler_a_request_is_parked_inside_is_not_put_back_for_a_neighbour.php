@@ -7,9 +7,11 @@ declare(strict_types=1);
 // so that an error raised inside is not handed back to it; put on the thread for
 // the neighbour, it would be called for what it raises itself.
 //
-// The handler is reached through __call(), a call whose park leaves the thread
-// without it. An inner request parks inside it, another one fatals outside any,
-// and the first then raises an error inside the handler.
+// The handler parks in the destructor of a variable of its own, which PHP runs as
+// the call returns: a park the server cannot tell from code run once the call is
+// over, which leaves the thread without it. An inner request parks there, another
+// one fatals outside any handler, and the first then raises an error inside the
+// handler's call.
 
 // require_once, not require: PHP_WORKERS=1 in this profile, so every test in it
 // hits the same persistent worker and a bare require re-declares TestCase.
@@ -38,7 +40,7 @@ $send = static function (string $path) {
 // Both sent before this request parks, so that the neighbour is what the worker
 // runs next once the first has parked: this one, resumed in between, would bring
 // its own idea of the handler back to the thread.
-$sock = $send("/tests/fibers/fixture_error_handler_fatal.php?magic=1&park=1&run=$run");
+$sock = $send("/tests/fibers/fixture_error_handler_fatal.php?own=1&park=1&run=$run");
 $neighbourSock = $send('/tests/fibers/fixture_fatal.php?fatal=1');
 $neighbour = (string) stream_get_contents($neighbourSock);
 fclose($neighbourSock);
@@ -54,7 +56,7 @@ $t->assertTrue('a request is parked inside the handler', $parked);
 $t->assertContains('a neighbour then fatals', $neighbour, 'Fatal error');
 $t->assertTrue('and the handler, off the thread meanwhile, is not put back for it', $after === null);
 $t->assertContains('the parked request goes on to its end', $raw, 'went on');
-$t->assertSame('and its handler is not called for the error it raises itself', OxphpErrorHandlerFatalProbe::$heard, ["magic:park-$run"]);
+$t->assertSame('and its handler is not called for the error it raises itself', OxphpErrorHandlerFatalProbe::$heard, ["own:park-$run"]);
 $t->assertTrue('it stands again once its call has returned', $end !== null);
 
 OxphpDestructProbe::reset($marks);
