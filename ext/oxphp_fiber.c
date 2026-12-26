@@ -9330,6 +9330,15 @@ static bool oxphp_ini_is_worker_scoped(const zend_ini_entry *entry) {
         || zend_string_starts_with_literal(entry->name, "session.");
 }
 
+/* The handlers of the directives, by name, as they were before
+ * oxphp_ini_watch_changes() stood oxphp_ini_watched_handler() in for each.
+ * Recorded once, from the first thread to serve: every thread's directives are
+ * copies of the ones registered at startup, handlers included. Read-only from
+ * then on. */
+static HashTable oxphp_ini_watched;
+static pthread_once_t oxphp_ini_watched_once = PTHREAD_ONCE_INIT;
+static ZEND_INI_MH(oxphp_ini_watched_handler);
+
 /* The directives that travel with a request across its parks: those whose
  * handler does nothing but store the value where the engine or an extension
  * reads it, so that moving one on every park and resume changes the value and
@@ -9352,9 +9361,10 @@ static bool oxphp_ini_is_worker_scoped(const zend_ini_entry *entry) {
  * in the meantime, as every directive was before any of them travelled — and
  * are put back at the end of a request as oxphp_ini_goes_back_with() decides.
  *
- * The standard setters are compared by address. The four named are the core's
- * own handlers that store and validate and nothing else; they are static
- * there, so they are known by name.
+ * The standard setters are compared by address, against the handler the
+ * directive had before oxphp_ini_watched_handler() took its place. The four
+ * named are the core's own handlers that store and validate and nothing else;
+ * they are static there, so they are known by name.
  *
  * SYNC: php-src/Zend/zend_ini.h OnUpdate*;
  *       php-src/main/main.c OnSetPrecision() / OnSetSerializePrecision() /
@@ -9364,6 +9374,9 @@ static bool oxphp_ini_travels(const zend_ini_entry *entry) {
         return false;
     }
     ZEND_INI_MH((*handler)) = entry->on_modify;
+    if (handler == oxphp_ini_watched_handler) {
+        handler = (ZEND_INI_MH((*))) zend_hash_find_ptr(&oxphp_ini_watched, entry->name);
+    }
     if (handler == NULL
         || handler == OnUpdateBool
         || handler == OnUpdateLong
@@ -9694,9 +9707,12 @@ static zend_result oxphp_ini_put_back(zend_ini_entry *entry, bool force, bool *b
             return FAILURE;
         }
         /* The handler can run user code, and user code can ini_restore() this
-         * very directive, which puts the entry back itself and clears what the
-         * lines below would read: going on would release the baseline value and
-         * leave the entry with neither. */
+         * very directive, which puts the entry back itself. Where
+         * oxphp_ini_watched_handler() stands in for the handler, the entry is
+         * counted as changed again by the time it returns, with nothing to
+         * release, and the lines below finish putting it back; anywhere else it
+         * comes back with what those lines would read cleared, and going on
+         * would release the baseline value and leave the entry with neither. */
         if (!entry->modified) {
             return SUCCESS;
         }
@@ -10065,13 +10081,6 @@ static bool oxphp_fiber_end_request_ini(oxphp_request_fiber *fiber) {
     return bailed;
 }
 
-/* The handlers of the directives that follow their request, by name, as they
- * were before oxphp_ini_watch_changes() stood in for them. Recorded once, from
- * the first thread to serve: every thread's directives are copies of the ones
- * registered at startup, handlers included. Read-only from then on. */
-static HashTable oxphp_ini_watched;
-static pthread_once_t oxphp_ini_watched_once = PTHREAD_ONCE_INIT;
-
 /* Whether a change the handler has just accepted leaves the directive at the
  * value it had before any request changed it. By content, not by address: a
  * request sets a value back as often by setting it again — session_name($old),
@@ -10095,44 +10104,83 @@ static bool oxphp_ini_left_at_baseline(const zend_ini_entry *entry, zend_string 
         || (left != NULL && entry->orig_value != NULL && zend_string_equals(left, entry->orig_value));
 }
 
-/* A change to a directive that follows its request, noted for the request
- * making it. A change that leaves it at its baseline value is no request's: it
- * takes the note off every request of the scheduler, since whatever any of them
- * set is gone — the request's own, or another's, as when ini_restore() in one
- * puts back what a request still in flight set, after which the engine never
- * calls the handler for that request's own ini_restore().
- * Watched at the handler, which every change reaches whichever function makes it
- * — ini_set(), set_time_limit(), session_name() — and not read from the value a
+/* Stands in for the handler of every directive that has one. Changes reach it
+ * whichever function makes them — ini_set(), ini_restore(), set_time_limit(),
+ * session_name(); all but error_reporting(), which writes its entry itself — and
+ * a handler can raise an error, where the application's error handler can park
+ * the request. Until the handler returns, the entry is modified and in the set
+ * of changed directives but still holds the value it had, so whatever puts
+ * entries back can put it back under the change:
+ * the request's own park for a directive that travels, another request's
+ * ini_restore(), the end of another request.
+ *
+ * An entry put back while the handler ran is counted as changed again, with the
+ * value it was put back to as the one to restore. The engine stores a value the
+ * handler accepted going by whether the entry was modified before the call,
+ * never by whether it still is, so left as it is the change would be completed
+ * on an entry in no set, where neither ini_restore() nor the end of any request
+ * puts it back. That value is read before the call, not after: from 8.5 the
+ * memory_limit handler stores one of its own over it, clamped to
+ * max_memory_limit. A caller that was itself putting the entry back finishes
+ * doing so once the handler returns.
+ *
+ * A change to a directive that follows its request is noted for the request
+ * making it, before the handler runs, so that another request's end leaves the
+ * entry alone while the change is paused there. A change the handler accepts
+ * that leaves the directive at its baseline value is no request's: it takes the
+ * note off every request of the scheduler, since whatever any of them set is
+ * gone — as when ini_restore() in one puts back what a request still in flight
+ * set, after which the engine never calls the handler for that request's own
+ * ini_restore(). One that leaves any other value is the request's, even where
+ * another request took the note off while it was paused. A refused change takes
+ * the note it added off again unless the handler accepted a change of the
+ * request's while it ran, which the request's own error handler can make from
+ * inside it: a value another request set meanwhile does not keep this request
+ * counted. Hence the note's value: null until a change of the request's is
+ * accepted, true from then on. Watched here and not read from the value a
  * change leaves, which can be the very string another request set: a literal
  * both share. A change made with no request current, by code the scheduler runs
  * between requests, is nobody's.
  *
- * Noted before the handler runs, not after: a handler can raise an error, the
- * application's error handler can park, and until the handler returns the entry
- * is modified but still holds the value it had — another request's end would
- * put it back under the change, which the engine then completes on an entry no
- * longer in the modified set, where nothing puts it back. */
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_ini.c zend_alter_ini_entry_ex(),
+ *       zend_restore_ini_entry_cb(); 8.5.14 / 8.6.1 main/main.c OnChangeMemoryLimit() */
 static ZEND_INI_MH(oxphp_ini_watched_handler) {
     ZEND_INI_MH((*handler)) = (ZEND_INI_MH((*))) zend_hash_find_ptr(&oxphp_ini_watched, entry->name);
-    oxphp_request_fiber *fiber = oxphp_current_fiber;
-    if (fiber == NULL) {
-        return handler(entry, new_value, mh_arg1, mh_arg2, mh_arg3, stage);
-    }
+    oxphp_request_fiber *fiber = oxphp_ini_follows_its_request(entry) ? oxphp_current_fiber : NULL;
     const zend_ulong key = (zend_ulong) (uintptr_t) entry;
-    if (fiber->php_state.ini_changed == NULL) {
-        ALLOC_HASHTABLE(fiber->php_state.ini_changed);
-        zend_hash_init(fiber->php_state.ini_changed, 8, NULL, NULL, 0);
+    bool noted = false;
+    if (fiber != NULL) {
+        if (fiber->php_state.ini_changed == NULL) {
+            ALLOC_HASHTABLE(fiber->php_state.ini_changed);
+            zend_hash_init(fiber->php_state.ini_changed, 8, NULL, NULL, 0);
+        }
+        noted = zend_hash_index_add_empty_element(fiber->php_state.ini_changed, key) != NULL;
     }
-    const bool noted = zend_hash_index_add_empty_element(fiber->php_state.ini_changed, key) != NULL;
     const zend_string *before = entry->value;
+    const bool was_modified = entry->modified;
+    zend_string *const restore_to = entry->orig_value;
     int result = handler(entry, new_value, mh_arg1, mh_arg2, mh_arg3, stage);
+    if (result == SUCCESS && was_modified && !entry->modified) {
+        entry->orig_value = restore_to;
+        entry->orig_modifiable = entry->modifiable;
+        entry->modified = 1;
+        if (!EG(modified_ini_directives)) {
+            ALLOC_HASHTABLE(EG(modified_ini_directives));
+            zend_hash_init(EG(modified_ini_directives), 8, NULL, NULL, 0);
+        }
+        zend_hash_add_ptr(EG(modified_ini_directives), entry->name, entry);
+    }
+    if (fiber == NULL) {
+        return result;
+    }
     /* Read again: the request can have been torn down while the handler ran. */
     HashTable *changed = fiber->php_state.ini_changed;
     if (changed == NULL) {
         return result;
     }
     if (result != SUCCESS) {
-        if (noted) {
+        const zval *note = zend_hash_index_find(changed, key);
+        if (noted && note != NULL && Z_TYPE_P(note) == IS_NULL) {
             zend_hash_index_del(changed, key);
         }
     } else if (oxphp_ini_left_at_baseline(entry, new_value, before)) {
@@ -10141,6 +10189,10 @@ static ZEND_INI_MH(oxphp_ini_watched_handler) {
                 zend_hash_index_del(f->php_state.ini_changed, key);
             }
         }
+    } else {
+        zval took;
+        ZVAL_TRUE(&took);
+        zend_hash_index_update(changed, key, &took);
     }
     return result;
 }
@@ -10149,8 +10201,7 @@ static void oxphp_ini_watched_record(void) {
     zend_hash_init(&oxphp_ini_watched, 64, NULL, NULL, 1);
     zend_ini_entry *entry;
     ZEND_HASH_MAP_FOREACH_PTR(EG(ini_directives), entry) {
-        if (entry->on_modify != NULL && !oxphp_ini_travels(entry)
-            && oxphp_ini_follows_its_request(entry)) {
+        if (entry->on_modify != NULL) {
             zend_hash_str_add_ptr(&oxphp_ini_watched, ZSTR_VAL(entry->name),
                                   ZSTR_LEN(entry->name), (void *) entry->on_modify);
         }

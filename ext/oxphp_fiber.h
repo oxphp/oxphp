@@ -463,7 +463,9 @@ typedef struct {
     /* The directives that go back as the request that changed them ends (see
      * oxphp_ini_follows_its_request()) that this request has changed, and that
      * have not stood at their baseline value since, keyed by the entry's
-     * address. While it is in
+     * address: null from when a change of the request's reaches the
+     * directive's handler, true once the handler accepts one with a value
+     * other than the baseline (see oxphp_ini_watched_handler()). While it is in
      * flight, the end of another request leaves them standing. Owned until the
      * request ends; NULL while it has changed none, which is the common case. */
     HashTable *ini_changed;
@@ -1257,9 +1259,11 @@ void oxphp_scheduler_finalize_fiber(oxphp_fiber_scheduler *sched, oxphp_request_
  * running under is stopped. Called once, before the first request. */
 void oxphp_scheduler_own_execution_timer(oxphp_fiber_scheduler *sched);
 
-/* From here on, note which request changes each ini directive that goes back
- * as the request that changed it ends (see php_state.ini_changed). Called on
- * the thread that serves, once the boot script's ini has become the baseline. */
+/* From here on, watch every ini change at the directive's handler: note which
+ * request changes each directive that goes back as the request that changed it
+ * ends (see php_state.ini_changed), and keep a change counted as one when the
+ * entry is put back while the change waits in its handler. Called on the thread
+ * that serves, once the boot script's ini has become the baseline. */
 void oxphp_ini_watch_changes(void);
 /* Give it back as the serve loop ends, armed for what follows as for a script. */
 void oxphp_scheduler_release_execution_timer(const oxphp_fiber_scheduler *sched);
