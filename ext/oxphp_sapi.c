@@ -11885,6 +11885,9 @@ static uint64_t oxphp_async_sched_drain_output(void) {
 
     if (lvl > 1 || used > 0) {
         php_output_discard_all(); /* pop+free all buffers, no flush */
+        /* Discarding calls the callbacks of the buffers, outside every task, so a
+         * umask() from one belongs to none. */
+        oxphp_umask_end();
         if (PG(output_buffering)) {
             /* restore the default buffer exactly as php_request_startup does */
             php_output_start_user(
@@ -12148,6 +12151,10 @@ static bool oxphp_release_before_wait(const oxphp_fiber_scheduler *sched) {
     bool bailed = oxphp_fiber_put_back_ini_when_idle();
 
     oxphp_fiber_release_between_requests(sched);
+
+    /* A umask() from that PHP, or from what the worker ran since its last
+     * request, belongs to no request, and the wait can last for good. */
+    oxphp_umask_end();
     return bailed;
 }
 
@@ -12547,6 +12554,10 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
                  * check timers, resume ready fibers. */
 
                 int rc = oxphp_scheduler_tick(&sched);
+                /* As before the wait: a umask() from PHP the tick ran between
+                 * two slices belongs to no request, and the backoff below, or
+                 * a run of empty ticks with every request parked, can last. */
+                oxphp_umask_end();
                 if (rc == -1) {
                     ctx->exit_reason = 0; /* shutdown */
                     shut_down = true;
