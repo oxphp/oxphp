@@ -5,7 +5,9 @@ mod logging;
 mod privdrop;
 mod startup_identity;
 
+use std::io::Write;
 use std::path::Path;
+use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -13,6 +15,7 @@ use tokio::net::TcpListener;
 use tokio::runtime::Handle;
 use tokio::signal;
 use tokio::sync::Semaphore;
+use tracing_appender::non_blocking::WorkerGuard;
 
 /// Process-global Tokio runtime handle for async promise await operations.
 /// Set once in async_main(), read by PHP worker threads for block_on().
@@ -28,7 +31,24 @@ use oxphp::plugin::PluginManager;
 use oxphp::server;
 use oxphp::types;
 
-fn main() -> Result<(), types::BoxError> {
+/// Why the server did not start, and the names its log line goes by.
+struct StartupError {
+    event: &'static str,
+    message: &'static str,
+    error: types::BoxError,
+}
+
+impl<E: Into<types::BoxError>> From<E> for StartupError {
+    fn from(error: E) -> Self {
+        Self {
+            event: "startup_failed",
+            message: "startup failed",
+            error: error.into(),
+        }
+    }
+}
+
+fn main() -> ExitCode {
     // Before anything else: an extension or a preload script can abort while PHP
     // starts, and the server installs its crash handlers only after that.
     install_abort_exit_code();
@@ -63,13 +83,48 @@ fn main() -> Result<(), types::BoxError> {
     };
 
     // Log lines are written by a thread of their own, and only dropping the
-    // guard waits for it. So from here on `main` returns its errors:
+    // guard waits for it. So from here on errors are returned to this function:
     // `process::exit` would discard the lines not written yet.
-    let _log_guard = logging::init()?;
+    let mut log_guard = match logging::init() {
+        Ok(guard) => Some(guard),
+        Err(error) => {
+            print_startup_error(&error);
+            return ExitCode::FAILURE;
+        }
+    };
 
-    let mut config = Arc::new(
-        config::Config::from_env().inspect_err(|error| tracing::error!(%error, "config error"))?,
-    );
+    if let Err(StartupError {
+        event,
+        message,
+        error,
+    }) = serve(serve_opts, &mut log_guard)
+    {
+        tracing::error!(event, %error, "{message}");
+        // At any log level: with the log off this is all the operator gets.
+        print_startup_error(&error);
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+/// Not `eprintln!`, which panics when stderr is a closed pipe: the exit code
+/// would be the panic's.
+fn print_startup_error(error: &types::BoxError) {
+    let _ = writeln!(std::io::stderr(), "oxphp: {error}");
+}
+
+/// Run the HTTP server until it stops. Every error is one of startup: once the
+/// server accepts connections, nothing here returns one.
+///
+/// `log_guard` is taken only where the process ends without returning.
+fn serve(
+    serve_opts: cli::ServeOptions,
+    log_guard: &mut Option<WorkerGuard>,
+) -> Result<(), StartupError> {
+    let mut config = Arc::new(config::Config::from_env().map_err(|error| StartupError {
+        message: "config error",
+        ..error.into()
+    })?);
 
     // A container held back only by a cgroup weight, or by a sandbox enforcing
     // its plan from outside, sizes these defaults from every CPU visible to it.
@@ -126,10 +181,10 @@ fn main() -> Result<(), types::BoxError> {
         }
     }
 
-    // Returned rather than exiting here: the log writer is flushed when `main`
-    // drops its guard.
-    let unlogged = privdrop::apply_drop(&serve_opts.drop_to).inspect_err(|error| {
-        tracing::error!(event = "privilege_drop_failed", %error, "privilege drop failed");
+    let unlogged = privdrop::apply_drop(&serve_opts.drop_to).map_err(|error| StartupError {
+        event: "privilege_drop_failed",
+        message: "privilege drop failed",
+        error,
     })?;
     if let Some(warning) = unlogged {
         eprintln!("WARN {warning}");
@@ -324,7 +379,7 @@ fn main() -> Result<(), types::BoxError> {
             "Exiting with threads still running: the PHP engine was not shut down"
         );
         // Flush the log writer, which `_exit` would not.
-        drop(_log_guard);
+        drop(log_guard.take());
         // SAFETY: `_exit` ends the process without running anything further.
         // That is what it is for here: returning from `main` calls `exit`,
         // which runs the exit handlers the C libraries registered, under
@@ -332,7 +387,7 @@ fn main() -> Result<(), types::BoxError> {
         unsafe { libc::_exit(1) };
     }
 
-    result
+    Ok(result?)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -535,7 +590,7 @@ async fn async_main(
     let dispatcher = Arc::new(dispatcher);
     let plugin_manager = Arc::new(plugin_manager);
 
-    // Re-attach the listener bound in main() (before the privilege drop) to the
+    // Re-attach the listener bound in serve() (before the privilege drop) to the
     // Tokio reactor. It is already non-blocking, as `from_std` requires.
     let listener = TcpListener::from_std(http_listener)?;
     let local_addr = listener.local_addr()?;
@@ -545,7 +600,7 @@ async fn async_main(
     let shutdown_flag = Arc::new(AtomicBool::new(false));
 
     // Spawn internal server if configured (before Server::new consumes
-    // executor). The listener was bound in main(), before the privilege drop.
+    // executor). The listener was bound in serve(), before the privilege drop.
     let internal_handle = if let Some(internal_listener) = internal_listener {
         let metrics_ref = Arc::clone(&metrics);
         let config_ref = Arc::clone(&config);
