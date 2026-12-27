@@ -1,0 +1,98 @@
+name: Performance counts
+
+# Counts instructions and system calls per request on the nightly images, under
+# callgrind and strace, and stores them with a report in the private repository
+# oxphp/perf-history. It reports only: a slower night does not fail the run.
+#
+# This log is public and the numbers are not, so no step may print them.
+#
+# Needs the secret PERF_HISTORY_DEPLOY_KEY: the private half of a deploy key
+# with write access to oxphp/perf-history.
+
+on:
+  workflow_run:
+    workflows: ["Nightly Build"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Measure again even if the commit is already in the series"
+        type: boolean
+        default: false
+      image:
+        description: "Measure this image instead and store it outside the series"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: perf-counts
+  cancel-in-progress: false
+
+jobs:
+  measure:
+    name: ${{ inputs.image && 'Given image' || format('PHP {0}', matrix.php) }}
+    # The nightly's conclusion does not matter: one red PHP version there leaves
+    # the others published, and an image already measured is skipped.
+    if: >-
+      github.repository == 'oxphp/oxphp' &&
+      (github.event_name == 'workflow_dispatch' || github.event.workflow_run.head_branch == 'main')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ${{ fromJSON(inputs.image && '["given"]' || '["8.4", "8.5", "8.6"]') }}
+    steps:
+      # Full history: an image counts as a nightly only if its commit is in main.
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Clone the history
+        env:
+          PERF_HISTORY_DEPLOY_KEY: ${{ secrets.PERF_HISTORY_DEPLOY_KEY }}
+        run: perf/clone.sh "$RUNNER_TEMP/history"
+
+      - name: Measure
+        env:
+          PHP: ${{ matrix.php }}
+          GIVEN: ${{ inputs.image }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          if [[ -n "$GIVEN" ]]; then
+            args=(--image "$GIVEN" --adhoc)
+          else
+            args=(--image "ghcr.io/oxphp/oxphp:php$PHP-nightly-amd64" --control "ghcr.io/oxphp/oxphp:php$PHP")
+          fi
+          if [[ "$FORCE" == "true" ]]; then
+            args+=(--force)
+          fi
+          python3 -m perf.measure --repo "$RUNNER_TEMP/history" "${args[@]}"
+
+      - name: Store
+        env:
+          PHP: ${{ matrix.php }}
+        run: perf/store.sh "$RUNNER_TEMP/history" "Counts, PHP $PHP"
+
+  report:
+    name: Report
+    needs: measure
+    if: ${{ !cancelled() && needs.measure.result != 'skipped' && !inputs.image }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Clone the history
+        env:
+          PERF_HISTORY_DEPLOY_KEY: ${{ secrets.PERF_HISTORY_DEPLOY_KEY }}
+        run: perf/clone.sh "$RUNNER_TEMP/history"
+
+      - name: Build the report
+        run: python3 -m perf.report build "$RUNNER_TEMP/history"
+
+      - name: Store
+        run: perf/store.sh "$RUNNER_TEMP/history" "Report"
