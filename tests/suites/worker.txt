@@ -46,11 +46,12 @@ worker/test_request_autoglobal_refresh >> ?probe=alpha
 worker/test_request_autoglobal_refresh >> ?probe=beta
 
 # The first two retire the worker they do not run on, as
-# test_worker_class_schedule_exit retires its own; all three come ahead of that
+# test_worker_class_schedule_exit retires its own; all four come ahead of that
 # one, because they need both workers up.
 worker/test_shared_pool_idle_eviction
 worker/test_shared_pool_idle_eviction_oom
 worker/test_shared_pool_idle_eviction_after_oom
+worker/test_umask_outside_a_request
 
 worker/test_worker_class_exit_reason
 worker/test_worker_class_schedule_exit
