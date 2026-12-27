@@ -62,18 +62,14 @@ fn main() -> Result<(), types::BoxError> {
         }
     };
 
-    // JSON logging active from here on — every subsequent startup error is
-    // structured. Guard held in main() so the non-blocking writer drains on
-    // normal shutdown and the tokio runtime panic path alike.
+    // Log lines are written by a thread of their own, and only dropping the
+    // guard waits for it. So from here on `main` returns its errors:
+    // `process::exit` would discard the lines not written yet.
     let _log_guard = logging::init()?;
 
-    let mut config = Arc::new(match config::Config::from_env() {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::error!(error = %e, "config error");
-            std::process::exit(1);
-        }
-    });
+    let mut config = Arc::new(
+        config::Config::from_env().inspect_err(|error| tracing::error!(%error, "config error"))?,
+    );
 
     // A container held back only by a cgroup weight, or by a sandbox enforcing
     // its plan from outside, sizes these defaults from every CPU visible to it.
