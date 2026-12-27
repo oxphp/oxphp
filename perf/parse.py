@@ -7,13 +7,19 @@ from collections import Counter, defaultdict
 from collections.abc import Iterable
 
 
+# mio wakes the event loop by adding 1 to an eventfd, and skips it when a wakeup
+# is already pending: how many there are depends on timing, unlike real writes.
+WAKEUP = r'"\1\0\0\0\0\0\0\0", 8'
+
+
 class UnknownThread(Exception):
     """Work done by a thread that cannot be put under a role."""
 
 
 def scheduler_lwps(text: str) -> dict[int, int]:
-    """Valgrind's thread number -> the kernel's, from `vgdb v.info scheduler`."""
-    pairs = re.findall(r"^Thread (\d+): status = .*?\(lwpid (\d+)\)", text, re.M)
+    """Valgrind's thread number -> the kernel's, from `vgdb v.info scheduler`.
+    The slot of a finished thread stays in the list with lwpid 0."""
+    pairs = re.findall(r"^Thread (\d+): status = .*?\(lwpid ([1-9]\d*)\)", text, re.M)
     return {int(thread): int(lwp) for thread, lwp in pairs}
 
 
@@ -58,7 +64,7 @@ def strace_roles(lines: Iterable[str], names: dict[int, str]) -> dict[str, dict[
         if not call:
             continue
         tid = int(call[1])
-        calls[tid][call[2]] += 1
+        calls[tid]["wakeup" if WAKEUP in line else call[2]] += 1
         named = re.search(r'\bprctl\(PR_SET_NAME, "([^"]+)"', line)
         if named:
             names[tid] = named[1]

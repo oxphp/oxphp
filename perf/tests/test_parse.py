@@ -21,6 +21,9 @@ class ParseTest(unittest.TestCase):
     def test_scheduler_maps_valgrind_threads_to_lwps(self):
         self.assertEqual(scheduler_lwps(SCHED), {1: 1, 4: 15})
 
+    def test_slot_of_a_finished_thread_is_not_a_thread(self):
+        self.assertEqual(scheduler_lwps("Thread 5: status = VgTs_Empty (lwpid 0)\n"), {})
+
     def test_comms(self):
         self.assertEqual(comms("1 oxphp\n15 php-worker-0\n"), {1: "oxphp", 15: "php-worker-0"})
 
@@ -54,6 +57,14 @@ class ParseTest(unittest.TestCase):
             strace_roles(lines, NAMES),
             {"php": {"futex": 1, "write": 1}, "runtime": {"recvfrom": 1}},
         )
+
+    def test_wakeup_is_told_from_a_write(self):
+        lines = [
+            r'9 write(7, "\1\0\0\0\0\0\0\0", 8) = 8',
+            r'9 write(7, "\1\0\0\0\0\0\0\0", 8 <unfinished ...>',
+            r'9 write(7, "12345678", 8) = 8',
+        ]
+        self.assertEqual(strace_roles(lines, {9: "php-worker-0"}), {"php": {"wakeup": 2, "write": 1}})
 
     def test_strace_names_a_thread_born_and_gone_during_the_run(self):
         lines = ['30 prctl(PR_SET_NAME, "tokio-rt-worker") = 0', "30 exit(0) = ?"]
