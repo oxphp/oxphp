@@ -7,14 +7,15 @@ import time
 import uuid
 from collections import Counter
 
-from perf.matrix import HERE, LOADS, Cell
+from perf.matrix import CALLGRIND, HERE, LOADS, SERVER_ENV, STRACE, WORKER_ENV, Cell
 from perf.parse import callgrind_roles, comms, scheduler_lwps, strace_roles
 
 URL = "http://127.0.0.1:8080"
-CALLGRIND = [
-    "valgrind", "--tool=callgrind", "--instr-atstart=no", "--separate-threads=yes",
-    "--callgrind-out-file=/tmp/cg.%p",
-]  # fmt: skip
+# A server that accepts and never answers has to fail its cell soon: half the
+# matrix may hang the same way, and the job has 90 minutes for all of it.
+READY_SECONDS = 60
+FIRST_ANSWER_SECONDS = 10
+ANSWER_SECONDS = 30
 
 
 class BadResponse(Exception):
@@ -50,15 +51,9 @@ class Server:
 
     def __enter__(self) -> Server:
         load = LOADS.get(self.cell.scenario)
-        env = {
-            "LISTEN_ADDR": "127.0.0.1:8080",
-            "PHP_WORKERS": "1",
-            "TOKIO_WORKERS": "1",
-            "ASYNC_WORKERS": str(load.async_workers if load else 1),
-            "DOCUMENT_ROOT": "/srv",
-        }
+        env = {**SERVER_ENV, "ASYNC_WORKERS": str(load.async_workers if load else 1)}
         if self.cell.mode == "worker":
-            env |= {"WORKER_MODE_ENABLED": "true", "ENTRY_FILE": "/srv/worker.php"}
+            env |= WORKER_ENV
         try:
             docker(
                 "run", "-d", "--name", self.name,
@@ -82,27 +77,38 @@ class Server:
         subprocess.run(["docker", "rm", "-f", self.name], capture_output=True)
 
     def _wait_until_ready(self) -> None:
-        deadline = time.monotonic() + 60
+        deadline = time.monotonic() + READY_SECONDS
         while time.monotonic() < deadline:
             try:
-                return check_responses(self._curl("hello", ""), 1, len(LOADS["hello"].body))
+                answer = self._curl("hello", "", FIRST_ANSWER_SECONDS)
+                return check_responses(answer, 1, len(LOADS["hello"].body))
             except (CommandFailed, BadResponse):
                 time.sleep(0.2)
-        raise CommandFailed(f"server did not start: {docker('logs', '--tail', '5', self.name)}")
+        # `docker logs` keeps the container's two streams apart, and either can
+        # hold the reason.
+        logs = subprocess.run(
+            ["docker", "logs", "--tail", "20", self.name],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", timeout=60,
+        ).stdout  # fmt: skip
+        raise CommandFailed(f"server did not start: {logs}")
 
-    def _curl(self, name: str, query: str) -> str:
+    def _curl(self, name: str, query: str, seconds: int) -> str:
+        # --max-time is per request, so a run also has to end at the first failed one.
+        limits = ("--max-time", str(seconds), "--fail-early")
         wanted = r"%{http_code} %{size_download}\n"
-        return docker("exec", self.name, "curl", "-s", "-o", "/dev/null", "-w", wanted, f"{URL}/{name}.php{query}")
+        url = f"{URL}/{name}.php{query}"
+        return docker("exec", self.name, "curl", "-s", *limits, "-o", "/dev/null", "-w", wanted, url)
 
     def sh(self, command: str) -> str:
         return docker("exec", self.name, "sh", "-c", command)
 
     def get(self, name: str) -> str:
-        return docker("exec", self.name, "curl", "-sf", f"{URL}/{name}.php")
+        return docker("exec", self.name, "curl", "-sf", "--max-time", str(ANSWER_SECONDS), f"{URL}/{name}.php")
 
     def load(self, name: str, first: int, last: int) -> None:
         """Sequential requests over one keep-alive connection."""
-        check_responses(self._curl(name, f"?[{first}-{last}]"), last - first + 1, len(LOADS[name].body))
+        answers = self._curl(name, f"?[{first}-{last}]", ANSWER_SECONDS)
+        check_responses(answers, last - first + 1, len(LOADS[name].body))
 
     def rss_kb(self) -> int:
         return int(self.sh(r"sed -n 's/^VmRSS:[^0-9]*\([0-9]*\).*/\1/p' /proc/1/status"))
@@ -112,7 +118,7 @@ class Server:
         if self.tool == "callgrind":
             self.sh("callgrind_control -i on")
             return
-        docker("exec", "-d", self.name, "strace", "-f", "-qq", "-o", "/tmp/strace.log", "-p", "1")
+        docker("exec", "-d", self.name, *STRACE)
         # Every thread has to be traced before the first counted request.
         self.sh(
             "for i in $(seq 100); do"

@@ -6,7 +6,7 @@ from collections.abc import Callable
 from html import escape
 from pathlib import Path
 
-from perf.compare import WAITS, control_moved
+from perf.compare import WAITS, control_moves
 from perf.matrix import JITS, LOADS, MODES
 
 NIGHTS = 90
@@ -154,7 +154,7 @@ def write_charts(history: dict[str, list[dict]], repo: Path) -> list[Path]:
     for php, nights in history.items():
         nights = nights[-NIGHTS:]
         dates = [n["date"] for n in nights]
-        marks = {i for i in range(1, len(nights)) if control_moved(nights[i - 1], nights[i])}
+        marks = control_moves(nights)
         folder = repo / "charts" / php
         folder.mkdir(parents=True, exist_ok=True)
         for name, (title, kind, scenario, value) in CHARTS.items():

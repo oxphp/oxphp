@@ -19,6 +19,7 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 
+from perf.compare import control_cells_of
 from perf.matrix import (
     HERE, LOADS, LONG_BLOCKS, LONG_PER_SCENARIO, LONG_SCENARIOS, SERIES, WARMUP_WINDOWS, Cell, cells, control_cells,
 )  # fmt: skip
@@ -136,8 +137,14 @@ def in_main(source: Path, commit: str) -> bool:
 
 
 def night_path(repo: Path, php: str, date: str, commit: str) -> Path:
+    """The commit's file in the current series, whatever day it was measured on."""
     folder = repo / "data" / php
-    return next(folder.glob(f"*_{commit}.json"), folder / f"{date}_{commit}.json")
+    name = f"{commit}_s{SERIES}.json"
+    return next(folder.glob(f"*_{name}"), folder / f"{date}_{name}")
+
+
+def measured(night: dict) -> int:
+    return len(night["cells"]) + len(control_cells_of(night))
 
 
 def describe(text: str) -> dict:
@@ -204,6 +211,7 @@ def main(argv: list[str] | None = None) -> int:
     tag, about = prepare(args.image)
     php = ".".join(about["env"]["php_version"].split(".")[:2])
     commit = nightly_commit(about["version"])
+    stored = None
     if args.adhoc:
         path = args.repo / "adhoc" / php / f"{now:%Y-%m-%dT%H%M%S}_{about['version']}.json"
     else:
@@ -211,7 +219,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"PHP {php}: the image is not a nightly of main, nothing stored")
             return 1
         path = night_path(args.repo, php, f"{now:%Y-%m-%d}", commit)
-        if path.exists() and not args.force:
+        stored = json.loads(path.read_text()) if path.exists() else None
+        if stored and not stored["failed"] and not args.force:
             print(f"PHP {php}: {commit} skipped, already in the series")
             return 0
 
@@ -231,6 +240,9 @@ def main(argv: list[str] | None = None) -> int:
         "failed": failed,
         "control": measure_control(args.control) if args.control else None,
     }
+    if stored and measured(night) < measured(stored):
+        print(f"PHP {php}: more cells failed than in the stored night, which is kept")
+        return 0
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(night, indent=1, sort_keys=True) + "\n")
     print(f"PHP {php}: recorded")

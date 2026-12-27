@@ -5,6 +5,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from perf.charts import CHARTS, line_chart, write_charts
+from perf.compare import control_moves
 from perf.matrix import LOADS, cells
 from perf.tests.test_report import LONG_CELL, cell, night
 
@@ -50,6 +51,12 @@ class LineChartTest(unittest.TestCase):
     def test_environment_change_is_marked(self):
         self.assertEqual(chart([1, 1, 1], marks={1}).count('class="env-change"'), 1)
         self.assertNotIn('class="env-change"', chart([1, 1, 1]))
+
+    def test_environment_change_is_found_past_a_night_without_a_control(self):
+        nights = [night(control_ir=n) for n in (100_000, 100_000, 100_000, 110_000, 110_000)]
+        self.assertEqual(control_moves(nights), {3})
+        nights[3]["control"] = {"cells": {}, "failed": {"image": "CommandFailed: pull"}}
+        self.assertEqual(control_moves(nights), {4})
 
     def test_nothing_reads_as_minus_zero(self):
         self.assertNotIn("-0.0%", chart([100_000, 99_999]))

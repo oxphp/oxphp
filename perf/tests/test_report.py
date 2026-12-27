@@ -27,7 +27,7 @@ def night(date="2026-12-28", commit="aaaaaaaa", cells=None, control_ir=100_000, 
         "version": f"0.0.0-nightly.202612270703+{commit}", "image": {"ref": "r", "digest": "sha256:1"}, "env": env,
         "cells": cells if cells is not None else {CELL: cell(ir={"php": 1_000_000})}, "failed": failed or {},
         "control": {
-            "image": {"ref": "c", "digest": "sha256:2"}, "version": "0.18.0", "env": env, "failed": {},
+            "image": {"ref": "c", "digest": "sha256:2"}, "version": "0.18.0", "env": {**env}, "failed": {},
             "cells": {"counts/classic/disable/hello": cell(ir={"php": control_ir})},
         },
     }
@@ -135,6 +135,34 @@ class ReportTest(unittest.TestCase):
         self.assertIn(f"| `{hello}` | ir php | 1,000 → 1,100 | +10.00% |", part)
         self.assertNotIn("no data", part)
         self.assertNotIn("### Release", render({"8.5": [{**night(), "control": None}]}))
+
+    def test_release_on_another_php_patch_is_pointed_out(self):
+        text = night()
+        self.assertNotIn("PHP's own", render({"8.5": [text]}))
+        text["control"]["env"]["php_version"] = "8.5.13"
+        self.assertIn("The release runs PHP 8.5.13 and this night 8.5.14", render({"8.5": [text]}))
+
+    def test_cell_that_failed_last_night_is_compared_with_the_night_that_has_it(self):
+        moved = cell(ir={"php": 1_100_000})
+        good = night("2026-12-26", "cccccccc", {CELL: cell(ir={"php": 1_000_000}), LONG: LONG_CELL})
+        older = night("2026-12-25", "dddddddd", good["cells"])
+        lost = night("2026-12-27", "bbbbbbbb", {LONG: LONG_CELL})
+        text = render({"8.5": [older, good, lost, night(cells={CELL: moved, LONG: LONG_CELL})]})
+        self.assertEqual(text.count("### Cells with no data last night"), 1)
+        part = text.split("### Cells with no data last night: 2026-12-26")[1].split("###")[0]
+        self.assertIn("compare/cccccccc...aaaaaaaa", part)
+        self.assertIn(f"| `{CELL}` | ir php | 10,000 → 11,000 | +10.00% |", part)
+        self.assertNotIn(LONG, part)
+        self.assertNotIn("Cells with no data last night", render({"8.5": [good, night(cells=good["cells"])]}))
+
+    def test_php_version_left_out_of_the_latest_night_says_so(self):
+        old = {**night("2026-12-27", "bbbbbbbb"), "version": "0.0.0-nightly.202612260703+bbbbbbbb"}
+        text = render({"8.4": [old], "8.5": [night()]})
+        stale, fresh = text.split("## PHP 8.5")
+        self.assertIn("no counts for the latest measured nightly, [aaaaaaaa]", stale)
+        self.assertNotIn("latest measured nightly", fresh)
+        # The same commit measured a day later on one version leaves neither behind.
+        self.assertNotIn("latest measured nightly", render({"8.4": [night("2026-12-27")], "8.5": [night()]}))
 
     def test_night_without_a_control_still_renders(self):
         lost = night()

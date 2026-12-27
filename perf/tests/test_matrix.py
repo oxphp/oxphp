@@ -1,6 +1,11 @@
+import tempfile
 import unittest
 from collections import Counter
+from pathlib import Path
+from shutil import copytree
+from unittest import mock
 
+from perf import matrix
 from perf.matrix import FINGERPRINT, LOADS, cells, control_cells, fingerprint
 
 
@@ -27,6 +32,25 @@ class MatrixTest(unittest.TestCase):
 
     def test_changed_workload_needs_a_new_series(self):
         self.assertEqual(fingerprint(), FINGERPRINT, "workload changed: bump SERIES and update FINGERPRINT")
+
+    def test_fingerprint_covers_how_the_server_is_run(self):
+        for name, value in [
+            ("SERVER_ENV", {**matrix.SERVER_ENV, "PHP_WORKERS": "2"}),
+            ("WORKER_ENV", {}),
+            ("CALLGRIND", [*matrix.CALLGRIND, "--cache-sim=yes"]),
+            ("STRACE", matrix.STRACE[:1]),
+        ]:
+            with self.subTest(name), mock.patch.object(matrix, name, value):
+                self.assertNotEqual(fingerprint(), FINGERPRINT)
+
+    def test_fingerprint_covers_the_files_of_the_measured_image(self):
+        for name in ("Dockerfile", "www/lib.php", "ini/tracing.ini"):
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                copy = copytree(matrix.HERE, Path(tmp, "perf"))
+                with (copy / name).open("a") as f:
+                    f.write("\n")
+                with mock.patch.object(matrix, "HERE", copy):
+                    self.assertNotEqual(fingerprint(), FINGERPRINT)
 
 
 if __name__ == "__main__":
