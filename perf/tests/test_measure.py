@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 from perf.matrix import LOADS, Cell
-from perf.measure import in_main, measure_all, nightly_commit, night_path, slope
+from perf.measure import describe, in_main, measure_all, nightly_commit, night_path, slope
 from perf.server import BadResponse, check_responses
 
 TRACING_CPU = Cell("counts", "classic", "tracing", "cpu")
@@ -137,6 +137,19 @@ class HelpersTest(unittest.TestCase):
     def test_only_a_nightly_version_names_a_commit(self):
         self.assertEqual(nightly_commit("0.0.0-nightly.202612270703+f27cfa02"), "f27cfa02")
         self.assertIsNone(nightly_commit("0.18.0"))
+
+    def test_image_describes_itself(self):
+        text = "8.6.1\noxphp 0.18.0\nvalgrind-3.25.1\n6.11.0-1018-azure\nx86_64\nmodel name\t: AMD EPYC 7763\n"
+        about = describe(text)
+        self.assertEqual(about["version"], "0.18.0")
+        self.assertEqual(about["env"]["php_version"], "8.6.1")
+        self.assertEqual(about["env"]["cpu"], "AMD EPYC 7763")
+
+    def test_version_that_is_a_path_is_refused(self):
+        rest = "valgrind-3.25.1\n6.11\nx86_64\nunknown\n"
+        for versions in ("8.5.14\noxphp ../../data/8.5/x\n", "/etc.d.1\noxphp 0.18.0\n"):
+            with self.assertRaises(ValueError):
+                describe(versions + rest)
 
     def test_forced_night_replaces_its_own_file(self):
         with tempfile.TemporaryDirectory() as tmp:

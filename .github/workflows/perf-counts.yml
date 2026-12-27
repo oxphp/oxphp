@@ -36,9 +36,13 @@ jobs:
     name: ${{ inputs.image && 'Given image' || format('PHP {0}', matrix.php) }}
     # The nightly's conclusion does not matter: one red PHP version there leaves
     # the others published, and an image already measured is skipped.
+    # A run started on a branch uses that branch's scripts, so it may only measure
+    # a given image, which is stored outside the series.
     if: >-
-      github.repository == 'oxphp/oxphp' &&
-      (github.event_name == 'workflow_dispatch' || github.event.workflow_run.head_branch == 'main')
+      github.repository == 'oxphp/oxphp' && (
+        (github.event_name == 'workflow_run' && github.event.workflow_run.head_branch == 'main') ||
+        (github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || inputs.image))
+      )
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
