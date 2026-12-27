@@ -1,15 +1,17 @@
-//! A configuration error stops `oxphp serve` before it listens, so what the
-//! process prints on its way out is all an operator has to go on.
+//! An error at startup stops `oxphp serve` before it answers anything, so what
+//! the process prints on its way out is all an operator has to go on.
 
 use std::io::{ErrorKind, PipeWriter, Read, Write};
+use std::net::TcpListener;
 use std::os::fd::AsRawFd;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const REASON: &str = "TRUSTED_PROXIES";
 
-/// `oxphp serve` with a `TRUSTED_PROXIES` no parser accepts.
-fn misconfigured_serve(document_root: &tempfile::TempDir) -> Command {
+/// `oxphp serve` on a port and a document root of its own, with every other
+/// setting at its default.
+fn serve(document_root: &tempfile::TempDir) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_oxphp"));
     command
         .arg("serve")
@@ -19,8 +21,42 @@ fn misconfigured_serve(document_root: &tempfile::TempDir) -> Command {
         .env_clear()
         .envs(std::env::var_os("LD_LIBRARY_PATH").map(|path| ("LD_LIBRARY_PATH", path)))
         .env("DOCUMENT_ROOT", document_root.path())
-        .env("TRUSTED_PROXIES", "nonsense");
+        .env("LISTEN_ADDR", "127.0.0.1:0");
     command
+}
+
+/// `oxphp serve` with a `TRUSTED_PROXIES` no parser accepts.
+fn misconfigured_serve(document_root: &tempfile::TempDir) -> Command {
+    let mut command = serve(document_root);
+    command.env("TRUSTED_PROXIES", "nonsense");
+    command
+}
+
+/// A log reader sees the failure once, under the event it can alert on: `reason`
+/// on the only `ERROR` line.
+fn assert_logged_once(log: &str, reason: &str) {
+    let errors: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains(r#""level":"ERROR""#))
+        .collect();
+    assert!(
+        matches!(errors[..], [line] if line.contains(reason)
+            && line.contains(r#""event":"startup_failed""#)),
+        "expected startup_failed with {reason:?} on the only ERROR line: {log}"
+    );
+}
+
+/// Runs a server that cannot start, and checks that both the log and stderr say
+/// why.
+fn assert_reported(command: &mut Command, reason: &str) {
+    let output = command.output().expect("run oxphp");
+    assert_logged_once(&String::from_utf8_lossy(&output.stdout), reason);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!("oxphp: {reason}")),
+        "no reason on stderr: {stderr:?}"
+    );
+    assert_eq!(output.status.code(), Some(1));
 }
 
 fn set_nonblocking(pipe: &PipeWriter, on: bool) {
@@ -93,6 +129,7 @@ fn a_config_error_reaches_the_log_before_the_process_exits() {
         log.contains("config error") && log.contains(REASON),
         "the process exited ({status}) without logging the reason: {log:?}"
     );
+    assert_logged_once(log, REASON);
     assert_eq!(status.code(), Some(1));
 }
 
@@ -113,4 +150,55 @@ fn a_config_error_is_reported_when_the_log_is_off() {
         output.status
     );
     assert_eq!(output.status.code(), Some(1));
+}
+
+#[test]
+fn an_address_in_use_is_logged() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let taken = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = taken.local_addr().expect("local_addr").to_string();
+    assert_reported(
+        serve(&root).env("LISTEN_ADDR", &addr),
+        &format!("failed to bind {addr}"),
+    );
+}
+
+/// Unlike a taken address, this one is found with the runtime already up, and
+/// the PHP workers too in a build that has them.
+#[test]
+fn half_a_tls_pair_is_logged() {
+    let root = tempfile::tempdir().expect("tempdir");
+    assert_reported(
+        serve(&root).env("TLS_CERT", "/cert.pem"),
+        "TLS_CERT is set but TLS_KEY is missing",
+    );
+}
+
+/// The log cannot report that it did not start.
+#[test]
+fn a_log_filter_error_is_reported_on_stderr() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let output = serve(&root)
+        .env("LOG_LEVEL", "a=b=c")
+        .output()
+        .expect("run oxphp");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.starts_with("oxphp: error parsing level filter"),
+        "no reason on stderr: {stderr:?}"
+    );
+    assert_eq!(output.status.code(), Some(1));
+}
+
+#[test]
+fn a_closed_stderr_does_not_change_the_exit_code() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let (reader, writer) = std::io::pipe().expect("pipe");
+    drop(reader);
+    let status = misconfigured_serve(&root)
+        .stdout(Stdio::null())
+        .stderr(writer)
+        .status()
+        .expect("run oxphp");
+    assert_eq!(status.code(), Some(1));
 }

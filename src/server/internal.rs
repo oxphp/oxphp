@@ -54,7 +54,7 @@ fn forbidden_response() -> Response<ResponseBody> {
 
 /// Run the internal HTTP server for health, metrics, and config endpoints.
 /// This server listens on a separate port and is only started when
-/// `INTERNAL_ADDR` is set. The listener is bound in `main()` before any
+/// `INTERNAL_ADDR` is set. The listener is bound in `serve()` before any
 /// privilege drop and handed here as a non-blocking std socket.
 pub async fn run_internal_server(
     listener: std::net::TcpListener,

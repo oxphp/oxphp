@@ -392,7 +392,7 @@ async fn test_rate_limiting_429() {
 #[tokio::test]
 async fn test_internal_server_health() {
     // Bind a non-blocking std listener and hand it to the internal server,
-    // mirroring how main() pre-binds before any privilege drop.
+    // mirroring how serve() pre-binds before any privilege drop.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
