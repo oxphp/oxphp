@@ -5,9 +5,10 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from perf.matrix import LOADS, Cell
-from perf.measure import describe, in_main, measure_all, nightly_commit, night_path, slope
+from perf.matrix import LOADS, SERIES, Cell
+from perf.measure import describe, in_main, main, measure_all, nightly_commit, night_path, slope
 from perf.server import BadResponse, check_responses
 
 TRACING_CPU = Cell("counts", "classic", "tracing", "cpu")
@@ -151,15 +152,15 @@ class HelpersTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 describe(versions + rest)
 
-    def test_forced_night_replaces_its_own_file(self):
+    def test_commit_measured_again_keeps_its_file_within_one_series(self):
         with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            self.assertEqual(
-                night_path(repo, "8.5", "2026-12-28", "f27cfa02"), repo / "data/8.5/2026-12-28_f27cfa02.json"
-            )
-            (repo / "data/8.5").mkdir(parents=True)
-            (repo / "data/8.5/2026-12-27_f27cfa02.json").write_text("{}")
-            self.assertEqual(night_path(repo, "8.5", "2026-12-28", "f27cfa02").name, "2026-12-27_f27cfa02.json")
+            folder = Path(tmp, "data/8.5")
+            folder.mkdir(parents=True)
+            (folder / f"2026-12-28_f27cfa02_s{SERIES - 1}.json").write_text("{}")
+            new = folder / f"2026-12-28_f27cfa02_s{SERIES}.json"
+            self.assertEqual(night_path(Path(tmp), "8.5", "2026-12-28", "f27cfa02"), new)
+            new.write_text("{}")
+            self.assertEqual(night_path(Path(tmp), "8.5", "2026-12-29", "f27cfa02"), new)
 
     def test_series_refuses_a_commit_outside_main(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -180,10 +181,68 @@ class HelpersTest(unittest.TestCase):
             self.assertFalse(in_main(Path(tmp), "deadbeef"))
 
     def test_partial_run_cannot_enter_the_series(self):
-        from perf.measure import main
-
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             main(["--image", "x", "--repo", "/nonexistent", "--only", "counts/*"])
+
+
+class SeriesTest(unittest.TestCase):
+    """main() over a stubbed image: which run leaves its night in the series."""
+
+    ABOUT = {
+        "version": "0.0.0-nightly.202612270703+f27cfa02", "env": {"php_version": "8.5.14"},
+        "image": {"ref": "r", "digest": "sha256:1"},
+    }
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo = Path(tmp.name)
+
+    def run_main(self, measured, failed, *args, control=4):
+        """Runs with that many good and failed cells; returns whether it measured at all."""
+        result = ({f"good/{i}": {} for i in range(measured)}, {f"bad/{i}": "CommandFailed: x" for i in range(failed)})
+        with mock.patch.multiple(
+            "perf.measure", prepare=lambda ref: ("tag", self.ABOUT), in_main=lambda *_: True,
+            measure_all=mock.Mock(return_value=result),
+            measure_control=lambda ref: {"cells": {str(i): {} for i in range(control)}, "failed": {}},
+        ), contextlib.redirect_stdout(io.TextIOWrapper(io.BytesIO())):
+            self.assertEqual(main(["--image", "r", "--control", "c", "--repo", str(self.repo), *args]), 0)
+            from perf import measure
+            return measure.measure_all.called
+
+    def stored(self):
+        (path,) = self.repo.glob("data/8.5/*.json")
+        return len(json.loads(path.read_text())["cells"])
+
+    def test_complete_night_is_not_measured_again(self):
+        self.assertTrue(self.run_main(50, 0))
+        self.assertFalse(self.run_main(50, 0))
+
+    def test_night_with_failed_cells_is_measured_again(self):
+        self.run_main(1, 49)
+        self.assertTrue(self.run_main(50, 0))
+        self.assertEqual(self.stored(), 50)
+
+    def test_worse_run_does_not_replace_a_better_night(self):
+        self.run_main(49, 1)
+        self.run_main(1, 49)
+        self.assertEqual(self.stored(), 49)
+        self.run_main(50, 0)
+        self.run_main(1, 49, "--force")
+        self.assertEqual(self.stored(), 50)
+
+    def test_forced_run_replaces_an_equal_night(self):
+        self.run_main(50, 0)
+        (path,) = self.repo.glob("data/8.5/*.json")
+        path.write_text(path.read_text().replace("sha256:1", "sha256:0"))
+        self.run_main(50, 0, "--force")
+        self.assertIn("sha256:1", path.read_text())
+
+    def test_run_that_lost_the_control_does_not_replace_one_that_has_it(self):
+        self.run_main(50, 0)
+        self.run_main(50, 0, "--force", control=0)
+        (path,) = self.repo.glob("data/8.5/*.json")
+        self.assertEqual(len(json.loads(path.read_text())["control"]["cells"]), 4)
 
 
 if __name__ == "__main__":

@@ -7,8 +7,9 @@ from collections import Counter, defaultdict
 from collections.abc import Iterable
 
 
-# mio wakes the event loop by adding 1 to an eventfd, and skips it when a wakeup
-# is already pending: how many there are depends on timing, unlike real writes.
+# A thread wakes the event loop by adding 1 to an eventfd (mio 1.2.0), and tokio
+# skips it while the loop is already marked as woken (1.53.3, current-thread
+# scheduler): how many there are depends on timing, unlike real writes.
 WAKEUP = r'"\1\0\0\0\0\0\0\0", 8'
 
 

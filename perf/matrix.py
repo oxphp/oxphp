@@ -9,10 +9,19 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 
 # Nights are compared only within one series. Any change to the pages, the ini
-# files or the numbers below makes the counts incomparable, so it needs a new
-# number here and the new FINGERPRINT; test_matrix.py fails until both are done.
+# files, the Dockerfile or the settings below makes the counts incomparable, so
+# it needs a new number here and the new FINGERPRINT; test_matrix.py fails until
+# both are done.
 SERIES = 1
-FINGERPRINT = "eae9024f5eaae88a"
+FINGERPRINT = "d1bf611560a8532f"
+
+SERVER_ENV = {"LISTEN_ADDR": "127.0.0.1:8080", "PHP_WORKERS": "1", "TOKIO_WORKERS": "1", "DOCUMENT_ROOT": "/srv"}
+WORKER_ENV = {"WORKER_MODE_ENABLED": "true", "ENTRY_FILE": "/srv/worker.php"}
+CALLGRIND = [
+    "valgrind", "--tool=callgrind", "--instr-atstart=no", "--separate-threads=yes",
+    "--callgrind-out-file=/tmp/cg.%p",
+]  # fmt: skip
+STRACE = ["strace", "-f", "-qq", "-o", "/tmp/strace.log", "-p", "1"]
 
 MODES = ("classic", "worker")
 JITS = ("disable", "function", "tracing")
@@ -70,7 +79,9 @@ def control_cells() -> list[Cell]:
 
 def fingerprint() -> str:
     digest = hashlib.sha256()
-    for path in sorted([*(HERE / "www").glob("*.php"), *(HERE / "ini").glob("*.ini")]):
+    for path in sorted([HERE / "Dockerfile", *(HERE / "www").glob("*.php"), *(HERE / "ini").glob("*.ini")]):
         digest.update(path.name.encode() + b"\0" + path.read_bytes() + b"\0")
-    digest.update(repr((LOADS, WARMUP_SCENARIOS, WARMUP_WINDOWS, LONG_SCENARIOS, LONG_BLOCKS, LONG_PER_SCENARIO)).encode())
+    server = (SERVER_ENV, WORKER_ENV, CALLGRIND, STRACE)
+    load = (LOADS, WARMUP_SCENARIOS, WARMUP_WINDOWS, LONG_SCENARIOS, LONG_BLOCKS, LONG_PER_SCENARIO)
+    digest.update(repr((server, load)).encode())
     return digest.hexdigest()[:16]

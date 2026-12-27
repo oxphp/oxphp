@@ -111,6 +111,18 @@ def control_moved(before: dict, after: dict) -> bool:
     return bool(shifts(control_cells_of(before), control_cells_of(after)))
 
 
+def control_moves(nights: list[dict]) -> set[int]:
+    """Positions of the nights whose control moved off its last known counts.
+    Those can be older than the night before, which may have lost its control."""
+    known: dict = {}
+    moved = set()
+    for i, night in enumerate(nights):
+        if shifts(known, control_cells_of(night)):
+            moved.add(i)
+        known.update(control_cells_of(night))
+    return moved
+
+
 def environment_changes(before: dict, after: dict) -> list[str]:
     changes = [
         f"{key}: {before['env'].get(key)} → {after['env'].get(key)}"

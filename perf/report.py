@@ -54,6 +54,21 @@ def comparison(title: str, before: dict, after: dict) -> list[str]:
     return [*lines, ""]
 
 
+def returned_cells(nights: list[dict]) -> list[str]:
+    """Cells the previous night lost, against the last night that has them: the
+    night a change lands in can be the one its cell fails in."""
+    now = nights[-1]
+    waiting = now["cells"].keys() - nights[-2]["cells"].keys()
+    lines = []
+    for night in reversed(nights[:-2]):
+        found = waiting & night["cells"].keys()
+        if found:
+            pair_of_nights = ({**n, "cells": {c: n["cells"][c] for c in found}} for n in (night, now))
+            lines += comparison("Cells with no data last night", *pair_of_nights)
+            waiting -= found
+    return lines
+
+
 def release_comparison(now: dict) -> list[str]:
     release = control_cells_of(now)
     if not release:
@@ -61,6 +76,9 @@ def release_comparison(now: dict) -> list[str]:
     found = shifts(release, now["cells"])
     lines = [f"### Release {now['control']['version']}, measured beside this night", ""]
     lines += [f"Only the cells the release is measured in: {', '.join(f'`{c}`' for c in sorted(release))}.", ""]
+    ours, theirs = now["env"]["php_version"], now["control"]["env"]["php_version"]
+    if ours != theirs:
+        lines += [f"The release runs PHP {theirs} and this night {ours}, so a part of the difference can be PHP's own.", ""]
     return [*lines, *(shift_table(found) if found else ["No shifts past the thresholds."]), ""]
 
 
@@ -83,7 +101,7 @@ def cell_row(cell_id: str, cell: dict) -> str:
     return f"| `{cell_id}` | " + " | ".join(columns) + f" | {cell['jit_used'] / 1024:.1f} |"
 
 
-def section(php: str, nights: list[dict]) -> list[str]:
+def section(php: str, nights: list[dict], latest: dict) -> list[str]:
     now = nights[-1]
     lines = [
         f"## PHP {php}",
@@ -92,10 +110,17 @@ def section(php: str, nights: list[dict]) -> list[str]:
         f"{len(now['cells'])} cells measured, {len(now['failed'])} failed.",
         "",
     ]
+    if now["version"] != latest["version"]:
+        lines += [
+            f"**Not up to date**: there are no counts for the latest measured nightly, "
+            f"[{latest['commit']}]({COMMIT}/{latest['commit']}). Everything below is from the last night that has them.",
+            "",
+        ]
     if len(nights) == 1:
         lines += ["This is the first night of the series: nothing to compare with yet.", ""]
     else:
         lines += comparison("Previous night", nights[-2], now)
+        lines += returned_cells(nights)
     if len(nights) > FAR_BACK:
         lines += comparison(f"{FAR_BACK} nights back", nights[-1 - FAR_BACK], now)
     lines += release_comparison(now)
@@ -148,8 +173,10 @@ def render(history: dict[str, list[dict]]) -> str:
     ]
     if not history:
         lines += ["No nights yet.", ""]
+    # A nightly version starts with the commit's time, so the greatest is the newest.
+    latest = max((nights[-1] for nights in history.values()), key=lambda n: n["version"], default=None)
     for php, nights in history.items():
-        lines += section(php, nights)
+        lines += section(php, nights, latest)
     return "\n".join(lines)
 
 
