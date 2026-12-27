@@ -140,22 +140,15 @@ def night_path(repo: Path, php: str, date: str, commit: str) -> Path:
     return next(folder.glob(f"*_{commit}.json"), folder / f"{date}_{commit}.json")
 
 
-def prepare(ref: str) -> tuple[str, dict]:
-    """Pulls the image and adds the tools; returns the local tag and what is in it."""
-    docker("pull", "-q", ref, timeout=900)
-    pinned = docker("image", "inspect", "-f", "{{index .RepoDigests 0}}", ref).strip()
-    digest = pinned.split("@", 1)[1]
-    tag = f"perf-counts:local-{digest[7:19]}"
-    docker("build", "-q", "--load", "--build-arg", f"IMAGE={pinned}", "-t", tag, str(HERE), timeout=900)
-    lines = docker(
-        "run", "--rm", tag, "sh", "-c",
-        "php -r 'echo PHP_VERSION, PHP_EOL;'; oxphp --version | head -1; valgrind --version; uname -r; uname -m;"
-        " grep -m1 'model name' /proc/cpuinfo || echo unknown",
-    ).splitlines()  # fmt: skip
-    php_version, version, valgrind, kernel, arch, cpu = (line.strip() for line in lines)
-    return tag, {
-        "version": version.removeprefix("oxphp "),
-        "image": {"ref": ref, "digest": digest},
+def describe(text: str) -> dict:
+    """What the image says about itself. Both versions become part of a file
+    name, and the image can be any that was asked for."""
+    php_version, version, valgrind, kernel, arch, cpu = (line.strip() for line in text.splitlines())
+    version = version.removeprefix("oxphp ")
+    if not re.fullmatch(r"\d+\.\d+\.[\w.+-]+", php_version) or not re.fullmatch(r"[\w.+-]+", version):
+        raise ValueError("the image reports a malformed version")
+    return {
+        "version": version,
         "env": {
             "php_version": php_version,
             "valgrind": valgrind.removeprefix("valgrind-"),
@@ -164,6 +157,21 @@ def prepare(ref: str) -> tuple[str, dict]:
             "cpu": cpu.split(":", 1)[-1].strip(),
         },
     }
+
+
+def prepare(ref: str) -> tuple[str, dict]:
+    """Pulls the image and adds the tools; returns the local tag and what is in it."""
+    docker("pull", "-q", ref, timeout=900)
+    pinned = docker("image", "inspect", "-f", "{{index .RepoDigests 0}}", ref).strip()
+    digest = pinned.split("@", 1)[1]
+    tag = f"perf-counts:local-{digest[7:19]}"
+    docker("build", "-q", "--load", "--build-arg", f"IMAGE={pinned}", "-t", tag, str(HERE), timeout=900)
+    text = docker(
+        "run", "--rm", tag, "sh", "-c",
+        "php -r 'echo PHP_VERSION, PHP_EOL;'; oxphp --version | head -1; valgrind --version; uname -r; uname -m;"
+        " grep -m1 'model name' /proc/cpuinfo || echo unknown",
+    )  # fmt: skip
+    return tag, {**describe(text), "image": {"ref": ref, "digest": digest}}
 
 
 def measure_control(ref: str) -> dict:
