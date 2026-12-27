@@ -54,6 +54,16 @@ def comparison(title: str, before: dict, after: dict) -> list[str]:
     return [*lines, ""]
 
 
+def release_comparison(now: dict) -> list[str]:
+    release = control_cells_of(now)
+    if not release:
+        return []
+    found = shifts(release, now["cells"])
+    lines = [f"### Release {now['control']['version']}, measured beside this night", ""]
+    lines += [f"Only the cells the release is measured in: {', '.join(f'`{c}`' for c in sorted(release))}.", ""]
+    return [*lines, *(shift_table(found) if found else ["No shifts past the thresholds."]), ""]
+
+
 def cell_row(cell_id: str, cell: dict) -> str:
     if "windows" in cell:
         windows = "; ".join(
@@ -88,6 +98,7 @@ def section(php: str, nights: list[dict]) -> list[str]:
         lines += comparison("Previous night", nights[-2], now)
     if len(nights) > FAR_BACK:
         lines += comparison(f"{FAR_BACK} nights back", nights[-1 - FAR_BACK], now)
+    lines += release_comparison(now)
     if now["failed"]:
         lines += ["### Failed cells", ""]
         lines += [f"- `{c}`: `{' '.join(why.split()).replace('`', chr(39))}`" for c, why in sorted(now["failed"].items())]

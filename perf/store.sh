@@ -3,7 +3,8 @@
 #
 # Commits whatever changed in DIR, a clone of the history repository, and pushes
 # it to main. Jobs of one run push at the same moment, each its own files, so a
-# rejected push is rebased and repeated.
+# rejected push is rebased and repeated. A rebase that stops on a conflict is
+# aborted: it leaves HEAD at the remote's own commit, and pushing that succeeds.
 set -euo pipefail
 
 dir=$1
@@ -23,7 +24,7 @@ for attempt in 1 2 3 4 5; do
     exit 0
   fi
   sleep "$attempt"
-  git "${as_bot[@]}" pull -q --rebase origin main || true
+  git "${as_bot[@]}" pull -q --rebase origin main || git rebase --abort || true
 done
 echo "store: could not push" >&2
 exit 1

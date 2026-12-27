@@ -48,6 +48,16 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(git(self.remote, "ls-tree", "--name-only", "main"), "a.json\nb.json")
         self.assertEqual(git(self.remote, "log", "-1", "--format=%an %s", "main"), "github-actions[bot] PHP 8.5 night")
 
+    def test_conflicting_change_is_not_reported_as_stored(self):
+        first, second = self.clone("first"), self.clone("second")
+        for folder in (first, second):
+            (folder / "a.json").write_text(folder.name)
+        self.assertEqual(self.store(first).returncode, 0)
+        done = self.store(second)
+        self.assertEqual(done.returncode, 1)
+        self.assertNotIn("pushed", done.stdout)
+        self.assertEqual(git(self.remote, "show", "main:a.json"), "first")
+
     def test_nothing_changed_makes_no_commit(self):
         before = git(self.remote, "rev-parse", "main")
         self.assertEqual(self.store(self.clone("idle")).returncode, 0)

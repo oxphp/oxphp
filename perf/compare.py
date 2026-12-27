@@ -8,11 +8,13 @@ from pathlib import Path
 
 from perf.matrix import SERIES
 
-IR_PCT = {"php": 0.5, "async": 0.5, "runtime": 2.0}
+# The thresholds sit above what two runs of one image on different runners differ
+# by: 0.49% in the PHP thread, 3.1% in the runtime thread, 16.3% in waits.
+IR_PCT = {"php": 0.5, "async": 0.5, "runtime": 5.0}
 # How often a thread goes to sleep depends on the scheduler, not on the code
 # alone, so these are compared apart from the calls that repeat exactly.
 WAITS = {"futex", "nanosleep", "clock_nanosleep", "sched_yield", "epoll_wait", "epoll_pwait", "restart_syscall", "wakeup"}
-WAITS_PCT = 5.0
+WAITS_PCT = 25.0
 RUNTIME_SYSCALLS_PCT = 1.0
 RSS_SLOPE_KB = 64
 
@@ -118,6 +120,9 @@ def environment_changes(before: dict, after: dict) -> list[str]:
     a, b = (((n["control"] or {}).get("image") or {}).get("digest") for n in (before, after))
     if a and b and a != b:
         changes.append(f"control image: {a[7:19]} → {b[7:19]}")
+    a, b = ((n["control"] or {}).get("version") for n in (before, after))
+    if a and b and a != b:
+        changes.append(f"control version: {a} → {b}")
     return changes
 
 
@@ -125,8 +130,9 @@ def load(repo: Path) -> dict[str, list[dict]]:
     """PHP minor -> nights of the current series, oldest first."""
     history = {}
     for folder in sorted((repo / "data").glob("*")):
-        nights = [json.loads(path.read_text()) for path in sorted(folder.glob("*.json"))]
-        nights = [n for n in nights if n["series"] == SERIES]
+        nights = [json.loads(path.read_text()) for path in folder.glob("*.json")]
+        # A nightly version starts with the commit's time, which orders two commits of one date.
+        nights = sorted((n for n in nights if n["series"] == SERIES), key=lambda n: (n["date"], n["version"]))
         if nights:
             history[folder.name] = nights
     return history

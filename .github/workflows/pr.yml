@@ -285,14 +285,6 @@ jobs:
             exit 1
           fi
 
-  # Things nothing else catches: a documentation link that points at a page or
-  # heading which no longer exists, llms.txt / llms-full.txt left behind by a
-  # docs edit, and a docs page carrying no title, which drops out of both
-  # generated files and — once such a run is committed — out of the diff that
-  # would otherwise catch it. All are pure shell over the working tree — no
-  # toolchain, no cache, a couple of seconds — so they run on every PR rather
-  # than behind a path filter, which also covers a link added to the README by
-  # a Rust-only PR.
   # The scripts behind the nightly performance counts, which no pull request
   # runs otherwise. No image is pulled: the measurement itself is stubbed.
   perf-scripts:
@@ -304,6 +296,14 @@ jobs:
       - name: Unit tests
         run: python3 -m unittest discover -s perf/tests -t .
 
+  # Things nothing else catches: a documentation link that points at a page or
+  # heading which no longer exists, llms.txt / llms-full.txt left behind by a
+  # docs edit, and a docs page carrying no title, which drops out of both
+  # generated files and — once such a run is committed — out of the diff that
+  # would otherwise catch it. All are pure shell over the working tree — no
+  # toolchain, no cache, a couple of seconds — so they run on every PR rather
+  # than behind a path filter, which also covers a link added to the README by
+  # a Rust-only PR.
   docs:
     name: Docs
     runs-on: ubuntu-24.04
