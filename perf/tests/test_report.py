@@ -27,7 +27,7 @@ def night(date="2026-12-28", commit="aaaaaaaa", cells=None, control_ir=100_000, 
         "version": f"0.0.0-nightly.202612270703+{commit}", "image": {"ref": "r", "digest": "sha256:1"}, "env": env,
         "cells": cells if cells is not None else {CELL: cell(ir={"php": 1_000_000})}, "failed": failed or {},
         "control": {
-            "image": {"ref": "c", "digest": "sha256:2"}, "env": env, "failed": {},
+            "image": {"ref": "c", "digest": "sha256:2"}, "version": "0.18.0", "env": env, "failed": {},
             "cells": {"counts/classic/disable/hello": cell(ir={"php": control_ir})},
         },
     }
@@ -45,7 +45,7 @@ class ShiftsTest(unittest.TestCase):
         for role, before, after, flagged in [
             ("php", 100_000, 100_400, False), ("php", 100_000, 100_600, True), ("php", 100_000, 99_400, True),
             ("async", 100_000, 99_400, True), ("async", 100_000, 99_600, False),
-            ("runtime", 30_000, 30_500, False), ("runtime", 30_000, 30_700, True),
+            ("runtime", 30_000, 31_400, False), ("runtime", 30_000, 31_600, True),
             ("other", 100, 900, False),
         ]:
             with self.subTest(role=role, after=after):
@@ -59,7 +59,8 @@ class ShiftsTest(unittest.TestCase):
     def test_wait_calls_are_compared_as_a_sum(self):
         before = cell(200, syscalls={"php": {"futex": 403, "nanosleep": 9}})
         self.assertFlagged(False, before, cell(200, syscalls={"php": {"futex": 401, "nanosleep": 16}}))
-        self.assertFlagged(True, before, cell(200, syscalls={"php": {"futex": 440}}), "waits php")
+        self.assertFlagged(False, before, cell(200, syscalls={"php": {"futex": 500}}))
+        self.assertFlagged(True, before, cell(200, syscalls={"php": {"futex": 520}}), "waits php")
 
     def test_runtime_wakeups_are_never_flagged(self):
         before = {"epoll_pwait": 712, "wakeup": 47, "recvfrom": 202}
@@ -121,6 +122,20 @@ class ReportTest(unittest.TestCase):
         self.assertIn("valgrind: 3.25.1 → 3.26.0", text)
         self.assertNotIn("environment changed", render({"8.5": [before, night()]}))
 
+    def test_new_release_is_named_when_the_control_moved(self):
+        released = night(control_ir=102_000)
+        released["control"]["version"] = "0.19.0"
+        text = render({"8.5": [night("2026-12-27", "bbbbbbbb"), released]})
+        self.assertIn("control version: 0.18.0 → 0.19.0", text)
+
+    def test_night_is_compared_with_the_release_measured_beside_it(self):
+        hello = "counts/classic/disable/hello"
+        text = render({"8.5": [night(cells={CELL: cell(ir={"php": 1_000_000}), hello: cell(ir={"php": 110_000})})]})
+        part = text.split("### Release 0.18.0")[1].split("###")[0].split("<details")[0]
+        self.assertIn(f"| `{hello}` | ir php | 1,000 → 1,100 | +10.00% |", part)
+        self.assertNotIn("no data", part)
+        self.assertNotIn("### Release", render({"8.5": [{**night(), "control": None}]}))
+
     def test_night_without_a_control_still_renders(self):
         lost = night()
         lost["control"] = {"cells": {}, "failed": {"image": "CommandFailed: pull"}}
@@ -141,6 +156,15 @@ class ReportTest(unittest.TestCase):
             for n in (night("2026-12-28", "bbbbbbbb"), night("2026-12-27", "aaaaaaaa"), night("2026-12-26", "cccccccc", series=SERIES - 1)):
                 (folder / f"{n['date']}_{n['commit']}.json").write_text(json.dumps(n))
             self.assertEqual([n["date"] for n in load(Path(tmp))["8.5"]], ["2026-12-27", "2026-12-28"])
+
+    def test_two_commits_of_one_day_keep_the_order_they_were_made_in(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp, "data", "8.5")
+            folder.mkdir(parents=True)
+            for commit, made in (("ed46261f", "202612050703"), ("80c0b6c7", "202612051010")):
+                n = {**night("2026-12-05", commit), "version": f"0.0.0-nightly.{made}+{commit}"}
+                (folder / f"{n['date']}_{commit}.json").write_text(json.dumps(n))
+            self.assertEqual([n["commit"] for n in load(Path(tmp))["8.5"]], ["ed46261f", "80c0b6c7"])
 
     def test_first_night_renders_without_comparison(self):
         text = render({"8.5": [night()]})
