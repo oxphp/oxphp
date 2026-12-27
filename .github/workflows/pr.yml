@@ -293,6 +293,17 @@ jobs:
   # toolchain, no cache, a couple of seconds — so they run on every PR rather
   # than behind a path filter, which also covers a link added to the README by
   # a Rust-only PR.
+  # The scripts behind the nightly performance counts, which no pull request
+  # runs otherwise. No image is pulled: the measurement itself is stubbed.
+  perf-scripts:
+    name: Performance scripts
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Unit tests
+        run: python3 -m unittest discover -s perf/tests -t .
+
   docs:
     name: Docs
     runs-on: ubuntu-24.04
