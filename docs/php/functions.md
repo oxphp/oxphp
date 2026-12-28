@@ -96,7 +96,7 @@ oxphp_superglobals_enabled(): bool
 
 Returns whether superglobal population is enabled for this server instance. The value reflects the `SUPERGLOBALS_ENABLED` environment variable and does not change during the server's lifetime.
 
-When `false`, a request runs with `$_GET` empty and with `$_SERVER` holding only the four keys PHP registers itself — `REQUEST_TIME`, `REQUEST_TIME_FLOAT`, `argc` and `argv`. `$_POST`, `$_FILES` and `$_COOKIE` are built as usual — they come from the request body and the `Cookie` header, which the setting does not touch. The HTTP Object API (`oxphp_http_request()`), `php://input`, and PHP session functions are unaffected. See [SUPERGLOBALS_ENABLED](request-api.md#superglobals_enabled) for the full table.
+When `false`, a request runs with `$_GET` empty and with `$_SERVER` holding only the keys PHP registers itself — `REQUEST_TIME` and `REQUEST_TIME_FLOAT`, and `argc` and `argv` while `register_argc_argv` is on (PHP's default on 8.4, not on 8.5 and 8.6). `$_POST`, `$_FILES` and `$_COOKIE` are built as usual — they come from the request body and the `Cookie` header, which the setting does not touch. The HTTP Object API (`oxphp_http_request()`), `php://input`, and PHP session functions are unaffected. See [SUPERGLOBALS_ENABLED](request-api.md#superglobals_enabled) for the full table.
 
 **Returns:** `true` when `SUPERGLOBALS_ENABLED` is `true` (the default), `false` otherwise.
 
