@@ -232,6 +232,13 @@ pub const POOL_OUTSIDE_ITS_REQUEST: &str =
     "outside worker mode a Shared\\Pool can only be used by the request \
      that created it, and only until that request ends";
 
+/// Message of the `SharedException` an `acquire` without a deadline gets when
+/// it would have to hold the thread for its wait.
+const POOL_FOREVER_WAIT_REFUSED: &str =
+    "the pool has no free slot, and acquire() and with() cannot wait without a \
+     timeout where the code running cannot be suspended; use acquireTimeout() \
+     or withTimeout()";
+
 /// Message of the `ClosedException` an `acquire` gets when it has to make
 /// a slot and the pool's factory belongs to a request that has begun to
 /// shut down.
@@ -1770,7 +1777,8 @@ pub unsafe extern "C" fn oxphp_shared_pool_create(
 /// 2. `try_reserve_budget` → on success call the C bridge factory;
 ///    refund + propagate on throw.
 /// 3. Budget full → park the fiber for a step, or where there is none to
-///    park, `wait_for_release` up to the deadline; then loop.
+///    park, `wait_for_release` up to the deadline; then loop. With no
+///    deadline and parking refused, fail with `ParkRefused` instead.
 ///
 /// `timeout_ms`: -1 = wait forever, 0 = try only, >0 = milliseconds.
 ///
@@ -1946,7 +1954,17 @@ pub unsafe extern "C" fn oxphp_shared_pool_acquire(
                     }
                     // Nothing here to park: wait on the thread, below, for
                     // the rest of this call.
-                    0 => can_park = false,
+                    0 => {
+                        // A holder parked on this thread cannot run until the
+                        // wait ends, and nothing else ends one with no deadline.
+                        // SAFETY: reads thread-local state; takes no arguments.
+                        let parking = unsafe { ffi::oxphp_bridge_in_fiber() };
+                        if deadline_opt.is_none() && parking == ffi::OXPHP_IN_FIBER_PARK_REFUSED {
+                            set_last_error(POOL_FOREVER_WAIT_REFUSED);
+                            return Err(crate::plugins::ox_shared::error::SharedError::ParkRefused);
+                        }
+                        can_park = false;
+                    }
                     // Unwinding — see OXPHP_FIBER_UNWIND — not an error:
                     // this acquire has no outcome to record.
                     ffi::OXPHP_FIBER_UNWIND => {
@@ -1997,7 +2015,8 @@ pub unsafe extern "C" fn oxphp_shared_pool_acquire(
                 pool.record_wait(call_start.elapsed());
                 pool.record_acquire_closed();
             }
-            Err(_) => { /* unreachable: factory errors and an ended park return early */ }
+            Err(_) => { /* unreachable: factory errors, an ended park and a refused wait return early */
+            }
         }
         result
     });
@@ -5050,6 +5069,41 @@ mod tests {
 
         pool.close();
         assert_eq!(waiter.join().unwrap(), SharedError::Closed.code());
+    }
+
+    #[cfg(not(feature = "php"))]
+    #[test]
+    fn acquire_without_a_deadline_is_refused_where_parking_is() {
+        use crate::bridge::ffi::{
+            mock_pool_park, set_mock_in_fiber, OXPHP_IN_FIBER_NO, OXPHP_IN_FIBER_PARK_REFUSED,
+        };
+        thread::spawn(|| {
+            let id = saturated_pool();
+            mock_pool_park(Some(Box::new(|_| 0)));
+            set_mock_in_fiber(OXPHP_IN_FIBER_PARK_REFUSED);
+            let (forever, slot, message) = acquire_waiting(id, -1);
+            let (bounded, _, _) = acquire_waiting(id, 20);
+            set_mock_in_fiber(OXPHP_IN_FIBER_NO);
+            mock_pool_park(None);
+
+            assert_eq!(forever, SharedError::ParkRefused.code());
+            assert!(slot.is_null());
+            assert_eq!(message, POOL_FOREVER_WAIT_REFUSED);
+            assert_eq!(bounded, SharedError::Timeout.code());
+            // SAFETY: as in `saturated_pool`.
+            let pool = unsafe { &*id }.inner.as_any_pool().unwrap();
+            assert_eq!(pool.waiting_count(), 0);
+            // The refusal is not an acquire outcome: only the timeout is recorded.
+            assert_eq!(pool.wait_histogram_snapshot().2, 1);
+        })
+        .join()
+        .unwrap();
+        match pool_rc_to_phperr(SharedError::ParkRefused.code(), "Shared\\Pool::acquire") {
+            PhpError::Exception { class, .. } => {
+                assert_eq!(class, "OxPHP\\Shared\\SharedException");
+            }
+            other => panic!("expected an exception, got {other:?}"),
+        }
     }
 
     #[cfg(not(feature = "php"))]

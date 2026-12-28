@@ -389,7 +389,10 @@ function oxphp_async(\Closure $fn, mixed ...$args): int {}
  * @param float $timeout Maximum seconds to wait, 0.0 = wait indefinitely
  * @return mixed The return value of the closure
  *
- * @throws \OxPHP\Async\AsyncException If the closure threw an exception or called die()/exit()
+ * @throws \OxPHP\Async\AsyncException If the closure threw an exception or called die()/exit(),
+ *         or if the call has no timeout, the promise has not settled, and the call is made
+ *         in an async task where it cannot be suspended, such as in an error handler PHP
+ *         calls in the middle of a compile
  * @throws \OxPHP\Async\TimeoutException If the timeout expired before completion
  *
  * @example
@@ -415,7 +418,8 @@ function oxphp_async_await(int $promise_id, float $timeout = 0.0): mixed {}
  * @param float $timeout Per-promise timeout in seconds, 0.0 = no limit
  * @return array<int, mixed> Map of promise ID => result value
  *
- * @throws \OxPHP\Async\AsyncException If any promise fails
+ * @throws \OxPHP\Async\AsyncException If any promise fails, or where {@see oxphp_async_await()}
+ *         refuses to wait without a timeout
  * @throws \OxPHP\Async\TimeoutException If any promise times out
  *
  * @example
@@ -440,7 +444,8 @@ function oxphp_async_await_all(array $promise_ids, float $timeout = 0.0): array 
  * @param float $timeout Overall timeout in seconds, 0.0 = no limit
  * @return array{id: int, value: mixed} The winning promise ID and its result
  *
- * @throws \OxPHP\Async\AsyncException If the winning promise threw an exception
+ * @throws \OxPHP\Async\AsyncException If the winning promise threw an exception, or where
+ *         {@see oxphp_async_await()} refuses to wait without a timeout
  * @throws \OxPHP\Async\TimeoutException If no promise completes within timeout
  *
  * @example
@@ -473,6 +478,8 @@ function oxphp_async_await_race(array $promise_ids, float $timeout = 0.0): array
  *
  * @throws \OxPHP\Async\AggregateAsyncException If every promise rejects
  * @throws \OxPHP\Async\TimeoutException        If the deadline elapses before any fulfills
+ * @throws \OxPHP\Async\AsyncException          Where {@see oxphp_async_await()} refuses to wait
+ *         without a timeout
  *
  * @example
  * $a = oxphp_async(fn() => fetch_mirror_a());
@@ -2042,6 +2049,9 @@ namespace OxPHP\Shared {
         /**
          * Acquire a slot, waiting forever. Always returns a Handle.
          *
+         * @throws SharedException If the pool has no free slot and the call is made
+         *         where the code running cannot be suspended, as for
+         *         {@see Channel::recv()}; use `acquireTimeout()` there.
          * @throws ClosedException If the pool is closed, or if a request created it outside worker mode and this is not that request, or that request has ended, or if it has to make a new slot and its factory belonged to a request that has ended.
          * @throws \OxPHP\Async\AsyncException If the async task the call runs in is cancelled while the wait is suspended.
          */
@@ -2069,6 +2079,7 @@ namespace OxPHP\Shared {
          * raw pooled resource, and release the slot afterward — even if
          * `$body` throws. Returns whatever `$body` returns.
          *
+         * @throws SharedException Where {@see acquire()} does; use `withTimeout()` there.
          * @throws ClosedException If the pool is closed, or if a request created it outside worker mode and this is not that request, or that request has ended, or if it has to make a new slot and its factory belonged to a request that has ended.
          * @throws \OxPHP\Async\AsyncException If the async task the call runs in is cancelled while the wait is suspended.
          */

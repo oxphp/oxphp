@@ -2,18 +2,21 @@
 
 declare(strict_types=1);
 
-// PHP keeps the errors of a compilation, and from 8.5 a fatal shows them first with
-// the application's error handler deaf to them, so that no user code runs for them
-// that far into a fatal. They are shown through the request's output handlers, and
-// one of those can set an error handler and take it off again: the application's is
-// as deaf after that as it was before, for the errors still to be shown.
+// PHP keeps the errors of a compilation, and from 8.5 those of linking a class, and
+// there a fatal shows them first with the application's error handler deaf to them, so
+// that no user code runs for them that far into a fatal. They are shown through the
+// request's output handlers, and one of those can set an error handler and take it off
+// again: the application's is as deaf after that as it was before, for the errors still
+// to be shown.
 //
-// This request sets the handler of the worker. The inner request compiles a file
+// This request sets the handler of the worker. The inner request includes a file
 // with two such errors and a fatal, and its output handler
 //
 //   (none)       sets and takes off a handler at the first error;
 //   ?goes=parks  parks there instead: the handler is the worker's, which hears
-//                what is raised on it meanwhile;
+//                what is raised on it meanwhile. The errors are those of linking a
+//                class then, since a request does not park in the middle of a compile.
+//                PHP 8.4 calls the handler for those as it raises them;
 //   ?goes=parks&pair=1  does both.
 //
 // ?neighbour=1 is a request the worker takes meanwhile, right after the other one
@@ -45,7 +48,7 @@ OxphpDestructProbe::reset($marks);
 
 $heard = [];
 set_error_handler(static function (int $severity, string $message) use (&$heard): bool {
-    $heard[] = str_contains($message, 'mplicitly') ? 'recorded' : $message;
+    $heard[] = $severity === E_DEPRECATED ? 'recorded' : $message;
 
     return true;
 }, E_ALL & ~E_USER_NOTICE);
@@ -81,15 +84,17 @@ restore_error_handler();
 $t->assertNotContains('the inner request failed before its end', $body, 'not reached');
 if (PHP_VERSION_ID >= 80500) {
     $t->assertTrue('its output handler ran for a kept error', OxphpDestructProbe::destructed('recorded_shown'));
-    $t->assertSame('PHP showed both', substr_count($body, 'mplicitly'), 2);
+    $t->assertSame('PHP showed both', substr_count($body, 'Deprecated'), 2);
     $t->assertSame('the handler set in there heard what was raised under it', OxphpDestructProbe::destructed('pair_heard'), $pair);
 }
 $t->assertSame(
     'the handler heard what was raised on the worker, and none of the kept errors',
     $heard,
-    $parks && PHP_VERSION_ID >= 80500
-        ? ['meanwhile', 'meanwhile, past another', 'raised by a neighbour', 'after']
-        : ['after']
+    match (true) {
+        !$parks => ['after'],
+        PHP_VERSION_ID >= 80500 => ['meanwhile', 'meanwhile, past another', 'raised by a neighbour', 'after'],
+        default => ['recorded', 'recorded', 'after'],
+    }
 );
 
 OxphpDestructProbe::reset($marks);

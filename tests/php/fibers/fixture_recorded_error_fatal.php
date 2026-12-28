@@ -7,7 +7,9 @@ declare(strict_types=1);
 // Includes a file whose compilation raises two deprecations and then fails. From
 // PHP 8.5 the engine shows such kept errors ahead of the fatal, and displaying
 // the first here runs an output handler that fatals itself — with ?pair=1 after it
-// has set an error handler, raised an error it hears, and taken it off again.
+// has set an error handler, raised an error it hears, and taken it off again. Where
+// the handler parks, the file is one that raises and fails as its class is linked,
+// since a request does not park in the middle of a compile.
 //
 //   ?goes=on     has it not fatal;
 //   ?goes=parks  has it park until the test lets it go on, and not fatal, and send
@@ -45,8 +47,9 @@ if ($goes === 'gone') {
     });
 }
 ini_set('display_errors', '1');
-ob_start(static function (string $buffer) use ($goes): string {
-    if (!OxphpDestructProbe::destructed('recorded_shown') && str_contains($buffer, 'mplicitly')) {
+$parks = in_array($goes, ['parks', 'gone'], true);
+ob_start(static function (string $buffer) use ($goes, $parks): string {
+    if (!OxphpDestructProbe::destructed('recorded_shown') && str_contains($buffer, 'Deprecated')) {
         OxphpDestructProbe::mark('recorded_shown');
         if (isset($_GET['pair'])) {
             set_error_handler(static function (): bool {
@@ -60,7 +63,7 @@ ob_start(static function (string $buffer) use ($goes): string {
         if ($goes === 'gone') {
             set_error_handler(static fn (): bool => true);
         }
-        for ($i = 0; in_array($goes, ['parks', 'gone'], true) && $i < 300 && !OxphpDestructProbe::destructed('go_on_1'); $i++) {
+        for ($i = 0; $parks && $i < 300 && !OxphpDestructProbe::destructed('go_on_1'); $i++) {
             if ($goes === 'parks') {
                 OxphpDestructProbe::sendNext();
             }
@@ -84,6 +87,6 @@ if (isset($_GET['caught'])) {
     return;
 }
 
-include __DIR__ . '/recorded_error_then_fatal.inc.php';
+include __DIR__ . ($parks ? '/recorded_error_then_link_fatal.inc.php' : '/recorded_error_then_fatal.inc.php');
 
 echo 'not reached';

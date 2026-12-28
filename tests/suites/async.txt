@@ -75,6 +75,9 @@ async/test_await_timeout_waits_for_the_task_at_request_end
 # fatal from the request's end releasing a promise never awaited ends that
 # request, not the next one on its thread.
 async/test_promise_closure_release_fatal
+# An await with no timeout, made in a task where it cannot be suspended, throws
+# rather than holding a thread the awaited task may need.
+async/test_an_await_without_a_timeout_throws_where_a_task_cannot_park
 # A task calling Fiber::suspend() on its own fiber gets a FiberError it can
 # catch, and the server keeps running; a task that retries without end is ended
 # and its awaiter gets an AsyncException rather than a value.
