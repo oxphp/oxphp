@@ -52,12 +52,14 @@ function oxphp_http_request(): \OxPHP\Http\RequestInterface {}
  * Check if PHP superglobals ($_GET, $_POST, etc.) are populated.
  *
  * When SUPERGLOBALS_ENABLED=false, a request runs with $_GET empty and with
- * $_SERVER holding only the four keys PHP registers itself (REQUEST_TIME,
- * REQUEST_TIME_FLOAT, argc, argv). $_POST, $_FILES and $_COOKIE are built as
- * usual, and so are php://input and the object API via oxphp_http_request():
- * the setting only suppresses the two the server fills itself. It applies to
- * requests; a worker's bootstrap and the `oxphp run` CLI role keep the
- * $_SERVER they would have had without it.
+ * $_SERVER holding only the keys PHP registers itself: REQUEST_TIME and
+ * REQUEST_TIME_FLOAT, and argc and argv while register_argc_argv is on (PHP's
+ * default on 8.4, not on 8.5 and 8.6). A worker's bootstrap, the code above
+ * oxphp_worker(), gets the same $_SERVER. $_POST, $_FILES and $_COOKIE are
+ * built as usual, and so are php://input and the object API via
+ * oxphp_http_request(): the setting only suppresses the two the server fills
+ * itself. Under `oxphp run`, $_SERVER keeps the script's own keys and loses
+ * only the process environment.
  *
  * @return bool true if superglobals are enabled (default)
  *
