@@ -560,8 +560,18 @@ pub unsafe fn oxphp_bridge_fiber_await(
 ) -> c_int {
     1 // not in fiber — blocking path
 }
+thread_local! {
+    static MOCK_IN_FIBER: std::cell::Cell<c_int> = const { std::cell::Cell::new(OXPHP_IN_FIBER_NO) };
+}
+
+/// Host tests: what `oxphp_bridge_in_fiber` answers on the calling thread.
+#[cfg(test)]
+pub fn set_mock_in_fiber(state: c_int) {
+    MOCK_IN_FIBER.with(|c| c.set(state));
+}
+
 pub unsafe fn oxphp_bridge_in_fiber() -> c_int {
-    OXPHP_IN_FIBER_NO
+    MOCK_IN_FIBER.with(|c| c.get())
 }
 
 thread_local! {

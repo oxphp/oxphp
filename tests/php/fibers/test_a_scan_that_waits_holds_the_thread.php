@@ -9,8 +9,10 @@ declare(strict_types=1);
 // Another request that scanned while the first waited, and waited in the middle of its
 // own scan, would have the first go on with its text, and each end with the other's.
 //
-// One inner request scans and sleeps 0.4 s in the middle of it; another, sent 0.1 s
-// later, scans and sleeps 0.6 s. ?kind= picks the call, one of those in the fixture.
+// One inner request scans and sleeps 0.4 s in the middle of it. Another scans and sleeps
+// 0.6 s; this request sends it as soon as it runs again, which is 0.1 s on if the first
+// lets the thread go, and once the first is through if it holds it. ?kind= picks the
+// call, one of those in the fixture.
 
 require_once __DIR__ . '/../test_helper.php';
 require_once __DIR__ . '/thread_cell_probe.php';

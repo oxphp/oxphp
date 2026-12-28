@@ -27,6 +27,9 @@ pub enum SharedError {
     /// A blocking wait was left because the request (or async task) it runs
     /// in is being ended — see `oxphp_bridge_request_end_pending`.
     Cancelled,
+    /// A wait without a deadline was refused where the code running cannot be
+    /// suspended (`OXPHP_IN_FIBER_PARK_REFUSED`).
+    ParkRefused,
     /// Panic caught at FFI boundary (Rust bug).
     Panicked,
 }
@@ -50,6 +53,7 @@ impl SharedError {
             Self::Uninitialized => -10,
             Self::ValueTooLarge => -11,
             Self::Cancelled => -12,
+            Self::ParkRefused => -13,
             Self::Panicked => -99,
         }
     }
@@ -70,6 +74,7 @@ impl std::fmt::Display for SharedError {
             Self::Uninitialized => write!(f, "uninitialised wrapper"),
             Self::ValueTooLarge => write!(f, "value exceeds size cap"),
             Self::Cancelled => write!(f, "cancelled"),
+            Self::ParkRefused => write!(f, "cannot wait without a timeout here"),
             Self::Panicked => write!(f, "internal: Rust panic at FFI boundary"),
         }
     }

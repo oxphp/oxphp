@@ -4690,28 +4690,49 @@ enum Waited<T> {
     /// Every pool thread has stopped before the answer came: the task is
     /// still queued, and will never run.
     PoolStopped,
+    /// There is no answer yet and the wait would have no end of its own — see
+    /// `await_may_hold_its_own_task`.
+    Refused,
 }
 
 /// The error an await of a task the pool will never run raises.
 const ASYNC_POOL_STOPPED_ERROR: &str = "the async worker pool has stopped; the task will never run";
+
+/// The error an await that would be `Waited::Refused` raises.
+const ASYNC_FOREVER_WAIT_REFUSED: &str = "the task has not finished, and an await made in a task \
+     cannot wait without a timeout where the code running cannot be suspended; pass a timeout";
+
+/// Whether an await that holds the calling thread can hold up the very task it
+/// waits for: on a pool thread, where a task or what runs between two of them
+/// cannot be suspended. The awaited task may be parked on this thread, or
+/// queued with every other pool thread held the same way. A request's thread
+/// runs no tasks, so an await there keeps none from finishing.
+fn await_may_hold_its_own_task() -> bool {
+    use crate::bridge::ffi;
+    // SAFETY: reads thread-local state; takes no arguments.
+    is_async_worker() && unsafe { ffi::oxphp_bridge_in_fiber() } == ffi::OXPHP_IN_FIBER_PARK_REFUSED
+}
 
 /// Block the calling thread until `answer` is ready, every pool thread has
 /// stopped, or `dur` has passed. In that order: an answer ready when the wait
 /// is polled is taken over the stop — one that lands between the two polls is
 /// left in its receiver for the caller — and the timer is polled only while
 /// the pool runs: the pool stops before the runtime that drives the timer
-/// shuts down, and polling a timer after that panics.
+/// shuts down, and polling a timer after that panics. With no `dur`, an answer
+/// not ready at once is not waited for where that could last forever.
 fn block_on_answer<F: std::future::Future>(
     handle: &tokio::runtime::Handle,
     dur: Option<std::time::Duration>,
     answer: F,
 ) -> Waited<F::Output> {
     let mut stopped = ASYNC_POOL_STOPPED.subscribe();
+    let refused = dur.is_none() && await_may_hold_its_own_task();
     handle.block_on(async {
         tokio::select! {
             biased;
             answered = answer => Waited::Answered(answered),
             _ = stopped.wait_for(|stopped| *stopped) => Waited::PoolStopped,
+            () = std::future::ready(()), if refused => Waited::Refused,
             () = tokio::time::sleep(dur.unwrap_or_default()), if dur.is_some() => Waited::TimedOut,
         }
     })
@@ -5180,6 +5201,11 @@ pub unsafe extern "C" fn await_dispatch_callback(
                     return -1;
                 }
             },
+            Waited::Refused => {
+                store_promise(id, rx, cancelled);
+                set_bridge_internal_error(ASYNC_FOREVER_WAIT_REFUSED);
+                return -1;
+            }
             Waited::TimedOut => {
                 // Timeout — signal cancellation so the async worker stops.
                 // The cancelled flag tells the worker to stop early (the
@@ -5426,6 +5452,13 @@ pub unsafe extern "C" fn await_race_dispatch_callback(
                 store_promise(id, rx, cancelled);
             }
             set_bridge_internal_error(ASYNC_POOL_STOPPED_ERROR);
+            -1
+        }
+        Waited::Refused => {
+            for ((id, rx), cancelled) in id_map.into_iter().zip(rxs).zip(cancel_map) {
+                store_promise(id, rx, cancelled);
+            }
+            set_bridge_internal_error(ASYNC_FOREVER_WAIT_REFUSED);
             -1
         }
         Waited::TimedOut => {
@@ -5868,6 +5901,7 @@ pub unsafe extern "C" fn await_any_dispatch_callback(
         AllRejected,
         Timeout,
         PoolStopped,
+        Refused,
     }
 
     let outcome = match block_on_answer(handle, await_timeout(timeout), race_fut) {
@@ -5875,6 +5909,7 @@ pub unsafe extern "C" fn await_any_dispatch_callback(
         Waited::Answered(Err(())) => AnyOutcome::AllRejected,
         Waited::TimedOut => AnyOutcome::Timeout,
         Waited::PoolStopped => AnyOutcome::PoolStopped,
+        Waited::Refused => AnyOutcome::Refused,
     };
 
     // Push collected rejections in input-array position order into the
@@ -5970,6 +6005,14 @@ pub unsafe extern "C" fn await_any_dispatch_callback(
                 store_promise(id, rx, cancelled);
             }
             set_bridge_internal_error(ASYNC_POOL_STOPPED_ERROR);
+            -1
+        }
+        AnyOutcome::Refused => {
+            // As on a stop.
+            for ((id, rx), cancelled) in id_vec.into_iter().zip(rxs).zip(cancel_vec) {
+                store_promise(id, rx, cancelled);
+            }
+            set_bridge_internal_error(ASYNC_FOREVER_WAIT_REFUSED);
             -1
         }
         AnyOutcome::Timeout => {

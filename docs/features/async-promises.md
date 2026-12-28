@@ -66,7 +66,7 @@ $result = oxphp_async_await($promise);           // Wait indefinitely
 $result = oxphp_async_await($promise, 5.0);      // Wait up to 5 seconds
 ```
 
-A timeout of `0.0` (the default) waits indefinitely, and so do a negative timeout, `NAN`, `INF` and anything above `1e9` seconds (about 31.7 years). On timeout, `OxPHP\Async\TimeoutException` is thrown.
+A timeout of `0.0` (the default) waits indefinitely — save in a task that [cannot be suspended](#composition-nested-async), where it throws instead — and so do a negative timeout, `NAN`, `INF` and anything above `1e9` seconds (about 31.7 years). On timeout, `OxPHP\Async\TimeoutException` is thrown.
 
 ### All Promises
 
@@ -216,6 +216,8 @@ $result = oxphp_async_await($p); // 42
 ```
 
 `oxphp_async_await_all()`, `oxphp_async_await_race()`, and `oxphp_async_await_any()` may likewise be called from inside a task fiber. The number of concurrent task fibers (queued + running) is bounded by `ASYNC_MAX_FIBERS × ASYNC_WORKERS`; a dispatch that would exceed the cap is rejected immediately with `OxPHP\Async\AsyncException` instead of blocking, so a fan-out cannot deadlock by waiting on capacity it is itself holding.
+
+Where the task's fiber cannot be suspended — in the places [Runtime Hooks](runtime-hooks.md#where-the-sleep-hooks-do-not-suspend) lists, an error handler called in the middle of a compile among them — an await holds the async worker thread, and the child it waits for may need that thread to run. An await given no timeout therefore throws `OxPHP\Async\AsyncException` there at once if the child has not finished; pass a timeout, and it waits on the thread until that is up. After such a refusal by `oxphp_async_await()`, `oxphp_async_await_race()` or `oxphp_async_await_any()` the promises can still be awaited; `oxphp_async_await_all()` cancels those it had not returned yet, as on any error. In a `Fiber` your code starts inside a task elsewhere, an await given no timeout holds the thread for as long as it takes.
 
 A task that ends without awaiting a promise it dispatched cancels that child task, as the end of a request cancels the tasks the request did not await: the child cannot outlive its parent, so work that has to finish must be awaited inside the task. When the child's code, and that of every task above it, is in OPcache's shared memory, the parent's result is delivered at once and the child finishes its cancellation on its own; otherwise the parent's result is held until the child has stopped (see [Timeouts cancel the abandoned task](#timeouts-cancel-the-abandoned-task)). A child that no async worker had started yet when its parent ended is never run, and holds nothing.
 
