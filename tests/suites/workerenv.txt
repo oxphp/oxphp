@@ -1,0 +1,22 @@
+# profile: workerenv
+# description: What a worker's bootstrap sets with putenv() stands while another worker that booted beside it runs
+
+# Order is the test: each block counts on the boots the ones above it caused.
+workerenv/test_boot_variable_set_last_stands_past_a_request
+
+workerenv/fixture_retire >> ?setter=1 | GET | | 200 |
+workerenv/test_boot_variable_outlives_the_worker_that_set_it
+workerenv/test_boot_variable_stands_as_its_bootstrap_left_it
+
+workerenv/fixture_last_holder_leaves_during_a_boot | GET | | 200 |
+workerenv/test_boot_variable_stands_through_a_boot
+
+workerenv/fixture_request_value_during_a_boot | GET | | 200 |
+workerenv/test_request_variable_ends_past_a_boot
+
+workerenv/fixture_variable_set_past_the_loop | GET | | 200 |
+workerenv/fixture_retire | GET | | 200 |
+workerenv/test_variable_set_past_the_loop_ends_with_its_worker
+
+workerenv/fixture_retire >> ?newest=1 | GET | | 200 |
+workerenv/test_boot_variable_of_each_worker_is_its_own

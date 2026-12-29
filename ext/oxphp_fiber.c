@@ -10890,7 +10890,7 @@ static __thread oxphp_fiber_scheduler *oxphp_putenv_sched = NULL;
  * back to, and each name a request puts in from then on is recorded against that
  * request and destroyed as it ends.
  *
- * Moved rather than copied, because its entries own the strings environ points
+ * Moved rather than copied, because its entries hold the strings environ points
  * at; and out of the table rather than left in it, because putenv() starts by
  * deleting the entry standing for the name it sets — and with the boot's entry
  * gone, the end of a request that overwrote a name the boot set could not put
