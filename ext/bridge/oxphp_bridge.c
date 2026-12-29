@@ -5659,14 +5659,18 @@ static __thread size_t thrown_class_len = 0;
 /* Chained so another extension's hook (if any) still runs. Set once at install. */
 static void (*prev_throw_exception_hook)(zend_object *ex) = NULL;
 
+void oxphp_bridge_note_thrown_class(const char *name, size_t len) {
+    /* On OOM the slot is left empty, so the Rust side falls back to text parsing
+     * rather than reporting a stale class. */
+    char *dup = unhandled_dup_n(name, len);
+    free(thrown_class);
+    thrown_class = dup;
+    thrown_class_len = dup ? len : 0;
+}
+
 static void oxphp_throw_exception_hook(zend_object *ex) {
     if (ex && ex->ce && ex->ce->name) {
-        /* free-old + dup-new; on OOM leave the slot empty so the Rust side
-         * falls back to text parsing rather than reporting a stale class. */
-        char *dup = unhandled_dup_n(ZSTR_VAL(ex->ce->name), ZSTR_LEN(ex->ce->name));
-        free(thrown_class);
-        thrown_class = dup;
-        thrown_class_len = dup ? ZSTR_LEN(ex->ce->name) : 0;
+        oxphp_bridge_note_thrown_class(ZSTR_VAL(ex->ce->name), ZSTR_LEN(ex->ce->name));
     }
     if (prev_throw_exception_hook) {
         prev_throw_exception_hook(ex);
