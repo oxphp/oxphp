@@ -180,6 +180,10 @@ fibers/test_error_handler_is_lent_after_the_request_took_many_off >> ?fibers=1
 fibers/test_error_handler_reached_through_call_is_lent_while_a_request_is_parked_inside_it
 fibers/test_error_handler_reached_through_call_is_lent_while_a_request_is_parked_inside_it >> ?static=1
 fibers/test_error_handler_reached_through_call_is_lent_while_a_request_is_parked_inside_it >> ?string=1
+fibers/test_error_handler_reached_through_call_is_lent_while_a_request_is_parked_inside_it >> ?alias=1
+fibers/test_error_handler_reached_through_call_is_lent_while_a_request_is_parked_inside_it >> ?self=1
+fibers/test_error_handler_reached_through_call_is_lent_while_a_request_is_parked_inside_it >> ?parent=1
+fibers/test_error_handler_reached_through_call_is_lent_while_a_request_is_parked_inside_it >> ?this=1
 fibers/test_error_handler_is_lent_from_a_call_once_a_handler_it_installed_has_returned
 # And it stays with the worker after a fatal inside a call of it, whoever set it
 # and wherever the call was made; so do the levels it is called for, which PHP 8.5
@@ -207,8 +211,11 @@ fibers/test_error_handler_outlives_a_fatal_in_a_callback_reached_through_call >>
 fibers/test_error_handler_outlives_a_fatal_in_a_callback_reached_through_call >> ?args=1
 fibers/test_error_handler_outlives_a_fatal_in_a_callback_reached_through_call >> ?own=1
 fibers/test_error_handler_outlives_a_fatal_in_a_callback_reached_through_call >> ?replaced=1
+fibers/test_error_handler_outlives_a_fatal_in_a_callback_reached_through_call >> ?reused=1
 fibers/test_error_handler_outlives_a_fatal_in_a_callback_reached_through_call >> ?method=1
 fibers/test_error_handler_outlives_a_fatal_in_a_callback_reached_through_call >> ?nested=1
+fibers/test_error_handler_outlives_a_fatal_in_a_callback_reached_through_call >> ?method_replaced=1
+fibers/test_error_handler_outlives_a_fatal_in_a_callback_reached_through_call >> ?nested_replaced=1
 fibers/test_error_handler_outlives_a_fatal_php_caught_itself
 fibers/test_error_handler_outlives_a_fatal_php_caught_itself >> ?parked=1
 fibers/test_error_handler_outlives_a_fatal_php_caught_itself >> ?pair=1
@@ -217,6 +224,8 @@ fibers/test_error_handler_outlives_a_fatal_php_caught_itself >> ?parked=1&pair=1
 # it is not given it back by a fatal between two requests.
 fibers/test_fatal_in_an_error_handler_lets_go_of_the_handler
 fibers/test_fatal_in_an_error_handler_lets_go_of_the_handler >> ?fiber=1
+fibers/test_fatal_in_an_error_handler_lets_go_of_the_handler >> ?set=1
+fibers/test_fatal_in_an_error_handler_lets_go_of_the_handler >> ?any=1
 fibers/test_fatal_in_an_error_handler_lets_go_of_the_handler >> ?refused=1
 fibers/test_fatal_in_an_error_handler_lets_go_of_the_handler >> ?caught=1
 fibers/test_fatal_php_caught_between_requests_spares_a_handler_a_request_is_inside

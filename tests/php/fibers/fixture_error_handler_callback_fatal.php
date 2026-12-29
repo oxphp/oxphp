@@ -14,7 +14,9 @@ declare(strict_types=1);
 //               raises the error after the first comparison returns false.
 //   ?via=open   a stream wrapper's stream_open(), under the second of two
 //               fopen() calls made from one statement: the first fails, and
-//               fopen() raises a warning.
+//               fopen() raises a warning. With &mode=as_the_message, in a mode
+//               as long as that warning, which a long path makes of a size
+//               nothing else has.
 //   ?via=self   OxphpErrorHandlerMagic::stream_open() called statically by
 //               array_map(), with four arguments, through __callStatic():
 //               array_map() raises a deprecation for the callable first. With
@@ -32,8 +34,14 @@ if (($_GET['via'] ?? '') === 'self') {
     $list = [3, 1, 2];
     usort($list, $static ? [OxphpErrorHandlerMagic::class, 'compare'] : [new OxphpErrorHandlerMagic(), 'compare']);
 } else {
-    foreach (['oxehmagic://fails', 'oxehmagic://fatal'] as $path) {
-        fopen($path, 'r');
+    $fails = 'oxehmagic://fails';
+    $mode = 'r';
+    if (isset($_GET['mode'])) {
+        $fails = str_pad($fails, 2000, '/');
+        $mode = str_pad($mode, strlen("fopen($fails): Failed to open stream: \"OxphpErrorHandlerMagic::stream_open\" call failed"), '-');
+    }
+    foreach ([$fails, 'oxehmagic://fatal'] as $path) {
+        fopen($path, $mode);
     }
 }
 

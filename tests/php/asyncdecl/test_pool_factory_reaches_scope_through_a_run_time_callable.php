@@ -587,6 +587,7 @@ final class AsyncDeclRunTimeNamedChild extends AsyncDeclPreScopeMiddle
 // and 8.5 filter_var() pushes the frame that would call it; that frame unwinds
 // before __callStatic() starts, and what it holds is released. On 8.6 filter_var()
 // is refused before it runs. Either way memory stays flat over repeated refusals.
+// The names are of one length: the message of the last error handled stays held.
 final class AsyncDeclRunTimeMagicChild extends AsyncDeclPreScopeMagic
 {
     public static function helper(): int
@@ -606,7 +607,7 @@ final class AsyncDeclRunTimeMagicChild extends AsyncDeclPreScopeMagic
             try {
                 \filter_var('x', FILTER_CALLBACK, ['options' => [
                     AsyncDeclPreScopeMagic::class,
-                    \str_rot13(\array_rand(['frys::nofrag' => true])) . $i,
+                    \str_rot13(\array_rand(['frys::nofrag' => true])) . \sprintf('%03d', $i),
                 ]]);
             } catch (\Error) {
                 $refused++;
