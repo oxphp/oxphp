@@ -595,9 +595,9 @@ typedef struct {
  * frame goes on that stack, `page` the stack page that address is on — a frame
  * that does not fit there goes first on the page linked after it — `caller` the
  * frame the error was raised in, and `message` the error's, which tells the call
- * from another of the same handler. A call nested deeper than the array has room for goes unrecorded. No park lends after
- * that, until the request or task ends: the unrecorded call can stand where a
- * recorded one did and be taken for it. */
+ * from another of the same handler. A call nested deeper than the array has room
+ * for goes unrecorded. No park lends after that, until the request or task ends:
+ * the unrecorded call can stand where a recorded one did and be taken for it. */
 #define OXPHP_ERROR_HANDLER_CALLS 8
 
 /* Database calls one fiber can be inside at once and have recorded: see `db_calls`. */
