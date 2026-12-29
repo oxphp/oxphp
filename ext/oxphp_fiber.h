@@ -1152,6 +1152,13 @@ bool oxphp_fiber_switch_block_inside(void);
  * destructor Fiber: not on a request's or task's own context, nor outside any. */
 bool oxphp_in_application_fiber(void);
 
+/* Call `orig`, which scans a text and can run user code in the middle of it, with the
+ * scanner's state put back to what the call found however it ends, a bailout included, and
+ * off the thread while the Fiber it runs in is switched out. For the scanner of PHP code
+ * and that of INI files. */
+void oxphp_language_scan_held(zif_handler orig, INTERNAL_FUNCTION_PARAMETERS);
+void oxphp_ini_scan_held(zif_handler orig, INTERNAL_FUNCTION_PARAMETERS);
+
 /* How many fiber schedulers this thread runs: from oxphp_scheduler_init() until
  * oxphp_scheduler_release_thread(). With one up and no request or task fiber
  * current, the code running is on the scheduler's own frame, between slices —

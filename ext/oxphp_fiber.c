@@ -898,8 +898,8 @@ static void oxphp_open_compile_take_note(void);
 
 typedef struct oxphp_compile_mark oxphp_compile_mark;
 
-/* The compiles the thread is in, the innermost first. Read for every error, the silenced
- * ones too, where CG() would be a call each time. */
+/* The compiles the running stack is in, the innermost first. Read for every error, the
+ * silenced ones too, where CG() would be a call each time. */
 static __thread oxphp_compile_mark *oxphp_open_compiles = NULL;
 
 /* User code that runs in the middle of one finds the flag down, and the context up. The
@@ -914,8 +914,6 @@ static bool oxphp_compile_is_open(void) {
  * passes for a part of it, and PHP 8.6 crashes on a `return` there. And a bailout that
  * opcache_compile_file() catches in it clears the class and the flag for the compile that
  * goes on. The engine sees to this where it calls an error handler, and not here.
- * The code can park as well, and the compile be over by the time it is done: another
- * request's, where the error is not of the compile at all.
  * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend.c zend_error_zstr_at(), _zend_bailout();
  *       Zend/zend_compile.c zend_compile_return() */
 static void oxphp_next_error_cb_in_compile(int type, zend_string *file, const uint32_t line, zend_string *message) {
@@ -927,6 +925,8 @@ static void oxphp_next_error_cb_in_compile(int type, zend_string *file, const ui
     const bool in_compilation = CG(in_compilation);
     CG(active_class_entry) = NULL;
     oxphp_next_error_cb(type, file, line, message);
+    /* Where every fiber shares the thread's cells, the compile can be another request's and
+     * over by now. */
     if (oxphp_open_compiles != NULL) {
         CG(active_class_entry) = ce;
         CG(in_compilation) = in_compilation;
@@ -1174,23 +1174,59 @@ static bool oxphp_output_goes_through_user_code(void) {
     return false;
 }
 
-/* What a compile found, for a bailout out of it to be undone to: all but what every
- * bailout clears itself.
- * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend.c _zend_bailout() */
-struct oxphp_compile_mark {
+/* What the thread's compiler and language scanner are at.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_globals.h _zend_compiler_globals;
+ *       Zend/zend_language_scanner.l zend_save_lexical_state(),
+ *       zend_restore_lexical_state() */
+typedef struct {
     zend_lex_state lex_state; /* and the syntax tree with its arena */
+    zend_string *doc_comment;
+    uint32_t extra_fn_flags; /* of the function whose body is being parsed */
+    bool increment_lineno;
+    zend_stack loop_vars; /* this and the next two: only where they hold something */
+    zend_stack delayed_oplines;
+    zend_stack short_circuits;
     zend_oparray_context context;
     zend_file_context file_context;
     zend_op_array *active_op_array;
+    zend_class_entry *active_class_entry;
     zend_class_entry *current_linking_class;
     HashTable *memoized_exprs;
+    zend_memoize_mode memoize_mode;
     uint32_t compiler_options;
-    zend_stack loop_vars; /* this and the next two: only what the compile around this one had there */
-    zend_stack delayed_oplines;
-    zend_stack short_circuits;
     bool in_compilation;
     bool encoding_declared;
     bool skip_shebang;
+} oxphp_compiler_state;
+
+/* The errors a compile recorded to report as it ends, which it is reporting where user
+ * code runs.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend.c zend_begin_record_errors(),
+ *       zend_emit_recorded_errors() */
+typedef struct {
+    bool recording;
+#if PHP_VERSION_ID >= 80600
+    zend_err_buf errors;
+#else
+    uint32_t num_errors;
+    zend_error_info **errors;
+#endif
+} oxphp_recorded_errors;
+
+/* What the compile or scan of a text found, to be put back as it ends or a bailout leaves
+ * it. While the stack it runs on is switched out it is the other way round: what was found
+ * is on the thread, and this holds what the compile or scan was at. */
+typedef struct {
+    oxphp_compiler_state state;
+    oxphp_recorded_errors recorded; /* only while switched out */
+} oxphp_compiler_found;
+
+/* That of the outermost compile or scan on the running stack. Each one inside holds what it
+ * found of the one around it, so no other stack has a part in theirs. */
+static __thread oxphp_compiler_found *oxphp_compiler_outermost = NULL;
+
+struct oxphp_compile_mark {
+    oxphp_compiler_found found;
     bool recording;
     bool counted_included; /* the file was entered in EG(included_files) for this compile */
     zend_string *source; /* the text compiled, NULL for a file */
@@ -1215,7 +1251,7 @@ static void oxphp_open_compile_take_note(void) {
     note->in_compilation = CG(in_compilation);
     note->ce = CG(active_class_entry);
     note->innermost = CG(context).op_array;
-    const zend_op_array *outer = oxphp_open_compiles->context.op_array;
+    const zend_op_array *outer = oxphp_open_compiles->found.state.context.op_array;
     if (note->innermost == outer) {
         return;
     }
@@ -1274,6 +1310,107 @@ static void oxphp_compile_stack_put_back(zend_stack *stack, const zend_stack *as
     }
 }
 
+/* The scanner's state is moved, for another text to be scanned from the start, and the
+ * parser's with it, which nothing else puts back past that text. The compiler's is copied:
+ * a compile inside another begins its own, but for the options, which it is given. */
+static void oxphp_compiler_state_take(oxphp_compiler_state *state) {
+    zend_save_lexical_state(&state->lex_state);
+    /* That leaves these on the thread, and restoring another state frees the first. */
+    LANG_SCNG(script_filtered) = NULL;
+    CG(ast) = NULL;
+    CG(ast_arena) = NULL;
+    state->doc_comment = CG(doc_comment);
+    CG(doc_comment) = NULL;
+    state->extra_fn_flags = CG(extra_fn_flags);
+    state->increment_lineno = CG(increment_lineno);
+    oxphp_compile_stack_set_aside(&state->loop_vars, &CG(loop_var_stack));
+    oxphp_compile_stack_set_aside(&state->delayed_oplines, &CG(delayed_oplines_stack));
+    oxphp_compile_stack_set_aside(&state->short_circuits, &CG(short_circuiting_opnums));
+    state->context = CG(context);
+    state->file_context = CG(file_context);
+    state->active_op_array = CG(active_op_array);
+    state->active_class_entry = CG(active_class_entry);
+    state->current_linking_class = CG(current_linking_class);
+    state->memoized_exprs = CG(memoized_exprs);
+    state->memoize_mode = CG(memoize_mode);
+    state->compiler_options = CG(compiler_options);
+    state->in_compilation = CG(in_compilation);
+    state->encoding_declared = CG(encoding_declared);
+    state->skip_shebang = CG(skip_shebang);
+}
+
+static void oxphp_compiler_state_put_moved(const oxphp_compiler_state *state) {
+    zend_restore_lexical_state((zend_lex_state *) &state->lex_state);
+    CG(doc_comment) = state->doc_comment;
+    CG(extra_fn_flags) = state->extra_fn_flags;
+    CG(increment_lineno) = state->increment_lineno;
+    oxphp_compile_stack_put_back(&CG(loop_var_stack), &state->loop_vars);
+    oxphp_compile_stack_put_back(&CG(delayed_oplines_stack), &state->delayed_oplines);
+    oxphp_compile_stack_put_back(&CG(short_circuiting_opnums), &state->short_circuits);
+}
+
+static void oxphp_compiler_state_put_copied(const oxphp_compiler_state *state) {
+    CG(context) = state->context;
+    CG(file_context) = state->file_context;
+    CG(active_op_array) = state->active_op_array;
+    CG(active_class_entry) = state->active_class_entry;
+    CG(current_linking_class) = state->current_linking_class;
+    CG(memoized_exprs) = state->memoized_exprs;
+    CG(memoize_mode) = state->memoize_mode;
+    CG(compiler_options) = state->compiler_options;
+    CG(in_compilation) = state->in_compilation;
+    CG(encoding_declared) = state->encoding_declared;
+    CG(skip_shebang) = state->skip_shebang;
+}
+
+static void oxphp_recorded_errors_swap(oxphp_recorded_errors *other) {
+    oxphp_recorded_errors live = {.recording = EG(record_errors), .errors = EG(errors)};
+#if PHP_VERSION_ID < 80600
+    live.num_errors = EG(num_errors);
+    EG(num_errors) = other->num_errors;
+#endif
+    EG(record_errors) = other->recording;
+    EG(errors) = other->errors;
+    *other = live;
+}
+
+static void oxphp_compiler_found_swap(oxphp_compiler_found *found) {
+    oxphp_compiler_state live;
+    oxphp_compiler_state_take(&live);
+    oxphp_compiler_state_put_moved(&found->state);
+    oxphp_compiler_state_put_copied(&found->state);
+    found->state = live;
+    oxphp_recorded_errors_swap(&found->recorded);
+}
+
+static void oxphp_compiler_enter(oxphp_compiler_found *found) {
+    oxphp_compiler_state_take(&found->state);
+    /* For what runs ahead of PHP's own save: with a compile in progress,
+     * highlight_string() reads the name without a look at whether there is one.
+     * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend.c
+     *       zend_make_compiled_string_description() */
+    if (found->state.lex_state.filename != NULL) {
+        zend_set_compiled_filename(found->state.lex_state.filename);
+    }
+    memset(&found->recorded, 0, sizeof(found->recorded));
+    if (oxphp_compiler_outermost == NULL) {
+        oxphp_compiler_outermost = found;
+    }
+}
+
+static void oxphp_compiler_leave(const oxphp_compiler_found *found) {
+    if (oxphp_compiler_outermost == found) {
+        oxphp_compiler_outermost = NULL;
+    }
+    /* A bailout out of PHP's scan loses the frame its save kept the name in, which
+     * otherwise is back by now. */
+    zend_string *name = found->state.lex_state.filename;
+    if (name != NULL && CG(compiled_filename) != name) {
+        zend_string_release(name);
+    }
+    oxphp_compiler_state_put_moved(&found->state);
+}
+
 static void oxphp_open_compile_drop_note(void) {
     oxphp_open_compile.innermost = NULL;
     oxphp_open_compile.in_compilation = false;
@@ -1287,19 +1424,7 @@ static void oxphp_compile_begin(oxphp_compile_mark *mark, zend_string *source, z
     oxphp_open_compile_drop_note();
     mark->source = source;
     mark->file_handle = file_handle;
-    zend_save_lexical_state(&mark->lex_state);
-    mark->context = CG(context);
-    mark->file_context = CG(file_context);
-    mark->active_op_array = CG(active_op_array);
-    mark->current_linking_class = CG(current_linking_class);
-    mark->memoized_exprs = CG(memoized_exprs);
-    mark->compiler_options = CG(compiler_options);
-    oxphp_compile_stack_set_aside(&mark->loop_vars, &CG(loop_var_stack));
-    oxphp_compile_stack_set_aside(&mark->delayed_oplines, &CG(delayed_oplines_stack));
-    oxphp_compile_stack_set_aside(&mark->short_circuits, &CG(short_circuiting_opnums));
-    mark->in_compilation = CG(in_compilation);
-    mark->encoding_declared = CG(encoding_declared);
-    mark->skip_shebang = CG(skip_shebang);
+    oxphp_compiler_enter(&mark->found);
 #if PHP_VERSION_ID >= 80500
     mark->recording = EG(record_errors);
 #endif
@@ -1309,23 +1434,25 @@ static void oxphp_compile_begin(oxphp_compile_mark *mark, zend_string *source, z
     mark->classes = zend_hash_num_elements(CG(class_table));
     mark->errors_heard = oxphp_errors_heard;
     mark->header_callback = oxphp_header_callback_is_set();
-    /* OPcache 8.4 counts what a file it caches declares as how far the function and class
-     * tables' used parts grow over the compile, and displays the compile's warnings in the
-     * middle of it, which can run user code. A request run while that code parked, or had
-     * suspended the Fiber the compile runs in, could take a file that failed to load off the
-     * tables and shrink their used parts inside the count: the script cached would lack the
-     * file's first functions or classes, or the count fall below zero and the server abort.
-     * 8.5 records those warnings for after the count.
-     * SYNC: php-src 8.4.29 / 8.5.14 ext/opcache/ZendAccelerator.c opcache_compile_file(),
-     *       persistent_compile_file() */
-    const bool counted = PHP_VERSION_ID < 80500 && (CG(compiler_options) & ZEND_COMPILE_IGNORE_OTHER_FILES);
+    /* OPcache counts what a file it caches declares as how far the function and class
+     * tables' used parts grow over the compile. User code can run in the middle: what
+     * displays the compile's warnings on 8.4, and a stream wrapper registered over `file`
+     * that reads the text. A request run while that code parked, or had suspended the Fiber
+     * the compile runs in, could take a file that failed to load off the tables and shrink
+     * their used parts inside the count: the script cached would lack the file's first
+     * functions or classes, or the count fall below zero and the server abort. It would
+     * compile with the options OPcache sets for the file, too.
+     * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 ext/opcache/ZendAccelerator.c
+     *       opcache_compile_file(), persistent_compile_file() */
+    const bool counted = CG(compiler_options) & ZEND_COMPILE_IGNORE_OTHER_FILES;
     mark->switch_blocked = counted && oxphp_fiber_switch_block_inside();
     /* Nor any compile a request or task runs on its own context. The compiler's and the
      * scanner's state is the thread's, and a compile saves the one it interrupts and puts
      * it back as it ends: user code run in the middle of one that parked would let another
      * request compile and park in its own, and the two end in the wrong order, each with
-     * the other's text and stacks. One in a Fiber the application started is left free:
-     * a parking count it raised would stay up for as long as the Fiber is kept suspended.
+     * the other's text and stacks. One in a Fiber the application started is left free, as
+     * a parking count it raised would stay up for as long as the Fiber is kept suspended:
+     * its state goes with the Fiber's stack instead, see oxphp_call_cells_switch().
      * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_language_scanner.l compile_file(),
      *       zend_save_lexical_state(), zend_restore_lexical_state() */
     mark->parks_held = counted || !oxphp_in_application_fiber();
@@ -1333,11 +1460,11 @@ static void oxphp_compile_begin(oxphp_compile_mark *mark, zend_string *source, z
     mark->within = EG(current_fiber_context);
     mark->outer = oxphp_open_compiles;
     oxphp_open_compiles = mark;
-    CG(ast_arena) = NULL;
 }
 
-/* Not always the innermost: the code that runs in the middle of one can have another wait
- * in a Fiber, or in another request, and be over first. */
+/* Not always the innermost where every fiber shares the thread's cells, see
+ * oxphp_call_cells_minit(): the code that runs in the middle of one can have another wait in
+ * a Fiber, or in another request, and be over first. */
 static void oxphp_compile_take_off(const oxphp_compile_mark *mark) {
     oxphp_compile_mark **link = &oxphp_open_compiles;
     while (*link != mark) {
@@ -1352,10 +1479,7 @@ static void oxphp_compile_take_off(const oxphp_compile_mark *mark) {
 
 static void oxphp_compile_end(oxphp_compile_mark *mark) {
     oxphp_compile_take_off(mark);
-    zend_restore_lexical_state(&mark->lex_state);
-    oxphp_compile_stack_put_back(&CG(loop_var_stack), &mark->loop_vars);
-    oxphp_compile_stack_put_back(&CG(delayed_oplines_stack), &mark->delayed_oplines);
-    oxphp_compile_stack_put_back(&CG(short_circuiting_opnums), &mark->short_circuits);
+    oxphp_compiler_leave(&mark->found);
     /* For the compile this one ran in the middle of, which a bailout can leave with no
      * other error raised: when this one was made by what displays its error. Or for one
      * that is over and reports what it recorded, and must not take this one's for its own. */
@@ -1542,7 +1666,7 @@ static void oxphp_compile_release_operand(zend_execute_data *caller, zend_string
  *       zend_prepare_string_for_scanning(), open_file_for_scanning() */
 static void oxphp_compile_release_scanned(const oxphp_compile_mark *mark) {
     unsigned char *text = LANG_SCNG(yy_start);
-    if (text != NULL && text != mark->lex_state.yy_start && LANG_SCNG(yy_in) == NULL && !CG(multibyte)) {
+    if (text != NULL && text != mark->found.state.lex_state.yy_start && LANG_SCNG(yy_in) == NULL && !CG(multibyte)) {
         zend_string_release((zend_string *) (text - _ZSTR_HEADER_SIZE));
     }
 }
@@ -1564,7 +1688,7 @@ static ZEND_COLD void oxphp_compile_abandoned(oxphp_compile_mark *mark) {
     zend_string *const source = mark->source;
     zend_file_handle *const file_handle = mark->file_handle;
     const oxphp_open_compile_note *note = &oxphp_open_compile;
-    const bool building = CG(context).op_array != mark->context.op_array;
+    const bool building = CG(context).op_array != mark->found.state.context.op_array;
     const bool noted = building && note->innermost == CG(context).op_array;
     const bool worker = oxphp_schedulers_on_thread != 0;
 
@@ -1620,7 +1744,7 @@ static ZEND_COLD void oxphp_compile_abandoned(oxphp_compile_mark *mark) {
     bool arena_live = CG(ast_arena) != NULL;
 #if PHP_VERSION_ID >= 80500
     if (file_handle != NULL && !mark->recording) {
-        arena_live = arena_live && (building || (note->in_compilation && !mark->in_compilation));
+        arena_live = arena_live && (building || (note->in_compilation && !mark->found.state.in_compilation));
     }
     if (file_handle != NULL) {
         /* Ended whoever started it: compile_file() and OPcache's paths that compile
@@ -1641,18 +1765,25 @@ static ZEND_COLD void oxphp_compile_abandoned(oxphp_compile_mark *mark) {
     CG(loop_var_stack).top = 0;
     CG(delayed_oplines_stack).top = 0;
     CG(short_circuiting_opnums).top = 0;
-    CG(context) = mark->context;
-    CG(file_context) = mark->file_context;
-    CG(active_op_array) = mark->active_op_array;
-    CG(current_linking_class) = mark->current_linking_class;
-    CG(memoized_exprs) = mark->memoized_exprs;
-    CG(compiler_options) = mark->compiler_options;
-    CG(encoding_declared) = mark->encoding_declared;
-    CG(skip_shebang) = mark->skip_shebang;
+    oxphp_compiler_state_put_copied(&mark->found.state);
     oxphp_compile_end(mark);
     if (worker && file_handle != NULL) {
         oxphp_compile_close_file(file_handle, mark->caller);
     }
+}
+
+/* True when it bailed out. This and the one for a text are functions of their own: the
+ * caller's mark is written to while its stack is switched out, and only there is it safe from
+ * the longjmp. */
+static zend_never_inline bool oxphp_compile_file_bails(zend_file_handle *file_handle, int type,
+                                                       zend_op_array **op_array) {
+    volatile bool bailed = false;
+    zend_try {
+        *op_array = oxphp_next_compile_file(file_handle, type);
+    } zend_catch {
+        bailed = true;
+    } zend_end_try();
+    return bailed;
 }
 
 static zend_op_array *oxphp_compile_file(zend_file_handle *file_handle, int type) {
@@ -1662,12 +1793,10 @@ static zend_op_array *oxphp_compile_file(zend_file_handle *file_handle, int type
      * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 ext/spl/php_spl.c spl_autoload() */
     oxphp_stream_size_guard(file_handle);
     oxphp_compile_begin(&mark, NULL, file_handle);
-    zend_try {
-        op_array = oxphp_next_compile_file(file_handle, type);
-    } zend_catch {
+    if (oxphp_compile_file_bails(file_handle, type, &op_array)) {
         oxphp_compile_abandoned(&mark);
         zend_bailout();
-    } zend_end_try();
+    }
     oxphp_compile_end(&mark);
     return op_array;
 }
@@ -1928,6 +2057,18 @@ static void oxphp_fiber_after_startup(void) {
     }
 }
 
+static zend_never_inline bool oxphp_compile_string_bails(zend_string *source, const char *filename,
+                                                         zend_compile_position position,
+                                                         zend_op_array **op_array) {
+    volatile bool bailed = false;
+    zend_try {
+        *op_array = oxphp_next_compile_string(source, filename, position);
+    } zend_catch {
+        bailed = true;
+    } zend_end_try();
+    return bailed;
+}
+
 static zend_op_array *oxphp_compile_string(zend_string *source, const char *filename,
                                            zend_compile_position position) {
     oxphp_compile_mark mark;
@@ -1936,12 +2077,10 @@ static zend_op_array *oxphp_compile_string(zend_string *source, const char *file
         oxphp_load_mark(TSRMG_FAST_BULK(compiler_globals_offset, zend_compiler_globals *),
                         TSRMG_FAST_BULK(executor_globals_offset, zend_executor_globals *), false);
     oxphp_compile_begin(&mark, source, NULL);
-    zend_try {
-        op_array = oxphp_next_compile_string(source, filename, position);
-    } zend_catch {
+    if (oxphp_compile_string_bails(source, filename, position, &op_array)) {
         oxphp_compile_abandoned(&mark);
         zend_bailout();
-    } zend_end_try();
+    }
     oxphp_compile_end(&mark);
     if (op_array != NULL && oxphp_code_slot >= 0) {
         op_array->reserved[oxphp_code_slot] = (void *) load_mark;
@@ -1949,9 +2088,46 @@ static zend_op_array *oxphp_compile_string(zend_string *source, const char *file
     return op_array;
 }
 
-/* The compiles a Fiber that waits is in the middle of, whose C stack is about to go.
+/* The compiler's part of a stack, kept while that is switched out. */
+typedef struct {
+    oxphp_compiler_found *outermost;
+    oxphp_compile_mark *open;
+    oxphp_open_compile_note note;
+} oxphp_compiler_cells;
+
+static void oxphp_compiler_cells_out(oxphp_compiler_cells *cells) {
+    cells->outermost = oxphp_compiler_outermost;
+    if (oxphp_compiler_outermost == NULL) {
+        return;
+    }
+    oxphp_compiler_found_swap(oxphp_compiler_outermost);
+    cells->open = oxphp_open_compiles;
+    cells->note = oxphp_open_compile;
+    oxphp_compiler_outermost = NULL;
+    oxphp_open_compiles = NULL;
+}
+
+static void oxphp_compiler_cells_in(const oxphp_compiler_cells *cells) {
+    oxphp_compiler_outermost = cells->outermost;
+    if (cells->outermost == NULL) {
+        return;
+    }
+    oxphp_open_compiles = cells->open;
+    oxphp_open_compile = cells->note;
+    oxphp_compiler_found_swap(cells->outermost);
+}
+
+/* The compiles a Fiber that waits is in the middle of, whose C stack is about to go: in
+ * `kept`, or among the thread's where every fiber shares them.
  * `undo`: where the code of its frames can still be read. */
-static void oxphp_compiles_leave_fiber(const zend_fiber_context *context, bool undo) {
+static void oxphp_compiles_leave_fiber(const zend_fiber_context *context, const oxphp_compiler_cells *kept,
+                                       bool undo) {
+    /* The running stack can be in the middle of a compile too. */
+    oxphp_compiler_cells running;
+    if (kept != NULL) {
+        oxphp_compiler_cells_out(&running);
+        oxphp_compiler_cells_in(kept);
+    }
     oxphp_compile_mark *mark = oxphp_open_compiles;
     while (mark != NULL) {
         if (mark->within != context) {
@@ -1966,6 +2142,20 @@ static void oxphp_compiles_leave_fiber(const zend_fiber_context *context, bool u
         }
         /* From the start: closing the file can let go of another Fiber, and its marks with it. */
         mark = oxphp_open_compiles;
+    }
+    if (kept != NULL) {
+        /* A scan around them, or what was not undone. */
+        if (oxphp_compiler_outermost != NULL) {
+            CG(loop_var_stack).top = 0;
+            CG(delayed_oplines_stack).top = 0;
+            CG(short_circuiting_opnums).top = 0;
+            oxphp_compiler_state_put_copied(&oxphp_compiler_outermost->state);
+            oxphp_compiler_leave(oxphp_compiler_outermost);
+        }
+        EG(record_errors) = false;
+        zend_free_recorded_errors();
+        oxphp_recorded_errors_swap(&kept->outermost->recorded);
+        oxphp_compiler_cells_in(&running);
     }
 }
 
@@ -2144,6 +2334,92 @@ static void oxphp_session_restore(oxphp_request_fiber *fiber);
 static void oxphp_session_settle(oxphp_request_fiber *fiber);
 static void oxphp_url_rewriter_drop(oxphp_request_fiber *fiber);
 
+/* ─── Scans that run user code in the middle ──────────── */
+
+/* What the INI scanner and parser are at. The engine saves none of it for a scan inside
+ * another.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_ini_scanner.l init_ini_scanner(),
+ *       shutdown_ini_scanner(); Zend/zend_ini_parser.y zend_parse_ini_file(),
+ *       zend_parse_ini_string(); ext/standard/basic_functions.c
+ *       php_ini_parser_cb_with_sections() */
+typedef struct {
+    zend_ini_scanner_globals scanner;
+    struct _zend_ini_parser_param *parser_param;
+    bool unbuffered_errors;
+    zval active_section;
+} oxphp_ini_scan_found;
+
+/* As oxphp_compiler_outermost is, for INI scans. */
+static __thread oxphp_ini_scan_found *oxphp_ini_scan_outermost = NULL;
+
+static void oxphp_ini_scan_take(oxphp_ini_scan_found *found) {
+    found->scanner = *TSRMG_FAST_BULK(ini_scanner_globals_offset, zend_ini_scanner_globals *);
+    found->parser_param = CG(ini_parser_param);
+    found->unbuffered_errors = CG(ini_parser_unbuffered_errors);
+    ZVAL_COPY_VALUE(&found->active_section, &BG(active_ini_file_section));
+}
+
+static void oxphp_ini_scan_put(const oxphp_ini_scan_found *found) {
+    *TSRMG_FAST_BULK(ini_scanner_globals_offset, zend_ini_scanner_globals *) = found->scanner;
+    CG(ini_parser_param) = found->parser_param;
+    CG(ini_parser_unbuffered_errors) = found->unbuffered_errors;
+    ZVAL_COPY_VALUE(&BG(active_ini_file_section), &found->active_section);
+}
+
+static void oxphp_ini_scan_swap(oxphp_ini_scan_found *found) {
+    oxphp_ini_scan_found live;
+    oxphp_ini_scan_take(&live);
+    oxphp_ini_scan_put(found);
+    *found = live;
+}
+
+/* True when it bailed out. A function of its own: the caller's record of the scan is
+ * written to while its stack is switched out, and only there is it safe from the longjmp. */
+static zend_never_inline bool oxphp_scan_call(zif_handler orig, INTERNAL_FUNCTION_PARAMETERS) {
+    volatile bool bailed = false;
+    /* Not in a Fiber the application started: the count would stay up for as long as the
+     * Fiber is kept suspended. */
+    const bool parks_held = !oxphp_in_application_fiber();
+    oxphp_park_blocked += parks_held;
+    zend_try {
+        orig(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+    } zend_catch {
+        bailed = true;
+    } zend_end_try();
+    oxphp_park_blocked -= parks_held;
+    return bailed;
+}
+
+void oxphp_language_scan_held(zif_handler orig, INTERNAL_FUNCTION_PARAMETERS) {
+    oxphp_compiler_found found;
+    oxphp_compiler_enter(&found);
+    const bool bailed = oxphp_scan_call(orig, INTERNAL_FUNCTION_PARAM_PASSTHRU);
+    if (bailed && CG(ast_arena) != NULL) {
+        zend_arena_destroy(CG(ast_arena));
+    }
+    oxphp_compiler_leave(&found);
+    if (bailed) {
+        zend_bailout();
+    }
+}
+
+void oxphp_ini_scan_held(zif_handler orig, INTERNAL_FUNCTION_PARAMETERS) {
+    oxphp_ini_scan_found found;
+    oxphp_ini_scan_take(&found);
+    const bool outermost = oxphp_ini_scan_outermost == NULL;
+    if (outermost) {
+        oxphp_ini_scan_outermost = &found;
+    }
+    const bool bailed = oxphp_scan_call(orig, INTERNAL_FUNCTION_PARAM_PASSTHRU);
+    if (outermost) {
+        oxphp_ini_scan_outermost = NULL;
+    }
+    oxphp_ini_scan_put(&found);
+    if (bailed) {
+        zend_bailout();
+    }
+}
+
 /* ─── VM stack rewind after a bailout ─────────────────── */
 
 /* The engine's cells for the calls in progress on a stack; see "The engine's
@@ -2159,6 +2435,13 @@ typedef struct {
     const char *user_stream_opening;
     bool in_user_include;
 } oxphp_call_cells;
+
+/* What a stack keeps while it is switched out. */
+typedef struct {
+    oxphp_call_cells calls;
+    oxphp_compiler_cells compiler;
+    oxphp_ini_scan_found *ini_scan;
+} oxphp_stack_cells;
 
 /* Where a point the worker can return to found them, with how many class names
  * the request was autoloading there. */
@@ -5096,7 +5379,13 @@ static void oxphp_release_waiting_fiber(zend_fiber *fiber) {
     /* The collector destroys what it found in any order: the code of these frames, or an
      * object in them, can be gone already. What is not garbage then stays allocated. */
     const bool readable = oxphp_schedulers_on_thread != 0 && !oxphp_gc_is_running();
-    oxphp_compiles_leave_fiber(&fiber->context, readable);
+    const oxphp_stack_cells *kept =
+        oxphp_call_cells_slot >= 0 ? fiber->context.reserved[oxphp_call_cells_slot] : NULL;
+    if (oxphp_call_cells_slot < 0) {
+        oxphp_compiles_leave_fiber(&fiber->context, NULL, readable);
+    } else if (kept != NULL && kept->compiler.outermost != NULL) {
+        oxphp_compiles_leave_fiber(&fiber->context, &kept->compiler, readable);
+    }
     zend_fiber_destroy_context(&fiber->context);
     fiber->context.status = ZEND_FIBER_STATUS_DEAD;
     fiber->execute_data = NULL;
@@ -6902,6 +7191,8 @@ static void oxphp_output_stack_free(zend_stack *handlers) {
  * is refused as a recursion, and under an include through a wrapper registered as
  * a local one so is every remote stream, as allow_url_include would refuse it.
  *
+ * The state of the compile or scan a stack is in the middle of goes with the set.
+ *
  * A fatal ends the calls without their returning, and leaves them counted open,
  * their names in the table, the mark of an include, and the stream named by memory
  * that has been freed, which only 8.4 takes back, and only for stream_open() itself.
@@ -7263,6 +7554,8 @@ static void oxphp_call_cells_reset(void) {
 
 static bool oxphp_call_cells_open(bool in_include) {
     return in_include
+        || oxphp_compiler_outermost != NULL
+        || oxphp_ini_scan_outermost != NULL
         || BG(serialize_lock) != 0
         || BG(serialize).data != NULL || BG(serialize).level != 0
         || BG(unserialize).data != NULL || BG(unserialize).level != 0
@@ -7283,27 +7576,38 @@ static void oxphp_call_cells_init(zend_fiber_context *context) {
  * fiber switched in raises at its next function call or VM interrupt.
  * SYNC: php-src/Zend/zend_alloc.c zend_mm_delayed_verror(), zend_handle_delayed_oom() */
 static void oxphp_call_cells_switch(zend_fiber_context *from, zend_fiber_context *to) {
-    oxphp_call_cells *kept = to->reserved[oxphp_call_cells_slot];
+    oxphp_stack_cells *kept = to->reserved[oxphp_call_cells_slot];
     bool in_include = PG(in_user_include);
     /* A Fiber resumed inside an include's open runs as part of it, with the mark lent to
      * it for as long as its resumer waits. Not the name: the Fiber can keep it in a C
      * local past the string that is in. */
     const bool lent = in_include && to->kind == zend_ce_fiber && zend_fiber_from_context(to)->caller == from;
-    if (in_include && !lent && kept != NULL && kept->in_user_include) {
+    if (in_include && !lent && kept != NULL && kept->calls.in_user_include) {
         in_include = PG(in_user_include) = false;
     }
     const bool open = oxphp_call_cells_open(in_include);
 
     ZEND_ASSERT(from->reserved[oxphp_call_cells_slot] == NULL);
     if (open) {
-        oxphp_call_cells *cells = pemalloc(sizeof(*cells), 1);
-        oxphp_call_cells_copy_out(cells);
+        oxphp_stack_cells *cells = pemalloc(sizeof(*cells), 1);
+        oxphp_call_cells_copy_out(&cells->calls);
+        oxphp_compiler_cells_out(&cells->compiler);
+        cells->ini_scan = oxphp_ini_scan_outermost;
+        if (oxphp_ini_scan_outermost != NULL) {
+            oxphp_ini_scan_swap(oxphp_ini_scan_outermost);
+            oxphp_ini_scan_outermost = NULL;
+        }
         from->reserved[oxphp_call_cells_slot] = cells;
     }
 
     if (kept != NULL) {
         to->reserved[oxphp_call_cells_slot] = NULL;
-        oxphp_call_cells_copy_in(kept);
+        oxphp_call_cells_copy_in(&kept->calls);
+        oxphp_compiler_cells_in(&kept->compiler);
+        oxphp_ini_scan_outermost = kept->ini_scan;
+        if (oxphp_ini_scan_outermost != NULL) {
+            oxphp_ini_scan_swap(oxphp_ini_scan_outermost);
+        }
         pefree(kept, 1);
     } else if (open) {
         /* Not when they are empty as it is: each of them is a call to reach the
@@ -7321,7 +7625,7 @@ static void oxphp_call_cells_switch(zend_fiber_context *from, zend_fiber_context
  * its unwind skipped as after a fatal, never reaches here, and its set stays
  * allocated. */
 static void oxphp_call_cells_destroy(zend_fiber_context *context) {
-    oxphp_call_cells *kept = context->reserved[oxphp_call_cells_slot];
+    oxphp_stack_cells *kept = context->reserved[oxphp_call_cells_slot];
 
     if (kept != NULL) {
         context->reserved[oxphp_call_cells_slot] = NULL;

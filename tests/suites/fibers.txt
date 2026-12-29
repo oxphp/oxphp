@@ -60,6 +60,9 @@ fibers/test_a_file_compiled_after_a_failed_load_is_cached_whole >> ?table=classe
 fibers/test_a_file_compiled_after_a_failed_load_is_cached_whole >> ?table=functions
 # Nor does a request end beside a compile OPcache counts, whose warning's output handler waits.
 fibers/test_a_file_cached_while_its_compile_waits_holds_all_its_functions
+# Nor beside one in a Fiber of the application's, which cannot be suspended there.
+fibers/test_a_file_opcache_caches_is_read_without_a_fiber_switch >> ?beside=neighbour
+fibers/test_a_file_opcache_caches_is_read_without_a_fiber_switch >> ?beside=failing
 # A class that does not link inside a function is left whole for the next call.
 fibers/test_a_class_in_a_function_that_failed_to_link_keeps_the_server
 # Nor must the compiler be left in the middle of it when the error ends a stream whose
@@ -100,6 +103,7 @@ fibers/test_fatal_in_a_script_run_from_c_keeps_its_variables_whole
 # same thread fail: through opcache_compile_file(), and in another request.
 fibers/test_compile_error_during_a_compile_leaves_its_syntax_tree
 fibers/test_an_error_shown_beside_a_compile_leaves_autoloading_on
+fibers/test_an_error_shown_beside_a_compile_leaves_autoloading_on >> ?fiber=1
 fibers/test_a_fiber_left_in_a_compile_leaves_the_worker_compiling
 fibers/test_compile_error_after_a_constant_with_attributes
 fibers/test_the_file_of_a_failed_compile_is_closed_in_one_go
@@ -313,6 +317,21 @@ fibers/test_a_scan_that_waits_holds_the_thread >> ?kind=tokenize
 fibers/test_a_scan_that_waits_holds_the_thread >> ?kind=ini
 fibers/test_a_scan_that_waits_holds_the_thread >> ?kind=ini_string
 fibers/test_a_scan_that_fails_leaves_the_worker_free_to_wait
+# highlight_string() called by what a compile's warning is displayed through.
+fibers/test_a_highlight_beside_a_compile_names_where_its_text_is_from >> ?from=output
+fibers/test_a_highlight_beside_a_compile_names_where_its_text_is_from >> ?from=headers
+fibers/test_a_highlight_that_fails_beside_a_compile_gives_the_name_back
+# In a Fiber of the application's it does, and the scan or compile goes with the Fiber.
+fibers/test_a_scan_suspended_in_a_fiber_goes_on_with_its_own_text >> ?kind=ini
+fibers/test_a_scan_suspended_in_a_fiber_goes_on_with_its_own_text >> ?kind=tokens
+fibers/test_a_scan_suspended_in_a_fiber_goes_on_with_its_own_text >> ?kind=eval
+fibers/test_a_scan_suspended_in_a_fiber_goes_on_with_its_own_text >> ?kind=body
+fibers/test_a_scan_suspended_in_a_fiber_goes_on_with_its_own_text >> ?kind=heredoc
+# A fatal in the middle of token_get_all(TOKEN_PARSE), which hangs a callback of its own
+# on the scanner, then a compile on the same thread.
+fibers/test_a_token_parse_that_fails_leaves_the_next_compile_its_own >> ?call=all&fiber=0
+fibers/test_a_token_parse_that_fails_leaves_the_next_compile_its_own >> ?call=all&fiber=1
+fibers/test_a_token_parse_that_fails_leaves_the_next_compile_its_own >> ?call=tokenize&fiber=0
 fibers/test_cancel_runs_userland_cleanup
 fibers/test_stream_cancel_still_ends_the_request
 fibers/test_ini_is_the_requests_own
