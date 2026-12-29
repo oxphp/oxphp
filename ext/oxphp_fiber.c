@@ -9863,6 +9863,49 @@ static bool oxphp_ini_is_open_basedir(const zend_ini_entry *entry) {
     return zend_string_equals_literal(entry->name, "open_basedir");
 }
 
+/* The path PHP resolved the boot script's open_basedir to; NULL where it set none. Put
+ * back as text, a relative value would name a directory of each request's own, by the
+ * one that request has changed to. */
+static __thread char *oxphp_open_basedir_of_boot = NULL;
+
+void oxphp_open_basedir_own(void) {
+    if (!PG(open_basedir_modified)) {
+        return;
+    }
+    char *path = pestrdup(PG(open_basedir), 1);
+    efree(PG(open_basedir));
+    if (oxphp_open_basedir_of_boot != NULL) {
+        pefree(oxphp_open_basedir_of_boot, 1); /* a loop entered before on this thread */
+    }
+    oxphp_open_basedir_of_boot = path;
+    PG(open_basedir) = path;
+    PG(open_basedir_modified) = false;
+}
+
+/* The restriction every request starts under. Not for a path the engine is to free. */
+static void oxphp_open_basedir_put_back(void) {
+    ZEND_ASSERT(!PG(open_basedir_modified));
+    if (oxphp_open_basedir_of_boot != NULL) {
+        PG(open_basedir) = oxphp_open_basedir_of_boot;
+        return;
+    }
+    const zend_ini_entry *entry = zend_hash_str_find_ptr(EG(ini_directives), ZEND_STRL("open_basedir"));
+    zend_string *value = entry->modified ? entry->orig_value : entry->value;
+    PG(open_basedir) = value != NULL ? ZSTR_VAL(value) : NULL;
+}
+
+void oxphp_open_basedir_disown(void) {
+    if (oxphp_open_basedir_of_boot == NULL) {
+        return;
+    }
+    char *path = oxphp_open_basedir_of_boot;
+    oxphp_open_basedir_of_boot = NULL;
+    if (PG(open_basedir) == path) {
+        oxphp_open_basedir_put_back();
+    }
+    pefree(path, 1);
+}
+
 /* The directives that travel with a request across its parks: those whose
  * handler does nothing but store the value where the engine or an extension
  * reads it, so that moving one on every park and resume changes the value and
@@ -10283,6 +10326,9 @@ static zend_result oxphp_ini_put_back(zend_ini_entry *entry, bool force, bool *b
                 PS(default_mod) = oxphp_session_boot_default_mod;
             }
         }
+        if (oxphp_ini_is_open_basedir(entry)) {
+            oxphp_open_basedir_put_back();
+        }
         if (result == FAILURE && (!force || *bailed)) {
             return FAILURE;
         }
@@ -10325,8 +10371,6 @@ typedef struct {
     /* From here on, what changes under the pass's zend_try and is read after its
      * catch, which is only defined for a volatile object. */
     HashTable *volatile kept;
-    /* The path open_basedir's value among those kept was resolved to. */
-    char *volatile open_basedir;
     /* A handler bailed out: see oxphp_fiber_end_request_ini(). */
     volatile bool bailed;
 } oxphp_ini_pass;
@@ -10427,11 +10471,6 @@ static bool oxphp_ini_take_entry(zend_ini_entry *entry, oxphp_ini_pass *pass) {
         ZVAL_STR_COPY(&value, entry->value);
         zend_hash_update(pass->kept, entry->name, &value);
         held = true;
-        /* Off the thread first, or the handler would free it. */
-        if (oxphp_ini_is_open_basedir(entry) && PG(open_basedir_modified)) {
-            pass->open_basedir = PG(open_basedir);
-            PG(open_basedir_modified) = false;
-        }
     }
 
     bool bailed = false;
@@ -10489,7 +10528,18 @@ static void oxphp_ini_retire_after_bailout(void) {
  *       php-src/Zend/zend_hash.c zend_hash_iterator_add(), zend_hash_rehash() */
 static void oxphp_ini_run_pass(oxphp_request_fiber *keep_for, const oxphp_request_fiber *ending,
                                bool idle, bool *bailed) {
-    oxphp_ini_pass pass = { keep_for != NULL, ending, idle, NULL, NULL, false };
+    oxphp_ini_pass pass = { keep_for != NULL, ending, idle, NULL, false };
+    /* Whatever the set holds: ini_restore(), or the value set to the text it had, resolves
+     * the path anew and leaves the entry as one that was not changed. */
+    if (PG(open_basedir_modified)) {
+        if (keep_for != NULL) {
+            keep_for->php_state.open_basedir = PG(open_basedir);
+        } else {
+            efree(PG(open_basedir));
+        }
+        PG(open_basedir_modified) = false;
+        oxphp_open_basedir_put_back();
+    }
     HashTable *set = EG(modified_ini_directives);
     if (!set || zend_hash_num_elements(set) == 0) {
         return;
@@ -10535,7 +10585,6 @@ static void oxphp_ini_run_pass(oxphp_request_fiber *keep_for, const oxphp_reques
     }
     if (keep_for != NULL) {
         keep_for->php_state.ini_parked = pass.kept;
-        keep_for->php_state.open_basedir = pass.open_basedir;
     }
 }
 
@@ -10597,6 +10646,14 @@ static bool oxphp_ini_apply_parked(zend_string *name, zval *value) {
     return bailed;
 }
 
+static void oxphp_fiber_unpark_open_basedir(oxphp_request_fiber *fiber) {
+    if (fiber->php_state.open_basedir != NULL) {
+        PG(open_basedir) = fiber->php_state.open_basedir;
+        PG(open_basedir_modified) = true;
+        fiber->php_state.open_basedir = NULL;
+    }
+}
+
 /* Apply again what oxphp_fiber_park_ini() took off the thread, as ini_set()
  * would: the entry joins the modified set with the value it was put back to as
  * the one to restore, which is the baseline. After a sweep, so the thread holds
@@ -10606,6 +10663,7 @@ static void oxphp_fiber_unpark_ini(oxphp_request_fiber *fiber) {
 
     HashTable *parked = fiber->php_state.ini_parked;
     if (parked == NULL) {
+        oxphp_fiber_unpark_open_basedir(fiber);
         return;
     }
     fiber->php_state.ini_parked = NULL;
@@ -10632,11 +10690,7 @@ static void oxphp_fiber_unpark_ini(oxphp_request_fiber *fiber) {
     } zend_end_try();
     /* After the values, whose own leaves the path unresolved, and after a bailout
      * that kept them from going back too: the request stays restricted. */
-    if (fiber->php_state.open_basedir != NULL) {
-        PG(open_basedir) = fiber->php_state.open_basedir;
-        PG(open_basedir_modified) = true;
-        fiber->php_state.open_basedir = NULL;
-    }
+    oxphp_fiber_unpark_open_basedir(fiber);
     if (oxphp_ini_quiet_end(&q)) {
         bailed = true;
     }

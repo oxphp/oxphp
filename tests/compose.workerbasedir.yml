@@ -1,0 +1,42 @@
+# A worker whose bootstrap restricts it with a relative open_basedir.
+#
+# A profile of its own because the bootstrap is the subject: under its restriction the other
+# profiles' tests could not run.
+#
+# Standalone usage:
+#   docker compose -f compose.yml -f compose.workerbasedir.yml up
+services:
+  oxphp-workerbasedir:
+    build:
+      context: ..
+      dockerfile: docker/dev/Dockerfile
+      args:
+        PHP_VERSION:
+        BASE_IMAGE:
+    ports:
+      - "80"
+    networks: [test-net]
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9090/health"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+      start_period: 5s
+    environment:
+      LOG_LEVEL: error
+      INTERNAL_ADDR: 0.0.0.0:9090
+      WORKER_MODE_ENABLED: "true"
+      ENTRY_FILE: /var/www/html/worker_basedir/worker.php
+      # One worker, and the hooks: a request can wait while another runs beside it.
+      PHP_WORKERS: "1"
+      RUNTIME_HOOKS: "1"
+      # The request after the one that has the worker replaced waits for the new one to
+      # boot; the 1 s default would refuse it.
+      QUEUE_WAIT_TIMEOUT_MS: "10000"
+      OX_WORKER_BASEDIR_WEB_ROOT: /var/www/html
+    volumes:
+      - ../www:/var/www/html
+      - ./php:/var/www/html/public/tests
+      - ./fixtures/worker_basedir:/var/www/html/worker_basedir
+      - ./fixtures/worker_basedir/open_basedir.ini:/usr/local/etc/php/conf.d/zz-open_basedir.ini:ro

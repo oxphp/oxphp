@@ -12087,7 +12087,8 @@ static bool oxphp_ini_handler_reads_startup_as_floor(const zend_ini_entry *entry
  * handlers that read that stage as something other than a refresh are the
  * exception, and are left out of it. So is assert.callback's: it holds a
  * reference to the string of its own, and run again it would let go of the
- * callback the boot put over the value with assert_options().
+ * callback the boot put over the value with assert_options(). And open_basedir's:
+ * the path in force is not the value (see oxphp_open_basedir_own()).
  *
  * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 ext/standard/assert.c OnChangeCallback() */
 static void oxphp_ini_persist_value(zend_ini_entry *entry) {
@@ -12113,7 +12114,8 @@ static void oxphp_ini_persist_value(zend_ini_entry *entry) {
      * global wherever the handler had got to. */
     volatile bool taken = true;
     if (entry->on_modify && !oxphp_ini_handler_reads_startup_as_floor(entry)
-            && !zend_string_equals_literal(entry->name, "assert.callback")) {
+            && !zend_string_equals_literal(entry->name, "assert.callback")
+            && !zend_string_equals_literal(entry->name, "open_basedir")) {
         taken = false;
         zend_try {
             taken = entry->on_modify(entry, persistent, entry->mh_arg1, entry->mh_arg2,
@@ -12195,6 +12197,7 @@ static void oxphp_ini_adopt_value(zend_ini_entry *entry) {
  *
  * SYNC: php-src/Zend/zend_ini.c zend_ini_deactivate() */
 static void oxphp_ini_take_baseline(void) {
+    oxphp_open_basedir_own();
     oxphp_ini_take_set_quietly(oxphp_ini_adopt_value);
     oxphp_session_own_default_mod();
 }
@@ -17487,6 +17490,7 @@ ZEND_MODULE_POST_ZEND_DEACTIVATE_D(oxphp_sapi)
     oxphp_redis_unconnected = NULL;
 
     oxphp_ini_unwatch_changes();
+    oxphp_open_basedir_disown();
 
     /* A mark PHP code made after RSHUTDOWN. The heap reset comes after this
      * (php_request_shutdown(), 8.4.27, 8.5.12). */

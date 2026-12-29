@@ -490,8 +490,9 @@ typedef struct {
      * nothing that travels with it, which is the common case. */
     HashTable *ini_parked;
 
-    /* The path PHP resolved the open_basedir value among them to, which is what
-     * it checks files against. Owned while parked, on the request heap. */
+    /* The path PHP resolved the open_basedir the request set to, which is what it
+     * checks files against; the value itself can be the one the request started
+     * with. Owned while parked, on the request heap. */
     char *open_basedir;
 
     /* The directives that go back as the request that changed them ends (see
@@ -1754,6 +1755,11 @@ bool oxphp_fiber_put_back_ini_when_idle(void);
  * the way goes into a new one, as a change made after the walk, once it has been
  * taken; one still waiting takes the change with it. */
 void oxphp_ini_take_set_quietly(void (*take)(zend_ini_entry *entry));
+/* Keep the path PHP resolved the boot script's open_basedir to as the one every
+ * request starts under. Before the baseline is taken, which lets go of the value. */
+void oxphp_open_basedir_own(void);
+/* Give the thread's open_basedir back to its ini entry. Past the last user code. */
+void oxphp_open_basedir_disown(void);
 /* Keep the module SessionHandler's methods call as the boot left it, for putting
  * session.save_handler back. Called once the baseline has been taken. */
 void oxphp_session_own_default_mod(void);
