@@ -105,6 +105,14 @@ if (is_file($bootRegistrationsArmed)) {
     include __DIR__ . '/boot_registrations.php';
 }
 
+// For fibers/test_ini_a_change_paused_at_boot_finishes_in_a_request: changes of ini
+// directives left paused as the bootstrap ends. Armed the same way.
+$bootIniPausedArmed = sys_get_temp_dir() . '/oxphp-entry-boot-ini-paused.armed';
+if (is_file($bootIniPausedArmed)) {
+    unlink($bootIniPausedArmed);
+    include __DIR__ . '/boot_ini_paused.php';
+}
+
 // The locale, mbstring's settings and the default time zone the bootstrap sets,
 // as an application serving one language does. workerlocale/
 // test_locale_is_request_state reads them as what a request's own setting ends

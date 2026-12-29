@@ -1339,8 +1339,12 @@ void oxphp_scheduler_own_execution_timer(oxphp_fiber_scheduler *sched);
  * request changes each directive that goes back as the request that changed it
  * ends (see php_state.ini_changed), and keep a change counted as one when the
  * entry is put back while the change waits in its handler. Called on the thread
- * that serves, once the boot script's ini has become the baseline. */
+ * that serves, ahead of the boot script: a Fiber of its can leave a change
+ * waiting there for a request to resume. */
 void oxphp_ini_watch_changes(void);
+/* Tell a change waiting in the entry's handler that the value it read there has
+ * been released, and the entry given the one it has now. */
+void oxphp_ini_note_value(const zend_ini_entry *entry);
 /* Free what that watch keeps. After the engine's request shutdown has put the
  * thread's ini back, which goes through the watch too. */
 void oxphp_ini_unwatch_changes(void);

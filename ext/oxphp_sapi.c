@@ -12174,6 +12174,7 @@ static void oxphp_ini_adopt_value(zend_ini_entry *entry) {
     entry->orig_modifiable = 0;
     entry->modified = 0;
     oxphp_ini_persist_value(entry);
+    oxphp_ini_note_value(entry);
 }
 
 /* Make whatever the worker's boot script configured the baseline that requests
@@ -12494,7 +12495,6 @@ static void oxphp_serve_loop(zend_fcall_info *fci, zend_fcall_info_cache *fcc)
      * the loop through here, so this is the one place that is past the whole boot
      * script and ahead of every request. */
     oxphp_ini_take_baseline();
-    oxphp_ini_watch_changes();
 
     /* Prevent handler closure from being GC'd during worker lifetime */
     zend_fcc_addref(fcc);
@@ -17365,11 +17365,12 @@ PHP_RINIT_FUNCTION(oxphp_sapi)
 
     oxphp_pool_statics_activate();
 
-#ifdef HAVE_PUTENV
     if (oxphp_bridge_is_worker_mode()) {
+        oxphp_ini_watch_changes();
+#ifdef HAVE_PUTENV
         oxphp_putenv_hold_bootstraps(true);
-    }
 #endif
+    }
 
     return SUCCESS;
 }
