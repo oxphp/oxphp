@@ -4,8 +4,9 @@ declare(strict_types=1);
 
 // Inner self-request for
 // fibers/test_parked_request_takes_its_superglobals_off_the_thread, and a request of its
-// own ahead of fibers/test_parked_request_takes_its_filter_input_along and
-// fibers/test_request_autoglobal_built_between_slices.
+// own ahead of fibers/test_parked_request_takes_its_filter_input_along,
+// fibers/test_request_autoglobal_built_between_slices and
+// fibers/test_session_a_dropped_exception_opens_is_closed.
 //
 // Dispatches a task and leaves it running with an object it has captured by
 // reference. The worker cancels the task as this request ends and releases its
@@ -13,8 +14,9 @@ declare(strict_types=1);
 // parked then. The object's destructor writes down what superglobals it finds
 // into <temp dir>/<file>, for ?file=<file>, what filter_input() answers there, and how many
 // characters mbstring counts as illegal; with ?include=<file> it includes that file of this
-// directory first. With ?hold=<ms> the task goes on for that long after it is cancelled:
-// nothing cuts time_nanosleep() short.
+// directory first, and with ?throw=<class> it throws a new object of that class last. With
+// ?hold=<ms> the task goes on for that long after it is cancelled: nothing cuts
+// time_nanosleep() short.
 
 $file = sys_get_temp_dir() . '/' . basename((string) ($_GET['file'] ?? ''));
 
@@ -38,8 +40,8 @@ for ($i = 0; $i < 100 && !is_file($running); $i++) {
 // Assigned after the dispatch, which checks only what the closure captured then;
 // the closure is now the only holder.
 $include = isset($_GET['include']) ? __DIR__ . '/' . basename((string) $_GET['include']) : null;
-$box = new class ($file, $include) {
-    public function __construct(private string $file, private ?string $include)
+$box = new class ($file, $include, (string) ($_GET['throw'] ?? '')) {
+    public function __construct(private string $file, private ?string $include, private string $throw)
     {
     }
 
@@ -59,6 +61,9 @@ $box = new class ($file, $include) {
             ],
             'illegal' => mb_get_info('illegal_chars'),
         ]));
+        if ($this->throw !== '') {
+            throw new $this->throw();
+        }
     }
 };
 unset($box);

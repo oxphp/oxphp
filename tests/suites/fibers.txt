@@ -534,6 +534,8 @@ fibers/test_parked_request_takes_its_superglobals_off_the_thread >> ?ox_parked=o
 # What an ended request's task held is released between two slices of the next line's.
 fibers/fixture_parked_superglobals_seen_between_slices >> ?file=oxphp-parked-input&hold=1500 | GET | | 200 |
 fibers/test_parked_request_takes_its_filter_input_along >> ?ox_parked=outer | POST | -H "Cookie: ox_parked_cookie=outer" --data "ox_parked_field=outer" | |
+fibers/fixture_parked_superglobals_seen_between_slices >> ?file=oxphp-parked-session&hold=1500&include=session_left_open_probe.php&throw=OxphpExceptionOpeningASession | GET | | 200 |
+fibers/test_session_a_dropped_exception_opens_is_closed
 fibers/test_request_autoglobal_built_between_slices >> ?step=recycle
 fibers/fixture_parked_superglobals_seen_between_slices >> ?file=oxphp-parked-request&hold=1500&include=fixture_names_request_autoglobal_first.php | GET | | 200 |
 fibers/test_request_autoglobal_built_between_slices >> ?step=parked&file=first
