@@ -1,0 +1,6 @@
+# profile: slots_ext
+# description: Worker mode where other extensions have taken every slot PHP gives them
+
+# One request waits in the middle of a compile, another as its warning is displayed.
+fibers/test_an_error_shown_beside_a_compile_leaves_autoloading_on >> ?fiber=1
+fibers/test_an_error_shown_beside_a_compile_leaves_autoloading_on

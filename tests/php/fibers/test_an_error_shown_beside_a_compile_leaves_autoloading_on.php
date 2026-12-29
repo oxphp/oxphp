@@ -10,8 +10,10 @@ require_once __DIR__ . '/../test_helper.php';
 // Here a request waits in the middle of a compile, while another displays a warning and
 // waits longer. The flag was up as that began, and has to be down once both are done: left
 // up, no class is loaded on the worker until it next compiles something.
+// With ?fiber=1 the compile waits in a Fiber of the application's.
 
-$t = new TestCase('an_error_shown_beside_a_compile_leaves_autoloading_on', 'fibers');
+$fiber = ($_GET['fiber'] ?? '') === '1' ? '&fiber=1' : '';
+$t = new TestCase('an_error_shown_beside_a_compile_leaves_autoloading_on' . ($fiber !== '' ? '_in_a_fiber' : ''), 'fibers');
 
 $socks = [];
 foreach (['compile', 'warning'] as $of) {
@@ -21,7 +23,7 @@ foreach (['compile', 'warning'] as $of) {
         continue;
     }
     stream_set_timeout($sock, 10);
-    fwrite($sock, "GET /tests/fibers/fixture_shown_beside_a_compile.php?of={$of} HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    fwrite($sock, "GET /tests/fibers/fixture_shown_beside_a_compile.php?of={$of}{$fiber} HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
     $socks[$of] = $sock;
 }
 $said = [];
@@ -38,7 +40,7 @@ $load = static function (string $class) use (&$asked): void {
     $asked[] = $class;
 };
 spl_autoload_register($load);
-$name = 'OxphpBeside' . count($socks);
+$name = 'OxphpBeside' . bin2hex(random_bytes(4));
 class_exists($name);
 spl_autoload_unregister($load);
 
