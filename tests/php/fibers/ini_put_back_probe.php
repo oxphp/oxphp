@@ -103,6 +103,12 @@ if (!class_exists('OxphpIniPutBackProbe', false)) {
         public const FATAL_STATE = '/tmp/oxphp-ini-put-back-fatal-state';
 
         /**
+         * What a worker that test_ini_put_back_fatal_leaves_the_error_handler_whole
+         * retires found of that request's error handler on its way out.
+         */
+        public const HANDLER_STATE = '/tmp/oxphp-ini-put-back-handler-state';
+
+        /**
          * Where test_ini_put_back_runs_under_the_requests_deadline leaves what
          * its probe reads, for the same reason.
          */

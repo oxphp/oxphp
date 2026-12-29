@@ -488,6 +488,10 @@ typedef struct {
      * nothing that travels with it, which is the common case. */
     HashTable *ini_parked;
 
+    /* The path PHP resolved the open_basedir value among them to, which is what
+     * it checks files against. Owned while parked, on the request heap. */
+    char *open_basedir;
+
     /* The directives that go back as the request that changed them ends (see
      * oxphp_ini_follows_its_request()) that this request has changed, and that
      * have not stood at their baseline value since, keyed by the entry's
@@ -1327,6 +1331,9 @@ void oxphp_scheduler_own_execution_timer(oxphp_fiber_scheduler *sched);
  * entry is put back while the change waits in its handler. Called on the thread
  * that serves, once the boot script's ini has become the baseline. */
 void oxphp_ini_watch_changes(void);
+/* Free what that watch keeps. After the engine's request shutdown has put the
+ * thread's ini back, which goes through the watch too. */
+void oxphp_ini_unwatch_changes(void);
 /* Give it back as the serve loop ends, armed for what follows as for a script. */
 void oxphp_scheduler_release_execution_timer(const oxphp_fiber_scheduler *sched);
 /* Take over putenv()'s entries for the requests or tasks the scheduler runs:

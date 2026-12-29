@@ -10,8 +10,8 @@ require_once __DIR__ . '/ini_probe_state.php';
 // A directive that does not travel with its request, and that two requests
 // changed, is put back once the last of them has ended.
 //
-// fibers/test_ini_is_the_requests_own, just before this in the suite, tightened
-// open_basedir and then had an inner request tighten it further while it was
+// fibers/test_ini_is_the_requests_own, just before this in the suite, changed
+// date.timezone and then had an inner request change it again while it was
 // parked. That directive stays on the worker while a request that changed it is
 // in flight, so the inner request could not put it back as it ended — the outer
 // one, which had changed it too, was still running on it. The outer one put it
@@ -36,12 +36,12 @@ $t->assertTrue(
 );
 $t->assertNotNull(
     'the test before this one recorded the baseline',
-    OxphpIniProbeState::$basedirBaseline
+    OxphpIniProbeState::$timezoneBaseline
 );
 $t->assertSame(
-    'open_basedir is back at that baseline',
-    ini_get('open_basedir'),
-    OxphpIniProbeState::$basedirBaseline
+    'date.timezone is back at that baseline',
+    ini_get('date.timezone'),
+    OxphpIniProbeState::$timezoneBaseline
 );
 $t->assertNotNull(
     'the test before this one recorded the backtrack limit\'s baseline',

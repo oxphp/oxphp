@@ -17445,6 +17445,8 @@ ZEND_MODULE_POST_ZEND_DEACTIVATE_D(oxphp_sapi)
     oxphp_redis_binds = NULL;
     oxphp_redis_unconnected = NULL;
 
+    oxphp_ini_unwatch_changes();
+
     /* A mark PHP code made after RSHUTDOWN. The heap reset comes after this
      * (php_request_shutdown(), 8.4.27, 8.5.12). */
     oxphp_entry_refusal_drop();

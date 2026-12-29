@@ -43,6 +43,9 @@ fibers/test_output_handler_a_recycle_ends_has_its_buffer >> ?action=trigger
 fibers/test_output_handler_a_recycle_ends_has_its_buffer >> ?action=check
 fibers/test_output_handler_a_recycle_ends_has_its_buffer >> ?action=trigger&rewrites=1
 fibers/test_output_handler_a_recycle_ends_has_its_buffer >> ?action=check&rewrites=1
+# And with ini of its own: between two that have none.
+fibers/test_a_request_a_recycle_ends_keeps_its_own_ini >> ?action=trigger
+fibers/test_a_request_a_recycle_ends_keeps_its_own_ini >> ?action=check
 # Compiles OPcache leaves to the engine, one ending in a compile error and one
 # in a fatal while its errors are reported, then a warning on the same thread:
 # from PHP 8.5 the engine records a compile's errors and reports them after it.
@@ -322,8 +325,20 @@ fibers/test_ini_restored_by_a_neighbour_is_held_no_longer
 fibers/test_ini_a_travelling_change_paused_in_its_handler_stays_a_change
 fibers/test_ini_a_change_paused_in_its_handler_outlives_a_neighbours_put_back >> ?how=restore
 fibers/test_ini_a_change_paused_in_its_handler_outlives_a_neighbours_put_back >> ?how=set
+fibers/test_ini_a_second_change_paused_in_its_handler_lets_go_of_the_first_once >> ?how=restore
+fibers/test_ini_a_second_change_paused_in_its_handler_lets_go_of_the_first_once >> ?how=set
+fibers/test_ini_a_first_change_paused_in_its_handler_takes_over_a_neighbours
+fibers/test_ini_a_change_paused_past_an_idle_put_back >> ?step=leave&then=nothing
+fibers/test_ini_a_change_paused_past_an_idle_put_back >> ?step=resume&then=nothing
+fibers/test_ini_a_change_paused_past_an_idle_put_back >> ?step=leave&then=third
+fibers/test_ini_a_change_paused_past_an_idle_put_back >> ?step=resume&then=third
 fibers/test_ini_a_refused_change_counts_only_what_its_request_set >> ?by=self
 fibers/test_ini_a_refused_change_counts_only_what_its_request_set >> ?by=other
+# open_basedir moves with its request: PHP lets it only be tightened, so a value left on the
+# thread would refuse the next request its own, or bind one that set none.
+fibers/test_open_basedir_is_the_requests_own
+fibers/test_open_basedir_outlives_the_neighbour_it_was_refused_over
+fibers/test_open_basedir_relative_path_stays_where_it_was_set
 fibers/test_error_reporting_is_not_inherited
 fibers/test_userland_fiber_reports_at_the_requests_level
 fibers/test_stream_that_asked_outlives_its_client
@@ -347,6 +362,8 @@ fibers/test_ini_put_back_reports_a_throw | GET | | 500 |
 fibers/test_ini_put_back_reports_a_throw_probe
 fibers/test_ini_put_back_fatal_retires_the_worker | GET | | 500 |
 fibers/test_ini_put_back_fatal_retires_the_worker_probe
+fibers/test_ini_put_back_fatal_leaves_the_error_handler_whole | GET | | 500 |
+fibers/test_ini_put_back_fatal_leaves_the_error_handler_whole_probe
 fibers/test_ini_put_back_runs_under_the_requests_deadline | GET | | 504 |
 fibers/test_ini_put_back_runs_under_the_requests_deadline_probe
 fibers/test_fatal_in_a_gc_destructor_keeps_the_server | GET | | 500 |
