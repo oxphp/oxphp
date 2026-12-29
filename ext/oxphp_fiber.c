@@ -9841,7 +9841,7 @@ static bool oxphp_ini_is_worker_scoped(const zend_ini_entry *entry) {
 
 /* The handlers of the directives, by name, as they were before
  * oxphp_ini_watch_changes() stood oxphp_ini_watched_handler() in for each.
- * Recorded once, from the first thread to serve: every thread's directives are
+ * Recorded once, from the first worker to start: every thread's directives are
  * copies of the ones registered at startup, handlers included. Read-only from
  * then on. */
 static HashTable oxphp_ini_watched;
@@ -10222,13 +10222,13 @@ void oxphp_session_own_default_mod(void) {
     oxphp_session_boot_default_mod = PS(default_mod);
 }
 
-/* The changes to a directive on this thread, those that put it back included: how
- * many, and the value the last of them leaves once its caller has finished.
- * Compared around a call of the handler, the number tells whether another change
- * was made while the handler was paused; the value tells that change's from one
- * the handler stored itself. Kept by directive rather than in the frame of the
- * paused call: the C stack of a Fiber freed after a fatal is unmapped without
- * being unwound (oxphp_release_waiting_fiber()). */
+/* The changes to a directive on this thread, those that put it back or make its
+ * value the baseline included: how many, and the value the last of them leaves
+ * once its caller has finished. Compared around a call of the handler, the number
+ * tells whether another change was made while the handler was paused; the value
+ * tells that change's from one the handler stored itself. Kept by directive rather
+ * than in the frame of the paused call: the C stack of a Fiber freed after a fatal
+ * is unmapped without being unwound (oxphp_release_waiting_fiber()). */
 typedef struct {
     uint32_t count;
     zend_string *left;
@@ -10254,9 +10254,7 @@ static oxphp_ini_last_change *oxphp_ini_last_change_of(const zend_ini_entry *ent
     return last;
 }
 
-/* Tell a change waiting in the entry's handler that the value it read there has
- * been released, and the entry given the one it has now. */
-static void oxphp_ini_note_value(const zend_ini_entry *entry) {
+void oxphp_ini_note_value(const zend_ini_entry *entry) {
     /* Without one, no change is paused: it is made before the handler is called. */
     oxphp_ini_last_change *last = oxphp_ini_last_changes == NULL ? NULL
         : zend_hash_index_find_ptr(oxphp_ini_last_changes, (zend_ulong) (uintptr_t) entry);
@@ -10765,8 +10763,9 @@ void oxphp_ini_unwatch_changes(void) {
 }
 
 /* Make an entry that was changed or put back while a handler was paused on it
- * what the caller of that handler took it for: changed, to `before`, from
- * `restore_to`. The engine finishes a change by what it read before the call.
+ * what the caller of that handler took it for: changed, to `before`. Of one put
+ * back, or given a baseline of its own as the bootstrap ended, `left` is what it
+ * goes back to. The engine finishes a change by what it read before the call.
  * From 8.5 it releases `before`, which the other change has released already —
  * so the caller of this holds a reference to it for the engine to release — and
  * takes any other value in the entry for one the handler stored itself, dropping
@@ -10778,9 +10777,9 @@ void oxphp_ini_unwatch_changes(void) {
  * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_ini.c zend_alter_ini_entry_ex(),
  *       zend_restore_ini_entry_cb() */
 static void oxphp_ini_resume_change(zend_ini_entry *entry, zend_string *before,
-                                    zend_string *restore_to, zend_string *left) {
+                                    zend_string *left) {
     if (!entry->modified) {
-        entry->orig_value = restore_to;
+        entry->orig_value = left;
         entry->orig_modifiable = entry->modifiable;
         entry->modified = 1;
         if (!EG(modified_ini_directives)) {
@@ -10793,7 +10792,7 @@ static void oxphp_ini_resume_change(zend_ini_entry *entry, zend_string *before,
     if (entry->value == left) {
         entry->value = before;
     }
-    if (left != NULL && left != restore_to) {
+    if (left != NULL && left != entry->orig_value) {
         zend_string_release(left);
     }
 }
@@ -10847,8 +10846,7 @@ static ZEND_INI_MH(oxphp_ini_watched_handler) {
     const uint32_t changes = last->count;
     zend_string *const before = entry->value;
     const bool was_modified = entry->modified;
-    zend_string *const restore_to = entry->orig_value;
-    zend_string *const held = was_modified && before != restore_to ? before : NULL;
+    zend_string *const held = was_modified && before != entry->orig_value ? before : NULL;
     int result;
     if (held != NULL) {
         zend_string_addref(held);
@@ -10862,7 +10860,7 @@ static ZEND_INI_MH(oxphp_ini_watched_handler) {
         zend_bailout();
     } zend_end_try();
     if (result == SUCCESS && was_modified && last->count != changes) {
-        oxphp_ini_resume_change(entry, before, restore_to, last->left);
+        oxphp_ini_resume_change(entry, before, last->left);
     } else if (held != NULL) {
         zend_string_release(held);
     }

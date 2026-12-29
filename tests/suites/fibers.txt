@@ -811,6 +811,12 @@ fibers/test_boot_registrations_belong_to_the_worker >> ?action=first
 fibers/test_boot_registrations_belong_to_the_worker >> ?action=second
 fibers/test_boot_registrations_belong_to_the_worker >> ?action=probe
 
+# Changes of ini directives the bootstrap left paused in their handlers. The first
+# and the last line retire the worker they run on.
+fibers/test_ini_a_change_paused_at_boot_finishes_in_a_request
+fibers/test_ini_a_change_paused_at_boot_finishes_in_a_request >> ?step=resume
+fibers/test_ini_a_change_paused_at_boot_finishes_in_a_request >> ?step=after
+
 # How close to the end of its C stack a request or a task may recurse before the
 # engine throws. The second line drives an internal function that uses a lot of
 # stack into the last level the check lets through; if the limit loses its
