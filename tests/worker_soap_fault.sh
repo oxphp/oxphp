@@ -10,8 +10,16 @@
 # answers 502, in either mode, and the worker serves on.
 #
 # What stays a fatal: one raised outside any SOAP call while another request on
-# the worker waits inside one, which ext/soap turns into a SoapFault all the
-# same, and one raised after the application caught the SoapFault of a timeout.
+# the worker waits inside one, or while a Fiber of the same request is suspended
+# inside one, which ext/soap turns into a SoapFault all the same; and one raised
+# after the application caught the SoapFault of a timeout.
+#
+# So does the one the server ends a request with when the time to drain runs out.
+#
+# And for what ext/soap keeps on the thread for the length of a call: requests
+# that wait inside SOAP calls on one worker each go on with their own, and with the
+# description of the service they began with, whatever becomes of it in the worker's
+# memory cache.
 #
 # The images carry no ext/soap, so this builds one that does on top of IMAGE,
 # and removes it afterwards. NOT wired into run_all.sh or CI for that reason.
@@ -31,7 +39,7 @@ ok()  { printf '  \033[32mPASS\033[0m %s\n' "$1"; PASS=$((PASS + 1)); }
 bad() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; FAIL=$((FAIL + 1)); }
 
 cleanup() {
-	docker rm -f "$NAME" "${NAME}_classic" >/dev/null 2>&1
+	docker rm -f "$NAME" "${NAME}_classic" "${NAME}_overlap" "${NAME}_no_server" >/dev/null 2>&1
 	docker rmi "$SOAP_IMAGE" >/dev/null 2>&1
 }
 trap cleanup EXIT
@@ -101,9 +109,8 @@ else
 fi
 
 # A fatal error outside any SOAP call, sent while another request on the same
-# worker waits inside one. ext/soap keeps what turns a fatal into a SoapFault
-# per thread, so it throws one into the failing request too, where nothing
-# catches it: that request answers 500 and counts, as any fatal does.
+# worker waits inside one: that request answers 500 and counts, as any fatal does,
+# and the one that waits gets no fault of it.
 park_out="$(mktemp)"
 curl -s -w '|%{http_code}' "http://127.0.0.1:${port}/park" >"$park_out" &
 park_pid=$!
@@ -115,7 +122,7 @@ parked=$(tr -d '\n' <"$park_out")
 rm -f "$park_out"
 failed=$(docker logs "$NAME" 2>&1 | grep -F 'request failed')
 echo "  fatal beside a parked SOAP call: $resp (parked call still waiting: $parked_meanwhile, it answered: $parked)"
-if [ "$parked_meanwhile" = yes ] && [ "$parked" = "parked-fault|200" ] && [ "$resp" = "500" ] \
+if [ "$parked_meanwhile" = yes ] && [ "$parked" = "no-fault|200" ] && [ "$resp" = "500" ] \
 	&& [ "$(printf '%s\n' "$failed" | grep -c .)" = 1 ] \
 	&& printf '%s\n' "$failed" | grep -qF 'request failed (bailout in the handler) — 1 in a row'; then
 	ok "a fatal beside a request waiting inside a SOAP call answers 500 and counts"
@@ -193,6 +200,151 @@ if [ "$caught" = "shutdown-timeout caught " ] && [ -n "$before" ] && [ "$after" 
 	ok "a timeout caught in a shutdown function clears the count"
 else
 	bad "a timeout caught in a shutdown function clears the count (count $before, then ${after:-none})"
+fi
+
+port=$(free_port)
+docker run -d --name "${NAME}_overlap" -p "127.0.0.1:${port}:80" \
+	-e WORKER_MODE_ENABLED=true \
+	-e ENTRY_FILE=/var/www/html/soap_fault/overlap_worker.php \
+	-e PHP_WORKERS=1 \
+	-e ASYNC_WORKERS=1 \
+	-e DRAIN_TIMEOUT_SECONDS=1 \
+	-e LOG_LEVEL=warn \
+	-v "$FIX:/var/www/html/soap_fault:ro" \
+	"$SOAP_IMAGE" >/dev/null || { bad "overlap container started"; exit 1; }
+for _ in $(seq 1 50); do
+	curl -fs -o /dev/null "http://127.0.0.1:${port}/ping" && break
+	sleep 0.2
+done
+ask() {
+	curl -s -w '|%{http_code}' "http://127.0.0.1:${port}$1" | tr -d '\n'
+}
+# Sends $1, and $2 once $1 waits. The answers are left in $first and $second;
+# $waited says whether $1 was still waiting when $2 was sent.
+overlap() {
+	local out pid
+	out="$(mktemp)"
+	ask "$1" >"$out" &
+	pid=$!
+	sleep 0.3
+	kill -0 "$pid" 2>/dev/null && waited=yes || waited=no
+	second=$(ask "$2")
+	wait "$pid"
+	first=$(cat "$out")
+	rm -f "$out"
+}
+overlap_is() {
+	overlap "$2" "$3"
+	echo "  $2: $first; $3: $second (sent while the first waited: $waited)"
+	if [ "$waited" = yes ] && [ "$first" = "$4" ] && [ "$second" = "$5" ]; then ok "$1"; else bad "$1"; fi
+}
+
+resp=$(ask /state)
+if [ "$resp" = "off|200" ]; then
+	ok "errors are no SOAP faults before any call"
+else
+	bad "errors are no SOAP faults before any call (got: $resp)"
+fi
+overlap_is "each of two calls that overlap reads its response with its own class map" \
+	'/item?class=A&wait=0.6' '/item?class=B&wait=0.6' "SoapOverlapA|200" "SoapOverlapB|200"
+overlap_is "each of two calls that overlap in the encoding writes its own references" \
+	'/encode?wait=0.6' '/encode?wait=0.6' \
+	"1 of 1 reference, 1 of 1 value|200" "1 of 1 reference, 1 of 1 value|200"
+overlap_is "use_soap_error_handler() holds for its own request alone" \
+	'/handler?wait=0.6' /state "on|200" "off|200"
+overlap_is "a call a neighbour waits in turns no errors into SOAP faults here" \
+	'/item?class=A&wait=0.6' /state "SoapOverlapA|200" "off|200"
+resp=$(ask /tasks)
+echo "  /tasks: $resp"
+if [ "$resp" = "on off|200" ]; then
+	ok "use_soap_error_handler() holds for its own task alone"
+else
+	bad "use_soap_error_handler() holds for its own task alone"
+fi
+overlap '/item?class=A&wait=0.6' /broken
+echo "  /item beside a SoapServer that failed: $first (sent while the first waited: $waited)"
+if [ "$waited" = yes ] && [ "$first" = "SoapOverlapA|200" ] && [ "${second##*|}" = 500 ]; then
+	ok "a call goes on after a neighbour's SoapServer failed in the middle of a request"
+else
+	bad "a call goes on after a neighbour's SoapServer failed in the middle of a request (the neighbour: ${second##*|})"
+fi
+overlap_is "a client that waits keeps the description of its service as the cache lets go of it" \
+	'/item?class=B&cached=1&wait=0.6' '/renew?times=20' "SoapOverlapB|200" "0|200"
+overlap '/server?class=B&cached=1&wait=0.6' '/renew?times=20'
+echo "  a cached /server beside /renew: ${first##*|} (sent while the first waited: $waited)"
+if [ "$waited" = yes ] && [[ "$first" == *'xsi:type="ns1:Item"'*'|200' ]] && [ "$second" = "0|200" ]; then
+	ok "a server that waits keeps the description of its service as the cache lets go of it"
+else
+	bad "a server that waits keeps the description of its service as the cache lets go of it (got: $first; $second)"
+fi
+overlap_is "a server being freed keeps the description of its service as the cache lets go of it" \
+	'/release?cached=1&wait=0.6' '/renew?times=1' "released|200" "0|200"
+resp=$(ask '/renew?times=3000')
+echo "  a description made anew 3000 times: the process grew by ${resp%%|*} MB"
+if [ "$resp" = "0|200" ]; then
+	ok "a description no object holds any more is freed"
+else
+	bad "a description no object holds any more is freed (got: $resp)"
+fi
+resp="$(ask /leave) $(ask /state) $(ask '/item?class=B') $(ask /drop) $(ask /state)"
+echo "  a request that ends with a call suspended in a Fiber of its own: $resp"
+if [ "$resp" = "left|200 off|200 SoapOverlapB|200 dropped|200 off|200" ]; then
+	ok "a call left suspended by a request that ended changes nothing for the next"
+else
+	bad "a call left suspended by a request that ended changes nothing for the next"
+fi
+resp=$(ask /fatal-beside)
+failed=$(docker logs "${NAME}_overlap" 2>&1 | grep -F 'request failed' | tail -1)
+if [ "${resp##*|}" = 500 ] \
+	&& printf '%s\n' "$failed" | grep -qF 'request failed (bailout in the handler) — 1 in a row'; then
+	ok "a fatal beside a call suspended in a Fiber of the same request answers 500 and counts"
+else
+	bad "a fatal beside a call suspended in a Fiber of the same request answers 500 and counts (got: $resp)"
+	printf '%s\n' "$failed"
+fi
+
+# One request waits inside a SOAP call and another spins inside one as the server is
+# told to stop. The deadline ends both, and neither is handed the end as a SoapFault.
+ask '/cancelled?wait=30' >/dev/null &
+waiting=$!
+sleep 0.3
+ask /cancelled >/dev/null &
+spinning=$!
+sleep 0.3
+docker stop -t 10 "${NAME}_overlap" >/dev/null
+wait "$waiting" "$spinning"
+logs=$(docker logs "${NAME}_overlap" 2>&1)
+ended=$(printf '%s\n' "$logs" | grep -c '"PHP: Request cancelled (shutdown)')
+went_on=$(printf '%s\n' "$logs" | grep -c 'a request went on after')
+echo "  requests inside a SOAP call the drain ended: $ended, of them went on: $went_on"
+if [ "$ended" = 2 ] && [ "$went_on" = 0 ]; then
+	ok "a request the server ends inside a SOAP call does not go on"
+else
+	bad "a request the server ends inside a SOAP call does not go on"
+	printf '%s\n' "$logs" | tail -5
+fi
+
+# 8.5 has no disable_classes any more.
+if [ "$(docker run --rm --entrypoint php "$SOAP_IMAGE" -r 'echo PHP_VERSION_ID;')" -lt 80500 ]; then
+	port=$(free_port)
+	docker run -d --name "${NAME}_no_server" -p "127.0.0.1:${port}:80" \
+		-e WORKER_MODE_ENABLED=true \
+		-e ENTRY_FILE=/var/www/html/soap_fault/overlap_worker.php \
+		-e PHP_WORKERS=1 \
+		-e LOG_LEVEL=warn \
+		-v "$FIX:/var/www/html/soap_fault:ro" \
+		-v "$FIX/no_server.ini:/usr/local/etc/php/conf.d/no_server.ini:ro" \
+		"$SOAP_IMAGE" >/dev/null || { bad "container without SoapServer started"; exit 1; }
+	for _ in $(seq 1 50); do
+		curl -fs -o /dev/null "http://127.0.0.1:${port}/ping" && break
+		sleep 0.2
+	done
+	resp="$(ask '/renew?times=1') $(ask '/renew?times=1')"
+	if [ "$resp" = "0|200 0|200" ]; then
+		ok "a description is made anew where disable_classes names SoapServer"
+	else
+		bad "a description is made anew where disable_classes names SoapServer (got: $resp)"
+	fi
 fi
 
 port=$(free_port)
