@@ -9,12 +9,10 @@ declare(strict_types=1);
 // two directives of its own: one the parked request also changed, and one it
 // did not touch. Both must be gone by the time the parked request resumes.
 //
-// And a third, open_basedir, which does not travel: its handler does more than
+// And a third, date.timezone, which does not travel: its handler does more than
 // store the value, so it stays on the worker while a request that changed it is
 // in flight — the parked request has — and is put back when the last of them
-// ends. From a script it can only be tightened, so that has to happen at the
-// stage PHP itself restores directives at. Tightened last, once this request has
-// nothing left to open.
+// ends.
 //
 // And a fourth, pcre.backtrack_limit, which does not travel either and which the
 // parked request leaves alone: its handler is not one that only stores, so it
@@ -35,14 +33,14 @@ $seen = [
 ini_set('precision', '11');
 ini_set('user_agent', 'oxphp-inner-ini-probe');
 ini_set('pcre.backtrack_limit', '1000007');
-ini_set('open_basedir', '/var/www/html:/tmp');
+ini_set('date.timezone', 'Asia/Tokyo');
 
 echo json_encode([
     'seen' => $seen,
     'set'  => [
         'precision'  => ini_get('precision'),
         'user_agent' => ini_get('user_agent'),
-        'open_basedir' => ini_get('open_basedir'),
+        'date.timezone' => ini_get('date.timezone'),
         'pcre.backtrack_limit' => ini_get('pcre.backtrack_limit'),
     ],
 ]);

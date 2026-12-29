@@ -27,7 +27,7 @@ require_once __DIR__ . '/ini_probe_state.php';
 //   - this one must come back to exactly its own values, which also means the
 //     directive only the inner request changed is back at the boot value.
 //
-// Both requests also tighten open_basedir, which is not one of the directives
+// Both requests also change date.timezone, which is not one of the directives
 // that travel: it stays on the worker while a request that changed it is in
 // flight, so the inner request's end leaves it to this one, and
 // fibers/test_ini_the_worker_keeps_goes_back_with_the_last_request reads it
@@ -54,12 +54,10 @@ $t = new TestCase('ini_is_the_requests_own', 'fibers');
 // it. A request reaching here the ordinary way has just been through the reset
 // between requests, which is what makes that reading one.
 $iuaEntry = ini_get('ignore_user_abort');
-// Likewise, and this request leaves it alone.
-$basedirEntry = ini_get('open_basedir');
-OxphpIniProbeState::$basedirBaseline = $basedirEntry;
+// Likewise.
+OxphpIniProbeState::$timezoneBaseline = ini_get('date.timezone');
 OxphpIniProbeState::$backtrackBaseline = ini_get('pcre.backtrack_limit');
-// Wider than the inner request's, which can then only tighten it further.
-ini_set('open_basedir', '/var/www/html:/tmp:/usr');
+ini_set('date.timezone', 'Europe/Paris');
 
 $mine = [
     'precision'         => $iniBoot['precision'] === '3' ? '4' : '3',
@@ -79,7 +77,7 @@ $after = [
     'precision'         => ini_get('precision'),
     'user_agent'        => ini_get('user_agent'),
     'ignore_user_abort' => ini_get('ignore_user_abort'),
-    'open_basedir'      => ini_get('open_basedir'),
+    'date.timezone'     => ini_get('date.timezone'),
     'pcre.backtrack_limit' => ini_get('pcre.backtrack_limit'),
 ];
 
@@ -100,7 +98,7 @@ $t->assertSame(
     [
         'precision' => '11',
         'user_agent' => 'oxphp-inner-ini-probe',
-        'open_basedir' => '/var/www/html:/tmp',
+        'date.timezone' => 'Asia/Tokyo',
         'pcre.backtrack_limit' => '1000007',
     ]
 );
@@ -142,8 +140,8 @@ $t->assertSame(
 );
 $t->assertSame(
     'and a directive that does not travel, which this request changed too, stands as the neighbour left it',
-    $after['open_basedir'],
-    '/var/www/html:/tmp'
+    $after['date.timezone'],
+    'Asia/Tokyo'
 );
 $t->assertSame(
     'and one that waits for the last request in flight stands as the neighbour left it',
