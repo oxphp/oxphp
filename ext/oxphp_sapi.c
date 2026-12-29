@@ -7755,35 +7755,26 @@ static void oxphp_hooks_report_unknown_categories(void)
     }
 }
 
-/* ─── filter_input_array() must not park mid-call ────────────
+/* ─── filter_input_array() must not be suspended mid-call ────
  * Installed always, unlike the hooks above, and for a reason that has nothing to
- * do with them: it is what makes the per-request reset of ext/filter's input
- * storage safe (oxphp_reset_filter_input_storage in oxphp_fiber.c).
+ * do with them: ext/filter keeps a request's input in its module globals, and
+ * oxphp_fiber.c takes it off them whenever the request is not running.
  *
  * php_filter_array_handler() reads that storage through the module-globals slot
  * itself — `zval *input = &IF_G(get_array)` — and re-reads Z_ARRVAL_P(input) for
  * every key of the definition array, with a userland call in between whenever a
- * key asks for FILTER_CALLBACK. A request that parks inside such a callback
- * leaves that frame holding the slot, and the next request's reset releases the
- * array the slot names: the frame comes back either to a value word pointing at
- * freed memory, or — if the request served in the window filled the storage
- * itself — to that request's input, which is the leak this whole reset exists to
- * close, reappearing inside a single call. Neither can be answered from the
- * reset side: nothing there can see the frame.
+ * key asks for FILTER_CALLBACK. An application's Fiber suspended in such a
+ * callback can go on under another request, or be unwound once its own has ended:
+ * the frame would come back to that request's input, or to a slot whose value word
+ * still points at freed memory.
  *
- * So that form of the call is made unable to park. Every suspend point of ours
- * checks zend_fiber_switch_blocked() and takes its blocking path
+ * So that form of the call is made unable to be suspended. Every suspend point of
+ * ours checks zend_fiber_switch_blocked() and takes its blocking path
  * (oxphp_fiber_sleep_us and the three beside it), and a userland
  * Fiber::suspend() throws under the block, which is the engine's own answer
  * inside a tick handler. A callback that does I/O therefore holds the worker
  * thread for its duration instead of multiplexing — the price of doing I/O from
  * inside a filter callback, paid by the call that does it and by nothing else.
- *
- * That every suspend point does check is an invariant no compiler enforces, and
- * a fifth one added without the check would park this frame silently. So the
- * call also raises oxphp_filter_storage_readers, which the reset reads: it
- * cannot make a parked frame safe, but it turns what would be a use-after-free
- * with no witness into a log line naming the suspend point's omission.
  *
  * Every other way in reaches the original untouched, because a block it does not
  * need is not free: it costs a setjmp, and it takes a suspension point away from
@@ -7817,11 +7808,6 @@ static ZEND_NAMED_FUNCTION(oxphp_guarded_filter_input_array)
         return;
     }
 
-    /* Both counters belong to the worker thread rather than to the request, so
-     * both have to come back down on every way out — see the catch below. The
-     * second one is not what keeps the storage safe; it is what lets the reset
-     * say so out loud if this ever parks after all. */
-    oxphp_filter_storage_readers++;
     zend_fiber_switch_block();
     zend_try {
         oxphp_orig_filter_input_array(INTERNAL_FUNCTION_PARAM_PASSTHRU);
@@ -7829,15 +7815,12 @@ static ZEND_NAMED_FUNCTION(oxphp_guarded_filter_input_array)
         /* Any bailout inside the call jumps over the unwind below. exit() and
          * memory_limit throw instead (8.4.27, 8.5.12, 8.6.0), so the call
          * returns and the unwind runs. Left up, the block would keep this worker
-         * from ever parking again and the reader count would make every later
-         * request read stale input. zend_catch has already put the outer bailout
+         * from ever parking again. zend_catch has already put the outer bailout
          * target back, so re-raising here lands where it would have landed. */
         zend_fiber_switch_unblock();
-        oxphp_filter_storage_readers--;
         zend_bailout();
     } zend_end_try();
     zend_fiber_switch_unblock();
-    oxphp_filter_storage_readers--;
 }
 
 /* Swapped on the startup thread, like the hooks below and for the same ZTS

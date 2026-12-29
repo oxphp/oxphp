@@ -4,10 +4,9 @@ declare(strict_types=1);
 
 // Inner self-request for hooks/test_filter_input_not_shared ?mode=suspend. It
 // can only be served while the outer request's fiber is parked in a hooked
-// sleep, which is the whole point: what ext/filter reads for INPUT_GET,
-// INPUT_POST and INPUT_COOKIE is three arrays per thread rather than per
-// request, so this request is the one that reads them while another request is
-// live and holding its own input in them.
+// sleep, which is the whole point: ext/filter keeps what it reads for INPUT_GET,
+// INPUT_POST and INPUT_COOKIE in three arrays per thread, so this request reads
+// them while another one is live with input of its own.
 //
 // Two claims from this side: this request's own query is readable, and nothing
 // of the parked request's query or cookie — nor of the seed request's body,

@@ -29,13 +29,13 @@ require_once __DIR__ . '/../test_helper.php';
 //   suspend — the same across a suspension, in both directions: a request that
 //             parks and comes back must not read what ran in its window, and
 //             the request that runs in that window must not read the parked
-//             one's input. A suspension with nobody else on the worker must not
-//             take a request's own input away either.
+//             one's input. The request that comes back reads its own, whoever
+//             ran in the window.
 //   callback— the storage must not change hands underneath a call that is
 //             reading it. filter_input_array() with a definition array reads
 //             the storage once per key and runs userland in between, so a
-//             FILTER_CALLBACK that parks leaves that read half-done while
-//             another request takes the storage over.
+//             FILTER_CALLBACK that is suspended leaves that read half-done while
+//             another request has the storage.
 //
 // Key names carry a prefix of their own: the storage under test is shared with
 // every other test in the profile, and a bare `token` or `user` would be
@@ -124,9 +124,8 @@ if ($mode === 'suspend') {
 
     // A suspension with nobody else on the worker. Hooked: this parks the
     // request fiber and hands the thread back to the event loop, which finds
-    // nothing else to run and comes back to this request. Nothing has touched
-    // the storage in the window, so the request must find its own input where
-    // it left it — a resume that clears unconditionally would answer null here.
+    // nothing else to run and comes back to this request, which must find its
+    // own input — a resume that clears unconditionally would answer null here.
     sleep(1);
     $assertOwnInputVisible('after a suspension nobody else ran in', INPUT_GET, 'GET', 'oxfilter_token', $suspendGet);
     $assertOwnInputVisible('after a suspension nobody else ran in', INPUT_COOKIE, 'COOKIE', 'oxfilter_sid', $suspendCookie);
@@ -150,18 +149,15 @@ if ($mode === 'suspend') {
     // inside the parked window, no storage ever changed hands.
     $t->assertContains('inner request was served while this one was parked', $resp, 'INNER-OK');
 
-    // What the inner request left behind is not this one's to read. Its own
-    // input is gone too — the inner request's start reset gave the storage back
-    // before filling it, and nothing can hand a parked request its arrays again
-    // — so the answer is nothing at all rather than somebody else's input.
+    // What the inner request left behind is not this one's to read, and its own
+    // input is back: it left the thread with the request and came back with it.
     $assertNotVisible("the inner request's query", INPUT_GET, 'GET', 'oxfilter_inner');
     $assertNotVisible('the seed request', INPUT_POST, 'POST', 'oxfilter_pw');
-    $assertNotVisible("this request's own query, taken over in the window", INPUT_GET, 'GET', 'oxfilter_token');
-    $assertNotVisible("this request's own cookie, taken over in the window", INPUT_COOKIE, 'COOKIE', 'oxfilter_sid');
+    $assertOwnInputVisible('after another request ran in the window', INPUT_GET, 'GET', 'oxfilter_token', $suspendGet);
+    $assertOwnInputVisible('after another request ran in the window', INPUT_COOKIE, 'COOKIE', 'oxfilter_sid', $suspendCookie);
 
-    // The superglobals travel with the fiber and are unaffected by any of it —
-    // both the contrast the defect is measured against and the check that this
-    // request is otherwise intact after two suspensions.
+    // The superglobals travel the same way: the check that this request is
+    // otherwise intact after two suspensions.
     $t->assertSame('$_GET still holds this request\'s own query', $_GET['oxfilter_token'] ?? null, $suspendGet);
     $t->assertSame('$_COOKIE still holds this request\'s own cookie', $_COOKIE['oxfilter_sid'] ?? null, $suspendCookie);
 
@@ -174,9 +170,9 @@ if ($mode === 'callback') {
     // through the module-globals slot itself and re-reads it for every key,
     // with userland in between whenever a key asks for FILTER_CALLBACK. So the
     // request that is asking must not be parked inside such a callback while
-    // another request takes the storage over.
+    // another request has the storage.
     //
-    // The inner self-request is sent first and is what would take it: it can
+    // The inner self-request is sent first and is what would have it: it can
     // only be served while this fiber is parked, and the only place this one
     // can park is the callback below.
     $sock = stream_socket_client('tcp://127.0.0.1:80', $errno, $errstr, 3.0);

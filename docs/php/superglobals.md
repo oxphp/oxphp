@@ -32,9 +32,7 @@ Array syntax works as expected:
 $tags = $_GET['tags'];  // ["php", "async"]
 ```
 
-> **What `filter_input(INPUT_GET, …)` sees.** `filter_input()`, `filter_input_array()` and `filter_has_var()` do not read `$_GET`, `$_POST` or `$_COOKIE`. The filter extension keeps a copy of the parsed input of its own, and in a persistent worker that copy is filled by every request — so it has to be given back by every request too, or one client's query values, session cookies and body fields stay readable to every request the worker serves afterwards. OxPHP gives it back at the start of each request, so these three functions answer for the request asking and for no other.
->
-> Worker mode adds one limit. If your request pauses — `sleep()`, an `await`, a hooked call — and another request runs on that worker in the window, the storage becomes that request's; reads after the resume answer `null` rather than someone else's input, and the copy your request had is gone by then. It is enough for the other request to start or to resume there — it need not finish. `$_GET`, `$_POST` and `$_COOKIE` travel with the request across a suspension and are unaffected, so read those, or read the filter functions before you suspend.
+> **What `filter_input(INPUT_GET, …)` sees.** `filter_input()`, `filter_input_array()` and `filter_has_var()` do not read `$_GET`, `$_POST` or `$_COOKIE`. The filter extension keeps a copy of the parsed input of its own, one per worker thread. In Worker mode that copy goes with its request, as the superglobals do: it is dropped when the request ends, and a request that pauses — `oxphp_sleep()`, an await, a hooked call — takes it along and has it again when it resumes, so these three functions answer for the request asking and for no other. Changing `$_GET`, `$_POST` or `$_COOKIE` does not change it.
 >
 > One call is not allowed to pause at all. `filter_input_array()` given a per-field definition array reads the storage once per field, so a `FILTER_CALLBACK` that does I/O runs with the worker held for its duration instead of handing it to another request, and an explicit `Fiber::suspend()` inside such a callback throws. The wait still happens — it is the worker thread that waits rather than the request — so a slow callback shows up as latency for everything queued behind it, and past their wait budget those queued requests are shed. How long it can last is set by whatever the callback is talking to and not by the server: a stream wrapper gives up after `default_socket_timeout`, 60 seconds out of the box, while mysqlnd waits `mysqlnd.net_read_timeout`, a day out of the box. Give such a call an explicit timeout — or, better, run validation that reaches a database or a cache on the value after `filter_input_array()` has returned it.
 
@@ -70,7 +68,7 @@ $name  = $data['name'];   // "Alice"
 $email = $data['email'];  // "alice@example.com"
 ```
 
-> **`filter_input(INPUT_POST, …)`** reads the filter extension's own copy of the body rather than `$_POST` — see the note under [`$_GET`](#_get) for what that copy is and how long it lasts.
+> **`filter_input(INPUT_POST, …)`** reads the filter extension's own copy of the body rather than `$_POST` — see the note under [`$_GET`](#_get).
 
 ---
 
@@ -89,7 +87,7 @@ $theme   = $_COOKIE['theme'];    // "dark"
 
 > **Note:** A `Cookie` header holding a byte outside ASCII is dropped as a whole, with no log message about it. `$_COOKIE` is empty, `$_SERVER['HTTP_COOKIE']` is not set, and the request object finds no cookies and no `cookie` header. Plugins see no cookies on such a request either.
 
-> **`filter_input(INPUT_COOKIE, …)`** reads the filter extension's own copy of the cookies rather than `$_COOKIE` — see the note under [`$_GET`](#_get) for what that copy is and how long it lasts.
+> **`filter_input(INPUT_COOKIE, …)`** reads the filter extension's own copy of the cookies rather than `$_COOKIE` — see the note under [`$_GET`](#_get).
 
 ---
 

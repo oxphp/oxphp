@@ -71,21 +71,21 @@ hooks/test_env_filter_input >> ?mode=suspend
 # The third line is the same claim across a suspension, in both directions — a
 # request that parks must not come back reading what ran in its window, and the
 # request served in that window must not read the parked one's input — plus the
-# half that has nothing to do with leaking: a suspension nobody else ran in must
-# leave a request its own input. It carries its own query and cookie, so it does
-# not depend on the two lines above; it does read the seed's body key, which the
-# second line has already required gone.
+# half that has nothing to do with leaking: the request that comes back reads its
+# own input, whether another ran or not. It carries its own query and cookie, so
+# it does not depend on the two lines above; it does read the seed's body key,
+# which the second line has already required gone.
 hooks/test_filter_input_not_shared >> ?mode=seed&oxfilter_token=seed-query-value | POST | -H "Cookie: oxfilter_sid=seed-session-id" -H "Content-Type: application/x-www-form-urlencoded" --data "oxfilter_pw=seed-body-secret&oxfilter_user=alice" | |
 hooks/test_filter_input_not_shared >> ?mode=expect
 hooks/test_filter_input_not_shared >> ?mode=suspend&oxfilter_token=suspend-query-value | GET | -H "Cookie: oxfilter_sid=suspend-session-id" | |
 
-# And the case where giving the storage back would pull it out from under a call
-# that is still reading it: filter_input_array() with a definition array re-reads
-# the storage for every key, and a FILTER_CALLBACK between two of them runs
-# userland that can park. This line parks there on purpose, with an inner
-# self-request waiting to be served in exactly that window, and demands both keys
-# come back as this request's own. Stands on its own — its own query, its own
-# inner request — so it needs no neighbour and no fixed position in the block.
+# And the case where the storage would change hands under a call that is still
+# reading it: filter_input_array() with a definition array re-reads the storage
+# for every key, and a FILTER_CALLBACK between two of them runs userland that can
+# park. This line parks there on purpose, with an inner self-request waiting to be
+# served in exactly that window, and demands both keys come back as this request's
+# own. Stands on its own — its own query, its own inner request — so it needs no
+# neighbour and no fixed position in the block.
 hooks/test_filter_input_not_shared >> ?mode=callback&oxfilter_token=callback-query-value&oxfilter_second=callback-second-value
 
 # The same split for ini directives: what a request changes must end with that

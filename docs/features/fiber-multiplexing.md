@@ -15,7 +15,7 @@ OxPHP uses PHP Fibers to handle multiple HTTP requests concurrently on a single 
 4. The scheduler picks up new incoming requests (creating new fibers) and resumes suspended fibers whose wait conditions are met (timer expired, async result ready)
 5. Each fiber's PHP state is saved on suspension and restored on resumption, so a resuming fiber finds its own rather than whatever ran in the window. That state includes:
 
-   - `$_GET`, `$_POST`, `$_COOKIE`, `$_SERVER`, `$_FILES`, `$_REQUEST` and the body `php://input` reads;
+   - `$_GET`, `$_POST`, `$_COOKIE`, `$_SERVER`, `$_FILES`, `$_REQUEST`, the input `filter_input()` reads and the body `php://input` reads;
    - the response code, the response headers, the callback `header_register_callback()` set and whether PHP still adds a `Content-Type` of its own;
    - output buffers, where output started (`headers_sent($file, $line)`), the `ob_implicit_flush()` setting and whether output has gone out;
    - the VM stack;

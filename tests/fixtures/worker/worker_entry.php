@@ -119,6 +119,8 @@ if (getenv('OXPHP_TEST_LOCALE_BOOT') === '1') {
         'regex' => 'EUC-JP',
         'timezone' => 'Europe/Berlin',
         'date_errors' => 0,
+        'illegal_chars' => 0,
+        'http_input' => false,
     ]);
     setlocale(LC_ALL, OXPHP_TEST_LOCALE_BOOT['locale']);
     mb_internal_encoding(OXPHP_TEST_LOCALE_BOOT['internal']);
@@ -128,6 +130,9 @@ if (getenv('OXPHP_TEST_LOCALE_BOOT') === '1') {
     @mb_regex_encoding(OXPHP_TEST_LOCALE_BOOT['regex']); // deprecated from PHP 8.6
     date_default_timezone_set(OXPHP_TEST_LOCALE_BOOT['timezone']);
     date_create_from_format('Y-m-d', 'x');
+    mb_convert_encoding("\xFF", 'UTF-16BE', 'UTF-8');
+    mb_parse_str('a=1', $parsed);
+    unset($parsed);
 }
 
 $serve = function () use (&$requestCount, &$previousHeaders, &$sharedState, $bootInfo, $iniBoot, $pharReadonlyPhpIni) {

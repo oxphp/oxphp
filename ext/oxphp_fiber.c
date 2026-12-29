@@ -31,7 +31,7 @@
 #include "Zend/zend_inheritance.h" /* the inheritance cache: where the engine asks it, it begins to link a class */
 #include "Zend/zend_observer.h"   /* fcall_end_all: a bailout leaves observed calls open */
 #include "Zend/zend_extensions.h" /* zend_get_resource_handle: a slot in each fiber context */
-#include "Zend/zend_modules.h"    /* module_registry: ext/filter's own RSHUTDOWN resets its input storage */
+#include "Zend/zend_modules.h"    /* module_registry */
 #include "main/php_main.h"
 #include "main/php_output.h"
 #include "main/php_streams.h" /* php_stream_close: the request body is a stream */
@@ -45,6 +45,10 @@
 #include "ext/standard/file.h" /* FG(): the stream error state is per thread on 8.6 */
 #include "ext/standard/php_filestat.h" /* php_clear_stat_cache() */
 #include "ext/date/php_date.h" /* zend_date_globals: the time zone a request sets */
+#if __has_include("ext/filter/php_filter.h")
+#include "ext/filter/php_filter.h" /* zend_filter_globals: the input filter_input() reads */
+#define OXPHP_HAVE_FILTER 1
+#endif
 #if __has_include("ext/mbstring/mbstring.h")
 # include "ext/mbstring/mbstring.h" /* to check oxphp_mb_globals_* against */
 # define OXPHP_HAVE_MBSTRING_H 1
@@ -9443,6 +9447,10 @@ static void oxphp_fiber_free_task_payload(oxphp_request_fiber *fiber) {
             ZVAL_UNDEF(&fiber->php_state.symbol_globals[i]);
         }
     }
+    for (size_t i = 0; i < OXPHP_FILTER_INPUT_COUNT; i++) {
+        zval_ptr_dtor_nogc(&fiber->php_state.filter_input[i]);
+        ZVAL_UNDEF(&fiber->php_state.filter_input[i]);
+    }
 }
 
 /* Release a fiber's execution resources — the Fiber object it runs as, and with
@@ -11378,11 +11386,7 @@ typedef struct {
     const void *current_internal_encoding;
     const void *http_output_encoding;
     const void *current_http_output_encoding;
-    const void *http_input_identify;
-    const void *http_input_identify_get;
-    const void *http_input_identify_post;
-    const void *http_input_identify_cookie;
-    const void *http_input_identify_string;
+    const void *http_input_identify[OXPHP_MB_INPUT_COUNT]; /* and _get, _post, _cookie, _string */
     const void **http_input_list;
     size_t http_input_list_size;
     const void **detect_order_list;
@@ -11439,12 +11443,16 @@ _Static_assert(sizeof(zend_mbstring_globals) == sizeof(OXPHP_MB_FORM)
                && OXPHP_MB_AT(current_internal_encoding, head.current_internal_encoding)
                && OXPHP_MB_AT(http_output_encoding, head.http_output_encoding)
                && OXPHP_MB_AT(current_http_output_encoding, head.current_http_output_encoding)
+               && OXPHP_MB_AT(http_input_identify, head.http_input_identify[0])
+               && OXPHP_MB_AT(http_input_identify_string,
+                              head.http_input_identify[OXPHP_MB_INPUT_COUNT - 1])
                && OXPHP_MB_AT(current_detect_order_list, head.current_detect_order_list)
                && OXPHP_MB_AT(current_detect_order_list_size,
                               head.current_detect_order_list_size)
                && OXPHP_MB_AT(current_filter_illegal_mode, head.current_filter_illegal_mode)
                && OXPHP_MB_AT(current_filter_illegal_substchar,
                               head.current_filter_illegal_substchar)
+               && OXPHP_MB_AT(illegalchars, head.illegalchars)
                && OXPHP_MB_AT(outconv_enabled, head.outconv_enabled)
                && OXPHP_MB_AT(outconv_state, head.outconv_state)
                && OXPHP_MB_AT(http_output_conv_mimetypes, head.http_output_conv_mimetypes)
@@ -11582,6 +11590,14 @@ static void oxphp_outconv_to_floor(const oxphp_mb *mb) {
     mb->head->outconv_state = 0;
 }
 
+/* What mbstring reports of the text it was given: the encodings mb_http_input()
+ * names, and the characters mb_get_info() counts as illegal, for which
+ * mb_check_encoding() with no argument answers false. */
+static void oxphp_mb_reports_to_floor(const oxphp_mb *mb) {
+    memset(mb->head->http_input_identify, 0, sizeof(mb->head->http_input_identify));
+    mb->head->illegalchars = 0;
+}
+
 /* mb_regex's globals are private to ext/mbstring/php_mbregex.c, so its encoding
  * is read and set through mb_regex_encoding(), and only where it can have moved:
  * since the thread was last at its floor that function has set one, or a directive
@@ -11684,6 +11700,7 @@ static void oxphp_mbstring_encodings_to_floor(const oxphp_mb *mb) {
 static void oxphp_mbstring_to_floor(const oxphp_mb *mb) {
     oxphp_mbstring_encodings_to_floor(mb);
     oxphp_outconv_to_floor(mb);
+    oxphp_mb_reports_to_floor(mb);
     if (oxphp_substitute_own(mb)) {
         oxphp_substitute_to_floor(mb);
     }
@@ -11726,6 +11743,10 @@ static void oxphp_mbstring_park(const oxphp_mb *mb, oxphp_request_fiber *fiber) 
     fiber->php_state.outconv_enabled_parked = mb->head->outconv_enabled;
     fiber->php_state.outconv_state_parked = mb->head->outconv_state;
     oxphp_outconv_to_floor(mb);
+    memcpy(fiber->php_state.http_input_parked, mb->head->http_input_identify,
+           sizeof(fiber->php_state.http_input_parked));
+    fiber->php_state.illegalchars_parked = mb->head->illegalchars;
+    oxphp_mb_reports_to_floor(mb);
     if (oxphp_substitute_own(mb)) {
         fiber->php_state.substitute_parked = true;
         fiber->php_state.substitute_mode_parked = mb->head->current_filter_illegal_mode;
@@ -11753,6 +11774,9 @@ static void oxphp_mbstring_unpark(const oxphp_mb *mb, oxphp_request_fiber *fiber
     }
     mb->head->outconv_enabled = fiber->php_state.outconv_enabled_parked;
     mb->head->outconv_state = fiber->php_state.outconv_state_parked;
+    memcpy(mb->head->http_input_identify, fiber->php_state.http_input_parked,
+           sizeof(mb->head->http_input_identify));
+    mb->head->illegalchars = fiber->php_state.illegalchars_parked;
     if (fiber->php_state.mb_regex_parked != NULL) {
         oxphp_mb_regex_call(fiber->php_state.mb_regex_parked);
         zend_string_release(fiber->php_state.mb_regex_parked);
@@ -11814,22 +11838,28 @@ typedef struct {
 /* What the boot left. */
 static __thread oxphp_soap_call oxphp_floor_soap;
 
-/* NULL without the extension. It allocates its globals itself, so its module entry names
- * neither them nor their size; a directive bound to one of their fields holds their id
- * and that field's offset, the one check of the layout above there is.
- * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 ext/soap/soap.c PHP_INI_BEGIN(), PHP_MINIT_FUNCTION();
- *       Zend/zend_ini.h STD_ZEND_INI_ENTRY() */
+/* The globals of an extension that allocates them itself, so that its module entry names
+ * neither them nor their size: a directive bound to one of their fields holds their id and
+ * that field's offset. NULL without the extension, or if the field is not where the caller
+ * has it.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_ini.h STD_ZEND_INI_ENTRY();
+ *       ext/soap/soap.c, ext/filter/filter.c PHP_INI_BEGIN(), PHP_MINIT_FUNCTION() */
+static void *oxphp_globals_of_directive(const char *name, size_t len, size_t field) {
+    const zend_ini_entry *entry = zend_hash_str_find_ptr(EG(ini_directives), name, len);
+    if (entry == NULL || (size_t) entry->mh_arg1 != field) {
+        return NULL;
+    }
+    return TSRMG_BULK(*(const ts_rsrc_id *) entry->mh_arg2, void *);
+}
+
+/* The directive's offset is the one check of the layout above there is. */
 static oxphp_soap_globals *oxphp_soap(void) {
     static __thread oxphp_soap_globals *globals;
     static __thread bool looked_up;
     if (!looked_up) {
         looked_up = true;
-        const zend_ini_entry *limit = zend_hash_str_find_ptr(EG(ini_directives),
-                                                             ZEND_STRL("soap.wsdl_cache_limit"));
-        if (limit != NULL
-                && (size_t) limit->mh_arg1 == offsetof(oxphp_soap_globals, cache_limit)) {
-            globals = TSRMG_BULK(*(const ts_rsrc_id *) limit->mh_arg2, oxphp_soap_globals *);
-        }
+        globals = oxphp_globals_of_directive(ZEND_STRL("soap.wsdl_cache_limit"),
+                                             offsetof(oxphp_soap_globals, cache_limit));
     }
     return globals;
 }
@@ -12262,6 +12292,8 @@ static void oxphp_report_late_exception(oxphp_request_fiber *fiber,
 static void oxphp_end_request_superglobals(void);
 /* Defined with the per-request superglobal rebuild. */
 static void oxphp_latch_request_autoglobal(void);
+static zend_auto_global *oxphp_request_autoglobal(void);
+static void oxphp_request_autoglobal_resume(bool armed);
 
 static void oxphp_release_request_promises(oxphp_request_fiber *fiber) {
     oxphp_bridge_cleanup_promises_for_fiber(fiber->fiber_id);
@@ -13346,87 +13378,72 @@ const struct oxphp_symbol_global_name
         { ZEND_STRL("_FILES") },  { ZEND_STRL("_REQUEST") },
 };
 
-/* ─── The input ext/filter keeps beside the superglobals ─
- *
- * filter_input(), filter_input_array() and filter_has_var() do not read $_GET,
- * $_POST or $_COOKIE. For those three constants ext/filter reads three arrays of
- * its own, which the SAPI input filter fills every time the engine rebuilds one
- * of those superglobals — and which one function gives back,
- * php_sapi_filter_init(), called from sapi_activate(). A worker runs
- * sapi_activate() once, at boot, and rebuilds the superglobals once per request:
- * filled per request, emptied per WORKER. Left alone the storage accumulates for
- * the life of the worker, and every request reads the query values, session
- * cookies and body fields of every request served before it — through the API
- * applications reach for precisely because it is the safe way to read input.
- *
- * The arrays are fields of another extension's module globals and nothing public
- * names them. The reset the SAPI does expose, sapi_module.input_filter_init,
- * only undefines: what RELEASES them is ext/filter's own RSHUTDOWN, which a
- * worker runs once. Calling the exposed one per request would orphan an array
- * per input type per request into a request pool that is given back when the
- * worker exits and not before. So this calls the module's RSHUTDOWN instead — it
- * undefines AND releases, its whole body is five zval dtors, it runs no PHP and
- * touches nothing else of the module's, and it is idempotent, which is what lets
- * the engine call it again at the worker's own end.
- *
- * TRACK_VARS_ENV is unaffected: ENV never goes through the input filter
- * (php_register_variable_quick bypasses it), so ext/filter's env_array is always
- * undefined, the dtor for it a no-op, and INPUT_ENV goes on falling back to
- * PG(http_globals)[TRACK_VARS_ENV] — the slot this file keeps for the worker.
- *
- * The counter answers the one question a resuming request has: did anyone else
- * own the storage while I was parked? Every reset bumps it, a suspension records
- * it, a resume compares. */
-static __thread uint64_t oxphp_filter_storage_gen = 0;
-
-/* Raised for as long as a frame is reading the storage through the slot itself:
- * the definition-array form of filter_input_array(), which oxphp_sapi.c keeps
- * from parking for exactly this reason. That guard rests on an invariant this
- * file cannot check — that every suspend point of ours honours
- * zend_fiber_switch_blocked() — and a fifth suspend point added without it would
- * park such a frame silently. The count is what makes that visible: it belongs
- * to the worker thread, a parked frame never gave it back, and the next request
- * resets on that same thread. */
-__thread uint32_t oxphp_filter_storage_readers = 0;
-
 __thread uint32_t oxphp_park_blocked = 0;
 
-static void oxphp_reset_filter_input_storage(void) {
-    static __thread zend_module_entry *filter_module = NULL;
-    static __thread bool filter_module_resolved = false;
+/* ─── The input ext/filter keeps beside the superglobals ─
+ *
+ * filter_input(), filter_input_array() and filter_has_var() do not read $_GET, $_POST or
+ * $_COOKIE but arrays of the extension's own, which the SAPI input filter adds to every
+ * time the engine rebuilds one of those. PHP empties them once per worker, in the
+ * extension's RSHUTDOWN: per request it is up to this file, or each request would read
+ * the input of all before it. They go with the request they are of, as the superglobals
+ * do.
+ *
+ * Its other two arrays stay unset: ENV and SERVER never go through the input filter here.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 ext/filter/filter.c php_sapi_filter(),
+ *       php_filter_get_storage() */
 
-    if (oxphp_filter_storage_readers > 0) {
-        /* Unreachable while the invariant holds. Keeping the storage is the
-         * lesser of the two wrongs available here: the next request reads input that
-         * is not its own, which is the leak the reset exists to close, but the
-         * frame holding the slot does not come back to freed memory. Not bumping
-         * the generation keeps the resume side consistent with that choice. */
-        oxphp_log_server("oxphp: ext/filter input storage still had a reader when a request "
-                         "started or ended — a fiber parked inside filter_input_array() while fiber "
-                         "switching was blocked, which no suspend point should allow. The "
-                         "storage is left alone, so a request may read another request's "
-                         "query values, cookies or body fields through filter_input()");
-        return;
+/* NULL without the extension, `i` counts up to OXPHP_FILTER_INPUT_COUNT. */
+static zval *oxphp_filter_input(size_t i) {
+#ifdef OXPHP_HAVE_FILTER
+    static __thread zend_filter_globals *globals;
+    static __thread bool looked_up;
+    if (!looked_up) {
+        looked_up = true;
+        globals = oxphp_globals_of_directive(ZEND_STRL("filter.default"),
+                                             offsetof(zend_filter_globals, default_filter));
     }
-
-    if (!filter_module_resolved) {
-        /* Once per worker thread. The registry is process-wide and a module
-         * never leaves it after startup, so the answer cannot change. NULL for a
-         * PHP built --disable-filter, and then all of this is a no-op — nothing
-         * fills the storage there either. */
-        filter_module = zend_hash_str_find_ptr(&module_registry, ZEND_STRL("filter"));
-        filter_module_resolved = true;
+    if (globals != NULL) {
+        zval *const input[OXPHP_FILTER_INPUT_COUNT] = {
+            &globals->post_array, &globals->get_array, &globals->cookie_array,
+        };
+        return input[i];
     }
+#endif
+    return NULL;
+}
 
-    /* Through the request shutdown guard, which would swallow a bailout from
-     * here; filter's RSHUTDOWN only frees its copies of the input and runs no
-     * PHP code, so it has none to raise. */
-    if (filter_module != NULL && filter_module->request_shutdown_func != NULL) {
-        filter_module->request_shutdown_func(filter_module->type,
-                                             filter_module->module_number);
+/* Strings and arrays of them, which run no destructor; _nogc for the reason
+ * oxphp_reset_request_context_globals() gives. */
+static void oxphp_filter_input_release(void) {
+    for (size_t i = 0; i < OXPHP_FILTER_INPUT_COUNT; i++) {
+        zval *input = oxphp_filter_input(i);
+        if (input != NULL) {
+            zval_ptr_dtor_nogc(input);
+            ZVAL_UNDEF(input);
+        }
     }
+}
 
-    oxphp_filter_storage_gen++;
+static void oxphp_filter_input_park(oxphp_request_fiber *fiber) {
+    for (size_t i = 0; i < OXPHP_FILTER_INPUT_COUNT; i++) {
+        zval *input = oxphp_filter_input(i);
+        if (input != NULL) {
+            ZVAL_COPY_VALUE(&fiber->php_state.filter_input[i], input);
+            ZVAL_UNDEF(input);
+        }
+    }
+}
+
+static void oxphp_filter_input_unpark(oxphp_request_fiber *fiber) {
+    oxphp_filter_input_release();
+    for (size_t i = 0; i < OXPHP_FILTER_INPUT_COUNT; i++) {
+        zval *input = oxphp_filter_input(i);
+        if (input != NULL) {
+            ZVAL_COPY_VALUE(input, &fiber->php_state.filter_input[i]);
+            ZVAL_UNDEF(&fiber->php_state.filter_input[i]);
+        }
+    }
 }
 
 /* ─── The URL rewriter ─────────────────────────────────── */
@@ -13766,10 +13783,10 @@ void oxphp_fiber_save_php_state(oxphp_request_fiber *fiber) {
      * destructors of what an ended request's async task held, the cycle
      * collector's — and that must not read this request's query, cookies and
      * headers. The reference taken here is what keeps the array alive, so
-     * deleting the entry runs no destructor. $_REQUEST's entry is what says it
-     * has been built on this worker, so the latch reads it first (see
-     * oxphp_reset_request_body_globals()). */
+     * deleting the entry runs no destructor. */
     oxphp_latch_request_autoglobal();
+    fiber->php_state.request_autoglobal_armed = oxphp_request_autoglobal()->armed;
+    oxphp_request_autoglobal()->armed = true;
     for (size_t i = 0; i < OXPHP_SYMBOL_GLOBAL_COUNT; i++) {
         zval_ptr_dtor(&fiber->php_state.symbol_globals[i]);
         ZVAL_UNDEF(&fiber->php_state.symbol_globals[i]);
@@ -13849,11 +13866,7 @@ void oxphp_fiber_save_php_state(oxphp_request_fiber *fiber) {
      * leaves php_state.unhandled_exc NULL. */
     fiber->php_state.unhandled_exc = oxphp_bridge_take_unhandled();
 
-    /* And which reset of the input storage ext/filter keeps this request is
-     * leaving behind. Not a take — that storage cannot travel with a fiber, see
-     * oxphp_reset_filter_input_storage() — only a mark, so that the resume can
-     * tell "still mine" from "somebody else's". */
-    fiber->php_state.filter_storage_gen = oxphp_filter_storage_gen;
+    oxphp_filter_input_park(fiber);
 }
 
 /* Installs a parked request's state over what stands on the thread, which
@@ -13882,21 +13895,7 @@ void oxphp_fiber_restore_php_state(oxphp_request_fiber *fiber) {
         SG(request_info).cookie_data = sapi_module.read_cookies();
     }
 
-    /* The input ext/filter keeps is not restored, because it was never taken:
-     * one set of arrays per thread, and nothing public names them, so a fiber
-     * can give that storage back but cannot carry it away and put it back. What
-     * a resuming request can do is refuse to read somebody else's. A counter
-     * that moved means a request started in the window and made the storage its
-     * own — reset it, so that filter_input() answers "no such variable" rather
-     * than a neighbour's session cookie. This request's own input is gone either
-     * way: that neighbour's start reset is what released it.
-     *
-     * A counter that did not move means nobody else ran, the storage is still
-     * this request's own, and it is left alone — so an ordinary sleep() does not
-     * cost a request the input it could read before it. */
-    if (fiber->php_state.filter_storage_gen != oxphp_filter_storage_gen) {
-        oxphp_reset_filter_input_storage();
-    }
+    oxphp_filter_input_unpark(fiber);
 
     /* Restore superglobals. TRACK_VARS_ENV was never taken (see the save): the
      * worker's own array stands in that slot, and the fiber has nothing to put
@@ -13945,6 +13944,7 @@ void oxphp_fiber_restore_php_state(oxphp_request_fiber *fiber) {
                               &fiber->php_state.symbol_globals[i]);
         ZVAL_UNDEF(&fiber->php_state.symbol_globals[i]);
     }
+    oxphp_request_autoglobal_resume(fiber->php_state.request_autoglobal_armed);
 
     /* Restore SAPI headers */
     zend_llist_clean(&SG(sapi_headers).headers);
@@ -14115,10 +14115,20 @@ void oxphp_fiber_restore_php_state(oxphp_request_fiber *fiber) {
  * rather than re-asked, see oxphp_reset_request_body_globals(). */
 static __thread bool oxphp_request_autoglobal_materialized = false;
 
+/* Armed until $_REQUEST is built, which PHP does once, as it compiles or loads a script
+ * that names it. So the flag is as much the request's as the array is. It stands armed
+ * while no request is on the thread: OPcache notes with a file it caches whether loading
+ * it has to build $_REQUEST by whether there is one then, for every worker.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_compile.c zend_is_auto_global();
+ *       ext/opcache/ZendAccelerator.c zend_accel_get_auto_globals() */
+static zend_auto_global *oxphp_request_autoglobal(void) {
+    return zend_hash_find_ptr(CG(auto_globals), ZSTR_KNOWN(ZEND_STR_AUTOGLOBAL_REQUEST));
+}
+
+/* Ahead of whatever arms it again. The flag and not the array: a request can have
+ * unset($_REQUEST) and leave the next one the code that names it. */
 static void oxphp_latch_request_autoglobal(void) {
-    if (!oxphp_request_autoglobal_materialized
-        && zend_hash_exists(&EG(symbol_table),
-                            ZSTR_KNOWN(ZEND_STR_AUTOGLOBAL_REQUEST))) {
+    if (!oxphp_request_autoglobal()->armed) {
         oxphp_request_autoglobal_materialized = true;
     }
 }
@@ -14139,15 +14149,17 @@ static void oxphp_refire_auto_global(const char *name, size_t len) {
     zend_is_auto_global_str(name, len);
 }
 
-void oxphp_reset_request_context_globals(void) {
-    /* First, and before the rebuild below fills it again with this request's own
-     * query and cookies: a request parked meanwhile has left its own in the
-     * storage ext/filter keeps beside the superglobals.
-     * oxphp_reset_filter_input_storage() has the whole of why it is the module's
-     * own RSHUTDOWN that gives it back. Here rather than after
-     * zend_activate_auto_globals(), which is the call that refills it. */
-    oxphp_reset_filter_input_storage();
+/* `armed` is the flag the request parked with, its input being back on the thread. What
+ * ran meanwhile can have been the first here to name $_REQUEST, in code this request may
+ * go on to call: it is built for it at once then, as for a request that starts. */
+static void oxphp_request_autoglobal_resume(bool armed) {
+    oxphp_request_autoglobal()->armed = armed;
+    if (armed && oxphp_request_autoglobal_materialized) {
+        oxphp_refire_auto_global(ZEND_STRL("_REQUEST"));
+    }
+}
 
+void oxphp_reset_request_context_globals(void) {
     /* zval_ptr_dtor_nogc skips the cycle collector — intentional: superglobals
      * are simple string arrays that never contain cyclic refs, and _nogc avoids
      * the cycle buffer insertion overhead on every request.
@@ -14180,6 +14192,7 @@ void oxphp_reset_request_context_globals(void) {
      * not been read yet, and reading it is the next step rather than this one.
      * oxphp_reset_request_body_globals() fires those two again once there is
      * something to build them from. */
+    oxphp_latch_request_autoglobal();
     zend_activate_auto_globals();
 
     /* _ENV is the one auto-global that must not come back: its callback destroys
@@ -14299,11 +14312,9 @@ void oxphp_reset_request_body_globals(void) {
      * Forced only once something has materialized it. Until then no loaded
      * script mentions it, so there is nothing to read and nothing to go stale;
      * the first script that does mention it materializes it correctly at compile
-     * time and leaves the symbol-table entry behind. The latch is what makes the
-     * gate safe: `unset($_REQUEST)` at global scope removes that entry, and a
-     * bare existence check would then skip for the rest of the worker's life,
-     * because the OPcache mask that would otherwise re-fire the callback never
-     * clears again in worker mode. */
+     * time. Every one after that: the script is loaded by then, so its name is
+     * not seen again, and the OPcache mask that would otherwise re-fire the
+     * callback never clears again in worker mode. */
     oxphp_latch_request_autoglobal();
     if (oxphp_request_autoglobal_materialized) {
         oxphp_refire_auto_global(ZEND_STRL("_REQUEST"));
@@ -15825,9 +15836,8 @@ void oxphp_scheduler_resume_fiber(oxphp_fiber_scheduler *sched, oxphp_request_fi
  * array just freed, and the engine reads two of these slots without asking the
  * type first — php_auto_globals_create_request() merges Z_ARRVAL of GET, POST
  * and COOKIE with no check at all. That callback is armed for the whole gap
- * between two requests on a worker whose application never mentions $_REQUEST
- * (the latch below stays clear), and PHP does run in that gap; anything there
- * compiling a file that names $_REQUEST fires it. The immutable empty array is
+ * between two requests, and PHP does run in that gap; anything there compiling a
+ * file that names $_REQUEST fires it. The immutable empty array is
  * free — nothing to allocate, nothing to release, and every reader finds an
  * array with nothing in it, which is the truth between requests.
  *
@@ -15839,12 +15849,15 @@ void oxphp_scheduler_resume_fiber(oxphp_fiber_scheduler *sched, oxphp_request_fi
  * it destroys its value.
  * SYNC: php-src/Zend/zend_hash.c _zend_hash_del_el_ex(), zend_array_destroy() */
 static void oxphp_end_request_superglobals(void) {
-    oxphp_latch_request_autoglobal();
     for (size_t i = 0; i < OXPHP_SYMBOL_GLOBAL_COUNT; i++) {
         zend_hash_str_del(&EG(symbol_table),
                           oxphp_symbol_global_names[i].name,
                           oxphp_symbol_global_names[i].len);
     }
+    /* Past the destructors the loop runs: one can load the first file that names
+     * $_REQUEST. */
+    oxphp_latch_request_autoglobal();
+    oxphp_request_autoglobal()->armed = true;
     for (int i = 0; i < 6; i++) {
         if (i == TRACK_VARS_ENV) {
             continue;
@@ -16014,13 +16027,12 @@ void oxphp_scheduler_finalize_fiber(oxphp_fiber_scheduler *sched, oxphp_request_
      * reached its end or a destructor that ran there put something back. And
      * what ext/filter keeps beside them, as large as the form the request was
      * sent: the serve loop reads the heap once no request is in flight, to
-     * tell what they left in it. A request parked meanwhile has lost its own
-     * there as this one started or resumed. */
+     * tell what they left in it. */
     if (UNEXPECTED(oxphp_request_superglobals_stand())) {
         oxphp_fiber_release_unowned(oxphp_end_request_superglobals);
         oxphp_scheduler_drop_exception();
     }
-    oxphp_reset_filter_input_storage();
+    oxphp_filter_input_release();
     oxphp_unload_failed(fiber);
 
     /* Do NOT release the fiber — its loop is parked at the bottom, keeping the C

@@ -7,8 +7,9 @@ require_once __DIR__ . '/fixture_settings.php';
 
 // The locale setlocale() sets, the mbstring settings mb_internal_encoding(),
 // mb_http_output(), mb_substitute_character(), mb_detect_order() and
-// mb_regex_encoding() make, the default time zone date_default_timezone_set() sets
-// and the errors DateTime::getLastErrors() returns belong to the request or task
+// mb_regex_encoding() make, the default time zone date_default_timezone_set() sets,
+// the errors DateTime::getLastErrors() returns, the characters mbstring could not
+// convert and the encoding mb_http_input() names belong to the request or task
 // that set them, as PHP makes them a request's in traditional mode: they end with
 // it, and they are off the worker while it is parked.
 //
@@ -57,6 +58,8 @@ $own = [
     'regex' => 'SJIS',
     'timezone' => 'Asia/Tokyo',
     'date_errors' => 3,
+    'illegal_chars' => 2,
+    'http_input' => 'UTF-8',
 ];
 
 // Have the worker serve another request while this one is parked, and return what
