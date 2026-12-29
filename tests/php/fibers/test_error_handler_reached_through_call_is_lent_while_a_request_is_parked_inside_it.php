@@ -15,11 +15,19 @@ require_once __DIR__ . '/error_mode_probe.php';
 // inside its own call, puts back the handler under it and installs one PHP
 // reaches through __call() — [$object, method] — or, with ?static=1 and
 // ?string=1, through __callStatic(), as [Class, method] and "Class::method".
+// With ?alias=1, ?self=1 and ?parent=1 the class goes by another name than its
+// own, and with ?this=1 PHP calls [Class, method] on the object whose method
+// raised the error, through __call().
 // That one then hears an error raised there and parks. Once both calls return,
 // the one installed inside stands, and that is the one lent meanwhile, not the
 // outer one, which the request has removed.
 
-$form = isset($_GET['static']) ? 'static' : (isset($_GET['string']) ? 'string' : 'object');
+$form = 'object';
+foreach (['static', 'string', 'alias', 'self', 'parent', 'this'] as $name) {
+    if (isset($_GET[$name])) {
+        $form = $name;
+    }
+}
 $run = bin2hex(random_bytes(4));
 $in = static fn (): bool => OxphpErrorModeProbe::$inWindow["via-call-$run"] ?? false;
 

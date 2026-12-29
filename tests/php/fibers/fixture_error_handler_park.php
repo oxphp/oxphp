@@ -60,7 +60,12 @@ declare(strict_types=1);
 //                 an error that one hears and parks in. Reports the handler that
 //                 stands once both calls have returned, then puts the worker's
 //                 back. With &form=static, through __callStatic(), named as
-//                 [Class, method]; with &form=string, as "Class::method".
+//                 [Class, method]; with &form=string, as "Class::method"; with
+//                 &form=alias, by another name of the class; with &form=self and
+//                 &form=parent, by those, the error raised in a method of the
+//                 class and of one that extends it; with &form=this, as
+//                 [Class, method], the error raised in a method of an object of
+//                 the class, on which PHP calls __call() then.
 //   ?mode=inner-returned has a handler that, inside its call, installs one of its
 //                 own, raises an error in its own frame that one hears, takes it
 //                 off again and parks in a plain call. Leaves the worker's
@@ -145,10 +150,29 @@ if (!class_exists('OxphpErrorHandlerCollector', false)) {
         }
     }
 
-    final class OxphpErrorHandlerViaCallStatic
+    class OxphpErrorHandlerViaCallStatic
     {
         public static string $run = '';
         public static ?\Closure $park = null;
+
+        public function __call(string $name, array $args): bool
+        {
+            return self::__callStatic($name, $args);
+        }
+
+        public static function hearIn(mixed $handler): void
+        {
+            // PHP deprecates "self" here, too: the worker's own handler can throw.
+            set_error_handler(static fn (): bool => true);
+            set_error_handler($handler);
+            trigger_error('inner-' . self::$run, E_USER_NOTICE);
+        }
+
+        public function hearOnThis(mixed $handler): void
+        {
+            set_error_handler($handler);
+            trigger_error('inner-' . self::$run, E_USER_NOTICE);
+        }
 
         public static function __callStatic(string $name, array $args): bool
         {
@@ -157,6 +181,17 @@ if (!class_exists('OxphpErrorHandlerCollector', false)) {
             }
 
             return true;
+        }
+    }
+    class_alias(OxphpErrorHandlerViaCallStatic::class, 'OxphpErrorHandlerViaCallAlias');
+
+    final class OxphpErrorHandlerViaCallChild extends OxphpErrorHandlerViaCallStatic
+    {
+        public static function hearInParent(mixed $handler): void
+        {
+            set_error_handler(static fn (): bool => true);
+            set_error_handler($handler);
+            trigger_error('inner-' . self::$run, E_USER_NOTICE);
         }
     }
 }
@@ -190,9 +225,14 @@ if (!class_exists('OxphpErrorHandlerForms', false)) {
             return true;
         }
 
+        // One that has made its message another by the time it parks.
         public function handle(int $severity, string $message): bool
         {
-            return self::onError($severity, $message);
+            $given = $message;
+            $message = "changed: $message";
+            self::onError($severity, $given);
+
+            return $message !== $given;
         }
 
         public function __invoke(int $severity, string $message): bool
@@ -446,13 +486,26 @@ if (($_GET['mode'] ?? '') === 'via-call') {
     $inner = match ($_GET['form'] ?? '') {
         'static' => [OxphpErrorHandlerViaCallStatic::class, 'viaCall'],
         'string' => OxphpErrorHandlerViaCallStatic::class . '::viaCall',
+        'alias' => ['OxphpErrorHandlerViaCallAlias', 'viaCall'],
+        'self' => ['self', 'viaCall'],
+        'parent' => ['parent', 'viaCall'],
+        'this' => [OxphpErrorHandlerViaCallStatic::class, 'viaCall'],
         default => [$viaCall, 'viaCall'],
     };
     set_error_handler(static function (int $severity, string $message) use ($run, $inner): bool {
         if ($message === "outer-$run") {
             restore_error_handler();
-            set_error_handler($inner);
-            trigger_error("inner-$run", E_USER_NOTICE);
+            $form = $_GET['form'] ?? '';
+            if ($form === 'self') {
+                OxphpErrorHandlerViaCallStatic::hearIn($inner);
+            } elseif ($form === 'parent') {
+                OxphpErrorHandlerViaCallChild::hearInParent($inner);
+            } elseif ($form === 'this') {
+                (new OxphpErrorHandlerViaCallStatic())->hearOnThis($inner);
+            } else {
+                set_error_handler($inner);
+                trigger_error("inner-$run", E_USER_NOTICE);
+            }
         }
 
         return true;
@@ -462,6 +515,9 @@ if (($_GET['mode'] ?? '') === 'via-call') {
     restore_error_handler();
     echo 'HANDLER-AFTER:', $after === $inner ? 'via-call' : get_debug_type($after), "\n";
     restore_error_handler();
+    if (in_array($_GET['form'] ?? '', ['self', 'parent'], true)) {
+        restore_error_handler();
+    }
     echo "DONE\n";
 
     return;

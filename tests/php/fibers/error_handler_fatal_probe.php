@@ -144,10 +144,15 @@ if (!class_exists('OxphpErrorHandlerFatalProbe', false)) {
             return (self::$handler)($severity, $message);
         }
 
-        /** @return array{class-string, string} not a literal, which has no count */
-        public static function callable(): array
+        public static function handleAny(mixed ...$arguments): bool
         {
-            return [self::class, strtolower('HANDLE')];
+            return (self::$handler)(...$arguments);
+        }
+
+        /** @return array{class-string, string} not a literal, which has no count */
+        public static function callable(string $method = 'handle'): array
+        {
+            return [self::class, strtolower($method)];
         }
 
         public static function references(array $callable): int

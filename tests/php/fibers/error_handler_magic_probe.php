@@ -26,8 +26,10 @@ if (!class_exists('OxphpErrorHandlerMagic', false)) {
 
         public static int $compared = 0;
 
-        /** @var Closure|null What the handler sets in its place in the second call of it. */
+        /** @var Closure|null What the handler sets in its place in call $nextAt of it. */
         public static ?Closure $next = null;
+
+        public static int $nextAt = 2;
 
         /** @var resource|null Set by PHP on every wrapper instance. */
         public $context;
@@ -54,7 +56,7 @@ if (!class_exists('OxphpErrorHandlerMagic', false)) {
                     oxphp_destruct_probe_fatal();
                 }
                 self::$heard[] = "$name:{$arguments[1]}";
-                if (self::$next !== null && count(self::$heard) === 2) {
+                if (self::$next !== null && count(self::$heard) === self::$nextAt) {
                     set_error_handler(self::$next);
                 }
 
