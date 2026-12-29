@@ -2086,6 +2086,14 @@ static bool oxphp_cancel_already_delivered(void)
         || (unwound == OXPHP_UNWOUND_SOFT && !oxphp_bridge_is_drain_hard());
 }
 
+/* The fatal that ends a request the server cancels. */
+static ZEND_COLD ZEND_NORETURN void oxphp_raise_cancellation(const char *reason)
+{
+    oxphp_cancel_mark_delivered();
+    oxphp_soap_throws_no_fault();
+    zend_error_noreturn(E_ERROR, "Request cancelled (%s)", reason);
+}
+
 /* Uncatchable drain bail for a fiber force-resumed by the scheduler's drain
  * sweep: mark the connection aborted (so shutdown handlers calling
  * connection_aborted()/connection_status() observe it), then unwind via
@@ -2100,8 +2108,7 @@ static ZEND_COLD ZEND_NORETURN void oxphp_fiber_drain_bail(oxphp_request_fiber *
     self->drain_kill = false;
     self->cancelled = true;
     PG(connection_status) |= PHP_CONNECTION_ABORTED;
-    oxphp_cancel_mark_delivered();
-    zend_error_noreturn(E_ERROR, "Request cancelled (shutdown)");
+    oxphp_raise_cancellation("shutdown");
 }
 
 /* Whether the code calling a suspend point is running on this fiber's own
@@ -16087,12 +16094,7 @@ static void oxphp_zend_interrupt_handler(zend_execute_data *execute_data)
     if (oxphp_current_fiber != NULL && reason != OXPHP_CANCEL_STUCK) {
         oxphp_current_fiber->cancelled = true;
     }
-    oxphp_cancel_mark_delivered();
-
-    zend_error_noreturn(E_ERROR,
-        "Request cancelled (%s)",
-        oxphp_cancel_reason_label(reason));
-    /* unreachable: zend_error_noreturn calls zend_bailout() */
+    oxphp_raise_cancellation(oxphp_cancel_reason_label(reason));
 }
 
 /* Registered as the bridge's request-end check. Answers whether what the

@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<definitions name="Items" targetNamespace="urn:oxphp-items"
+    xmlns="http://schemas.xmlsoap.org/wsdl/" xmlns:tns="urn:oxphp-items"
+    xmlns:soap="http://schemas.xmlsoap.org/wsdl/soap/" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+  <types>
+    <xsd:schema targetNamespace="urn:oxphp-items">
+      <xsd:complexType name="Item">
+        <xsd:sequence>
+          <xsd:element name="name" type="xsd:string"/>
+        </xsd:sequence>
+      </xsd:complexType>
+    </xsd:schema>
+  </types>
+  <message name="fetchRequest"><part name="id" type="xsd:int"/></message>
+  <message name="fetchResponse"><part name="return" type="tns:Item"/></message>
+  <portType name="ItemsPort">
+    <operation name="fetch">
+      <input message="tns:fetchRequest"/>
+      <output message="tns:fetchResponse"/>
+    </operation>
+  </portType>
+  <binding name="ItemsBinding" type="tns:ItemsPort">
+    <soap:binding style="rpc" transport="http://schemas.xmlsoap.org/soap/http"/>
+    <operation name="fetch">
+      <soap:operation soapAction="urn:oxphp-items#fetch"/>
+      <input><soap:body use="encoded" namespace="urn:oxphp-items" encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"/></input>
+      <output><soap:body use="encoded" namespace="urn:oxphp-items" encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"/></output>
+    </operation>
+  </binding>
+  <service name="Items">
+    <port name="ItemsPort" binding="tns:ItemsBinding"><soap:address location="http://127.0.0.1:1/"/></port>
+  </service>
+</definitions>

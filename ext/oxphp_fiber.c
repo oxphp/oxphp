@@ -956,14 +956,14 @@ static bool oxphp_is_timeout_fatal(const zend_string *message) {
 
 /* Whether the code running now is inside a call to one of the SoapClient
  * methods that hold ext/soap's catch: the constructor, __call() and
- * __soapCall(). ext/soap keeps what turns a fatal into a SoapFault per thread,
- * not per call, so while one request on a worker waits inside such a call it
- * turns the fatal of any other request there into a SoapFault as well — thrown
- * into a request with no such catch on its stack, whose bailout lands wherever
- * a fatal's would. The walk crosses into the frame each Fiber was resumed from,
- * as a backtrace does, so a Fiber resumed inside the call is inside it, as its
- * bailout, handed on to its resumer, is; the scheduler resumes a request's
- * Fiber from its own loop, never from inside another request.
+ * __soapCall(). What turns a fatal into a SoapFault is the request's, not the
+ * call's, so while a Fiber a request started is suspended inside such a call, a
+ * fatal the request raises beside it becomes a SoapFault as well — thrown with
+ * no such catch on its stack, and the bailout lands wherever a fatal's would.
+ * The walk crosses into the frame each Fiber was resumed from, as a backtrace
+ * does, so a Fiber resumed inside the call is inside it, as its bailout, handed
+ * on to its resumer, is; the scheduler resumes a request's Fiber from its own
+ * loop, never from inside another request.
  * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 ext/soap/soap.c soap_error_handler(),
  *       SOAP_CLIENT_BEGIN_CODE(), SoapClient::__construct(), do_soap_call();
  *       Zend/zend_fibers.c zend_fiber_resume(), zend_fiber_switch_to() */
@@ -11321,8 +11321,176 @@ static void oxphp_mbstring_unpark(const oxphp_mb *mb, oxphp_request_fiber *fiber
     }
 }
 
+/* ext/soap's globals, private to it. From 8.5 on the tables of default encodings are
+ * the process's and not among them.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 ext/soap/php_soap.h
+ *       ZEND_BEGIN_MODULE_GLOBALS(soap) */
+typedef struct {
+#if PHP_VERSION_ID < 80500
+    HashTable default_encodings[3];
+#endif
+    HashTable *typemap;
+    int cur_uniq_ns;
+    int soap_version;
+    void *sdl;
+    char *error_code;
+    zval error_object;
+    bool use_soap_error_handler;
+    char cache_mode;
+    char cache_enabled;
+    char *cache_dir;
+    zend_long cache_ttl;
+    zend_long cache_limit;
+    HashTable *mem_cache;
+    void *encoding;
+    HashTable *class_map;
+    int features;
+    HashTable wsdl_cache;
+    int cur_uniq_ref;
+    HashTable *ref_map;
+    unsigned int decode_depth;
+} oxphp_soap_globals;
+
+/* The fields of oxphp_soap_call. ext/soap puts them back as a call returns, but no call
+ * is alone on a thread where requests take turns inside one: without these a request
+ * would decode its response by another's WSDL, or have a fatal turned into a fault of
+ * another's client. */
+#define OXPHP_SOAP_CALL_FIELDS(X) \
+    X(typemap) X(cur_uniq_ns) X(soap_version) X(sdl) X(error_code) X(error_object) \
+    X(use_soap_error_handler) X(encoding) X(class_map) X(features) X(cur_uniq_ref) \
+    X(decode_depth)
+
+/* What the boot left. */
+static __thread oxphp_soap_call oxphp_floor_soap;
+
+/* NULL without the extension. It allocates its globals itself, so its module entry names
+ * neither them nor their size; a directive bound to one of their fields holds their id
+ * and that field's offset, the one check of the layout above there is.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 ext/soap/soap.c PHP_INI_BEGIN(), PHP_MINIT_FUNCTION();
+ *       Zend/zend_ini.h STD_ZEND_INI_ENTRY() */
+static oxphp_soap_globals *oxphp_soap(void) {
+    static __thread oxphp_soap_globals *globals;
+    static __thread bool looked_up;
+    if (!looked_up) {
+        looked_up = true;
+        const zend_ini_entry *limit = zend_hash_str_find_ptr(EG(ini_directives),
+                                                             ZEND_STRL("soap.wsdl_cache_limit"));
+        if (limit != NULL
+                && (size_t) limit->mh_arg1 == offsetof(oxphp_soap_globals, cache_limit)) {
+            globals = TSRMG_BULK(*(const ts_rsrc_id *) limit->mh_arg2, oxphp_soap_globals *);
+        }
+    }
+    return globals;
+}
+
+static void oxphp_soap_copy_out(oxphp_soap_call *to, const oxphp_soap_globals *from) {
+#define OXPHP_SOAP_COPY(field) to->field = from->field;
+    OXPHP_SOAP_CALL_FIELDS(OXPHP_SOAP_COPY)
+}
+
+static void oxphp_soap_copy_in(oxphp_soap_globals *to, const oxphp_soap_call *from) {
+    OXPHP_SOAP_CALL_FIELDS(OXPHP_SOAP_COPY)
+#undef OXPHP_SOAP_COPY
+}
+
+/* ext/soap frees a service description as its memory cache lets go of it, for a newer one
+ * of the same address or past soap.wsdl_cache_limit, while the SoapClient and SoapServer
+ * objects made with it hold a bare pointer to it: those of a request that waits, or of the
+ * bootstrap, would go on with freed memory. Here it is kept for as long as one of them is
+ * left, and freed the next time the cache lets go of any. What the thread has as it ends
+ * stays allocated, as the cache does: ext/soap frees the main thread's alone.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 ext/soap/php_sdl.c get_sdl(), delete_psdl(),
+ *       struct _sdl_cache_bucket; ext/soap/soap.c PHP_MSHUTDOWN_FUNCTION(soap) */
+static __thread HashTable oxphp_wsdl_evicted; /* its destructor is the cache's own */
+
+/* NULL, which no object has, for a class disable_classes names, where PHP still has that:
+ * the class is left with the handlers of any plain object. */
+static const zend_object_handlers *oxphp_soap_handlers(const char *name, size_t len) {
+    const zend_class_entry *ce = zend_hash_str_find_ptr(CG(class_table), name, len);
+    return ce->default_object_handlers == &std_object_handlers ? NULL : ce->default_object_handlers;
+}
+
+/* SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 ext/soap/php_soap.h struct soap_sdl_object,
+ *       struct _soapService; ext/soap/soap.c soap_server_object, delete_service();
+ *       Zend/zend_objects_API.h SET_OBJ_BUCKET_NUMBER() */
+static bool oxphp_wsdl_is_held(const void *sdl) {
+    const zend_object_handlers *of_client = oxphp_soap_handlers(ZEND_STRL("soap\\sdl"));
+    const zend_object_handlers *server = oxphp_soap_handlers(ZEND_STRL("soapserver"));
+    const uint32_t top = EG(objects_store).top;
+    for (uint32_t i = 1; i < top; i++) {
+        const zend_object *object = EG(objects_store).object_buckets[i];
+        if (!IS_OBJ_VALID(object)) {
+            /* A free handle has the number of the next one here, an object being freed its
+             * address. A server reads its description after destructors that can wait, and
+             * nothing tells whether it has yet: one being freed counts as holding any. */
+            if (GET_OBJ_BUCKET_NUMBER(object) >= (intptr_t) top) {
+                object = (const zend_object *) ((uintptr_t) object & ~(uintptr_t) OBJ_BUCKET_INVALID);
+                if (object->handlers == server) {
+                    return true;
+                }
+            }
+            continue;
+        }
+        const bool serves = object->handlers == server;
+        if (!serves && object->handlers != of_client) {
+            continue;
+        }
+        const void *held = *(void *const *) ((const char *) object - object->handlers->offset);
+        if (serves && held != NULL) {
+            held = *(void *const *) held;
+        }
+        if (held == sdl) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int oxphp_wsdl_drop_unheld(zval *evicted) {
+    return oxphp_wsdl_is_held(*(void **) Z_PTR_P(evicted)) ? ZEND_HASH_APPLY_KEEP : ZEND_HASH_APPLY_REMOVE;
+}
+
+static void oxphp_wsdl_evict(zval *cached) {
+    zend_hash_next_index_insert_ptr(&oxphp_wsdl_evicted, Z_PTR_P(cached));
+    zend_hash_apply(&oxphp_wsdl_evicted, oxphp_wsdl_drop_unheld);
+}
+
+/* ext/soap makes the cache with the first description it puts there. */
+static void oxphp_wsdl_cache_watch(const oxphp_soap_globals *soap) {
+    if (soap->mem_cache != NULL && soap->mem_cache->pDestructor != oxphp_wsdl_evict) {
+        zend_hash_init(&oxphp_wsdl_evicted, 0, NULL, soap->mem_cache->pDestructor, 1);
+        soap->mem_cache->pDestructor = oxphp_wsdl_evict;
+    }
+}
+
+/* A table of values still standing was abandoned by a fatal in the middle of an encoding
+ * or decoding, together with the references to those values the call's own C code held.
+ * They are lost already, so the ones the table counts are not given back either, which
+ * could run a destructor here. */
+static void oxphp_soap_to_floor(oxphp_soap_globals *soap) {
+    oxphp_wsdl_cache_watch(soap);
+    oxphp_soap_copy_in(soap, &oxphp_floor_soap);
+    if (soap->ref_map != NULL) {
+        soap->ref_map->pDestructor = NULL;
+        zend_hash_destroy(soap->ref_map);
+        efree(soap->ref_map);
+        soap->ref_map = NULL;
+    }
+}
+
+void oxphp_soap_throws_no_fault(void) {
+    oxphp_soap_globals *soap = oxphp_soap();
+    if (soap != NULL) {
+        soap->use_soap_error_handler = false;
+    }
+}
+
 void oxphp_regional_floor_take(void) {
     oxphp_locale_floor_take();
+    const oxphp_soap_globals *soap = oxphp_soap();
+    if (soap != NULL) {
+        oxphp_soap_copy_out(&oxphp_floor_soap, soap);
+    }
     const oxphp_mb *mb = oxphp_mbstring_globals();
     if (mb != NULL) {
         oxphp_mbstring_floor_take(mb);
@@ -11349,6 +11517,10 @@ static void oxphp_encodings_to_floor(void) {
 /* Put the thread back to its floor where what ran there set its own. */
 static void oxphp_regional_to_floor(void) {
     oxphp_locale_enter_new();
+    oxphp_soap_globals *soap = oxphp_soap();
+    if (soap != NULL) {
+        oxphp_soap_to_floor(soap);
+    }
     const oxphp_mb *mb = oxphp_mbstring_globals();
     if (mb != NULL) {
         oxphp_mbstring_to_floor(mb);
@@ -11399,6 +11571,13 @@ static void oxphp_fiber_park_regional(oxphp_request_fiber *fiber) {
         fiber->php_state.date_errors_parked = date->last_errors;
         date->last_errors = NULL;
     }
+    oxphp_soap_globals *soap = oxphp_soap();
+    if (soap != NULL) {
+        oxphp_soap_copy_out(&fiber->php_state.soap_parked, soap);
+        fiber->php_state.soap_refs = soap->ref_map;
+        soap->ref_map = NULL;
+        oxphp_soap_to_floor(soap);
+    }
 }
 
 /* And give it back on resume, over whatever the window set with no request to
@@ -11426,11 +11605,17 @@ static void oxphp_fiber_unpark_regional(oxphp_request_fiber *fiber) {
         date->last_errors = fiber->php_state.date_errors_parked;
         fiber->php_state.date_errors_parked = NULL;
     }
+    oxphp_soap_globals *soap = oxphp_soap();
+    if (soap != NULL) {
+        oxphp_soap_copy_in(soap, &fiber->php_state.soap_parked);
+        soap->ref_map = fiber->php_state.soap_refs;
+        fiber->php_state.soap_refs = NULL;
+    }
 }
 
-/* The directory, the file mode mask, the locale, the mbstring settings and the
- * time zone, for every way a request or task starts, parks and runs again: the
- * scheduler's, and the unwind of one torn down while parked. */
+/* The directory, the file mode mask, the locale, the mbstring settings, the
+ * time zone and the SOAP call, for every way a request or task starts, parks and
+ * runs again: the scheduler's, and the unwind of one torn down while parked. */
 static void oxphp_settings_to_floor(void) {
     oxphp_cwd_enter_new();
     oxphp_umask_enter_new();

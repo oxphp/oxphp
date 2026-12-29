@@ -17,7 +17,7 @@ final class SlowSoapClient extends SoapClient
 
 // A SoapClient whose transport waits without holding the worker, so another
 // request runs on it while this one is inside the call. It answers nothing,
-// which ext/soap turns into a SoapFault of its own.
+// which is no fault: one the caller gets is somebody else's.
 final class ParkingSoapClient extends SoapClient
 {
     public function __doRequest($request, $location, $action, $version, $oneWay = false, ...$rest): ?string

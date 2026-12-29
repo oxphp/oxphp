@@ -201,6 +201,24 @@ typedef struct {
     const void *base;
 } oxphp_mb_encoding;
 
+/* What ext/soap keeps on the thread for the length of a call, plus
+ * use_soap_error_handler(), which holds outside one too. Pointers are borrowed from
+ * the client or server the call is made on. */
+typedef struct {
+    HashTable *typemap;
+    int cur_uniq_ns;
+    int soap_version;
+    void *sdl;                             /* sdlPtr */
+    char *error_code;
+    zval error_object;
+    bool use_soap_error_handler;
+    void *encoding;                        /* xmlCharEncodingHandlerPtr */
+    HashTable *class_map;
+    int features;
+    int cur_uniq_ref;
+    unsigned int decode_depth;
+} oxphp_soap_call;
+
 /* Written on suspend only (oxphp_fiber_save_php_state) and read only while that
  * fiber is suspended — see oxphp_scheduler_start_fiber for why handing a fiber a
  * NEW request restores none of it. Holds no Zend VM state: zend_fiber_switch_context
@@ -499,7 +517,9 @@ typedef struct {
      * date_default_timezone_set() and the errors of the last date it parsed,
      * taken off the thread while it is parked: PHP keeps each per thread. See
      * oxphp_fiber_park_regional. Empty where it set none, which is the common
-     * case; owned while parked. */
+     * case; owned while parked. The SOAP call it waits in travels with them:
+     * `soap_refs`, the only part owned, holds what the call has encoded or decoded
+     * so far. */
     struct oxphp_locale_parked *locale_parked;
     oxphp_mb_encoding internal_encoding_parked;
     oxphp_mb_encoding http_output_parked;
@@ -513,6 +533,8 @@ typedef struct {
     size_t detect_order_size_parked;
     char *timezone_parked;
     struct _timelib_error_container *date_errors_parked;
+    oxphp_soap_call soap_parked;
+    HashTable *soap_refs;
 
     /* CG(unclean_shutdown) as a fatal that PHP caught itself left it: see
      * oxphp_swallowed_fatal_park(). */
@@ -1368,14 +1390,20 @@ void oxphp_umask_own(void);
  * running, and as it stops running them. */
 void oxphp_umask_end(void);
 
-/* ─── Locale, mbstring settings and time zone per request ─── */
+/* ─── Locale, mbstring settings, time zone and SOAP call per request ─── */
 
-/* The locale, the mbstring settings and the default time zone each request or
- * task on this thread starts under are the ones it has here: taken once the
- * worker's boot is past, or before a pool thread's first task starts, given back
- * as the thread stops running them. */
+/* The locale, the mbstring settings, the default time zone and what ext/soap keeps
+ * for a call each request or task on this thread starts under are the ones it has
+ * here: taken once the worker's boot is past, or before a pool thread's first task
+ * starts, given back as the thread stops running them. */
 void oxphp_regional_floor_take(void);
 void oxphp_regional_floor_leave(void);
+/* Have the fatal about to be raised end the request inside a SOAP call too: SoapClient
+ * throws it as a SoapFault otherwise, which the application can catch and go on.
+ * The call puts back what this takes away.
+ * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 ext/soap/soap.c soap_real_error_handler(),
+ *       SOAP_CLIENT_BEGIN_CODE(), SOAP_CLIENT_END_CODE() */
+void oxphp_soap_throws_no_fault(void);
 /* mb_regex_encoding() has just been given an encoding. */
 void oxphp_fiber_note_mb_regex_encoding(void);
 
