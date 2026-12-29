@@ -336,6 +336,25 @@ fibers/test_a_scan_suspended_in_a_fiber_goes_on_with_its_own_text >> ?kind=token
 fibers/test_a_scan_suspended_in_a_fiber_goes_on_with_its_own_text >> ?kind=eval
 fibers/test_a_scan_suspended_in_a_fiber_goes_on_with_its_own_text >> ?kind=body
 fibers/test_a_scan_suspended_in_a_fiber_goes_on_with_its_own_text >> ?kind=heredoc
+# The errors PHP records as it links a class, displayed through an output handler that waits.
+fibers/test_errors_of_a_class_being_linked_stay_with_their_request >> ?step=overlap
+fibers/test_errors_of_a_class_being_linked_stay_with_their_request >> ?step=recycle
+fibers/test_errors_of_a_class_being_linked_stay_with_their_request >> ?step=cached
+fibers/test_errors_of_a_class_being_linked_stay_with_their_request >> ?step=fatal
+fibers/test_errors_of_a_class_being_linked_stay_with_their_request >> ?step=dies
+fibers/test_errors_of_a_class_being_linked_stay_with_their_request >> ?step=fiber
+fibers/test_errors_of_a_class_outlive_another_linked_beside_their_display
+fibers/test_errors_of_a_class_outlive_another_linked_beside_their_display >> ?step=dropped
+fibers/test_errors_of_a_class_outlive_another_linked_beside_their_display >> ?step=fails
+fibers/test_errors_of_a_class_outlive_another_linked_beside_their_display >> ?step=held
+fibers/test_errors_of_a_class_being_linked_stay_with_their_request >> ?step=recycle
+fibers/test_errors_of_a_class_outlive_another_linked_beside_their_display >> ?step=cached
+# And those it records as it compiles a file, displayed once that is done or has failed.
+fibers/test_recorded_errors_outlive_a_compile_beside_their_display >> ?meanwhile=warns
+fibers/test_recorded_errors_outlive_a_compile_beside_their_display >> ?meanwhile=broken
+fibers/test_recorded_errors_outlive_a_compile_beside_their_display >> ?meanwhile=warns&compiles=1
+fibers/test_recorded_errors_outlive_a_compile_beside_their_display >> ?meanwhile=broken&compiles=1
+fibers/test_recorded_errors_leave_no_list_when_their_display_fails
 # A fatal in the middle of token_get_all(TOKEN_PARSE), which hangs a callback of its own
 # on the scanner, then a compile on the same thread.
 fibers/test_a_token_parse_that_fails_leaves_the_next_compile_its_own >> ?call=all&fiber=0
