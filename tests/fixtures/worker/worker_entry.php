@@ -79,9 +79,11 @@ if ($pharReadonlyBoot !== false && $pharReadonlyBoot !== '') {
 // A variable the bootstrap puts into the process environment, as a `.env` loader
 // that calls putenv() does. hooks/test_putenv_rolled_back reads it before and
 // after one of its requests overwrites it: what a request sets with putenv() ends
-// with that request, and this value is what it ends back to. Only the profile
-// that sets OXPHP_TEST_PUTENV_BOOT does it.
+// with that request, and this value is what it ends back to.
+// recycle/test_recycle_after_scheduled reads what the bootstrap found before. Only
+// the profiles that set OXPHP_TEST_PUTENV_BOOT do it.
 if (getenv('OXPHP_TEST_PUTENV_BOOT') === '1') {
+    $sharedState['putenv_boot_found'] = getenv('OX_PUTENV_BOOT');
     putenv('OX_PUTENV_BOOT=boot-value');
 }
 

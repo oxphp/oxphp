@@ -56,6 +56,9 @@ services:
       # follows a recycle has to be allowed to wait for it; the 1 s default would
       # refuse it, and a refusal there reads like the recycle having failed.
       QUEUE_WAIT_TIMEOUT_MS: "10000"
+      # Has the worker entry script put OX_PUTENV_BOOT into the environment at boot,
+      # for recycle/test_recycle_after_scheduled: it goes with the worker.
+      OXPHP_TEST_PUTENV_BOOT: "1"
     volumes:
       - ../www:/var/www/html
       - ./php:/var/www/html/public/tests
