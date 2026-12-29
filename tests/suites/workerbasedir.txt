@@ -1,0 +1,12 @@
+# profile: workerbasedir
+# description: A relative open_basedir set by a worker's bootstrap names one directory for every request
+
+# Order is the test: the bootstrap computes the value until a request has the worker replaced.
+workerbasedir/test_relative_open_basedir_stays_where_the_bootstrap_set_it >> ?value=computed
+
+workerbasedir/fixture_boot_with >> ?value=literal | GET | | 200 |
+workerbasedir/test_relative_open_basedir_holds_as_the_worker_stops
+workerbasedir/test_relative_open_basedir_stays_where_the_bootstrap_set_it >> ?value=literal
+
+workerbasedir/fixture_boot_with >> ?value=php.ini | GET | | 200 |
+workerbasedir/test_open_basedir_of_php_ini_outlives_a_request_that_restores_it
