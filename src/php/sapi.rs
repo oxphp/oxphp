@@ -2618,11 +2618,12 @@ unsafe extern "C" fn oxphp_error_cb(
         }
     }
 
-    // For a traditional-path uncaught-exception fatal, read the class the throw
-    // hook snapshotted structurally — the engine already nulled EG(exception)
-    // before this callback ran, so the class can't be read live. This becomes the
-    // authoritative `exception.type` downstream, overriding whatever the message
-    // text would parse to (so a forged "\n\nNext …" segment cannot poison it).
+    // For an uncaught-exception fatal the engine reports, read the class the throw
+    // hook snapshotted structurally, or the extension noted for this report — the
+    // engine already nulled EG(exception) before this callback ran, so the class
+    // can't be read live. This becomes the authoritative `exception.type`
+    // downstream, overriding whatever the message text would parse to (so a forged
+    // "\n\nNext …" segment cannot poison it).
     //
     // Gate on the exact type `E_ERROR`, not merely "error"-level + prefix: only
     // the engine's own `zend_exception_error(…, E_ERROR)` emits an uncaught-

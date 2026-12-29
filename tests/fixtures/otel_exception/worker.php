@@ -24,6 +24,32 @@
 //             must keep it from being wiped by that request's reset.
 //  /b-ok    — spins until it observes /a-fail's marker (deterministic overlap:
 //             it can only succeed while /a-fail is parked), then a fast 200.
+//  /late    — a shutdown function throws LateEscaped and waits in a `finally` on
+//             its way out, until /late-near has thrown and caught LateCaught on
+//             the same thread. Nothing catches LateEscaped: PHP reports it as it
+//             reports any uncaught exception, once the handler has returned.
+//  /late-near — waits for /late to be in there first.
+final class LateEscaped extends RuntimeException
+{
+}
+
+final class LateCaught extends RuntimeException
+{
+}
+
+/** True once the file is there, looked for during at most 5 s. */
+function appeared(string $file): bool {
+    for ($i = 0; $i < 500; $i++) {
+        clearstatcache(true, $file);
+        if (is_file($file)) {
+            return true;
+        }
+        oxphp_usleep(10000);
+    }
+
+    return false;
+}
+
 function workerBoom(): void {
     throw new RuntimeException('worker path: handler exploded');
 }
@@ -88,6 +114,30 @@ oxphp_worker(function () {
         }
         header('Content-Type: text/plain');
         echo $overlapped ? 'b-ok:overlapped' : 'b-ok:no-overlap';
+        return;
+    }
+
+    if ($uri === '/late') {
+        register_shutdown_function(function () {
+            try {
+                throw new LateEscaped('late: thrown by a shutdown function');
+            } finally {
+                file_put_contents('/tmp/late_thrown', '1');
+                appeared('/tmp/late_near_caught');
+            }
+        });
+        return;
+    }
+
+    if ($uri === '/late-near') {
+        $overlapped = appeared('/tmp/late_thrown');
+        try {
+            throw new LateCaught('late: caught by the other request');
+        } catch (LateCaught) {
+        }
+        file_put_contents('/tmp/late_near_caught', '1');
+        header('Content-Type: text/plain');
+        echo $overlapped ? 'late-near:overlapped' : 'late-near:no-overlap';
         return;
     }
 

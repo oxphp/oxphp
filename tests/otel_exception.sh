@@ -40,9 +40,11 @@
 # late fatal being the same documented streaming boundary), WORKER-SHADOW (a
 # worker handler throws AND a shutdown function raises its own error recorded
 # first — the span must report the handler killer, not the shadowing shutdown
-# error), and WORKER-B (a request parked in a suspending shutdown function keeps
+# error), WORKER-B (a request parked in a suspending shutdown function keeps
 # its capture while another request runs on the same worker thread — the
-# per-fiber save/restore guard).
+# per-fiber save/restore guard), and WORKER-LATE (an exception a shutdown function
+# throws is reported under its own class, though another request threw and caught
+# one of another class while the first waited in a `finally`).
 #
 # Non-Throwable unwind scenarios, on a server of their own so that a crash there
 # cannot take the other scenarios' unexported spans with it: EXIT (exit() inside a
@@ -215,6 +217,8 @@ T_BOK=00000000000000000000000000000014
 T_EXIT=00000000000000000000000000000015
 T_FEXIT=00000000000000000000000000000016
 T_OOM=00000000000000000000000000000017
+T_LATE=00000000000000000000000000000018
+T_LNEAR=00000000000000000000000000000019
 tp() { printf 'traceparent: 00-%s-0000000000000001-01' "$1"; }
 
 # Drive both endpoints.
@@ -295,6 +299,15 @@ docker run --rm --network "$NET" "$CURL_IMAGE" -H "$(tp "$T_AFAIL")" \
 BOK_BODY="$(docker run --rm --network "$NET" "$CURL_IMAGE" -H "$(tp "$T_BOK")" \
 	-s --max-time 30 "http://$WRK:80/b-ok")"
 echo "a-fail(bg)/b-ok body: $BOK_BODY"
+wait
+
+# Scenario WORKER-LATE: each of the two waits for the other's file, so neither
+# order of arrival misses the overlap.
+docker run --rm --network "$NET" "$CURL_IMAGE" -H "$(tp "$T_LATE")" \
+	-s -o /dev/null --max-time 30 "http://$WRK:80/late" &
+LATE_NEAR_BODY="$(docker run --rm --network "$NET" "$CURL_IMAGE" -H "$(tp "$T_LNEAR")" \
+	-s --max-time 30 "http://$WRK:80/late-near")"
+echo "late(bg)/late-near body: $LATE_NEAR_BODY"
 wait
 
 # The non-Throwable unwind scenarios. A body is captured with its status, for the
@@ -574,6 +587,16 @@ echo "$LOGS" | grep -qF 'shadow shutdown blew up' \
 	&& ok "worker-b: /b-ok provably overlapped /a-fail's parked phase" || bad "worker-b: overlap not proven (got '$BOK_BODY')"
 span_in "$T_AFAIL" 'GET /a-fail' | grep -qF 'exception.message: Str(scenario-b: parked capture survived)' \
 	&& ok "worker-b: parked capture survived the overlap" || bad "worker-b: parked capture survived the overlap"
+
+# Scenario WORKER-LATE.
+[ "$LATE_NEAR_BODY" = "late-near:overlapped" ] \
+	&& ok "worker-late: /late-near threw while /late waited" || bad "worker-late: overlap not proven (got '$LATE_NEAR_BODY')"
+LATE_ROOT="$(span_in "$T_LATE" 'GET /late')"
+echo "$LATE_ROOT" | grep -qF 'late: thrown by a shutdown function' \
+	&& ok "worker-late: exception on root span (control)" || bad "worker-late: exception on root span (control)"
+echo "$LATE_ROOT" | grep -qF 'exception.type: Str(LateEscaped)' \
+	&& ok "worker-late: exception.type is the request's own" \
+	|| bad "worker-late: exception.type is the request's own (got '$(echo "$LATE_ROOT" | grep -F 'exception.type')')"
 
 # Scenario EXIT: exit() inside a #[Trace] function ends the request as exit()
 # does — its shutdown function writes to a 200 — and the call is reported as one

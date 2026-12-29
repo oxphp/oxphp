@@ -889,8 +889,11 @@ void oxphp_bridge_free_unhandled(void *slot);
  * snapshot when it logs the "Uncaught …" fatal, so exception.type comes from the
  * engine (EG(exception)->ce), never from parsing the fatal text. Install once
  * after php_module_startup(). peek() borrows a length-delimited class name (NULL
- * if none), valid until the next throw — copy it synchronously. */
+ * if none), valid until the next throw — copy it synchronously. note() records a
+ * class the caller read off the exception itself, for a report the latest throw on
+ * the thread does not answer for. */
 void oxphp_bridge_install_throw_hook(void);
+void oxphp_bridge_note_thrown_class(const char *name, size_t len);
 const char *oxphp_bridge_peek_thrown_class(size_t *out_len);
 void oxphp_bridge_clear_thrown_class(void);
 

@@ -9086,6 +9086,16 @@ static void oxphp_error_handler_call_observer(int type, zend_string *file, uint3
                                               zend_string *message) {
     (void) file;
     (void) line;
+    /* The report of an uncaught exception, the only one an observer is given with
+     * E_DONT_BAIL. Not in oxphp_bailout_frame_cb(): the server's error callback,
+     * which reads the class, is installed over that one and runs first.
+     * SYNC: php-src 8.4.29 / 8.5.14 / 8.6.1 Zend/zend_exceptions.c zend_error_va(),
+     *       zend_exception_error() */
+    if (type == (E_ERROR | E_DONT_BAIL) && oxphp_current_fiber != NULL
+            && oxphp_current_fiber->late_exception_class != NULL) {
+        const zend_string *name = oxphp_current_fiber->late_exception_class->name;
+        oxphp_bridge_note_thrown_class(ZSTR_VAL(name), ZSTR_LEN(name));
+    }
 #if PHP_VERSION_ID >= 80500
     /* The engine reports an error of the fatal class once it has shown those it
      * kept and put the level back itself. An E_USER_ERROR need not end in a
@@ -12247,6 +12257,7 @@ static void oxphp_report_late_exception(oxphp_request_fiber *fiber,
     if (!zend_is_unwind_exit(EG(exception)) && !zend_is_graceful_exit(EG(exception))) {
         fiber->handler_threw = true;
     }
+    fiber->late_exception_class = EG(exception)->ce;
     /* The drop inside the guard as well: what the report leaves standing has a
      * destructor to run, and a fatal there is one more bailout in the window.
      * The report runs __toString(), user code, and a fatal in it is the request
@@ -12258,6 +12269,7 @@ static void oxphp_report_late_exception(oxphp_request_fiber *fiber,
     } zend_catch {
         oxphp_file_late_bailout_ex(fiber, mark, "bailout reporting an uncaught exception", true);
     } zend_end_try();
+    fiber->late_exception_class = NULL;
 }
 
 /* Defined with the scheduler's finalize, which drops them too. */

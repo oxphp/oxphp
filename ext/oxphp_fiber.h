@@ -804,6 +804,10 @@ typedef struct _oxphp_request_fiber {
      *   does a Fiber it destroys. */
     bool handler_failed;
     bool handler_threw;
+    /* The class of the exception oxphp_report_late_exception() is reporting, or
+     * NULL. The latest throw on the thread can be another one: a neighbour's, while
+     * this one waited in a `finally` on its way out, or one caught there. */
+    const zend_class_entry *late_exception_class;
     /* Which of the handler_failed sites raised the flag, as a literal that
      * outlives the fiber. The breaker retires a worker over three of these in a
      * row and a bailout says nothing on its way past, so without this the only
