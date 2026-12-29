@@ -3,8 +3,9 @@
 
 # The locale setlocale() sets, the mbstring settings mb_internal_encoding(),
 # mb_http_output(), mb_substitute_character(), mb_detect_order() and
-# mb_regex_encoding() make, the time zone date_default_timezone_set() sets and
-# the errors DateTime::getLastErrors() returns are a request's or a task's:
+# mb_regex_encoding() make, the time zone date_default_timezone_set() sets, the
+# errors DateTime::getLastErrors() returns and what mb_get_info('illegal_chars')
+# and mb_http_input() report are a request's or a task's:
 # they end with it, and are off the thread while it is paused. What the worker
 # entry script set (OXPHP_TEST_LOCALE_BOOT) is what a request's ends back to.
 # The boot line comes first, before any request here has set one.

@@ -84,6 +84,9 @@ struct oxphp_symbol_global_name {
     size_t len;
 };
 
+/* The input ext/filter keeps: POST, GET and cookies. */
+#define OXPHP_FILTER_INPUT_COUNT 3
+
 /* Defined in oxphp_fiber.c; indexes php_state.symbol_globals. */
 extern const struct oxphp_symbol_global_name
     oxphp_symbol_global_names[OXPHP_SYMBOL_GLOBAL_COUNT];
@@ -201,6 +204,9 @@ typedef struct {
     const void *base;
 } oxphp_mb_encoding;
 
+/* The encodings mb_http_input() names: the last input read, then one per kind. */
+#define OXPHP_MB_INPUT_COUNT 5
+
 /* What ext/soap keeps on the thread for the length of a call, plus
  * use_soap_error_handler(), which holds outside one too. Pointers are borrowed from
  * the client or server the call is made on. */
@@ -238,16 +244,12 @@ typedef struct {
      * none. */
     zval symbol_globals[6];
 
-    /* Which reset of the input ext/filter keeps — the arrays filter_input(),
-     * filter_input_array() and filter_has_var() read for INPUT_GET, INPUT_POST
-     * and INPUT_COOKIE — this fiber last saw. That storage is one set of arrays
-     * per thread and is the one piece of a request's input that does NOT travel
-     * with the fiber: it lives in another extension's module globals, which
-     * nothing public names, so it can be given back but not parked and put back.
-     * The number is what tells a resuming request whether the storage is still
-     * its own or now holds whatever ran in its window — see
-     * oxphp_reset_filter_input_storage() for what each answer costs. */
-    uint64_t filter_storage_gen;
+    /* What ext/filter keeps of its input for filter_input(), filter_input_array() and
+     * filter_has_var(), in the order of oxphp_filter_input(). IS_UNDEF for none. */
+    zval filter_input[OXPHP_FILTER_INPUT_COUNT];
+
+    /* Whether $_REQUEST is still to be built for it, at the first sight of the name. */
+    bool request_autoglobal_armed;
 
     /* SAPI state */
     zend_llist sapi_headers;
@@ -517,18 +519,20 @@ typedef struct {
     /* The locale this request or task set with setlocale(), the mbstring
      * settings it made with mb_internal_encoding(), mb_http_output(),
      * mb_substitute_character(), mb_detect_order() and mb_regex_encoding(),
-     * where mb_output_handler() is in its output, the time zone it set with
-     * date_default_timezone_set() and the errors of the last date it parsed,
-     * taken off the thread while it is parked: PHP keeps each per thread. See
-     * oxphp_fiber_park_regional. Empty where it set none, which is the common
-     * case; owned while parked. The SOAP call it waits in travels with them:
-     * `soap_refs`, the only part owned, holds what the call has encoded or decoded
-     * so far. */
+     * where mb_output_handler() is in its output, what mbstring reports of the text
+     * it was given, the time zone it set with date_default_timezone_set() and the
+     * errors of the last date it parsed, taken off the thread while it is parked:
+     * PHP keeps each per thread. See oxphp_fiber_park_regional. Empty where it set
+     * none, which is the common case; owned while parked. The SOAP call it waits in
+     * travels with them: `soap_refs`, the only part owned, holds what the call has
+     * encoded or decoded so far. */
     struct oxphp_locale_parked *locale_parked;
     oxphp_mb_encoding internal_encoding_parked;
     oxphp_mb_encoding http_output_parked;
     bool outconv_enabled_parked;
     unsigned int outconv_state_parked;
+    const void *http_input_parked[OXPHP_MB_INPUT_COUNT]; /* const mbfl_encoding * */
+    size_t illegalchars_parked;
     zend_string *mb_regex_parked;
     bool substitute_parked;
     int substitute_mode_parked;
@@ -1129,12 +1133,6 @@ typedef struct _oxphp_fiber_scheduler {
  * Used by oxphp_async_await/oxphp_sleep to detect fiber mode. */
 extern __thread oxphp_request_fiber *oxphp_current_fiber;
 
-/* Raised while a frame reads ext/filter's input storage through the module-globals
- * slot itself, so that the per-request reset of that storage can refuse to run
- * under such a frame instead of freeing what it is holding. Raised and lowered by
- * the filter_input_array() guard in oxphp_sapi.c; read by the reset. */
-extern __thread uint32_t oxphp_filter_storage_readers;
-
 /* Raised while the server runs user code on a request fiber at a point where
  * handing the thread to another request would hand it this one's thread state
  * as well. Every suspend point of ours takes its blocking path while it is up, as
@@ -1630,9 +1628,8 @@ void oxphp_fiber_restore_php_state(oxphp_request_fiber *fiber);
  *   2. oxphp_reset_request_context_globals() — $_GET, $_COOKIE and above all
  *      $_SERVER, complete with REQUEST_TIME. $_POST and $_FILES come out of this
  *      empty; step 3 fires them again once there is a body to build them from.
- *      It also gives back the separate input storage ext/filter keeps for
- *      INPUT_GET, INPUT_POST and INPUT_COOKIE — refilled for GET and COOKIE by
- *      the rebuild here, for POST by step 3, both through the input filter.
+ *      The input storage ext/filter keeps for INPUT_GET and INPUT_COOKIE is filled
+ *      here too, and for INPUT_POST by step 3, through the input filter.
  *   3. oxphp_reset_request_body_globals()    — read the body, then $_POST,
  *      $_FILES and $_REQUEST. Everything it raises reads step 2's $_SERVER.
  *

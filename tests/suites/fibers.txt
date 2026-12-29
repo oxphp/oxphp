@@ -522,6 +522,25 @@ fibers/test_tick_fatal_php_caught_between_requests_leaves_fibers_to_start
 # Parked in a loop of short sleeps while what an ended request's task held is
 # released between two of its slices; the line gives it a query and a cookie.
 fibers/test_parked_request_takes_its_superglobals_off_the_thread >> ?ox_parked=outer | GET | -H "Cookie: ox_parked_cookie=outer" | |
+# What an ended request's task held is released between two slices of the next line's.
+fibers/fixture_parked_superglobals_seen_between_slices >> ?file=oxphp-parked-input&hold=1500 | GET | | 200 |
+fibers/test_parked_request_takes_its_filter_input_along >> ?ox_parked=outer | POST | -H "Cookie: ox_parked_cookie=outer" --data "ox_parked_field=outer" | |
+fibers/test_request_autoglobal_built_between_slices >> ?step=recycle
+fibers/fixture_parked_superglobals_seen_between_slices >> ?file=oxphp-parked-request&hold=1500&include=fixture_names_request_autoglobal_first.php | GET | | 200 |
+fibers/test_request_autoglobal_built_between_slices >> ?step=parked&file=first
+fibers/fixture_parked_superglobals_seen_between_slices >> ?file=oxphp-parked-request&hold=1500&include=fixture_names_request_autoglobal_second.php | GET | | 200 |
+fibers/test_request_autoglobal_built_between_slices >> ?step=parked&file=second
+fibers/test_request_autoglobal_built_between_slices >> ?step=written
+fibers/test_request_autoglobal_built_between_slices >> ?step=recycle&file=third
+fibers/test_request_autoglobal_built_between_slices >> ?step=cached&file=third
+fibers/test_request_autoglobal_built_between_slices >> ?step=recycle
+fibers/test_request_autoglobal_built_between_slices >> ?step=cached&file=second
+fibers/test_request_autoglobal_built_between_slices >> ?step=recycle
+fibers/test_request_autoglobal_built_between_slices >> ?step=unset&file=first
+fibers/test_request_autoglobal_built_between_slices >> ?step=after&file=first
+fibers/test_request_autoglobal_built_between_slices >> ?step=recycle
+fibers/test_request_autoglobal_built_between_slices >> ?step=left&file=first
+fibers/test_request_autoglobal_built_between_slices >> ?step=after&file=first
 fibers/test_tick_fatal_php_caught_as_a_session_goes_leaves_fibers_to_start
 fibers/test_fatal_php_caught_in_serialize_between_requests_ends_the_call
 fibers/test_session_release_after_a_tick_fatal_may_start_a_fiber
