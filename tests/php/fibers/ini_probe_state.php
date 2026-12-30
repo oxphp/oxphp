@@ -11,6 +11,9 @@ final class OxphpIniProbeState
     public static ?string $timezoneBaseline = null;
     public static ?string $backtrackBaseline = null;
 
-    /** Written by the task the first test leaves running, when it finishes. */
+    /** Written by the task the first test leaves running, as it starts. */
+    public const TASK_STARTED = '/tmp/oxphp-ini-last-out-task-started';
+
+    /** And when it finishes. */
     public const TASK_DONE = '/tmp/oxphp-ini-last-out-task-done';
 }

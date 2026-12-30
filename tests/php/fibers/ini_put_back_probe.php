@@ -96,6 +96,9 @@ if (!class_exists('OxphpIniPutBackProbe', false)) {
          */
         public const GROWER_TASK_DONE = '/tmp/oxphp-ini-put-back-grower-task-done';
 
+        /** Written by the same task as it starts. */
+        public const GROWER_TASK_STARTED = '/tmp/oxphp-ini-put-back-grower-task-started';
+
         /**
          * Where test_ini_put_back_fatal_retires_the_worker leaves what its probe
          * reads: the worker it ran on is gone by then, and its statics with it.

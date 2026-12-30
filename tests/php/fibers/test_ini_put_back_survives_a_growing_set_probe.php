@@ -9,7 +9,8 @@ require_once __DIR__ . '/ini_put_back_probe.php';
 
 // Read first: the task has to be running as this request is taken, or the worker
 // was idle in between and rolled back what the assertions below look for.
-$taskRunning = !is_file(OxphpIniPutBackProbe::GROWER_TASK_DONE);
+$taskRunning = is_file(OxphpIniPutBackProbe::GROWER_TASK_STARTED)
+    && !is_file(OxphpIniPutBackProbe::GROWER_TASK_DONE);
 
 $t = new TestCase('ini_put_back_survives_a_growing_set_probe', 'fibers');
 
@@ -33,5 +34,11 @@ foreach (OxphpIniPutBackProbe::GROWN as $name => $value) {
 }
 $t->assertSame('none of what it set is standing in this request', $standing, []);
 $t->assertSame('assert.callback is back to what the worker started with', ini_get('assert.callback'), '');
+
+// The tests after this one get a worker that can go idle.
+for ($i = 0; $i < 500 && !is_file(OxphpIniPutBackProbe::GROWER_TASK_DONE); $i++) {
+    usleep(10_000);
+}
+$t->assertTrue('the task has ended', is_file(OxphpIniPutBackProbe::GROWER_TASK_DONE));
 
 $t->done();
