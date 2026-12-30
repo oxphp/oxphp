@@ -55,26 +55,40 @@ if (!class_exists('OxphpIniPutBackGrower', false)) {
 
 OxphpIniPutBackProbe::$growerRan = false;
 
+// is_file before unlink, not the silence operator: a registered error handler
+// still runs under @.
+$started = OxphpIniPutBackProbe::GROWER_TASK_STARTED;
+$done = OxphpIniPutBackProbe::GROWER_TASK_DONE;
+foreach ([$started, $done] as $marker) {
+    if (is_file($marker)) {
+        unlink($marker);
+    }
+}
+// The end of this request cancels the task, which unwinds as the sleep returns;
+// the marker is written in `finally` so that it records the task ending either way.
+// The paths are captured: the thread the task runs on has not loaded the class.
+oxphp_async(static function () use ($started, $done): void {
+    try {
+        file_put_contents($started, 'started');
+        time_nanosleep(2, 0);
+    } finally {
+        file_put_contents($done, 'done');
+    }
+});
+// Cancelled before it sleeps, the task would end at once and leave the worker idle.
+// Waited for here, before the directive is set, so that nothing parks this request
+// between the set and the put-back.
+for ($i = 0; $i < 200 && !is_file($started); $i++) {
+    usleep(10_000);
+}
+// From the marker into the sleep, which nothing outside the task can see.
+usleep(20_000);
+
 // Both calls are deprecated; the deprecations are not what this is about.
 @ini_set('assert.callback', 'strlen');
 $grower = new OxphpIniPutBackGrower();
 @assert_options(ASSERT_CALLBACK, static function () use ($grower): void {
 });
 unset($grower);
-
-// is_file before unlink, not the silence operator: a registered error handler
-// still runs under @.
-if (is_file(OxphpIniPutBackProbe::GROWER_TASK_DONE)) {
-    unlink(OxphpIniPutBackProbe::GROWER_TASK_DONE);
-}
-// The end of this request cancels the task, which unwinds as the sleep returns;
-// the marker is written in `finally` so that it records the task ending either way.
-oxphp_async(static function (): void {
-    try {
-        time_nanosleep(2, 0);
-    } finally {
-        file_put_contents(OxphpIniPutBackProbe::GROWER_TASK_DONE, 'done');
-    }
-});
 
 echo 'set';

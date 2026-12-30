@@ -151,17 +151,30 @@ $t->assertSame(
 
 // The task the next test relies on; see the header. is_file before unlink, not
 // the silence operator: a registered error handler still runs under @.
-if (is_file(OxphpIniProbeState::TASK_DONE)) {
-    unlink(OxphpIniProbeState::TASK_DONE);
+$started = OxphpIniProbeState::TASK_STARTED;
+$done = OxphpIniProbeState::TASK_DONE;
+foreach ([$started, $done] as $marker) {
+    if (is_file($marker)) {
+        unlink($marker);
+    }
 }
 // The end of this request cancels the task, which unwinds as the sleep returns;
 // the marker is written in `finally` so that it records the task ending either way.
-oxphp_async(static function (): void {
+// The paths are captured: the thread the task runs on has not loaded the class.
+oxphp_async(static function () use ($started, $done): void {
     try {
+        file_put_contents($started, 'started');
         time_nanosleep(2, 0);
     } finally {
-        file_put_contents(OxphpIniProbeState::TASK_DONE, 'done');
+        file_put_contents($done, 'done');
     }
 });
+// Cancelled before it sleeps, the task would end at once and leave the worker idle.
+for ($i = 0; $i < 200 && !is_file($started); $i++) {
+    usleep(10_000);
+}
+$t->assertTrue('the task it leaves behind has started', is_file($started));
+// From the marker into the sleep, which nothing outside the task can see.
+usleep(20_000);
 
 $t->done();

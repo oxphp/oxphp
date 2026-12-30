@@ -53,4 +53,11 @@ $t->assertSame(
     OxphpIniProbeState::$backtrackBaseline
 );
 
+// Left running, the task would keep the worker from going idle under the tests after
+// this one, and fibers/test_ini_a_change_paused_past_an_idle_put_back needs it to.
+for ($i = 0; $i < 500 && !is_file(OxphpIniProbeState::TASK_DONE); $i++) {
+    usleep(10_000);
+}
+$t->assertTrue('the task has ended', is_file(OxphpIniProbeState::TASK_DONE));
+
 $t->done();
